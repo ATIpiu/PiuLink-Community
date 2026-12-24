@@ -815,6 +815,134 @@ fn run_server_worker(
     }
 }
 
+fn is_reparse_meta(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink() || crate::shared_text::is_reparse_point(&meta))
+        .unwrap_or(true)
+}
+
+#[cfg(windows)]
+fn path_writable_by_untrusted_principal(path: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, EqualSid, GetAce, GetAclInformation, WinAuthenticatedUserSid,
+        WinBuiltinUsersSid, WinWorldSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID,
+    };
+
+    const WRITE_MASK: u32 = 0x4000_0000
+        | 0x1000_0000
+        | 0x0008_0000
+        | 0x0004_0000
+        | 0x0000_0002
+        | 0x0000_0004
+        | 0x0000_0100;
+
+    let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return true;
+    }
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0 as HLOCAL) };
+            }
+        }
+    }
+    let _sd_guard = SdGuard(sd);
+    if dacl.is_null() {
+        return true;
+    }
+    let mut untrusted_sids: Vec<Vec<u8>> = Vec::new();
+    for well_known in [WinWorldSid, WinBuiltinUsersSid, WinAuthenticatedUserSid] {
+        let mut size = 68u32;
+        let mut buf = vec![0u8; size as usize];
+        if unsafe {
+            CreateWellKnownSid(well_known, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
+        } != 0
+        {
+            untrusted_sids.push(buf);
+        }
+    }
+    if untrusted_sids.is_empty() {
+        return true;
+    }
+    let mut info = ACL_SIZE_INFORMATION::default();
+    if unsafe {
+        GetAclInformation(
+            dacl.cast(),
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return true;
+    }
+    for idx in 0..info.AceCount {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl.cast(), idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            continue;
+        }
+        let header = unsafe { &*ace_ptr.cast::<ACE_HEADER>() };
+        if header.AceType == 0 {
+            let ace = unsafe { &*ace_ptr.cast::<ACCESS_ALLOWED_ACE>() };
+            if (ace.Mask & WRITE_MASK) == 0 {
+                continue;
+            }
+            let sid_ptr = (&ace.SidStart as *const u32) as PSID;
+            if untrusted_sids
+                .iter()
+                .any(|u| unsafe { EqualSid(sid_ptr, u.as_ptr().cast_mut().cast()) } != 0)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn verify_trusted_sidecar_exe(direct_exe: &Path) -> Result<PathBuf> {
+    if !direct_exe.is_file() || is_reparse_meta(direct_exe) {
+        anyhow::bail!("sidecar binary missing or reparse point");
+    }
+    let Some(parent) = direct_exe.parent() else {
+        anyhow::bail!("sidecar binary has no parent directory");
+    };
+    if !parent.is_dir() || is_reparse_meta(parent) {
+        anyhow::bail!("sidecar directory missing or reparse point");
+    }
+    let canon = fs::canonicalize(direct_exe)?;
+    #[cfg(windows)]
+    {
+        if path_writable_by_untrusted_principal(parent)
+            || path_writable_by_untrusted_principal(&canon)
+        {
+            anyhow::bail!("sidecar executable or parent directory writable by untrusted users");
+        }
+    }
+    Ok(canon)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_offer(
     pending: PendingOffer,
@@ -859,7 +987,14 @@ fn serve_offer(
     };
     drop(secret);
 
-    let mut cmd = Command::new(direct_exe);
+    let verified_exe = match verify_trusted_sidecar_exe(direct_exe) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("P2P direct sidecar verification rejected {}: {err}", direct_exe.display());
+            return;
+        }
+    };
+    let mut cmd = Command::new(&verified_exe);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

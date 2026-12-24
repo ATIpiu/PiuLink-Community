@@ -1696,6 +1696,44 @@ export struct GameMenuDialog {
     .padding({ left: 14, right: 14, bottom: this.isCompactLandscape ? 6 : 9 })
   }
 
+  private async confirmDisconnect(): Promise<void> {
+    try {
+      const res = await this.getUIContext().getPromptAction().showDialog({
+        title: '断开连接',
+        message: '确定要断开当前串流连接吗？（远端电脑上的游戏或应用将继续运行）',
+        buttons: [
+          { text: '取消', color: '#8CA3AA' },
+          { text: '断开连接', color: '#4DA6FF' }
+        ]
+      });
+      if (res.index === 1) {
+        this.callbacks.onDisconnect();
+        this.callbacks.onClose?.();
+      }
+    } catch (_e) {
+      // dialog dismissed
+    }
+  }
+
+  private async confirmQuitGame(): Promise<void> {
+    try {
+      const res = await this.getUIContext().getPromptAction().showDialog({
+        title: '退出串流并关闭远端应用',
+        message: '此操作将强制关闭电脑上正在运行的串流应用/游戏，未保存的进度可能丢失。确定继续吗？',
+        buttons: [
+          { text: '取消', color: '#8CA3AA' },
+          { text: '退出串流', color: '#FF5A5F' }
+        ]
+      });
+      if (res.index === 1) {
+        this.callbacks.onQuitGame();
+        this.callbacks.onClose?.();
+      }
+    } catch (_e) {
+      // dialog dismissed
+    }
+  }
+
   // ===========================================================================
   // 5. 底部操作栏（左侧：断开连接，右侧：柔珊瑚退出串流胶囊）
   // ===========================================================================
@@ -1708,8 +1746,7 @@ export struct GameMenuDialog {
         .fontColor('#A3BCC0')
         .padding({ top: 6, bottom: 6, right: 8 })
         .onClick(() => {
-          this.callbacks.onDisconnect();
-          this.callbacks.onClose?.();
+          void this.confirmDisconnect();
         })
 
       Blank()
@@ -1729,8 +1766,7 @@ export struct GameMenuDialog {
       .border({ width: 1, color: PG.CoralBorder })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => {
-        this.callbacks.onQuitGame();
-        this.callbacks.onClose?.();
+        void this.confirmQuitGame();
       })
     }
     .width('100%')
@@ -3252,22 +3288,49 @@ export struct GameMenuDialog {
             Scroll() {
               Row({ space: 6 }) {
                 ForEach(this.gamepadPresets, (preset: VirtualControlPresetRecord) => {
-                  Text(preset.name)
+                  Text(parseGamepadPresetData(preset.data) ? preset.name : `⚠ ${preset.name}`)
                     .fontSize(OV_FONT_XS)
                     .fontWeight(preset.id === this.activeGamepadPresetId ? FontWeight.Bold : FontWeight.Medium)
-                    .fontColor(preset.id === this.activeGamepadPresetId ? PG.GlacierDark : PG.TextMedium)
+                    .fontColor(
+                      !parseGamepadPresetData(preset.data)
+                        ? PG.CoralText
+                        : (preset.id === this.activeGamepadPresetId ? PG.GlacierDark : PG.TextMedium)
+                    )
                     .padding({ left: 10, right: 10, top: 4, bottom: 4 })
                     .borderRadius(9)
-                    .backgroundColor(preset.id === this.activeGamepadPresetId ? PG.Glacier : PG.InsetBg)
+                    .backgroundColor(
+                      !parseGamepadPresetData(preset.data)
+                        ? PG.CoralBg
+                        : (preset.id === this.activeGamepadPresetId ? PG.Glacier : PG.InsetBg)
+                    )
                     .onClick(async () => {
-                      this.activeGamepadPresetId = preset.id;
                       const parsed = parseGamepadPresetData(preset.data);
-                      if (parsed) {
-                        this.controllerScaleLocal = parsed.scale;
-                        this.controllerOpacityLocal = parsed.opacity;
-                        this.callbacks.onControllerScaleChange?.(parsed.scale);
-                        this.callbacks.onControllerOpacityChange?.(parsed.opacity);
+                      if (!parsed) {
+                        try {
+                          const res = await this.getUIContext().getPromptAction().showDialog({
+                            title: '预设数据损坏',
+                            message: `虚拟手柄预设「${preset.name}」数据解析失败，无法应用。是否删除此损坏预设？`,
+                            buttons: [
+                              { text: '保留', color: '#8CA3AA' },
+                              { text: '删除损坏项', color: '#FF5A5F' }
+                            ]
+                          });
+                          if (res.index === 1) {
+                            await VirtualControlPresetStore.remove('gamepad', preset.id);
+                            this.gamepadPresets = await VirtualControlPresetStore.list('gamepad');
+                            this.activeGamepadPresetId = await VirtualControlPresetStore.getActiveId('gamepad');
+                            ToastQueue.show({ message: `已删除损坏预设「${preset.name}」`, duration: 1800 });
+                          }
+                        } catch (_dlgErr) {
+                          // ignore
+                        }
+                        return;
                       }
+                      this.activeGamepadPresetId = preset.id;
+                      this.controllerScaleLocal = parsed.scale;
+                      this.controllerOpacityLocal = parsed.opacity;
+                      this.callbacks.onControllerScaleChange?.(parsed.scale);
+                      this.callbacks.onControllerOpacityChange?.(parsed.opacity);
                       await VirtualControlPresetStore.setActiveId('gamepad', preset.id);
                       this.callbacks.onApplyGamepadPreset?.(preset.id);
                     })

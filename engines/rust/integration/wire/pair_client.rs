@@ -43,6 +43,9 @@ fn blocks(cipher: &Aes128, data: &[u8], encrypt: bool) -> Zeroizing<Vec<u8>> {
     result
 }
 
+/// Legacy GeForce Experience pairing uses SHA-1 + AES-128-ECB with a 4-digit PIN.
+/// Modern PiuLink / Sunshine pairing (`modern = true`) upgrades the digest to SHA-256
+/// and is strongly preferred over mTLS/X25519 pairing; `pair_strict` rejects legacy SHA-1.
 pub(crate) fn pair<E>(
     modern: bool,
     pin: &[u8],
@@ -96,14 +99,33 @@ pub(crate) fn pair<E>(
     Ok(PAIRED)
 }
 
+/// Strict pairing entry that refuses legacy SHA-1 pairing (`modern = false`).
+pub(crate) fn pair_strict<E>(
+    pin: &[u8],
+    op: impl FnMut(i32, &[u8]) -> Result<Zeroizing<Vec<u8>>, E>,
+) -> Result<i32, E> {
+    pair(true, pin, op)
+}
+
+/// Legacy pairing requires explicit opt-in (`allow_legacy = true`); otherwise `modern = false`
+/// is rejected. Callers should prefer modern X25519/mTLS or `pl_client_pair_strict`.
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_pair(
     modern: bool,
     pin: *const u8,
     n: usize,
     ctx: *mut c_void,
-    backend: Backend,
+    backend: Option<Backend>,
 ) -> i32 {
+    let Some(backend) = backend else {
+        return FAILED;
+    };
+    if !modern {
+        // Require explicit opt-in env var for insecure SHA-1 legacy GFE pairing.
+        if std::env::var_os("PIULINK_ALLOW_LEGACY_SHA1_PAIR").is_none() {
+            return FAILED;
+        }
+    }
     let call = |step, data: &[u8]| {
         let mut output = Zeroizing::new(vec![0; LIMIT]);
         let count = backend(
@@ -129,6 +151,16 @@ pub unsafe extern "C" fn pl_client_pair(
     };
     pair(modern, pin, call).unwrap_or(FAILED)
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_pair_strict(
+    pin: *const u8,
+    n: usize,
+    ctx: *mut c_void,
+    backend: Option<Backend>,
+) -> i32 {
+    pl_client_pair(true, pin, n, ctx, backend)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,8 +182,12 @@ mod tests {
             }
         }
         unsafe {
-            assert_eq!(pl_client_pair(true, std::ptr::null(), 0, std::ptr::null_mut(), noop), FAILED);
-            assert_eq!(pl_client_pair(true, std::ptr::null(), 4, std::ptr::null_mut(), noop), FAILED);
+            assert_eq!(pl_client_pair(true, std::ptr::null(), 0, std::ptr::null_mut(), Some(noop)), FAILED);
+            assert_eq!(pl_client_pair(true, std::ptr::null(), 4, std::ptr::null_mut(), Some(noop)), FAILED);
+            assert_eq!(pl_client_pair(true, b"1234".as_ptr(), 4, std::ptr::null_mut(), None), FAILED);
+            assert_eq!(pl_client_pair(false, b"1234".as_ptr(), 4, std::ptr::null_mut(), Some(noop)), FAILED);
+            assert_eq!(pl_client_pair_strict(std::ptr::null(), 4, std::ptr::null_mut(), Some(noop)), FAILED);
+            assert!(pair_strict::<()>(b"bad", |_, _| Ok(Zeroizing::new(vec![0; 48]))).unwrap() == FAILED);
         }
     }
     fn hex(s: &str) -> Vec<u8> {

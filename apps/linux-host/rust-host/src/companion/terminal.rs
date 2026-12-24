@@ -9,8 +9,9 @@
 
 use super::transport::CompanionIo;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(unix)]
@@ -40,7 +41,7 @@ struct SessionEntry {
     created_at_ms: u64,
     child: Child,
     stdin: Option<ChildStdin>,
-    output: Arc<Mutex<Vec<u8>>>,
+    output: Arc<Mutex<VecDeque<u8>>>,
     exit_code: Option<i32>,
 }
 
@@ -159,26 +160,29 @@ fn write_json<S: CompanionIo>(
 
 /// Trims the front of the rolling terminal output buffer to at most `max_bytes`
 /// without splitting a multi-byte UTF-8 character or an ANSI CSI escape sequence.
-fn trim_output_buffer(buf: &mut Vec<u8>, max_bytes: usize) {
+fn trim_output_buffer(buf: &mut VecDeque<u8>, max_bytes: usize) {
     if buf.len() <= max_bytes {
         return;
     }
-    let mut cut = buf.len() - max_bytes;
+    let slice = buf.make_contiguous();
+    let mut cut = slice.len() - max_bytes;
 
     // 1. Advance past any UTF-8 continuation bytes (10xxxxxx) so we never start mid-codepoint.
-    while cut < buf.len() && (buf[cut] & 0xC0) == 0x80 {
+    while cut < slice.len() && (slice[cut] & 0xC0) == 0x80 {
         cut += 1;
     }
 
     // 2. Check whether `cut` landed inside an ANSI escape / CSI sequence whose ESC (0x1B)
     //    was just dropped before `cut`. Scan back up to 32 bytes for an unterminated ESC.
     let lookback_start = cut.saturating_sub(32);
-    if let Some(rel_esc) = buf[lookback_start..cut].iter().rposition(|&b| b == 0x1B) {
+    if let Some(rel_esc) = slice[lookback_start..cut].iter().rposition(|&b| b == 0x1B) {
         let esc_pos = lookback_start + rel_esc;
-        let between = &buf[esc_pos + 1..cut];
+        let between = &slice[esc_pos + 1..cut];
         let in_incomplete_csi = if between.is_empty() {
             // ESC is immediately before `cut` (e.g. ESC | [31m)
-            buf.get(cut).is_some_and(|&b| b == b'[' || (0x40..=0x7E).contains(&b))
+            slice
+                .get(cut)
+                .is_some_and(|&b| b == b'[' || (0x40..=0x7E).contains(&b))
         } else if between[0] == b'[' {
             // CSI parameters/intermediates are 0x20..=0x3F; final byte is 0x40..=0x7E.
             between[1..].iter().all(|&b| (0x20..=0x3F).contains(&b))
@@ -187,19 +191,19 @@ fn trim_output_buffer(buf: &mut Vec<u8>, max_bytes: usize) {
         };
         if in_incomplete_csi {
             // Advance past the remainder of this escape sequence (bounded to 32 bytes).
-            let limit = (cut + 32).min(buf.len());
+            let limit = (cut + 32).min(slice.len());
             let mut pos = cut;
-            if between.is_empty() && buf.get(pos) == Some(&b'[') {
+            if between.is_empty() && slice.get(pos) == Some(&b'[') {
                 pos += 1;
             }
-            while pos < limit && (0x20..=0x3F).contains(&buf[pos]) {
+            while pos < limit && (0x20..=0x3F).contains(&slice[pos]) {
                 pos += 1;
             }
-            if pos < limit && (0x40..=0x7E).contains(&buf[pos]) {
+            if pos < limit && (0x40..=0x7E).contains(&slice[pos]) {
                 pos += 1;
             }
             cut = pos;
-            while cut < buf.len() && (buf[cut] & 0xC0) == 0x80 {
+            while cut < slice.len() && (slice[cut] & 0xC0) == 0x80 {
                 cut += 1;
             }
         }
@@ -213,7 +217,8 @@ fn trim_output_buffer(buf: &mut Vec<u8>, max_bytes: usize) {
 /// Returns a UTF-8 snapshot of `buf`. While a session is still live, any incomplete
 /// trailing UTF-8 byte sequence (1..=3 bytes split across a pipe read) is withheld
 /// until the remaining bytes arrive so clients never see spurious U+FFFD flicker.
-fn decode_output_snapshot(buf: &[u8], session_live: bool) -> String {
+fn decode_output_snapshot(buf: &mut VecDeque<u8>, session_live: bool) -> String {
+    let buf = buf.make_contiguous();
     if !session_live {
         return String::from_utf8_lossy(buf).into_owned();
     }
@@ -253,7 +258,7 @@ fn decode_output_snapshot(buf: &[u8], session_live: bool) -> String {
     }
 }
 
-fn spawn_output_pump<R: Read + Send + 'static>(mut reader: R, buf: Arc<Mutex<Vec<u8>>>) {
+fn spawn_output_pump<R: Read + Send + 'static>(mut reader: R, buf: Arc<Mutex<VecDeque<u8>>>) {
     std::thread::spawn(move || {
         let mut chunk = [0u8; 4096];
         loop {
@@ -261,7 +266,7 @@ fn spawn_output_pump<R: Read + Send + 'static>(mut reader: R, buf: Arc<Mutex<Vec
                 Ok(0) => break,
                 Ok(n) => {
                     if let Ok(mut guard) = buf.lock() {
-                        guard.extend_from_slice(&chunk[..n]);
+                        guard.extend(&chunk[..n]);
                         trim_output_buffer(&mut guard, MAX_OUTPUT_BYTES);
                     }
                 }
@@ -423,6 +428,34 @@ fn default_shell() -> String {
     }
 }
 
+fn validate_terminal_cwd(raw_cwd: &str, home_dir: Option<&Path>) -> Result<PathBuf, &'static str> {
+    if raw_cwd.contains('\0') {
+        return Err("invalid_cwd");
+    }
+    let cwd_path = Path::new(raw_cwd);
+    if !cwd_path.is_absolute() || !cwd_path.is_dir() {
+        return Err("invalid_cwd");
+    }
+    let canonical_cwd = std::fs::canonicalize(cwd_path).map_err(|_| "invalid_cwd")?;
+    if !canonical_cwd.is_dir() {
+        return Err("invalid_cwd");
+    }
+    if canonical_cwd.components().any(|c| match c {
+        std::path::Component::Normal(seg) => seg.to_string_lossy().starts_with('.'),
+        _ => false,
+    }) {
+        return Err("cwd_not_allowed");
+    }
+    let temp_root = std::fs::canonicalize(std::env::temp_dir()).ok();
+    let home_root = home_dir.and_then(|h| std::fs::canonicalize(h).ok());
+    let in_home = home_root.as_ref().is_some_and(|h| canonical_cwd.starts_with(h));
+    let in_temp = temp_root.as_ref().is_some_and(|t| canonical_cwd.starts_with(t));
+    if !in_home && !in_temp {
+        return Err("cwd_not_allowed");
+    }
+    Ok(canonical_cwd)
+}
+
 pub(super) fn handle_terminal_http<S: CompanionIo>(
     stream: &mut S,
     method: &str,
@@ -486,25 +519,20 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
 
         let mut cmd = Command::new(&shell);
         if let Some(cwd) = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if cwd.contains('\0') {
-                return write_json(
-                    stream,
-                    400,
-                    "Bad Request",
-                    &serde_json::json!({ "error": "invalid_cwd" }),
-                );
+            let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+            match validate_terminal_cwd(cwd, home_dir.as_deref()) {
+                Ok(canonical_cwd) => {
+                    cmd.current_dir(canonical_cwd);
+                }
+                Err(code) => {
+                    let (status, reason) = if code == "cwd_not_allowed" {
+                        (403, "Forbidden")
+                    } else {
+                        (400, "Bad Request")
+                    };
+                    return write_json(stream, status, reason, &serde_json::json!({ "error": code }));
+                }
             }
-            let cwd_path = std::path::Path::new(cwd);
-            if !cwd_path.is_dir() {
-                return write_json(
-                    stream,
-                    400,
-                    "Bad Request",
-                    &serde_json::json!({ "error": "invalid_cwd" }),
-                );
-            }
-            let canonical_cwd = std::fs::canonicalize(cwd_path).unwrap_or_else(|_| cwd_path.to_path_buf());
-            cmd.current_dir(canonical_cwd);
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -538,7 +566,7 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
         };
 
         let stdin = child.stdin.take();
-        let output = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::new(Mutex::new(VecDeque::new()));
         if let Some(stdout) = child.stdout.take() {
             spawn_output_pump(stdout, Arc::clone(&output));
         }
@@ -551,6 +579,11 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_uppercase());
+        let audit_cwd = req.cwd.as_deref().map(str::trim).unwrap_or("<default>");
+        let audit_owner = normalized_owner.as_deref().unwrap_or("<unknown>");
+        crate::host_state::append_host_log(&format!(
+            "[terminal] session created id={id} owner={audit_owner} shell={shell} cwd={audit_cwd}"
+        ));
         let mut entry = SessionEntry {
             id: id.clone(),
             owner: normalized_owner,
@@ -623,7 +656,7 @@ pub(super) fn handle_terminal_http<S: CompanionIo>(
             let data = entry
                 .output
                 .lock()
-                .map(|g| decode_output_snapshot(&g, is_live))
+                .map(|mut g| decode_output_snapshot(&mut g, is_live))
                 .unwrap_or_default();
             return write_json(
                 stream,
@@ -754,7 +787,7 @@ mod tests {
                     created_at_ms: now_ms(),
                     child,
                     stdin: None,
-                    output: Arc::new(Mutex::new(Vec::new())),
+                    output: Arc::new(Mutex::new(VecDeque::new())),
                     exit_code: None,
                 },
             );
@@ -767,17 +800,18 @@ mod tests {
     #[test]
     fn trim_output_buffer_never_splits_multibyte_utf8_or_ansi_csi() {
         // Multi-byte UTF-8: each CJK char is 3 bytes.
-        let mut buf = "你好世界测试输出".as_bytes().to_vec(); // 24 bytes
+        let mut buf = VecDeque::from("你好世界测试输出".as_bytes().to_vec()); // 24 bytes
         trim_output_buffer(&mut buf, 10); // raw cut=14 lands mid-character
-        let text = String::from_utf8(buf).expect("trimmed buffer must be valid UTF-8");
+        let text = String::from_utf8(buf.into_iter().collect())
+            .expect("trimmed buffer must be valid UTF-8");
         assert_eq!(text, "测试输出".strip_prefix('测').unwrap_or("试输出"));
         assert!(!text.contains('\u{FFFD}'));
 
         // ANSI CSI escape sequence split right after ESC or mid-CSI.
-        let mut ansi = b"prefix\x1b[38;5;196mhello\x1b[0m".to_vec();
+        let mut ansi = VecDeque::from(b"prefix\x1b[38;5;196mhello\x1b[0m".to_vec());
         // Keep last 15 bytes -> raw cut lands inside `\x1b[38;5;196m`
         trim_output_buffer(&mut ansi, 15);
-        let ansi_text = String::from_utf8(ansi).expect("valid UTF-8");
+        let ansi_text = String::from_utf8(ansi.into_iter().collect()).expect("valid UTF-8");
         assert_eq!(ansi_text, "hello\x1b[0m");
     }
 
@@ -785,8 +819,9 @@ mod tests {
     fn decode_output_snapshot_withholds_incomplete_trailing_utf8_while_live() {
         let mut bytes = "你好".as_bytes().to_vec();
         bytes.extend_from_slice(&"世".as_bytes()[..2]); // incomplete 3-byte char
-        assert_eq!(decode_output_snapshot(&bytes, true), "你好");
-        assert!(decode_output_snapshot(&bytes, false).contains('\u{FFFD}'));
+        let mut deque = VecDeque::from(bytes);
+        assert_eq!(decode_output_snapshot(&mut deque, true), "你好");
+        assert!(decode_output_snapshot(&mut deque, false).contains('\u{FFFD}'));
     }
 
     #[test]
@@ -803,7 +838,7 @@ mod tests {
                     created_at_ms: now_ms(),
                     child: spawn_exiting_child(),
                     stdin: None,
-                    output: Arc::new(Mutex::new(Vec::new())),
+                    output: Arc::new(Mutex::new(VecDeque::new())),
                     exit_code: Some(0),
                 },
             );
@@ -816,7 +851,7 @@ mod tests {
                     created_at_ms: now_ms(),
                     child: spawn_exiting_child(),
                     stdin: None,
-                    output: Arc::new(Mutex::new(Vec::new())),
+                    output: Arc::new(Mutex::new(VecDeque::new())),
                     exit_code: Some(0),
                 },
             );
@@ -824,5 +859,27 @@ mod tests {
         assert_eq!(disconnect_sessions(Some("aaaa")), 1);
         assert_eq!(disconnect_sessions(Some("aaaa")), 0);
         assert_eq!(disconnect_sessions(None), 1);
+    }
+
+    #[test]
+    fn terminal_cwd_rejects_sensitive_and_outside_paths() {
+        let fake_home = std::env::temp_dir().join(format!("piulink_term_cwd_{}", std::process::id()));
+        let docs = fake_home.join("Documents");
+        let ssh = fake_home.join(".ssh");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&ssh).unwrap();
+
+        assert!(validate_terminal_cwd(&docs.to_string_lossy(), Some(&fake_home)).is_ok());
+        assert_eq!(
+            validate_terminal_cwd(&ssh.to_string_lossy(), Some(&fake_home)),
+            Err("cwd_not_allowed")
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            validate_terminal_cwd("/etc", Some(&fake_home)),
+            Err("cwd_not_allowed")
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_home);
     }
 }

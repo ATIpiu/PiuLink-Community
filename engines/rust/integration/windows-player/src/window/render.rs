@@ -127,7 +127,7 @@ impl State {
 
     pub(super) fn reset_surface_retry_if_failed(&self) {
         let retry = self.surface_retry.get();
-        if retry.consecutive_failures > 0 || retry.permanently_failed {
+        if retry.consecutive_failures > 0 || retry.cooldown_active {
             self.reset_surface_retry();
         }
     }
@@ -177,6 +177,10 @@ impl State {
         let mut retry = self.surface_retry.get();
         if !retry.can_attempt(now) {
             return false;
+        }
+        if retry.cooldown_active {
+            retry.reset();
+            self.surface_retry.set(retry);
         }
         let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) as isize;
         let key = GpuPresentKey {
@@ -347,7 +351,7 @@ impl State {
         let viewport = chrome
             .as_ref()
             .map_or(rect, |skin| skin.viewport(rect, fullscreen));
-        let mut frame = if self.playing.get() && self.failure.get().is_none() {
+        let frame = if self.playing.get() && self.failure.get().is_none() {
             self.picture.lock().ok().and_then(|slot| slot.clone())
         } else {
             None
@@ -442,14 +446,12 @@ impl State {
         if presenting
             && !on_gpu
             && target.is_some_and(|area| area.right > area.left && area.bottom > area.top)
-            && self.surface_retry.get().is_permanently_unavailable()
+            && self.surface_retry.get().in_recovery_cooldown(Instant::now())
             && frame.as_ref().is_some_and(|frame| frame.format.hdr())
         {
-            self.failure.set(Some(
-                "无法继续 HDR 播放。请检查当前显示器的 Windows HDR 设置。",
-            ));
-            self.stop.store(true, Ordering::Release);
-            frame = None;
+            crate::stream_bar::push_hot_apply_toast(
+                "显示器或 GPU 呈现暂时受限，正在退避冷却后自动重建渲染管线",
+            );
         }
         let mut update = PAINTSTRUCT::default();
         let screen_dc = if print_dc.is_null() {
@@ -691,34 +693,35 @@ fn should_reconfigure_monitor(previous_monitor: isize, current_monitor: isize) -
 
 const GPU_SURFACE_MAX_RETRIES: u32 = 5;
 const GPU_SURFACE_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+const GPU_SURFACE_RECOVERY_COOLDOWN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct SurfaceRetryState {
     pub(super) consecutive_failures: u32,
     retry_after: Option<Instant>,
-    pub(super) permanently_failed: bool,
+    pub(super) cooldown_active: bool,
 }
 
 impl SurfaceRetryState {
     fn can_attempt(&self, now: Instant) -> bool {
-        !self.permanently_failed && self.retry_after.is_none_or(|until| now >= until)
+        self.retry_after.is_none_or(|until| now >= until)
     }
 
-    fn is_permanently_unavailable(&self) -> bool {
-        self.permanently_failed
+    fn in_recovery_cooldown(&self, now: Instant) -> bool {
+        self.cooldown_active && !self.can_attempt(now)
     }
 
     fn record_success(&mut self) {
         self.consecutive_failures = 0;
         self.retry_after = None;
-        self.permanently_failed = false;
+        self.cooldown_active = false;
     }
 
     fn record_failure(&mut self, now: Instant) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         if self.consecutive_failures >= GPU_SURFACE_MAX_RETRIES {
-            self.permanently_failed = true;
-            self.retry_after = None;
+            self.cooldown_active = true;
+            self.retry_after = Some(now + GPU_SURFACE_RECOVERY_COOLDOWN);
         } else {
             self.retry_after = Some(now + GPU_SURFACE_RETRY_BACKOFF);
         }
@@ -727,7 +730,7 @@ impl SurfaceRetryState {
     fn reset(&mut self) {
         self.consecutive_failures = 0;
         self.retry_after = None;
-        self.permanently_failed = false;
+        self.cooldown_active = false;
     }
 }
 
@@ -741,30 +744,33 @@ mod render_tests {
         let mut retry = SurfaceRetryState::default();
         let t0 = Instant::now();
         assert!(retry.can_attempt(t0));
-        assert!(!retry.is_permanently_unavailable());
+        assert!(!retry.in_recovery_cooldown(t0));
 
         // Single GPU TDR / display-switch failure enters backoff without latching permanently.
         retry.record_failure(t0);
-        assert!(!retry.is_permanently_unavailable());
+        assert!(!retry.in_recovery_cooldown(t0));
         assert!(!retry.can_attempt(t0 + Duration::from_millis(100)));
         assert!(retry.can_attempt(t0 + GPU_SURFACE_RETRY_BACKOFF));
 
         // Success clears failure count.
         retry.record_success();
         assert_eq!(retry.consecutive_failures, 0);
-        assert!(!retry.is_permanently_unavailable());
+        assert!(!retry.in_recovery_cooldown(t0));
 
-        // Exhausting bounded retries marks permanently unavailable until display change / resize resets it.
+        // Exhausting bounded retries enters a timed cooldown instead of latching permanently.
         let mut now = t0;
         for _ in 0..GPU_SURFACE_MAX_RETRIES {
             retry.record_failure(now);
             now += GPU_SURFACE_RETRY_BACKOFF;
         }
-        assert!(retry.is_permanently_unavailable());
-        assert!(!retry.can_attempt(now + Duration::from_secs(10)));
+        let cooldown_start = now - GPU_SURFACE_RETRY_BACKOFF;
+        assert!(retry.in_recovery_cooldown(cooldown_start + Duration::from_secs(1)));
+        assert!(!retry.can_attempt(cooldown_start + Duration::from_secs(1)));
+        // After cooldown elapses, retry is automatically allowed again (lockscreen/sleep recovery).
+        assert!(retry.can_attempt(cooldown_start + GPU_SURFACE_RECOVERY_COOLDOWN));
 
         retry.reset();
-        assert!(!retry.is_permanently_unavailable());
+        assert!(!retry.in_recovery_cooldown(now));
         assert!(retry.can_attempt(now));
     }
 

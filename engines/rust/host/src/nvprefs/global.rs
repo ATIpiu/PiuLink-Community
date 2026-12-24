@@ -34,8 +34,9 @@ impl GlobalProfile {
             // A live non-owned value signals an external edit. The old journal's
             // RestorePlan keeps that edit, and only then can its record be retired.
             // Move the lease out so a failed restoration remains recoverable on disk.
-            let mut old = slot.take().expect("slot was observed as occupied");
-            old.finish()?;
+            if let Some(mut old) = slot.take() {
+                old.finish()?;
+            }
         }
         *slot = GlobalProfile::start(enabled)?;
         Ok(())

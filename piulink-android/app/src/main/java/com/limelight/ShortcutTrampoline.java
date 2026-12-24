@@ -29,6 +29,10 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class ShortcutTrampoline extends ThemedActivity {
+    public static final String EXTRA_SHORTCUT_TOKEN = "piulink_shortcut_token";
+    private static final String PREFS_SHORTCUT_SECRET = "piulink_shortcut_auth";
+    private static final String KEY_HMAC_SECRET = "hmac_secret_b64";
+
     private String uuidString;
     private NvApp app;
     private final AtomicInteger wakeHostTries = new AtomicInteger(10);
@@ -118,8 +122,8 @@ public class ShortcutTrampoline extends ThemedActivity {
     }
 
     protected boolean validateInput(String uuidString, String appIdString, String nameString) {
-        // Validate PC UUID/Name
-        if (uuidString == null && nameString == null) {
+        // Require a non-empty valid UUID so untrusted external callers cannot probe/wake arbitrary names.
+        if (uuidString == null || uuidString.isEmpty()) {
             Dialog.displayDialog(ShortcutTrampoline.this,
                     R.string.conn_error_title,
                     getResources().getString(R.string.scut_invalid_uuid),
@@ -127,25 +131,14 @@ public class ShortcutTrampoline extends ThemedActivity {
             return false;
         }
 
-        if (uuidString != null && !uuidString.isEmpty()) {
-            try {
-                UUID.fromString(uuidString);
-            } catch (IllegalArgumentException ex) {
-                Dialog.displayDialog(ShortcutTrampoline.this,
-                        R.string.conn_error_title,
-                        getResources().getString(R.string.scut_invalid_uuid),
-                        true);
-                return false;
-            }
-        } else {
-            // UUID is null, so fallback to Name
-            if (nameString == null || nameString.isEmpty()) {
-                Dialog.displayDialog(ShortcutTrampoline.this,
-                        R.string.conn_error_title,
-                        getResources().getString(R.string.scut_invalid_uuid),
-                        true);
-                return false;
-            }
+        try {
+            UUID.fromString(uuidString);
+        } catch (IllegalArgumentException ex) {
+            Dialog.displayDialog(ShortcutTrampoline.this,
+                    R.string.conn_error_title,
+                    getResources().getString(R.string.scut_invalid_uuid),
+                    true);
+            return false;
         }
 
         // Validate App ID (if provided)
@@ -162,6 +155,46 @@ public class ShortcutTrampoline extends ThemedActivity {
         }
 
         return true;
+    }
+
+    public static String signShortcutToken(android.content.Context context, String uuid, String appId) {
+        if (context == null || uuid == null || uuid.isEmpty()) return "";
+        try {
+            byte[] secret = getOrCreateHmacSecret(context.getApplicationContext());
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(secret, "HmacSHA256"));
+            String payload = uuid.toLowerCase(java.util.Locale.ROOT) + ":" + (appId == null ? "" : appId);
+            byte[] sig = mac.doFinal(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return android.util.Base64.encodeToString(sig, android.util.Base64.NO_WRAP);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static boolean verifyShortcutToken(android.content.Context context, String uuid, String appId, String token) {
+        if (token == null || token.isEmpty()) return false;
+        String expected = signShortcutToken(context, uuid, appId);
+        if (expected.isEmpty()) return false;
+        return java.security.MessageDigest.isEqual(
+                expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                token.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private static synchronized byte[] getOrCreateHmacSecret(android.content.Context context) {
+        android.content.SharedPreferences prefs =
+                context.getSharedPreferences(PREFS_SHORTCUT_SECRET, MODE_PRIVATE);
+        String b64 = prefs.getString(KEY_HMAC_SECRET, null);
+        if (b64 != null && !b64.isEmpty()) {
+            try {
+                byte[] decoded = android.util.Base64.decode(b64, android.util.Base64.NO_WRAP);
+                if (decoded.length >= 32) return decoded;
+            } catch (IllegalArgumentException ignored) { }
+        }
+        byte[] secret = new byte[32];
+        new java.security.SecureRandom().nextBytes(secret);
+        prefs.edit().putString(KEY_HMAC_SECRET,
+                android.util.Base64.encodeToString(secret, android.util.Base64.NO_WRAP)).apply();
+        return secret;
     }
 
     @Override
@@ -252,7 +285,26 @@ public class ShortcutTrampoline extends ThemedActivity {
             }
         }
 
-        // Bind to the computer manager service
+        // Bind to the computer manager service only after shortcut token verification or explicit confirmation.
+        String providedToken = getIntent().getStringExtra(EXTRA_SHORTCUT_TOKEN);
+        if (verifyShortcutToken(this, uuidString, appIdString, providedToken)) {
+            proceedToBindService();
+        } else {
+            String targetLabel = (appNameString != null && !appNameString.isEmpty())
+                    ? appNameString
+                    : (nameString != null && !nameString.isEmpty() ? nameString : uuidString);
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle(R.string.conn_establishing_title)
+                    .setMessage(targetLabel)
+                    .setPositiveButton(android.R.string.ok, (d, w) -> proceedToBindService())
+                    .setNegativeButton(android.R.string.cancel, (d, w) -> finish())
+                    .setOnCancelListener(d -> finish())
+                    .show();
+        }
+    }
+
+    private void proceedToBindService() {
+        if (isFinishing() || isDestroyed()) return;
         serviceBound = bindService(new Intent(this, ComputerManagerService.class), serviceConnection,
                 Service.BIND_AUTO_CREATE);
         if (!serviceBound) { finishWithError(R.string.error_manager_not_running); return; }

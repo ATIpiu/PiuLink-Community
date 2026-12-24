@@ -1,6 +1,6 @@
 <resources>
     <string name="connect_input_empty">Enter an invitation, IP address, or hostname.</string>
-    <string name="connect_input_invalid">Check the full invitation or enter a valid address. A port must be between 1 and 65535.</string>
+    <string name="connect_input_invalid">Check the full invitation or enter a valid address (host:port with port 1–65535, or [IPv6]:port).</string>
     <string name="connect_input_title">Invitation or address</string>
     <string name="connect_input_hint">Link, IP or hostname</string>
     <string name="connect_input_help">Scan the QR code or copy the invitation link from “Receive connections” in PiuLink on your computer. On the same Wi-Fi, you can also pick a discovered computer or enter its local IP.</string>

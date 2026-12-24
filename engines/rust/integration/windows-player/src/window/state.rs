@@ -23,19 +23,69 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8},
+        atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering},
         mpsc, Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::ERROR_SUCCESS,
+    Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH},
     System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
         KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD, RRF_RT_REG_DWORD,
     },
     UI::WindowsAndMessaging::WINDOWPLACEMENT,
 };
+
+static JSON_TEMP_SEQ_DEFAULT: AtomicU64 = AtomicU64::new(1);
+
+fn atomic_write_json_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let seq = JSON_TEMP_SEQ_DEFAULT.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
+    {
+        let mut tmp_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        tmp_file.write_all(content.as_bytes())?;
+        tmp_file.sync_all()?;
+    }
+
+    let src_w: Vec<u16> = tmp_path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut last_err = None;
+    for attempt in 0..3u32 {
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        last_err = Some(std::io::Error::last_os_error());
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(15u64 << attempt));
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic JSON replace failed")))
+}
 
 const CLIENT_SETTINGS_KEY: *const u16 =
     windows_sys::core::w!(r"Software\ATIPiu Labs\PiuLink Client");
@@ -209,14 +259,8 @@ fn save_profile_hud_mode_to_path(
         let Ok(updated) = serde_json::to_string_pretty(&value) else {
             return;
         };
-        let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
-        if std::fs::write(&tmp_path, &updated).is_ok() {
-            if std::fs::rename(&tmp_path, path).is_err() {
-                let _ = std::fs::write(path, &updated);
-                let _ = std::fs::remove_file(&tmp_path);
-            }
-        } else {
-            let _ = std::fs::write(path, &updated);
+        if let Err(err) = atomic_write_json_file(path, &updated) {
+            eprintln!("WARN: failed to persist profile HUD mode atomically: {err}");
         }
     }
 }
@@ -276,14 +320,8 @@ fn save_default_hud_mode_to_path(
         let Ok(updated) = serde_json::to_string_pretty(&value) else {
             return;
         };
-        let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
-        if std::fs::write(&tmp_path, &updated).is_ok() {
-            if std::fs::rename(&tmp_path, path).is_err() {
-                let _ = std::fs::write(path, &updated);
-                let _ = std::fs::remove_file(&tmp_path);
-            }
-        } else {
-            let _ = std::fs::write(path, &updated);
+        if let Err(err) = atomic_write_json_file(path, &updated) {
+            eprintln!("WARN: failed to persist default HUD mode atomically: {err}");
         }
     }
 }
@@ -331,16 +369,8 @@ fn save_profile_display_mode_to_path(
         let Ok(updated) = serde_json::to_string_pretty(&value) else {
             return;
         };
-        let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
-        if std::fs::write(&tmp_path, &updated).is_ok() {
-            if let Err(err) = std::fs::rename(&tmp_path, path) {
-                if let Err(fallback_err) = std::fs::write(path, &updated) {
-                    eprintln!("WARN: failed to persist display mode ({err}; fallback: {fallback_err})");
-                }
-                let _ = std::fs::remove_file(&tmp_path);
-            }
-        } else if let Err(err) = std::fs::write(path, &updated) {
-            eprintln!("WARN: failed to persist display mode: {err}");
+        if let Err(err) = atomic_write_json_file(path, &updated) {
+            eprintln!("WARN: failed to persist profile display mode atomically: {err}");
         }
     }
 }
@@ -369,16 +399,8 @@ fn save_display_mode_preference_to_path(path: &std::path::Path, mode: &str) {
         let Ok(updated) = serde_json::to_string_pretty(&value) else {
             return;
         };
-        let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
-        if std::fs::write(&tmp_path, &updated).is_ok() {
-            if let Err(err) = std::fs::rename(&tmp_path, path) {
-                if let Err(fallback_err) = std::fs::write(path, &updated) {
-                    eprintln!("WARN: failed to persist default display mode ({err}; fallback: {fallback_err})");
-                }
-                let _ = std::fs::remove_file(&tmp_path);
-            }
-        } else if let Err(err) = std::fs::write(path, &updated) {
-            eprintln!("WARN: failed to persist default display mode: {err}");
+        if let Err(err) = atomic_write_json_file(path, &updated) {
+            eprintln!("WARN: failed to persist default display mode atomically: {err}");
         }
     }
 }
@@ -398,7 +420,7 @@ pub(super) fn stream_trace_log_path() -> Option<std::path::PathBuf> {
             .join("ATIPiu Labs")
             .join("PiuLink Client")
             .join("logs")
-            .join("stream-trace.jsonl")
+            .join(format!("stream-trace-{}.jsonl", std::process::id()))
     })
 }
 
@@ -789,8 +811,8 @@ pub(super) fn new_state(
             .is_some_and(|value| value == "1"),
         is_macos_host,
         bitrate_ceiling: ceiling as i32,
-        requested_bitrate: AtomicI32::new(0),
-        applied_bitrate: AtomicI32::new(0),
+        requested_bitrate: AtomicI32::new(-1),
+        applied_bitrate: AtomicI32::new(-1),
         rate_supported: AtomicBool::new(false),
         host_screen_off: AtomicBool::new(load_host_screen_off()),
         lock_on_disconnect: AtomicBool::new(load_lock_on_disconnect()),

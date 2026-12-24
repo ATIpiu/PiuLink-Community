@@ -30,6 +30,8 @@ impl Sessions {
         let (listener, media, application) = {
             let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             registry.stopping = true;
+            registry.launching_revoked = true;
+            registry.launching_cancel.store(true, Ordering::Release);
             let media: Vec<_> = registry.active().map(|s| {
                 s.stop.request();
                 s.done.clone()
@@ -61,7 +63,10 @@ impl Sessions {
 
     pub fn begin_restart(&self) -> bool {
         let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        !std::mem::replace(&mut registry.stopping, true)
+        let first = !std::mem::replace(&mut registry.stopping, true);
+        registry.launching_revoked = true;
+        registry.launching_cancel.store(true, Ordering::Release);
+        first
     }
 
     pub fn can_save_configuration(&self) -> bool {
@@ -87,6 +92,7 @@ impl Sessions {
             let cancelled_launch = registry.launching && registry.launching_owner.as_deref() == Some(owner);
             if cancelled_launch {
                 registry.launching_revoked = true;
+                registry.launching_cancel.store(true, Ordering::Release);
             }
             let streams = registry.active().filter(|s| s.owner == owner).map(|s| {
                 s.stop.request();

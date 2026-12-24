@@ -231,10 +231,13 @@ pub fn split_for_mediacodec(
     }
     let hevc = codec == Codec::Hevc;
     if !keyframe {
+        let Ok(byte_len) = u32::try_from(bytes.len()) else {
+            return Vec::new();
+        };
         let skip = unsafe {
             piulink_wire::annexb::pl_nal_leading_policy(
                 bytes.as_ptr(),
-                bytes.len() as u32,
+                byte_len,
                 hevc,
                 preserve_hevc_sei,
             ) as usize

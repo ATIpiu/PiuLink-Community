@@ -114,14 +114,35 @@ pub fn migrate_legacy_files(
 
 /// Archive a migrated legacy file by renaming `<file>` -> `<file>.migrated.v1`.
 /// Idempotent: if `<file>` no longer exists and `<file>.migrated.v1` already exists, returns the archive path.
+/// If both `<file>` and `<file>.migrated.v1` already exist, preserves prior archives by appending a timestamp suffix.
 pub fn archive_migrated_file(path: &Path) -> Result<PathBuf> {
     let mut archive_os = path.as_os_str().to_os_string();
     archive_os.push(".migrated.v1");
-    let archive_path = PathBuf::from(archive_os);
+    let base_archive_path = PathBuf::from(archive_os);
 
-    if !path.exists() && archive_path.exists() {
-        return Ok(archive_path);
+    if !path.exists() && base_archive_path.exists() {
+        return Ok(base_archive_path);
     }
+
+    let archive_path = if base_archive_path.exists() {
+        let ts = chrono::Utc::now().timestamp_millis();
+        let mut seq = 0u32;
+        loop {
+            let mut os = path.as_os_str().to_os_string();
+            if seq == 0 {
+                os.push(format!(".migrated.v1.{ts}"));
+            } else {
+                os.push(format!(".migrated.v1.{ts}.{seq}"));
+            }
+            let candidate = PathBuf::from(os);
+            if !candidate.exists() {
+                break candidate;
+            }
+            seq = seq.saturating_add(1);
+        }
+    } else {
+        base_archive_path
+    };
 
     fs::rename(path, &archive_path).map_err(|source| SettingsError::Io {
         path: path.to_path_buf(),
@@ -531,7 +552,7 @@ pub fn migrate_legacy_host_prefs_json(
 pub fn migrate_legacy_ui_prefs_json(
     raw: &str,
     doc: &mut SettingsDocument,
-    _report: &mut MigrationReport,
+    report: &mut MigrationReport,
 ) -> Result<()> {
     let value: Value = serde_json::from_str(raw)?;
     let obj = value.as_object().ok_or_else(|| {
@@ -545,10 +566,16 @@ pub fn migrate_legacy_ui_prefs_json(
         client.global.language = lang;
     }
     if let Some(theme) = obj.get("theme").and_then(Value::as_str) {
-        client.global.theme = match theme.to_ascii_lowercase().as_str() {
+        client.global.theme = match theme.trim().to_ascii_lowercase().as_str() {
+            "dark" => Theme::Dark,
             "light" => Theme::Light,
             "system" => Theme::System,
-            _ => Theme::Dark,
+            other => {
+                report.warnings.push(format!(
+                    "legacy ui-prefs.json has unrecognized theme '{other}'; defaulted to dark"
+                ));
+                Theme::Dark
+            }
         };
     }
     if let Some(servers) = obj.get("rendezvousServers").and_then(Value::as_array) {
@@ -640,17 +667,29 @@ fn map_legacy_windows_stream_settings(
         }
         has_video = true;
     }
+    let scope_label = host_uuid_ctx
+        .map(|id| format!("legacy host '{id}' streamSettings"))
+        .unwrap_or_else(|| "legacy default-stream-settings.json".to_string());
+
     if let Some(fps) = obj.get("framesPerSecond").and_then(Value::as_u64) {
-        if (10..=480).contains(&fps) {
-            video.fps = Some(fps as u32);
-            has_video = true;
+        let clamped = fps.clamp(10, 480) as u32;
+        if u64::from(clamped) != fps {
+            report.warnings.push(format!(
+                "{scope_label} framesPerSecond {fps} clamped to valid range 10..=480 ({clamped})"
+            ));
         }
+        video.fps = Some(clamped);
+        has_video = true;
     }
     if let Some(br) = obj.get("bitrateKbps").and_then(Value::as_u64) {
-        if (500..=500_000).contains(&br) {
-            video.bitrate_kbps = Some(br as u32);
-            has_video = true;
+        let clamped = br.clamp(500, 500_000) as u32;
+        if u64::from(clamped) != br {
+            report.warnings.push(format!(
+                "{scope_label} bitrateKbps {br} clamped to valid range 500..=500000 ({clamped})"
+            ));
         }
+        video.bitrate_kbps = Some(clamped);
+        has_video = true;
     }
     if let Some(v) = obj.get("autoBitrate").and_then(Value::as_bool) {
         video.auto_bitrate = Some(v);
@@ -802,10 +841,6 @@ fn map_legacy_windows_stream_settings(
     // StreamExtras client-global fields (`hudMode`, `showPerformanceOverlay`, `muteOnFocusLoss`,
     // `clipboardPrivacyFilter`): migrate into `client.global` when migrating default stream settings,
     // or record an explicit warning when present on a per-host legacy `streamSettings` object.
-    let scope_label = host_uuid_ctx
-        .map(|id| format!("legacy host '{id}' streamSettings"))
-        .unwrap_or_else(|| "legacy default-stream-settings.json".to_string());
-
     let parsed_hud_mode = non_empty_str(obj.get("hudMode")).and_then(|m| {
         match m.to_ascii_lowercase().as_str() {
             "off" => Some(HudMode::Off),

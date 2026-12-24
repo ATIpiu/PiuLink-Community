@@ -16,6 +16,7 @@ import (
 const (
 	publicStatusHostTTL      = 35 * time.Second
 	maxIdentityResponseBytes = 16 * 1024
+	maxStatusProxyHostsPerIP = 64
 )
 
 type statusRequestKey struct{}
@@ -52,7 +53,33 @@ func publicStatusProxy(upstream *url.URL, now func() time.Time) http.Handler {
 				if existing, ok := hosts[request.room]; ok && existing.until.After(request.host.until) {
 					return nil
 				}
-				if current.Before(request.host.until) && (len(hosts) < maxRooms || hosts[request.room].cert != "") {
+				if current.Before(request.host.until) {
+					if _, exists := hosts[request.room]; !exists {
+						if request.host.peer != "" {
+							peerCount := 0
+							for _, entry := range hosts {
+								if entry.peer == request.host.peer {
+									peerCount++
+								}
+							}
+							if peerCount >= maxStatusProxyHostsPerIP {
+								return nil
+							}
+						}
+						if len(hosts) >= maxRooms {
+							var oldestKey string
+							var oldestUntil time.Time
+							for k, entry := range hosts {
+								if oldestKey == "" || entry.until.Before(oldestUntil) {
+									oldestKey = k
+									oldestUntil = entry.until
+								}
+							}
+							if oldestKey != "" {
+								delete(hosts, oldestKey)
+							}
+						}
+					}
 					hosts[request.room] = *request.host
 				}
 				return nil
@@ -77,11 +104,15 @@ func publicStatusProxy(upstream *url.URL, now func() time.Time) http.Handler {
 			var identity map[string]json.RawMessage
 			var cert string
 			if json.Unmarshal(body, &identity) == nil &&
-				json.Unmarshal(identity["cert"], &cert) == nil && cert == host.cert {
-				identity["publicDirect"] = json.RawMessage(`"` + host.publicDirect + `"`)
-				body, _ = json.Marshal(identity)
-				response.Header.Del("Content-Length")
-				response.ContentLength = int64(len(body))
+				json.Unmarshal(identity["cert"], &cert) == nil && cert == host.cert && validCert(cert) {
+				if encoded, err := json.Marshal(host.publicDirect); err == nil {
+					identity["publicDirect"] = json.RawMessage(encoded)
+					if out, err := json.Marshal(identity); err == nil {
+						body = out
+						response.Header.Del("Content-Length")
+						response.ContentLength = int64(len(body))
+					}
+				}
 			}
 			response.Body = io.NopCloser(bytes.NewReader(body))
 			return nil
@@ -107,7 +138,7 @@ func publicStatusProxy(upstream *url.URL, now func() time.Time) http.Handler {
 			}
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			var host struct{ HostID, Cert string }
-			if json.Unmarshal(body, &host) != nil || !uuid.MatchString(host.HostID) {
+			if json.Unmarshal(body, &host) != nil || !uuid.MatchString(host.HostID) || !validCert(host.Cert) {
 				proxy.ServeHTTP(w, r)
 				return
 			}
@@ -116,7 +147,12 @@ func publicStatusProxy(upstream *url.URL, now func() time.Time) http.Handler {
 				status = ""
 			}
 			request.room = roomKey(key, host.HostID)
-			request.host = &hostPoll{cert: host.Cert, until: now().Add(publicStatusHostTTL), publicDirect: status}
+			request.host = &hostPoll{
+				cert:         host.Cert,
+				until:        now().Add(publicStatusHostTTL),
+				publicDirect: status,
+				peer:         resolvePeerIP(r),
+			}
 		}
 		proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), statusRequestKey{}, request)))
 	})

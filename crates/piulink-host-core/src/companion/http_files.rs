@@ -63,16 +63,22 @@ fn percent_encode_header(input: &str) -> String {
     out
 }
 
+fn is_reparse_path(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| crate::shared_text::is_reparse_point(&meta))
+        .unwrap_or(false)
+}
+
 fn collect_roots(ctx: &CompanionContext) -> Vec<RemoteRootEntry> {
     let mut roots = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
     let mut push_root = |label: &str, path: PathBuf, kind: &str| {
-        if !path.is_dir() {
+        if !path.is_dir() || is_reparse_path(&path) {
             return;
         }
         let display = strip_windows_verbatim_prefix(&path);
-        let key = display.to_ascii_lowercase();
+        let key = display.to_lowercase();
         if seen.insert(key) {
             roots.push(RemoteRootEntry {
                 label: label.to_string(),
@@ -82,41 +88,51 @@ fn collect_roots(ctx: &CompanionContext) -> Vec<RemoteRootEntry> {
         }
     };
 
+    let mut has_explicit_shared = false;
     if let Some(ft) = &ctx.file_transfer {
         if let Ok(cfg) = ft.load_or_create() {
             let inbox = PathBuf::from(&cfg.inbox_dir);
             if inbox.is_dir() {
                 push_root("PiuLink 接收目录", inbox, "inbox");
             }
-        }
-    }
-
-    if let Some(home) = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-    {
-        push_root("桌面", home.join("Desktop"), "desktop");
-        push_root("下载", home.join("Downloads"), "downloads");
-        push_root("文档", home.join("Documents"), "documents");
-        push_root("图片", home.join("Pictures"), "pictures");
-        push_root("视频", home.join("Videos"), "videos");
-        push_root("用户目录", home, "home");
-    }
-
-    #[cfg(windows)]
-    {
-        for letter in b'C'..=b'Z' {
-            let drive = format!("{}:\\", letter as char);
-            let p = PathBuf::from(&drive);
-            if p.is_dir() {
-                push_root(&format!("本地磁盘 ({}:)", letter as char), p, "drive");
+            for shared in &cfg.shared_dirs {
+                let p = PathBuf::from(shared.trim());
+                if !shared.trim().is_empty() && p.is_dir() {
+                    let label = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("共享目录")
+                        .to_string();
+                    push_root(&label, p, "shared");
+                    has_explicit_shared = true;
+                }
             }
         }
     }
 
-    #[cfg(not(windows))]
-    {
-        push_root("根目录 (/)", PathBuf::from("/"), "drive");
+    for shared in &ctx.shared_transfer_dirs {
+        if shared.is_dir() {
+            let label = shared
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("共享目录")
+                .to_string();
+            push_root(&label, shared.clone(), "shared");
+            has_explicit_shared = true;
+        }
+    }
+
+    if !has_explicit_shared {
+        if let Some(home) = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+        {
+            push_root("桌面", home.join("Desktop"), "desktop");
+            push_root("下载", home.join("Downloads"), "downloads");
+            push_root("文档", home.join("Documents"), "documents");
+            push_root("图片", home.join("Pictures"), "pictures");
+            push_root("视频", home.join("Videos"), "videos");
+        }
     }
 
     roots
@@ -140,7 +156,7 @@ fn has_windows_ads_colon(raw: &str) -> bool {
 
 fn normalize_path_for_policy(path: &Path) -> String {
     let display = strip_windows_verbatim_prefix(path);
-    let mut normalized = display.replace('\\', "/").to_ascii_lowercase();
+    let mut normalized = display.replace('\\', "/").to_lowercase();
     while normalized.len() > 1 && normalized.ends_with('/') {
         normalized.pop();
     }
@@ -168,6 +184,19 @@ fn is_sensitive_path(path: &Path) -> bool {
         "/.aws",
         "/.kube",
         "/.config/piulink",
+        "/.local/share/keyrings",
+        "/.mozilla/firefox",
+        "/.config/google-chrome",
+        "/.config/chromium",
+        "/.config/op",
+        "/.password-store",
+        "/etc/ssh",
+        "/appdata/roaming/mozilla/firefox",
+        "/appdata/local/google/chrome",
+        "/appdata/local/microsoft/edge",
+        "/library/application support/firefox",
+        "/library/application support/google/chrome",
+        "/library/keychains",
         "/programdata/piulink",
         "/windows/system32/config",
     ];
@@ -182,16 +211,40 @@ fn is_sensitive_path(path: &Path) -> bool {
     if file_name == ".env" || file_name.starts_with(".env.") {
         return true;
     }
+    if (file_name.starts_with("ssh_host_") && file_name.ends_with("_key"))
+        || file_name.starts_with("id_rsa.")
+        || file_name.starts_with("id_ed25519.")
+        || file_name.starts_with("id_ecdsa.")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".pfx")
+        || file_name.ends_with(".p12")
+        || file_name.ends_with(".kdbx")
+        || file_name.ends_with(".ppk")
+    {
+        return true;
+    }
     const SENSITIVE_FILE_NAMES: &[&str] = &[
         "login data",
         "login data-journal",
         "cookies",
         "cookies-journal",
+        "local state",
+        "logins.json",
+        "key4.db",
+        "key3.db",
+        "cert9.db",
         "host-tls-key.pem",
         "device-access.json",
         "file-transfer.json",
         "authorized_keys",
         "administrators_authorized_keys",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        ".netrc",
+        ".pgpass",
     ];
     if SENSITIVE_FILE_NAMES.contains(&file_name) {
         return true;
@@ -260,6 +313,29 @@ fn resolve_validated_path(raw: &str) -> Result<PathBuf, &'static str> {
     Ok(canonical)
 }
 
+fn authorized_root_paths(ctx: &CompanionContext) -> Vec<PathBuf> {
+    collect_roots(ctx)
+        .into_iter()
+        .filter_map(|r| fs::canonicalize(&r.path).ok())
+        .filter(|p| !is_sensitive_path(p) && !is_reparse_path(p))
+        .collect()
+}
+
+fn is_within_authorized_roots(roots: &[PathBuf], canonical: &Path) -> bool {
+    roots
+        .iter()
+        .any(|root| canonical == root.as_path() || canonical.starts_with(root))
+}
+
+fn resolve_authorized_path(ctx: &CompanionContext, raw: &str) -> Result<(PathBuf, Vec<PathBuf>), &'static str> {
+    let canonical = resolve_validated_path(raw)?;
+    let roots = authorized_root_paths(ctx);
+    if !is_within_authorized_roots(&roots, &canonical) {
+        return Err("access_denied");
+    }
+    Ok((canonical, roots))
+}
+
 pub(super) fn handle_transfer_roots_route<S: TerminalHttpStream>(
     ctx: &CompanionContext,
     reader: BufReader<&mut S>,
@@ -318,8 +394,8 @@ pub(super) fn handle_transfer_list_route<S: TerminalHttpStream>(
         );
     };
 
-    let canonical = match resolve_validated_path(&req.path) {
-        Ok(p) => p,
+    let (canonical, authorized_roots) = match resolve_authorized_path(ctx, &req.path) {
+        Ok(v) => v,
         Err(code) => {
             let status = match code {
                 "not_found" => 404,
@@ -356,6 +432,14 @@ pub(super) fn handle_transfer_list_route<S: TerminalHttpStream>(
     let mut truncated = false;
     for entry_res in read_dir {
         let Ok(entry) = entry_res else { continue };
+        let Ok(sym_meta) = entry.file_type() else { continue };
+        if sym_meta.is_symlink() {
+            continue;
+        }
+        let entry_fs_path = entry.path();
+        if is_reparse_path(&entry_fs_path) {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else { continue };
         let name = entry.file_name().to_string_lossy().to_string();
         if name.is_empty() {
@@ -369,14 +453,16 @@ pub(super) fn handle_transfer_list_route<S: TerminalHttpStream>(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let entry_fs_path = entry.path();
         if is_sensitive_path(&entry_fs_path) {
             continue;
         }
-        if let Ok(canon_entry) = fs::canonicalize(&entry_fs_path) {
-            if is_sensitive_path(&canon_entry) {
-                continue;
-            }
+        let Ok(canon_entry) = fs::canonicalize(&entry_fs_path) else {
+            continue;
+        };
+        if is_sensitive_path(&canon_entry)
+            || !is_within_authorized_roots(&authorized_roots, &canon_entry)
+        {
+            continue;
         }
         let entry_path = strip_windows_verbatim_prefix(&entry_fs_path);
         entries.push(RemoteFileEntry {
@@ -401,6 +487,7 @@ pub(super) fn handle_transfer_list_route<S: TerminalHttpStream>(
     let display_path = strip_windows_verbatim_prefix(&canonical);
     let parent = canonical
         .parent()
+        .filter(|p| is_within_authorized_roots(&authorized_roots, p))
         .map(strip_windows_verbatim_prefix)
         .filter(|p| !p.is_empty() && p != &display_path);
 
@@ -454,8 +541,8 @@ pub(super) fn handle_transfer_download_route<S: TerminalHttpStream>(
         );
     };
 
-    let canonical = match resolve_validated_path(&req.path) {
-        Ok(p) => p,
+    let (canonical, _) = match resolve_authorized_path(ctx, &req.path) {
+        Ok(v) => v,
         Err(code) => {
             let status = match code {
                 "not_found" => 404,
@@ -681,9 +768,50 @@ fn move_upload_no_replace(old: &Path, new: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(not(windows), test))]
+fn is_hardlink_fallback_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::CrossesDevices
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if matches!(err.raw_os_error(), Some(18 | 1 | 95)) {
+        return true;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    if matches!(err.raw_os_error(), Some(18 | 1 | 45 | 102)) {
+        return true;
+    }
+    false
+}
+
 #[cfg(not(windows))]
 fn move_upload_no_replace(old: &Path, new: &Path) -> std::io::Result<()> {
-    fs::hard_link(old, new)?;
+    match fs::hard_link(old, new) {
+        Ok(()) => return fs::remove_file(old),
+        Err(err) if is_hardlink_fallback_error(&err) => {}
+        Err(err) => return Err(err),
+    }
+
+    let mut src = File::open(old)?;
+    let mut dst = OpenOptions::new().write(true).create_new(true).open(new)?;
+    let copy_res = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all());
+    drop(dst);
+    drop(src);
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(new);
+        return Err(err);
+    }
     fs::remove_file(old)
 }
 
@@ -745,6 +873,41 @@ fn commit_upload_unique(
     Err(UploadError::CollisionExhausted)
 }
 
+fn ensure_safe_inbox_dir(inbox_dir: &Path) -> Result<PathBuf, UploadError> {
+    if inbox_dir.as_os_str().is_empty() || is_sensitive_path(inbox_dir) {
+        return Err(UploadError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "invalid_inbox_dir",
+        )));
+    }
+    for ancestor in inbox_dir.ancestors() {
+        if ancestor.parent().is_none() {
+            break;
+        }
+        if ancestor.exists() && is_reparse_path(ancestor) {
+            return Err(UploadError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "reparse_point_ancestor_rejected",
+            )));
+        }
+    }
+    fs::create_dir_all(inbox_dir).map_err(UploadError::Io)?;
+    if is_reparse_path(inbox_dir) {
+        return Err(UploadError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "reparse_point_inbox_rejected",
+        )));
+    }
+    let canon = fs::canonicalize(inbox_dir).map_err(UploadError::Io)?;
+    if is_sensitive_path(&canon) || is_reparse_path(&canon) {
+        return Err(UploadError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unsafe_inbox_dir",
+        )));
+    }
+    Ok(canon)
+}
+
 fn save_upload_to_dir<R: Read>(
     inbox_dir: &Path,
     file_name: &str,
@@ -755,10 +918,10 @@ fn save_upload_to_dir<R: Read>(
     if content_length > max_bytes {
         return Err(UploadError::PayloadTooLarge);
     }
-    fs::create_dir_all(inbox_dir).map_err(UploadError::Io)?;
+    let safe_inbox = ensure_safe_inbox_dir(inbox_dir)?;
 
     let temp_name = format!(".piulink-upload-{}.tmp", uuid::Uuid::new_v4());
-    let temp_path = inbox_dir.join(temp_name);
+    let temp_path = safe_inbox.join(temp_name);
     let mut temp_file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -795,7 +958,7 @@ fn save_upload_to_dir<R: Read>(
     temp_file.sync_all().map_err(UploadError::Io)?;
     drop(temp_file);
 
-    let (saved_name, saved_path) = commit_upload_unique(&guard.path, inbox_dir, file_name)?;
+    let (saved_name, saved_path) = commit_upload_unique(&guard.path, &safe_inbox, file_name)?;
     guard.committed = true;
     Ok(UploadSavedFile {
         file_name: saved_name,
@@ -1106,5 +1269,73 @@ mod tests {
         assert!(!names.iter().any(|n| n.ends_with(".tmp")));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roots_exclude_home_and_drives_and_enforce_containment() {
+        let root_dir = std::env::temp_dir().join(format!("piulink-http-scope-{}", uuid::Uuid::new_v4()));
+        let outside_dir = std::env::temp_dir().join(format!("piulink-http-outside-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("secret.txt");
+        fs::write(&outside_file, b"outside").unwrap();
+
+        let mut ctx = CompanionContext::new("HOSTFP");
+        ctx.shared_transfer_dirs = vec![root_dir.clone()];
+
+        let roots = collect_roots(&ctx);
+        assert!(!roots.iter().any(|r| r.kind == "home" || r.kind == "drive"));
+        assert!(roots.iter().any(|r| r.kind == "shared"));
+
+        assert!(resolve_authorized_path(&ctx, root_dir.to_str().unwrap()).is_ok());
+        assert_eq!(
+            resolve_authorized_path(&ctx, outside_file.to_str().unwrap()),
+            Err("access_denied")
+        );
+
+        let _ = fs::remove_dir_all(&root_dir);
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn sensitive_path_blocks_keys_browsers_and_unicode_case() {
+        assert!(is_sensitive_path(Path::new(r"C:\Users\Alice\id_ed25519")));
+        assert!(is_sensitive_path(Path::new("/home/alice/.local/share/keyrings/login.keyring")));
+        assert!(is_sensitive_path(Path::new("/etc/ssh/ssh_host_ed25519_key")));
+        assert!(is_sensitive_path(Path::new("/home/alice/backup.kdbx")));
+        assert!(is_sensitive_path(Path::new(
+            r"C:\Users\Alice\AppData\Roaming\Mozilla\Firefox\Profiles\p\logins.json"
+        )));
+        assert_eq!(normalize_path_for_policy(Path::new("/home/ΔΕΛΤΑ/FILE")), "/home/δελτα/file");
+    }
+
+    #[test]
+    fn ensure_safe_inbox_dir_validates_nested_directories_and_rejects_sensitive() {
+        let base = std::env::temp_dir().join(format!("piulink-inbox-test-{}", uuid::Uuid::new_v4()));
+        let nested = base.join("a").join("b").join("inbox");
+        let created = ensure_safe_inbox_dir(&nested).unwrap();
+        assert!(created.is_dir());
+        assert!(ensure_safe_inbox_dir(Path::new("")).is_err());
+        assert!(ensure_safe_inbox_dir(&base.join(".ssh").join("keys")).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hardlink_fallback_error_matches_std_error_kinds_without_libc() {
+        assert!(is_hardlink_fallback_error(&std::io::Error::from(
+            std::io::ErrorKind::CrossesDevices
+        )));
+        assert!(is_hardlink_fallback_error(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(is_hardlink_fallback_error(&std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )));
+        assert!(!is_hardlink_fallback_error(&std::io::Error::from(
+            std::io::ErrorKind::AlreadyExists
+        )));
+        assert!(!is_hardlink_fallback_error(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
     }
 }

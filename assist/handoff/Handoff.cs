@@ -35,11 +35,19 @@ public class Handoff : Form {
  status=Note("等待选择。关闭窗口可取消正在进行的复制。",455,42,9,false);
  FormClosing+=delegate(object sender,FormClosingEventArgs e){if(cancel!=null){e.Cancel=true;cancel.Cancel();status.Text="正在取消，请稍候…";}};
  }
+ public const long MaxTransferBytes = 512L * 1024L * 1024L;
  public static async Task Copy(Stream input,string dst,CancellationToken token){
  string tmp=dst+"."+Guid.NewGuid().ToString("N")+".part";
  try{
  using(var f=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None,81920,true)){
- await input.CopyToAsync(f,81920,token);
+ byte[] buf=new byte[81920];
+ long total=0;
+ int read;
+ while((read=await input.ReadAsync(buf,0,buf.Length,token))>0){
+ total+=read;
+ if(total>MaxTransferBytes)throw new IOException("文件超过 512 MiB 上限，已中止传输。");
+ await f.WriteAsync(buf,0,read,token);
+ }
  }
  token.ThrowIfCancellationRequested();File.Move(tmp,dst);
  }finally{if(File.Exists(tmp))File.Delete(tmp);}
@@ -56,7 +64,8 @@ public class Handoff : Form {
  var req=(HttpWebRequest)WebRequest.Create(url);req.AllowAutoRedirect=false;req.Timeout=20000;req.ReadWriteTimeout=30000;
  using(ct.Register(req.Abort))
  using(var response=(HttpWebResponse)req.GetResponse()){
- if(response.StatusCode!=HttpStatusCode.OK||response.ContentType.StartsWith("text/html",StringComparison.OrdinalIgnoreCase))throw new IOException("请使用无需跳转的文件直链。");
+ if(response.StatusCode!=HttpStatusCode.OK||(response.ContentType??"").StartsWith("text/html",StringComparison.OrdinalIgnoreCase))throw new IOException("请使用无需跳转的文件直链。");
+ if(response.ContentLength>MaxTransferBytes)throw new IOException("文件大小超过 512 MiB 上限。");
  using(var stream=response.GetResponseStream())await Copy(stream,dst,ct);
  }
  }
@@ -76,7 +85,8 @@ public class Handoff : Form {
  if(f.ShowDialog(this)==DialogResult.OK&&d.ShowDialog(this)==DialogResult.OK)Transfer(f.FileName,null,Path.Combine(d.SelectedPath,Path.GetFileName(f.FileName)));}
  }
  [STAThread] public static void Main(){
- ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
+ try{ServicePointManager.SecurityProtocol=(SecurityProtocolType)3072|(SecurityProtocolType)12288;}
+ catch(NotSupportedException){ServicePointManager.SecurityProtocol=(SecurityProtocolType)3072;}
  Application.EnableVisualStyles();Application.Run(new Handoff());
  }
 }

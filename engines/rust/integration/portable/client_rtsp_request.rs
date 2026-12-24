@@ -30,12 +30,17 @@ pub struct Operations {
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_rtsp_request(
     step: i32,
-    config: &Configuration,
-    sequence: &mut i32,
+    config: *const Configuration,
+    sequence: *mut i32,
     response: *mut Message,
-    ops: &Operations,
-    error: &mut i32,
+    ops: *const Operations,
+    error: *mut i32,
 ) -> bool {
+    let (Some(config), Some(sequence), Some(ops), Some(error)) =
+        (config.as_ref(), sequence.as_mut(), ops.as_ref(), error.as_mut())
+    else {
+        return false;
+    };
     *error = -1;
     let method = match step {
         OPTIONS => c"OPTIONS",
@@ -55,7 +60,6 @@ pub unsafe extern "C" fn pl_client_rtsp_request(
     let mut version_buf = [0; 12];
     let sequence_str = decimal(*sequence, &mut seq_buf);
     let version_str = decimal(config.client_version, &mut version_buf);
-    *sequence = next;
     let target = CStr::from_ptr(config.target);
     let host = optional_string(config.host);
     let session = optional_string(config.session);
@@ -114,6 +118,9 @@ pub unsafe extern "C" fn pl_client_rtsp_request(
     });
     if !payload.is_null() {
         (ops.free_sdp)(payload.cast());
+    }
+    if accepted {
+        *sequence = next;
     }
     accepted
 }

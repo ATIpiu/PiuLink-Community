@@ -101,7 +101,7 @@ impl Host {
         channel: Channel,
         session: Uuid,
     ) -> Option<Arc<AtomicBool>> {
-        let _access = self.access.lock().unwrap();
+        let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         if self.stopped.load(Ordering::Acquire)
             || !self.admitted(certificate).unwrap_or(false)
             || (channel.route == ChannelRoute::Tunnel && !self.authority.route_enabled(channel))
@@ -171,7 +171,7 @@ impl Host {
         channel: Channel,
         certificate: &[u8],
     ) -> Result<(u16, Value)> {
-        let mut access = self.access.lock().unwrap();
+        let mut access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         let protected = self.authority.enabled();
         if !self.admitted(certificate)? {
             return Ok((403, json!({"error": "device_not_paired"})));
@@ -258,7 +258,7 @@ impl Host {
                     Ok(prepared) => prepared,
                     Err(error) => return Ok((error.status, json!({"error": error.code}))),
                 };
-                let mut access = self.access.lock().unwrap();
+                let mut access = self.access.lock().unwrap_or_else(|e| e.into_inner());
                 if !self.admitted(certificate)? {
                     return Ok((403, json!({"error": "device_authorization_required"})));
                 }
@@ -488,7 +488,7 @@ impl Host {
         certificate: &[u8],
     ) -> Result<()> {
         {
-            let _access = self.access.lock().unwrap();
+            let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
             if !self.admitted(certificate)? {
                 return companion_reply(stream, 403, json!({"error": "device_not_paired"}), None);
             }

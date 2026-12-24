@@ -2,7 +2,7 @@ mod desktop;
 mod launch;
 mod lifecycle;
 mod platform;
-mod rtsp;
+pub(crate) mod rtsp;
 mod transport;
 #[cfg(test)]
 mod tests;
@@ -101,6 +101,7 @@ struct Registry {
     launching: bool,
     launching_owner: Option<Vec<u8>>,
     launching_revoked: bool,
+    launching_cancel: Arc<AtomicBool>,
     rtsp: Option<TcpListener>,
     active: Vec<Active>,
     application: Option<Arc<ApplicationSession>>,

@@ -312,8 +312,15 @@ impl MacRuntime {
             (raw_addr.to_owned(), 48989)
         };
 
+        let mut resolved_ips: Vec<IpAddr> = Vec::new();
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            resolved_ips.push(ip);
+        }
         if let Ok(addrs) = (host.as_str(), port).to_socket_addrs() {
             for sa in addrs {
+                if !resolved_ips.contains(&sa.ip()) {
+                    resolved_ips.push(sa.ip());
+                }
                 if let Some(info) = fetch_serverinfo(sa.ip(), port) {
                     if let Some(mac) = info.mac {
                         return Ok(mac);
@@ -322,12 +329,15 @@ impl MacRuntime {
             }
         }
 
-        if let Ok(out) = Command::new("/usr/sbin/arp").args(["-n", &host]).output() {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for token in text.split_whitespace() {
-                    if let Some(mac) = normalize_mac_address(token) {
-                        return Ok(mac);
+        for ip in resolved_ips {
+            let ip_str = ip.to_string();
+            if let Ok(out) = Command::new("/usr/sbin/arp").args(["-n", &ip_str]).output() {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    for token in text.split_whitespace() {
+                        if let Some(mac) = normalize_mac_address(token) {
+                            return Ok(mac);
+                        }
                     }
                 }
             }

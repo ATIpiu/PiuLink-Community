@@ -220,11 +220,19 @@ impl Window {
                     Ok(FileOutcome::Sent)
                 } else {
                     let receiver_sender = post.clone();
-                    let receiver = session.start_receiver(&inbox()?, &cancel, move |path| {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        let kind = item_kind(path.is_dir());
-                        receiver_sender(WorkerMessage::FileStatus(format!("已接收{kind} {name}")));
-                    })?;
+                    let err_sender = post.clone();
+                    let receiver = session.start_receiver_with_events(
+                        &inbox()?,
+                        &cancel,
+                        move |path| {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            let kind = item_kind(path.is_dir());
+                            receiver_sender(WorkerMessage::FileStatus(format!("已接收{kind} {name}")));
+                        },
+                        move |err| {
+                            err_sender(WorkerMessage::FileStatus(err));
+                        },
+                    )?;
                     Ok(FileOutcome::Listening(ActiveFileReceiver {
                         listener: receiver,
                         _route: route,

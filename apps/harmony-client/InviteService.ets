@@ -43,8 +43,9 @@ interface ResolveV1Response {
 
 export class InviteService {
   static readonly DEFAULT_SERVERS: string[] = [
-    'https://47.93.41.226:8443/piulink/',
-    'https://atipiu.org:8443/piulink/'
+    'https://piulink.atipiu.org:8443/piulink/',
+    'https://atipiu.org:8443/piulink/',
+    'https://47.93.41.226:8443/piulink/'
   ];
 
   private static normalizeServerBase(baseUrl: string): string {
@@ -437,12 +438,12 @@ export class InviteService {
     }
   }
 
-  static startP2pTunnelJson(configJson: string): P2pTunnelSession | null {
+  static async startP2pTunnelJson(configJson: string): Promise<P2pTunnelSession | null> {
     if (!configJson) {
       return null;
     }
     try {
-      const handle = MoonBridge.tunnelStartJson(configJson);
+      const handle = await MoonBridge.tunnelStartJson(configJson);
       if (handle <= 0) {
         Logger.warn(TAG, `startP2pTunnelJson failed: native handle=${handle}`);
         return null;

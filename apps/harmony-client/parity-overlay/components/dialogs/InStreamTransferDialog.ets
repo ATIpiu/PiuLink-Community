@@ -31,10 +31,6 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-function sanitizeFileName(name: string): string {
-  return name.replace(/[\\/:*?"<>|]/g, '_').trim() || 'download.bin';
-}
-
 function extractNameFromUri(uri: string): string {
   let decoded = uri;
   try {
@@ -165,20 +161,8 @@ export struct InStreamTransferDialog {
       } catch (_e) {
         // already exists
       }
-      const safeName = sanitizeFileName(entry.name);
-      let destPath = `${downloadDir}/${safeName}`;
-      if (fileIo.accessSync(destPath)) {
-        const dotIdx = safeName.lastIndexOf('.');
-        const stem = dotIdx > 0 ? safeName.slice(0, dotIdx) : safeName;
-        const ext = dotIdx > 0 ? safeName.slice(dotIdx) : '';
-        for (let idx = 1; idx < 1000; idx++) {
-          const candidate = `${downloadDir}/${stem} (${idx})${ext}`;
-          if (!fileIo.accessSync(candidate)) {
-            destPath = candidate;
-            break;
-          }
-        }
-      }
+      const safeName = HostCompanionService.sanitizeTransferFileName(entry.name, 'download.bin');
+      const destPath = HostCompanionService.resolveUniquePath(downloadDir, safeName);
       const result = await HostCompanionService.downloadTransferFile(
         this.host,
         this.companionPort,
@@ -195,9 +179,11 @@ export struct InStreamTransferDialog {
         }
       );
       if (result.ok) {
+        const finalDest = result.destPath || destPath;
+        const savedName = finalDest.substring(finalDest.lastIndexOf('/') + 1);
         const sizeStr = formatBytes(result.bytesWritten ?? entry.size);
-        ToastQueue.show({ message: `已下载 ${safeName} (${sizeStr})`, duration: 2200 });
-        this.pushResult(`已下载: ${safeName} (${sizeStr})`);
+        ToastQueue.show({ message: `已下载 ${savedName} (${sizeStr})`, duration: 2200 });
+        this.pushResult(`已下载: ${savedName} (${sizeStr})`);
       } else {
         ToastQueue.show({ message: `下载失败: ${result.error || '未知错误'}`, duration: 2400 });
         this.pushResult(`下载失败: ${entry.name} (${result.error || '错误'})`);

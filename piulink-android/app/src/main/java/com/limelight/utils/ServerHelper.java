@@ -37,6 +37,8 @@ public class ServerHelper {
         Intent i = new Intent(parent, ShortcutTrampoline.class);
         i.putExtra(AppView.NAME_EXTRA, computer.name);
         i.putExtra(AppView.UUID_EXTRA, computer.uuid);
+        i.putExtra(ShortcutTrampoline.EXTRA_SHORTCUT_TOKEN,
+                ShortcutTrampoline.signShortcutToken(parent, computer.uuid, null));
         i.setAction(Intent.ACTION_DEFAULT);
         return i;
     }
@@ -48,6 +50,8 @@ public class ServerHelper {
         i.putExtra(Game.EXTRA_APP_NAME, app.getAppName());
         i.putExtra(Game.EXTRA_APP_ID, ""+app.getAppId());
         i.putExtra(Game.EXTRA_APP_HDR, app.isHdrSupported());
+        i.putExtra(ShortcutTrampoline.EXTRA_SHORTCUT_TOKEN,
+                ShortcutTrampoline.signShortcutToken(parent, computer.uuid, "" + app.getAppId()));
         i.setAction(Intent.ACTION_DEFAULT);
         return i;
     }

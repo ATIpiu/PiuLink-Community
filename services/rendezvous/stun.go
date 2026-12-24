@@ -50,7 +50,7 @@ func allowSTUNPeer(counts map[string]int, ipKey string) bool {
 
 // A Binding-only dual-stack STUN responder. No allocations, permissions or TURN channels.
 func serveSTUN(conn *net.UDPConn) {
-	var buf [1024]byte
+	var buf [2048]byte
 	cookie := []byte{0x21, 0x12, 0xa4, 0x42}
 	counts := map[string]int{}
 	next := time.Now().Add(time.Second)

@@ -268,7 +268,7 @@ fn publish_target<E>(
     target: InputTarget,
     publish: impl FnOnce() -> Result<bool, E>,
 ) -> Result<bool, E> {
-    let mut selected = selected.lock().unwrap();
+    let mut selected = selected.lock().unwrap_or_else(|e| e.into_inner());
     let published = publish()?;
     if published {
         *selected = target;
@@ -285,18 +285,21 @@ where
 {
     let mut input: Option<(InputTarget, I)> = None;
     move |packet| {
-        let target = selected.lock().unwrap();
+        let target = *selected.lock().unwrap_or_else(|e| e.into_inner());
         if input
             .as_ref()
-            .is_none_or(|(current, _)| *current != *target)
+            .is_none_or(|(current, _)| *current != target)
         {
             // Drop the former sink first so it releases any held keys/buttons at
             // their original location before using the replacement coordinate map.
             drop(input.take());
-            input = Some((*target, connect(*target)));
+            input = Some((target, connect(target)));
         }
-        let (_, receiver) = input.as_mut().unwrap();
-        receiver(packet)
+        if let Some((_, receiver)) = input.as_mut() {
+            receiver(packet)
+        } else {
+            Ok(false)
+        }
     }
 }
 
@@ -635,18 +638,20 @@ fn serve(
                             }
                         }
                         REQUEST_IDR => signals.keyframe.store(true, Ordering::Release),
-                        PIULINK_EXT if body.len() == 8 => {
-                            let op = u32::from_le_bytes(body[..4].try_into().unwrap());
-                            let val = u32::from_le_bytes(body[4..8].try_into().unwrap());
-                            eprintln!("PiuLink control ext: op={op} val={val}");
-                            if let Some(ack_val) = handle_piulink_ext(op, val, signals) {
-                                let seq = server_sequence;
-                                server_sequence = server_sequence.wrapping_add(1);
-                                let ack = piulink_ack_record(key, seq, op, ack_val)?;
-                                host.peer_mut(peer)
-                                    .send(0, &Packet::reliable(ack.as_slice()))
-                                    .map_err(io::Error::other)?;
-                                host.flush();
+                        PIULINK_EXT => {
+                            if let Ok(ext) = <&[u8; 8]>::try_from(body) {
+                                let op = u32::from_le_bytes([ext[0], ext[1], ext[2], ext[3]]);
+                                let val = u32::from_le_bytes([ext[4], ext[5], ext[6], ext[7]]);
+                                eprintln!("PiuLink control ext: op={op} val={val}");
+                                if let Some(ack_val) = handle_piulink_ext(op, val, signals) {
+                                    let seq = server_sequence;
+                                    server_sequence = server_sequence.wrapping_add(1);
+                                    let ack = piulink_ack_record(key, seq, op, ack_val)?;
+                                    host.peer_mut(peer)
+                                        .send(0, &Packet::reliable(ack.as_slice()))
+                                        .map_err(io::Error::other)?;
+                                    host.flush();
+                                }
                             }
                         }
                         _ => {}

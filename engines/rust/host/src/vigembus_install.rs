@@ -17,9 +17,9 @@ use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows_sys::Win32::{
-    Foundation::WAIT_OBJECT_0,
+    Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
     Storage::FileSystem::FILE_SHARE_READ,
-    System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE},
+    System::Threading::{GetExitCodeProcess, TerminateProcess, WaitForSingleObject},
     UI::{
         Shell::{
             ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
@@ -31,7 +31,32 @@ use windows_sys::Win32::{
 
 const INSTALLER_SHA256: &str = include_str!("../vigembus-installer.sha256");
 const INSTALLER_LENGTH: u64 = 6_288_904;
+const INSTALLER_TIMEOUT_MS: u32 = 180_000;
 static INSTALLING: Mutex<()> = Mutex::new(());
+
+fn wait_for_process_with_timeout(
+    process: windows_sys::Win32::Foundation::HANDLE,
+    timeout_ms: u32,
+) -> Result<i32, InstallerError> {
+    let wait = unsafe { WaitForSingleObject(process, timeout_ms) };
+    if wait == WAIT_TIMEOUT {
+        unsafe {
+            let _ = TerminateProcess(process, 1);
+        }
+        return Err(InstallerError::Wait(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("ViGEmBus installer timed out after {timeout_ms} ms"),
+        )));
+    }
+    if wait != WAIT_OBJECT_0 {
+        return Err(InstallerError::Wait(io::Error::last_os_error()));
+    }
+    let mut code = 0;
+    if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
+        return Err(InstallerError::Wait(io::Error::last_os_error()));
+    }
+    Ok(code as i32)
+}
 
 pub fn install() -> Value {
     let Ok(_lock) = INSTALLING.try_lock() else {
@@ -81,6 +106,7 @@ fn open_installer(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[derive(Debug)]
 enum InstallerError {
     Launch(windows_core::Error),
     Wait(io::Error),
@@ -141,14 +167,7 @@ fn run_installer(path: &Path) -> Result<i32, InstallerError> {
             )));
         }
         let process = OwnedHandle::from_raw_handle(info.hProcess);
-        if WaitForSingleObject(process.as_raw_handle(), INFINITE) != WAIT_OBJECT_0 {
-            return Err(InstallerError::Wait(io::Error::last_os_error()));
-        }
-        let mut code = 0;
-        if GetExitCodeProcess(process.as_raw_handle(), &mut code) == 0 {
-            return Err(InstallerError::Wait(io::Error::last_os_error()));
-        }
-        Ok(code as i32)
+        wait_for_process_with_timeout(process.as_raw_handle(), INSTALLER_TIMEOUT_MS)
     }
 }
 
@@ -214,5 +233,38 @@ mod tests {
         assert!(std::fs::remove_file(&staged).is_err());
         drop(verified);
         assert!(OpenOptions::new().write(true).open(&staged).is_ok());
+    }
+
+    #[test]
+    fn wait_for_process_with_timeout_terminates_stalled_installer() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let system32 = env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+            .join("System32");
+
+        let mut fast = Command::new(system32.join("cmd.exe"))
+            .args(["/d", "/c", "exit", "0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let fast_res = wait_for_process_with_timeout(fast.as_raw_handle() as _, 5_000);
+        let _ = fast.wait();
+        assert_eq!(fast_res.unwrap(), 0);
+
+        let mut stalled = Command::new(system32.join("PING.EXE"))
+            .args(["-n", "15", "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let err = wait_for_process_with_timeout(stalled.as_raw_handle() as _, 50).unwrap_err();
+        let _ = stalled.wait();
+        match err {
+            InstallerError::Wait(io_err) => assert_eq!(io_err.kind(), io::ErrorKind::TimedOut),
+            other => panic!("expected InstallerError::Wait(TimedOut), got {other:?}"),
+        }
     }
 }

@@ -187,13 +187,19 @@ fn bind_dual_stack_ipv6(port: u16) -> std::io::Result<TcpListener> {
             return Err(std::io::Error::last_os_error());
         }
         let reuse: libc::c_int = 1;
-        let _ = libc::setsockopt(
+        if libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
             libc::SO_REUSEADDR,
             (&reuse as *const libc::c_int).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
+        ) != 0
+        {
+            eprintln!(
+                "[piulink-linux-host] companion setsockopt(SO_REUSEADDR) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
         let v6only: libc::c_int = 0;
         if libc::setsockopt(
             fd,

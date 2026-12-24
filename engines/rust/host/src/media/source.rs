@@ -324,10 +324,11 @@ pub(crate) fn secure_desktop_active() -> bool {
         if hdesk.is_null() {
             return GetLastError() == ERROR_ACCESS_DENIED;
         }
+        const MAX_DESKTOP_NAME_BYTES: u32 = 4096;
         let mut bytes = 0u32;
         GetUserObjectInformationW(hdesk, UOI_NAME, std::ptr::null_mut(), 0, &mut bytes);
         let mut is_winlogon = false;
-        if bytes > 0 {
+        if bytes > 0 && bytes <= MAX_DESKTOP_NAME_BYTES {
             let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
             if GetUserObjectInformationW(
                 hdesk,

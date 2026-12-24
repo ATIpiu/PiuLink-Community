@@ -9,7 +9,7 @@ impl Host {
             files.inbox.clone(),
             move || tls_host.identity.tls_for_mode(tls_host.authority.enabled()),
             move |certificate, id, token| {
-                let _access = auth_host.access.lock().unwrap();
+                let _access = auth_host.access.lock().unwrap_or_else(|e| e.into_inner());
                 auth_host.transfer_authorized(certificate)
                     && auth_host
                         .files
@@ -61,23 +61,22 @@ impl Host {
         let matches = |route: &FileTunnel| route.invite == invite_id && route.owner == owner;
         if command == "file-tunnel-remove" && request.port.is_none() {
             let removed = {
-                let mut access = self.access.lock().unwrap();
-                access
-                    .file_tunnels
-                    .get(&route_id)
-                    .is_some_and(matches)
-                    .then(|| {
-                        let route = access.file_tunnels.remove(&route_id).unwrap();
+                let mut access = self.access.lock().unwrap_or_else(|e| e.into_inner());
+                if access.file_tunnels.get(&route_id).is_some_and(matches) {
+                    access.file_tunnels.remove(&route_id).map(|route| {
                         route.receiver.request_stop();
                         route
                     })
+                } else {
+                    None
+                }
             };
             drop(removed);
             return Ok(None);
         }
 
         let files = self.ready_file_transfers().ok_or("transfer_unavailable")?;
-        let mut access = self.access.lock().unwrap();
+        let mut access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         if self.stopped.load(Ordering::Acquire)
             || !self.authority.tunnel_active()
             || !access
@@ -162,7 +161,7 @@ impl Host {
                 let Some(host) = auth_host.upgrade() else {
                     return false;
                 };
-                let access = host.access.lock().unwrap();
+                let access = host.access.lock().unwrap_or_else(|e| e.into_inner());
                 certificate_owner(certificate) == owner
                     && host.authority.tunnel_active()
                     && access.file_tunnels.get(&route_id).is_some_and(|route| {
@@ -213,7 +212,7 @@ impl Host {
             "file-peers" => {
                 let reply = match self.ready_file_transfers().filter(|_| payload.is_empty()) {
                     Some(files) => {
-                        let access = self.access.lock().unwrap();
+                        let access = self.access.lock().unwrap_or_else(|e| e.into_inner());
                         let tunnel_active = self.authority.tunnel_active();
                         let peers: Vec<_> = files
                             .peers
@@ -255,7 +254,7 @@ impl Host {
             }
             "file-send-cancel" if payload.is_empty() => {
                 if let Some(files) = &self.files {
-                    if let Some(job) = files.jobs.lock().unwrap().get(&request) {
+                    if let Some(job) = files.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(&request) {
                         job.store(true, Ordering::Release);
                     }
                 }
@@ -277,7 +276,7 @@ impl Host {
             return Err("invalid_request");
         }
         let (peer, endpoints) = {
-            let access = self.access.lock().unwrap();
+            let access = self.access.lock().unwrap_or_else(|e| e.into_inner());
             let peer = files
                 .peers
                 .get(&hex::encode(fingerprint))
@@ -309,7 +308,7 @@ impl Host {
             }
             (peer, endpoints)
         };
-        let mut jobs = files.jobs.lock().unwrap();
+        let mut jobs = files.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if jobs.contains_key(&request) {
             return Ok(());
         }
@@ -322,7 +321,10 @@ impl Host {
         let worker = thread::Builder::new()
             .name("piulink-file-send".into())
             .spawn(move || {
-                let files = host.files.as_ref().expect("File transfer enabled");
+                let Some(files) = host.files.as_ref() else {
+                    file_send_reply(request, Err("transfer_unavailable"));
+                    return;
+                };
                 let target = SendTarget {
                     endpoints: &endpoints,
                     fingerprint,
@@ -330,7 +332,7 @@ impl Host {
                     token: &peer.token,
                 };
                 let authorize = |cert: &[u8]| {
-                    let _access = host.access.lock().unwrap();
+                    let _access = host.access.lock().unwrap_or_else(|e| e.into_inner());
                     host.transfer_authorized(cert)
                         && files.peers.validate(cert, &peer.device_id, &peer.token)
                 };
@@ -359,7 +361,7 @@ impl Host {
                         progress,
                     )
                 };
-                files.jobs.lock().unwrap().remove(&request);
+                files.jobs.lock().unwrap_or_else(|e| e.into_inner()).remove(&request);
                 let result = result.map_err(|error| {
                     if canceled.load(Ordering::Acquire) {
                         "cancelled"

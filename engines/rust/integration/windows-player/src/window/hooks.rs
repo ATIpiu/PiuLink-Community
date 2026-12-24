@@ -178,6 +178,14 @@ impl PlaybackHooks for Hooks {
         self.hdr_ready
     }
 
+    fn hdr_fallback_to_sdr(&self) -> bool {
+        true
+    }
+
+    fn notice(&mut self, message: &str) {
+        stream_bar::push_hot_apply_toast(message);
+    }
+
     fn yuv444_supported(&self) -> bool {
         true
     }
@@ -187,7 +195,7 @@ impl PlaybackHooks for Hooks {
             frame.width,
             frame.height,
             frame.bytes,
-            None,
+            frame.gpu_frame,
             frame.timestamp,
             PictureFormat::Chroma444(frame.format),
         )
@@ -353,8 +361,12 @@ impl PlaybackHooks for Hooks {
         if kind != 0x55a1 || payload.len() != 8 {
             return;
         }
-        let operation = u32::from_le_bytes(payload[..4].try_into().unwrap());
-        let value = i32::from_le_bytes(payload[4..].try_into().unwrap());
+        let (Ok(op_bytes), Ok(val_bytes)) = (payload[..4].try_into(), payload[4..].try_into())
+        else {
+            return;
+        };
+        let operation = u32::from_le_bytes(op_bytes);
+        let value = i32::from_le_bytes(val_bytes);
         if operation == 0 {
             self.controls
                 .rate_supported
@@ -506,14 +518,18 @@ impl Hooks {
             self.mark_telemetry_disconnected();
             return;
         }
+        let mut cleared_mic = false;
         if let Some(Ok(mut mic)) = self.controls.microphone.as_ref().map(Mutex::lock) {
             if mic.state == MicrophoneState::Failed
                 && mic.detail == TELEMETRY_DISCONNECTED_DETAIL
             {
                 mic.state = MicrophoneState::Off;
                 mic.detail.clear();
-                unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+                cleared_mic = true;
             }
+        }
+        if cleared_mic {
+            unsafe { InvalidateRect(self.window as HWND, null(), 0) };
         }
         if !self.first_reported {
             if self.controls.first_presented.load(Ordering::Acquire) {
@@ -539,26 +555,34 @@ impl Hooks {
 
     fn publish_rate(&self) {
         let rate = self.rate.telemetry();
-        self.controls
-            .requested_bitrate
-            .store(rate.requested_kbps.unwrap_or(0) as i32, Ordering::Relaxed);
-        self.controls
-            .applied_bitrate
-            .store(rate.confirmed_kbps.unwrap_or(0) as i32, Ordering::Relaxed);
+        let req = rate
+            .requested_kbps
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(-1);
+        let ack = rate
+            .confirmed_kbps
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(-1);
+        self.controls.requested_bitrate.store(req, Ordering::Relaxed);
+        self.controls.applied_bitrate.store(ack, Ordering::Relaxed);
         self.controls
             .auto_active
             .store(rate.auto_selected, Ordering::Relaxed);
     }
 
     fn mark_telemetry_disconnected(&mut self) {
+        let mut updated = false;
         if let Some(Ok(mut mic)) = self.controls.microphone.as_ref().map(Mutex::lock) {
             if mic.state != MicrophoneState::Failed
                 || mic.detail != TELEMETRY_DISCONNECTED_DETAIL
             {
                 mic.state = MicrophoneState::Failed;
                 mic.detail = TELEMETRY_DISCONNECTED_DETAIL.into();
-                unsafe { InvalidateRect(self.window as HWND, null(), 0) };
+                updated = true;
             }
+        }
+        if updated {
+            unsafe { InvalidateRect(self.window as HWND, null(), 0) };
         }
     }
 

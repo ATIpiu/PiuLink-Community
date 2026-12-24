@@ -5,7 +5,7 @@ use crate::{audio_sender, media_crypto, portable_audio_packet::{CIPHER_BYTES, DA
 use anyhow::{ensure, Context, Result};
 use std::{
     borrow::Cow,
-    io::{self, BufReader, Read},
+    io::{BufReader, Read},
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -339,7 +339,7 @@ fn transmit(
         source,
         Source::Tone(_) | Source::Surround { capture: None, .. }
     );
-    let period = Duration::from_millis(u64::from(packetizer.milliseconds));
+    let period = Duration::from_millis(u64::from(packetizer.milliseconds.max(5)));
     let keepalive_threshold = silence_timeout(packetizer.milliseconds);
     let mut last_packet_at = Instant::now();
     let mut next = Instant::now();
@@ -369,7 +369,9 @@ fn transmit(
                             Err(error) => return Err(error.into()),
                         }
                     }
-                    last_packet_at = Instant::now() - keepalive_threshold + period;
+                    last_packet_at = Instant::now()
+                        .checked_sub(keepalive_threshold.saturating_sub(period))
+                        .unwrap_or_else(Instant::now);
                 }
             }
             continue;
@@ -377,7 +379,9 @@ fn transmit(
         if !force_silence {
             last_packet_at = Instant::now();
         } else {
-            last_packet_at = Instant::now() - keepalive_threshold + period;
+            last_packet_at = Instant::now()
+                .checked_sub(keepalive_threshold.saturating_sub(period))
+                .unwrap_or_else(Instant::now);
         }
         if paced {
             while active() {
@@ -763,5 +767,30 @@ mod tests {
         // Remaining frames are strictly 0.0
         assert!(pcm[16 * 2..].iter().all(|&s| s == 0.0));
         assert_eq!(silence_timeout(20), Duration::from_millis(30));
+    }
+
+    #[test]
+    fn silent_capture_blocks_instead_of_busy_spinning() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let helper = root.path().join("silent-helper");
+        std::fs::write(&helper, "#!/bin/sh\nIFS= read -r ignored\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let mut source = Source::Capture(Capture::start(&helper, ["--packet-ms", "20"], 80, true)?);
+        let period = Duration::from_millis(20);
+        // Stereo capture delegates fade-out silence to AudioCapture.swift, so silence_packet() is None;
+        // fallback must still wait in source.packet(period) rather than busy-spinning.
+        assert!(source.silence_packet()?.is_none());
+        let started = Instant::now();
+        assert!(source.packet(period)?.is_none());
+        assert!(
+            started.elapsed() >= Duration::from_millis(12),
+            "expected blocking wait on silent capture, elapsed={:?}",
+            started.elapsed()
+        );
+        Ok(())
     }
 }

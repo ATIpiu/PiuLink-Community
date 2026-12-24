@@ -94,6 +94,7 @@ func TestV2OpenRateLimitedByPeerIP(t *testing.T) {
 
 	for i := 0; i < 20; i++ {
 		r := httptest.NewRequest("POST", prefix+"v2/open", strings.NewReader(`{}`))
+		r.RemoteAddr = "127.0.0.1:12345"
 		r.Header.Set("X-PiuLink-Peer", "198.51.100.7")
 		w := httptest.NewRecorder()
 		state.serve(w, r, room, d)
@@ -103,11 +104,28 @@ func TestV2OpenRateLimitedByPeerIP(t *testing.T) {
 	}
 
 	r := httptest.NewRequest("POST", prefix+"v2/open", strings.NewReader(`{}`))
+	r.RemoteAddr = "127.0.0.1:12345"
 	r.Header.Set("X-PiuLink-Peer", "198.51.100.7")
 	w := httptest.NewRecorder()
 	state.serve(w, r, room, d)
 	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
 		t.Fatalf("expected 429 with Retry-After, got %d (%q)", w.Code, w.Header().Get("Retry-After"))
+	}
+}
+
+func TestUntrustedRemoteIgnoresXPiuLinkPeer(t *testing.T) {
+	r := httptest.NewRequest("POST", prefix+"v2/open", nil)
+	r.RemoteAddr = "203.0.113.99:44321"
+	r.Header.Set("X-PiuLink-Peer", "198.51.100.1")
+	if got := resolvePeerIP(r); got != "203.0.113.99" {
+		t.Fatalf("untrusted remote should ignore X-PiuLink-Peer, got %q", got)
+	}
+
+	rLoop := httptest.NewRequest("POST", prefix+"v2/open", nil)
+	rLoop.RemoteAddr = "127.0.0.1:44321"
+	rLoop.Header.Set("X-PiuLink-Peer", "198.51.100.1")
+	if got := resolvePeerIP(rLoop); got != "198.51.100.1" {
+		t.Fatalf("loopback proxy should honor valid X-PiuLink-Peer, got %q", got)
 	}
 }
 

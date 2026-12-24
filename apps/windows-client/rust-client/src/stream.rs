@@ -206,6 +206,23 @@ impl PromptBridge<'_> {
         );
     }
 
+    fn notify_toast(&self, message: &str) {
+        let id = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let (response, _inbox) = mpsc::channel();
+        (self.send)(
+            Prompt {
+                id,
+                kind: "toast_notice".into(),
+                host: String::new(),
+                fingerprint: String::new(),
+                status: message.into(),
+                sequence: None,
+                text: None,
+            },
+            response,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn ask(
         &self,

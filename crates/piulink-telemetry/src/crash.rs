@@ -43,11 +43,24 @@ pub struct CrashRecord {
 pub fn init_crash_slot(log_dir: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(log_dir)?;
     let path = log_dir.join(CRASH_SLOT_FILENAME);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .open(&path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = file.metadata() {
+            if (meta.permissions().mode() & 0o077) != 0 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+        }
+    }
 
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if len < CRASH_SLOT_SIZE as u64 {
@@ -141,7 +154,13 @@ fn write_crash_record_to_handle(
 ) {
 
     let mut redacted = [0u8; 768];
-    let rlen = redact_in_place_stack(payload, &mut redacted);
+    let mut rlen = redact_in_place_stack(payload, &mut redacted);
+    while rlen > 0 && (redacted[rlen - 1] & 0xC0) == 0x80 {
+        rlen -= 1;
+    }
+    if rlen > 0 && redacted[rlen - 1] >= 0xC0 {
+        rlen -= 1;
+    }
 
     let mut buf = [0u8; 2048];
     let mut w = StackWriter::new(&mut buf);
@@ -210,10 +229,11 @@ pub fn recover_last_crash(log_dir: &Path) -> Option<CrashRecord> {
         }
     }
 
-    // Clear the magic header without shrinking the pre-allocated file.
+    // Zero the entire 2048-byte crash record slot and sync without shrinking the pre-allocated file.
     if file.seek(SeekFrom::Start(0)).is_ok() {
-        let _ = file.write_all(&[0u8; 16]);
+        let _ = file.write_all(&[0u8; 2048]);
         let _ = file.flush();
+        let _ = file.sync_data();
     }
 
     Some(rec)
@@ -394,9 +414,41 @@ mod tests {
         assert!(!rec.payload.contains("supersecret123"));
         assert!(rec.payload.contains("[REDACTED]"));
 
-        // Second recovery returns None, file remains pre-allocated.
+        // Second recovery returns None, file remains pre-allocated, and full 2048-byte record is wiped.
         assert!(recover_last_crash(&dir).is_none());
         assert_eq!(fs::metadata(&path).unwrap().len(), CRASH_SLOT_SIZE as u64);
+        let wiped = fs::read(&path).unwrap();
+        assert!(wiped[..2048].iter().all(|&b| b == 0));
+
+        // Verify secrets spanning across the 768-byte output boundary are still redacted.
+        let mut long_payload = vec![b'A'; 762];
+        long_payload.extend_from_slice(b" token=supersecret999");
+        let slot_file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        #[cfg(windows)]
+        let raw = {
+            use std::os::windows::io::AsRawHandle;
+            slot_file.as_raw_handle() as isize
+        };
+        #[cfg(unix)]
+        let raw = {
+            use std::os::unix::io::AsRawFd;
+            slot_file.as_raw_fd() as isize
+        };
+        write_crash_record_to_handle(
+            raw,
+            b"rust_panic",
+            1,
+            2,
+            3,
+            4,
+            b"src/bar.rs",
+            1,
+            1,
+            &long_payload,
+        );
+        drop(slot_file);
+        let rec2 = recover_last_crash(&dir).expect("should recover boundary crash");
+        assert!(!rec2.payload.contains("supersecret999"));
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);

@@ -119,6 +119,8 @@ public class NvHTTP {
         });
     }
 
+    /** Deprecated no-op: pure-Rust networking handles direct TCP/mTLS sockets natively. */
+    @Deprecated
     public void setSocketFactory(SocketFactory socketFactory) {
         // Pure-Rust networking handles direct TCP/mTLS sockets natively.
     }
@@ -174,21 +176,6 @@ public class NvHTTP {
                     return;
                 }
                 defaultTrustManager.checkServerTrusted(certs, authType);
-            }
-        };
-
-        HostnameVerifier hv = new HostnameVerifier() {
-            public boolean verify(String hostname, SSLSession session) {
-                if (serverCert != null) {
-                    try {
-                        Certificate[] chain = session.getPeerCertificates();
-                        return chain.length > 0 && serverCert.equals(chain[0]);
-                    } catch (SSLPeerUnverifiedException e) {
-                        return false;
-                    }
-                }
-                // Fall back to default HostnameVerifier for validating CA-issued certs
-                return HttpsURLConnection.getDefaultHostnameVerifier().verify(hostname, session);
             }
         };
 

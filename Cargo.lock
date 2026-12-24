@@ -3873,6 +3873,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "socket2 0.6.5",
+ "subtle",
  "tokio",
  "ureq",
  "uuid",
@@ -4787,11 +4788,16 @@ name = "piulink-apple-app"
 version = "0.7.3"
 dependencies = [
  "cc",
+ "libc",
  "piulink-client-core",
  "piulink-matte-ui",
+ "rsa 0.9.10",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "uuid",
+ "x509-parser 0.18.1",
+ "zeroize",
 ]
 
 [[package]]

@@ -160,6 +160,8 @@ fn frames(input: &[u8], output: &mut [u64; MAX_FRAMES]) -> Option<usize> {
 }
 
 /// Returns packed library indexes and relative offsets. Paths and absolute PCs never leave Rust.
+/// Returns negative error codes on invalid arguments or malformed tombstones:
+/// -1 = null pointer, -2 = empty or oversized input, -3 = malformed tombstone protobuf.
 ///
 /// # Safety
 /// The input points to size readable bytes, and output points to 16 writable u64 values.
@@ -170,10 +172,16 @@ pub unsafe extern "C" fn pl_android_crash_frames(
     size: usize,
     output: *mut [u64; MAX_FRAMES],
 ) -> i32 {
-    if input.is_null() || output.is_null() || size == 0 || size > MAX_TOMBSTONE {
-        return 0;
+    if input.is_null() || output.is_null() {
+        return -1;
     }
-    frames(std::slice::from_raw_parts(input, size), &mut *output).unwrap_or(0) as i32
+    if size == 0 || size > MAX_TOMBSTONE {
+        return -2;
+    }
+    match frames(std::slice::from_raw_parts(input, size), &mut *output) {
+        Some(count) => count as i32,
+        None => -3,
+    }
 }
 
 #[cfg(test)]
@@ -241,5 +249,10 @@ mod tests {
         let input = [number(6, 1), thread(1, &[huge, good.repeat(20)].concat())].concat();
         assert_eq!(frames(&input, &mut out), Some(16));
         assert!(out.iter().all(|&value| value == (2u64 << 32 | 99)));
+        unsafe {
+            assert_eq!(pl_android_crash_frames(std::ptr::null(), 10, &mut out), -1);
+            assert_eq!(pl_android_crash_frames(input.as_ptr(), 0, &mut out), -2);
+            assert_eq!(pl_android_crash_frames([0x30, 0x81].as_ptr(), 2, &mut out), -3);
+        }
     }
 }

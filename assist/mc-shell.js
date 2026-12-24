@@ -5,6 +5,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
+const net = require('net');
+const tls = require('tls');
 const crypto = require('crypto');
 const zlib = require('zlib');
 const readline = require('readline');
@@ -18,10 +20,22 @@ try {
   WebSocket = require(fallback);
 }
 
-const DEFAULT_URL = process.env.PIULINK_MC_URL || 'wss://47.93.41.226';
+function parsePort(raw, name) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (!/^\d+$/.test(String(raw).trim())) {
+    throw new Error(`Invalid ${name}: ${raw}`);
+  }
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error(`${name} out of range (1..65535): ${raw}`);
+  }
+  return n;
+}
+
+const DEFAULT_URL = process.env.PIULINK_MC_URL || 'wss://piulink.atipiu.org';
 const DEFAULT_USER = process.env.PIULINK_MC_USER || 'operator';
 const PASS_FILE = process.env.PIULINK_MC_PASS_FILE || '';
-let DAEMON_PORT = parseInt(process.env.PIULINK_MC_PORT || '18923', 10);
+let DAEMON_PORT = parsePort(process.env.PIULINK_MC_PORT, 'PIULINK_MC_PORT') || 18923;
 
 function daemonTokenPath() {
   return path.join(os.tmpdir(), `piulink-mc-shell-${DAEMON_PORT}.token`);
@@ -40,6 +54,32 @@ function timingSafeStrEq(a, b) {
   return crypto.timingSafeEqual(ab, bb);
 }
 
+function verifyPinnedPeerCert(cert, pinHex) {
+  if (!cert || !cert.raw || cert.raw.length === 0) {
+    return new Error('Missing peer certificate for TLS pin verification');
+  }
+  let x509;
+  try {
+    x509 = new crypto.X509Certificate(cert.raw);
+  } catch (e) {
+    return new Error(`Malformed peer X.509 certificate: ${e.message}`);
+  }
+  const notBefore = Date.parse(x509.validFrom);
+  const notAfter = Date.parse(x509.validTo);
+  const now = Date.now();
+  if (!Number.isFinite(notBefore) || !Number.isFinite(notAfter) || now < notBefore || now > notAfter) {
+    return new Error(`Peer certificate outside validity window (${x509.validFrom} .. ${x509.validTo})`);
+  }
+  if (!x509.publicKey) {
+    return new Error('Peer certificate missing valid public key');
+  }
+  const actual = crypto.createHash('sha256').update(cert.raw).digest('hex');
+  if (!timingSafeStrEq(actual, pinHex)) {
+    return new Error(`TLS certificate SHA-256 pin mismatch: got ${actual}`);
+  }
+  return null;
+}
+
 function wsTlsOptions(extra = {}) {
   const opts = { ...extra, rejectUnauthorized: true };
   if (process.env.PIULINK_MC_CA_FILE) {
@@ -50,17 +90,49 @@ function wsTlsOptions(extra = {}) {
     if (!/^[0-9a-f]{64}$/.test(pinHex)) {
       throw new Error('PIULINK_MC_PIN_SHA256 must be a 64-character hex SHA-256 digest');
     }
-    opts.rejectUnauthorized = false;
-    opts.checkServerIdentity = (_host, cert) => {
-      if (!cert || !cert.raw) {
-        return new Error('Missing peer certificate for TLS pin verification');
-      }
-      const actual = crypto.createHash('sha256').update(cert.raw).digest('hex');
-      if (!timingSafeStrEq(actual, pinHex)) {
-        return new Error(`TLS certificate SHA-256 pin mismatch: got ${actual}`);
-      }
-      return undefined;
-    };
+    if (opts.ca) {
+      opts.checkServerIdentity = (host, cert) => {
+        const defaultErr = tls.checkServerIdentity(host, cert);
+        if (defaultErr) return defaultErr;
+        return verifyPinnedPeerCert(cert, pinHex) || undefined;
+      };
+    } else {
+      // Do NOT rely on checkServerIdentity with rejectUnauthorized: false, because
+      // Node.js skips/ignores checkServerIdentity errors when chain verification fails.
+      // Instead, verify pin + X.509 validity explicitly inside createConnection on
+      // secureConnect before handing the socket back to http.ClientRequest/ws.
+      opts.createConnection = (connOpts, oncreate) => {
+        const tlsOpts = { ...connOpts, rejectUnauthorized: false };
+        delete tlsOpts.createConnection;
+        delete tlsOpts.agent;
+        tlsOpts.path = undefined;
+        if (!tlsOpts.servername && tlsOpts.servername !== '') {
+          tlsOpts.servername = net.isIP(tlsOpts.host) ? '' : tlsOpts.host;
+        }
+        const sock = tls.connect(tlsOpts);
+        let settled = false;
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          sock.destroy(err);
+          if (typeof oncreate === 'function') oncreate(err);
+        };
+        sock.once('error', fail);
+        sock.once('secureConnect', () => {
+          if (settled) return;
+          const cert = sock.getPeerCertificate(false);
+          const err = verifyPinnedPeerCert(cert, pinHex);
+          if (err) {
+            fail(err);
+            return;
+          }
+          settled = true;
+          sock.removeListener('error', fail);
+          if (typeof oncreate === 'function') oncreate(null, sock);
+        });
+        return typeof oncreate === 'function' ? undefined : sock;
+      };
+    }
   }
   return opts;
 }
@@ -210,7 +282,29 @@ function sha256File(filePath) {
 
 function runDaemon(nodeId, shellType) {
   const proto = shellType === 'cmd' ? 1 : 6;
+  const MAX_OUTPUT_BUF = 4 * 1024 * 1024;
   let outputBuf = '';
+  let outputTruncated = false;
+  function appendOutput(chunk) {
+    if (!chunk) return;
+    if (outputBuf.length >= MAX_OUTPUT_BUF) {
+      outputTruncated = true;
+      return;
+    }
+    const remaining = MAX_OUTPUT_BUF - outputBuf.length;
+    if (chunk.length > remaining) {
+      outputBuf += chunk.slice(0, remaining);
+      outputTruncated = true;
+    } else {
+      outputBuf += chunk;
+    }
+  }
+  function drainOutput() {
+    const out = outputTruncated ? `${outputBuf}\n...[output truncated at 4 MiB limit]` : outputBuf;
+    outputBuf = '';
+    outputTruncated = false;
+    return out;
+  }
   let tunnelReady = false;
   let tunnelClosed = false;
   let closeReason = '';
@@ -231,8 +325,8 @@ function runDaemon(nodeId, shellType) {
       if (!tunnelReady || tunnelClosed || !tws) {
         return reject(new Error(closeReason || 'Tunnel not ready'));
       }
-      const marker = '__PIULINK_DONE_' + crypto.randomBytes(4).toString('hex') + '__';
-      outputBuf = '';
+      const marker = '__PIULINK_DONE_' + crypto.randomBytes(16).toString('hex') + '__';
+      drainOutput();
       const wrapped = shellType === 'cmd'
         ? `${cmdText}\r\necho ${marker}\r\n`
         : `${cmdText}\r\nWrite-Output "${marker}"\r\n`;
@@ -246,13 +340,12 @@ function runDaemon(nodeId, shellType) {
         const doneLineIdx = lines.findIndex((l) => l.trim() === marker);
         if (doneLineIdx >= 0) {
           const clean = lines.slice(0, doneLineIdx).join('\n');
-          outputBuf = '';
+          drainOutput();
           return resolve({ ok: true, output: clean, transport: 'relay' });
         }
         await new Promise((r) => setTimeout(r, 120));
       }
-      const partial = outputBuf;
-      outputBuf = '';
+      const partial = drainOutput();
       resolve({ ok: !tunnelClosed, timeout: !tunnelClosed, closed: tunnelClosed, output: partial, transport: 'relay' });
     });
     const next = relayQueue.then(run, run);
@@ -298,16 +391,33 @@ function runDaemon(nodeId, shellType) {
       p2pChild = child;
       const rl = readline.createInterface({ input: child.stdout });
       const nextMsg = () => new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('P2P helper timeout')), 15000);
-        rl.once('line', (line) => {
+        let settled = false;
+        const cleanup = () => {
           clearTimeout(timer);
+          rl.removeListener('line', onLine);
+          child.removeListener('exit', onExit);
+        };
+        const onLine = (line) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           try { resolve(JSON.parse(line)); }
           catch (e) { reject(e); }
-        });
-        child.once('exit', (code) => {
-          clearTimeout(timer);
+        };
+        const onExit = (code) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           reject(new Error(`P2P helper exited (${code})`));
-        });
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error('P2P helper timeout'));
+        }, 15000);
+        rl.once('line', onLine);
+        child.once('exit', onExit);
       });
 
       const localOffer = await nextMsg();
@@ -323,7 +433,7 @@ function runDaemon(nodeId, shellType) {
         throw new Error('Invalid offer payload encoding');
       }
 
-      const startCmd = `$b = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${offerPayload}')); Invoke-RestMethod -Uri "http://127.0.0.1:${port}/p2p/start" -Method Post -Headers @{Authorization="Bearer ${token}"} -ContentType "application/json" -Body $b | ConvertTo-Json -Compress`;
+      const startCmd = `$f = @(Get-ChildItem "$env:ProgramData\\PiuLinkAssist\\session-*\\p2p.json" -ErrorAction SilentlyContinue) | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if (-not $f) { throw 'Missing p2p.json' }; $d = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json; $b = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${offerPayload}')); Invoke-RestMethod -Uri ("http://127.0.0.1:{0}/p2p/start" -f [int]$d.port) -Method Post -Headers @{Authorization=("Bearer " + $d.token)} -ContentType "application/json" -Body $b | ConvertTo-Json -Compress`;
       const startRes = await execOverRelay(startCmd, 12000);
       const replyLine = (startRes.output || '').split(/\r?\n/).map((s) => s.trim()).find((s) => s.startsWith('{') && s.endsWith('}'));
       if (!replyLine) {
@@ -413,14 +523,14 @@ function runDaemon(nodeId, shellType) {
           try {
             const c = JSON.parse(s);
             if (c.type === 'console' && c.msg) {
-              outputBuf += `[consent] ${c.msg}\n`;
+              appendOutput(`[consent] ${c.msg}\n`);
             }
           } catch {}
           return;
         }
         const wasReady = tunnelReady;
         tunnelReady = true;
-        outputBuf += s;
+        appendOutput(s);
         if (!wasReady) {
           setTimeout(() => { startP2pUpgrade().catch(() => {}); }, 200);
         }
@@ -446,6 +556,17 @@ function runDaemon(nodeId, shellType) {
     try { fs.unlinkSync(tokenFile); } catch {}
   };
   process.on('exit', cleanupToken);
+
+  let exitTimer = null;
+  function scheduleExit(delayMs) {
+    if (exitTimer) return;
+    exitTimer = setTimeout(() => {
+      try { if (p2pChild) p2pChild.kill(); } catch {}
+      try { server.close(); } catch {}
+      process.exit(0);
+    }, delayMs);
+    if (typeof exitTimer.unref === 'function') exitTimer.unref();
+  }
 
   const MAX_BODY_BYTES = 4 * 1024 * 1024;
   const server = http.createServer((req, res) => {
@@ -502,7 +623,7 @@ function runDaemon(nodeId, shellType) {
         try { if (tws) tws.close(); } catch {}
         try { if (ctrlWs) ctrlWs.close(); } catch {}
         res.end(JSON.stringify({ ok: true }));
-        setTimeout(() => process.exit(0), 100);
+        scheduleExit(100);
         return;
       }
       if (req.url === '/interrupt') {
@@ -523,8 +644,7 @@ function runDaemon(nodeId, shellType) {
         }
         tws.send(Buffer.from('\x03'));
         await new Promise((r) => setTimeout(r, 600));
-        const out = outputBuf;
-        outputBuf = '';
+        const out = drainOutput();
         res.end(JSON.stringify({ ok: true, output: out, transport: 'relay' }));
         return;
       }
@@ -649,14 +769,18 @@ function runDaemon(nodeId, shellType) {
               120000
             );
             if (dlRes.status === 200) {
+              const remoteSha = String(dlRes.headers['x-sha256'] || '').trim().toLowerCase();
+              if (!/^[0-9a-f]{64}$/.test(remoteSha)) {
+                throw new Error('Missing or invalid x-sha256 digest from peer');
+              }
+              const actualSha = crypto.createHash('sha256').update(dlRes.buf).digest('hex');
+              if (!timingSafeStrEq(remoteSha, actualSha)) {
+                throw new Error(`P2P download SHA-256 mismatch (expected ${remoteSha}, got ${actualSha})`);
+              }
               fs.mkdirSync(path.dirname(path.resolve(localPath)), { recursive: true });
               fs.writeFileSync(localPath, dlRes.buf);
-              const localSha = sha256File(localPath);
-              const remoteSha = (dlRes.headers['x-sha256'] || '').toLowerCase();
-              if (!remoteSha || remoteSha === localSha) {
-                res.end(JSON.stringify({ ok: true, transport: 'p2p', bytes: dlRes.buf.length, sha256: localSha }));
-                return;
-              }
+              res.end(JSON.stringify({ ok: true, transport: 'p2p', bytes: dlRes.buf.length, sha256: actualSha }));
+              return;
             }
           } catch {
             p2pReady = false;
@@ -668,7 +792,7 @@ function runDaemon(nodeId, shellType) {
           const pullCmd = `$rp = ${rpExpr}; $b = [IO.File]::ReadAllBytes($rp); $ms = New-Object IO.MemoryStream; $gz = New-Object IO.Compression.GzipStream($ms,[IO.Compression.CompressionMode]::Compress,$true); $gz.Write($b,0,$b.Length); $gz.Close(); [Convert]::ToBase64String($ms.ToArray())`;
           const pRes = await execOverRelay(pullCmd, 60000);
           const b64 = (pRes.output || '').replace(/\s+/g, '');
-          const raw = zlib.gunzipSync(Buffer.from(b64, 'base64'));
+          const raw = zlib.gunzipSync(Buffer.from(b64, 'base64'), { maxOutputLength: 64 * 1024 * 1024 });
           fs.mkdirSync(path.dirname(path.resolve(localPath)), { recursive: true });
           fs.writeFileSync(localPath, raw);
           res.end(JSON.stringify({ ok: true, transport: 'relay', bytes: raw.length, sha256: sha256File(localPath) }));
@@ -688,16 +812,18 @@ function runDaemon(nodeId, shellType) {
     process.exit(1);
   });
   server.listen(DAEMON_PORT, '127.0.0.1');
-  setInterval(() => {
-    if (tunnelClosed && server.listening) {
-      setTimeout(() => process.exit(0), 5000);
+  const closePoll = setInterval(() => {
+    if (tunnelClosed) {
+      clearInterval(closePoll);
+      scheduleExit(5000);
     }
   }, 1000);
+  if (typeof closePoll.unref === 'function') closePoll.unref();
 }
 
 async function main() {
   const { cmd, opts } = parseArgs(process.argv);
-  if (opts.port) DAEMON_PORT = parseInt(opts.port, 10);
+  if (opts.port) DAEMON_PORT = parsePort(opts.port, '--port');
   if (cmd === 'devices') {
     const devs = await listDevices();
     console.log(JSON.stringify(devs, null, 2));
@@ -741,7 +867,7 @@ async function main() {
       await httpRequest('POST', '/close');
       await new Promise((r) => setTimeout(r, 200));
     } catch {}
-    const child = spawn(process.execPath, [__filename, '__daemon', '--id', nodeId, '--shell', shell], {
+    const child = spawn(process.execPath, [__filename, '__daemon', '--id', nodeId, '--shell', shell, '--port', String(DAEMON_PORT)], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true
@@ -818,4 +944,8 @@ async function main() {
   console.log('Usage: node mc-shell.js <devices|open|status|exec|push|pull|interrupt|close>');
 }
 
-main().catch((e) => { console.error(e.message); process.exit(1); });
+if (require.main === module) {
+  main().catch((e) => { console.error(e.message); process.exit(1); });
+} else {
+  module.exports = { wsTlsOptions, verifyPinnedPeerCert, timingSafeStrEq };
+}

@@ -204,6 +204,11 @@ def control_frame_feedback(text):
 
 def control_cipher(text):
     text = once(text, "static uint32_t currentEnetSequenceNumber;", "static uint64_t currentEnetSequenceNumber;")
+    text = once(
+        text,
+        "    currentEnetSequenceNumber = 0;\n",
+        "    currentEnetSequenceNumber = 0;\n    pl_client_control_open_reset();\n",
+    )
     for context in ("encryptionCtx", "decryptionCtx"):
         text = once(text, f"static PPLT_CRYPTO_CONTEXT {context};\n", "")
         text = once(text, f"    {context} = PltCreateCryptoContext();\n", "")

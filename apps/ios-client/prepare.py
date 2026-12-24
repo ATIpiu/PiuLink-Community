@@ -136,6 +136,10 @@ def main():
                      "PLStreamGesturesGuide.h", "PLStreamGesturesGuide.m",
                      "PLBottomShortcutBar.h", "PLBottomShortcutBar.m",
                      "PLStreamFileTransfer.h", "PLStreamFileTransfer.m",
+                     "PLCustomButtons.h", "PLCustomButtons.m",
+                     "PLGamepadLayout.h", "PLGamepadLayout.m",
+                     "PLGesturesGuide.h", "PLGesturesGuide.m",
+                     "PLShortcutBar.h", "PLShortcutBar.m",
                      "PrivacyInfo.xcprivacy"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
         for asset in ("PLHostCover.imageset", "PLRailMark.imageset"):
@@ -166,7 +170,11 @@ def main():
                    line.replace("PLUpdate.m", "PLVirtualWasd.m").replace("504C55504454", "504C56574153"),
                    line.replace("PLUpdate.m", "PLStreamGesturesGuide.m").replace("504C55504454", "504C47535447"),
                    line.replace("PLUpdate.m", "PLBottomShortcutBar.m").replace("504C55504454", "504C42534854"),
-                   line.replace("PLUpdate.m", "PLStreamFileTransfer.m").replace("504C55504454", "504C4654524E")]
+                   line.replace("PLUpdate.m", "PLStreamFileTransfer.m").replace("504C55504454", "504C4654524E"),
+                   line.replace("PLUpdate.m", "PLCustomButtons.m").replace("504C55504454", "504C4342544E"),
+                   line.replace("PLUpdate.m", "PLGamepadLayout.m").replace("504C55504454", "504C474D504C"),
+                   line.replace("PLUpdate.m", "PLGesturesGuide.m").replace("504C55504454", "504C47455354"),
+                   line.replace("PLUpdate.m", "PLShortcutBar.m").replace("504C55504454", "504C53484F52")]
                   if "PLUpdate.m" in line else [line])]
         # Set the iOS build number in the editable project as well as CI.
         project_text = "".join(lines)
@@ -279,6 +287,8 @@ def main():
                 '#import "../PLStreamGesturesGuide.h"\n'
                 '#import "../PLBottomShortcutBar.h"\n'
                 '#import "../PLStreamFileTransfer.h"\n'
+                '#import "../PLCustomButtons.h"\n'
+                '#import "../PLGamepadLayout.h"\n'
             )
             if "PLStreamEngine.h" not in vc_text:
                 imports += '#import "../PLStreamEngine.h"\n'
@@ -287,6 +297,7 @@ def main():
 @property (nonatomic, weak) PLVirtualWasdView *virtualWasdView;
 @property (nonatomic, weak) UIView *rightDockView;
 @property (nonatomic, weak) UIView *bottomShortcutBar;
+@property (nonatomic, weak) UIView *customButtonsView;
 @end
 
 @implementation PLGameLookGestureDelegate
@@ -305,6 +316,11 @@ def main():
     }
     UIView *bar = self.bottomShortcutBar;
     if (bar && !bar.hidden && [touch.view isDescendantOfView:bar]) {
+        return NO;
+    }
+    UIView *customBtns = self.customButtonsView;
+    if (customBtns && !customBtns.hidden &&
+        [customBtns hitTest:[touch locationInView:customBtns] withEvent:nil] != nil) {
         return NO;
     }
     return YES;
@@ -332,6 +348,9 @@ def main():
     CGFloat _leftHandleDragStartOffset;
     CGFloat _rightDockDragStartOffset;
     PLVirtualWasdView *_virtualWasdView;
+    PLCustomButtonsOverlayView *_customButtonsView;
+    PLGamepadLayoutOverlayView *_gamepadLayoutView;
+    NSUInteger _rightDockChordGen;
     UIView *_gameLookOverlay;
     UIPanGestureRecognizer *_gameLookPan;
     PLGameLookGestureDelegate *_gameLookPanDelegate;
@@ -400,10 +419,28 @@ def main():
     };
     [self.view addSubview:_bottomShortcutBar];
 
+    _gamepadLayoutView = [[PLGamepadLayoutOverlayView alloc] initWithFrame:self.view.bounds];
+    _gamepadLayoutView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _gamepadLayoutView.targetStreamView = _streamView;
+    [self.view insertSubview:_gamepadLayoutView aboveSubview:_streamView];
+
+    _customButtonsView = [[PLCustomButtonsOverlayView alloc] initWithFrame:self.view.bounds];
+    _customButtonsView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _customButtonsView.presenter = self;
+    _customButtonsView.hidden = YES;
+    _customButtonsView.onKeyEvent = ^(short vk, char mods, BOOL pressed) {
+        PLSendKeyboardEvent((short)(0x8000 | (vk & 0xFF)), pressed ? KEY_ACTION_DOWN : KEY_ACTION_UP, mods);
+    };
+    _customButtonsView.onChordTap = ^(short vk, char mods) {
+        [weakDockSelf sendRightDockChordWithKeyCode:vk modifiers:mods];
+    };
+    [self.view insertSubview:_customButtonsView belowSubview:_streamMenuHandle];
+
     _gameLookPanDelegate = [PLGameLookGestureDelegate new];
     _gameLookPanDelegate.virtualWasdView = _virtualWasdView;
     _gameLookPanDelegate.rightDockView = _rightDockView;
     _gameLookPanDelegate.bottomShortcutBar = _bottomShortcutBar;
+    _gameLookPanDelegate.customButtonsView = _customButtonsView;
     _gameLookPan.delegate = _gameLookPanDelegate;""",
                 1,
             )
@@ -447,31 +484,31 @@ def main():
             vc_text = replace_checked(
                 vc_text,
                 "    _streamMenuHandle.hidden = YES;\n",
-                "    _streamMenuHandle.hidden = YES;\n    [_streamHandleDimTimer invalidate];\n    _streamHandleDimTimer = nil;\n    _rightDockView.hidden = YES;\n    _bottomShortcutBar.hidden = YES;\n    _gameLookOverlay.hidden = YES;\n    [_virtualWasdView releaseAllKeys];\n    _virtualWasdView.hidden = YES;\n",
+                "    _streamMenuHandle.hidden = YES;\n    [_streamHandleDimTimer invalidate];\n    _streamHandleDimTimer = nil;\n    _rightDockView.hidden = YES;\n    _bottomShortcutBar.hidden = YES;\n    _gameLookOverlay.hidden = YES;\n    [_virtualWasdView releaseAllKeys];\n    _virtualWasdView.hidden = YES;\n    [_customButtonsView releaseAllKeys];\n    _customButtonsView.hidden = YES;\n",
                 "hide _streamMenuHandle",
             )
             vc_text = replace_checked(
                 vc_text,
                 "    _streamMenuHandle.hidden = !_streamMenuReady;",
-                "    _streamMenuHandle.hidden = !_streamMenuReady || [self isLeftHandleHidden];\n    _rightDockView.hidden = !_streamMenuReady || ![self isRightDockVisible];\n    _bottomShortcutBar.hidden = !_streamMenuReady || ![self isStreamBottomBarEnabled];\n    _gameLookOverlay.hidden = !_streamMenuReady || !_gameLookActive;\n    _virtualWasdView.hidden = !_streamMenuReady || (!_virtualWasdView.config.visible && !_virtualWasdView.editing);\n    if (_streamMenuReady) [self wakeStreamHandleAndScheduleDim];",
+                "    _streamMenuHandle.hidden = !_streamMenuReady || [self isLeftHandleHidden];\n    _rightDockView.hidden = !_streamMenuReady || ![self isRightDockVisible];\n    _bottomShortcutBar.hidden = !_streamMenuReady || ![self isStreamBottomBarEnabled];\n    _gameLookOverlay.hidden = !_streamMenuReady || !_gameLookActive;\n    _virtualWasdView.hidden = !_streamMenuReady || (!_virtualWasdView.config.visible && !_virtualWasdView.editing);\n    _customButtonsView.hidden = !_streamMenuReady || (!_customButtonsView.buttonsVisible && !_customButtonsView.editing);\n    if (_streamMenuReady) { [_gamepadLayoutView reapplyLayout]; [self wakeStreamHandleAndScheduleDim]; }",
                 "sync _streamMenuHandle with _streamMenuReady",
             )
             vc_text = replace_checked(
                 vc_text,
                 "        strongSelf->_streamMenuHandle.hidden = NO;",
-                "        strongSelf->_streamMenuHandle.hidden = [strongSelf isLeftHandleHidden];\n        strongSelf->_rightDockView.hidden = ![strongSelf isRightDockVisible];\n        strongSelf->_bottomShortcutBar.hidden = ![strongSelf isStreamBottomBarEnabled];\n        strongSelf->_gameLookOverlay.hidden = !strongSelf->_gameLookActive;\n        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);\n        [strongSelf wakeStreamHandleAndScheduleDim];",
+                "        strongSelf->_streamMenuHandle.hidden = [strongSelf isLeftHandleHidden];\n        strongSelf->_rightDockView.hidden = ![strongSelf isRightDockVisible];\n        strongSelf->_bottomShortcutBar.hidden = ![strongSelf isStreamBottomBarEnabled];\n        strongSelf->_gameLookOverlay.hidden = !strongSelf->_gameLookActive;\n        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);\n        strongSelf->_customButtonsView.hidden = (!strongSelf->_customButtonsView.buttonsVisible && !strongSelf->_customButtonsView.editing);\n        [strongSelf->_gamepadLayoutView reapplyLayout];\n        [strongSelf wakeStreamHandleAndScheduleDim];",
                 "show strongSelf->_streamMenuHandle",
             )
             vc_text = replace_checked(
                 vc_text,
                 "[_streamView releaseAllStreamInput];",
-                "[_streamView releaseAllStreamInput]; [_virtualWasdView releaseAllKeys];",
+                "++_rightDockChordGen; [_streamView releaseAllStreamInput]; [_virtualWasdView releaseAllKeys]; [_customButtonsView releaseAllKeys];",
                 "releaseAllStreamInput",
             )
             vc_text = replace_checked(
                 vc_text,
                 "[self->_streamView releaseAllStreamInput];",
-                "[self->_streamView releaseAllStreamInput]; [self->_virtualWasdView releaseAllKeys];",
+                "++self->_rightDockChordGen; [self->_streamView releaseAllStreamInput]; [self->_virtualWasdView releaseAllKeys]; [self->_customButtonsView releaseAllKeys];",
                 "self->_streamView releaseAllStreamInput",
             )
             helper_anchor = "- (void)openStreamMenu {"
@@ -493,7 +530,11 @@ def main():
         }
     }
     PLSendKeyboardEvent(keyWithPrefix, KEY_ACTION_DOWN, mods);
+    NSUInteger gen = ++_rightDockChordGen;
+    __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        StreamFrameViewController *owner = weakSelf;
+        if (!owner || owner->_rightDockChordGen != gen) return;
         PLSendKeyboardEvent(keyWithPrefix, KEY_ACTION_UP, mods);
         char remainingMods = mods;
         const struct { char mask; short vk; } releaseTable[4] = {
@@ -649,6 +690,9 @@ def main():
     _streamHandleDimTimer = nil;
     _streamMenuHandle.alpha = 1.0;
     _rightDockView.alpha = 1.0;
+    if (@available(iOS 11.0, *)) {
+        [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+    }
     if (![self isStreamHandleAutoDimEnabled] || _streamMenuOpen ||
         (_streamMenuHandle.hidden && _rightDockView.hidden)) return;
     __weak typeof(self) weakSelf = self;
@@ -660,6 +704,17 @@ def main():
             if (!owner->_rightDockView.hidden) owner->_rightDockView.alpha = 0.36;
         }];
     }];
+}
+
+- (void)clampStreamEdgeOverlayOffsets {
+    if (_leftHandleCenterYConstraint && CGRectGetHeight(self.view.safeAreaLayoutGuide.layoutFrame) > 0) {
+        CGFloat savedLeft = [NSUserDefaults.standardUserDefaults doubleForKey:@"PiuLink.LeftHandleOffsetY"];
+        _leftHandleCenterYConstraint.constant = [self clampedVerticalOffset:savedLeft forEdgeView:_streamMenuHandle];
+    }
+    if (_rightDockCenterYConstraint && CGRectGetHeight(self.view.safeAreaLayoutGuide.layoutFrame) > 0) {
+        CGFloat savedRight = [NSUserDefaults.standardUserDefaults doubleForKey:@"PiuLink.RightDockOffsetY"];
+        _rightDockCenterYConstraint.constant = [self clampedVerticalOffset:savedRight forEdgeView:_rightDockView];
+    }
 }
 
 - (CGFloat)clampedVerticalOffset:(CGFloat)offset forEdgeView:(UIView *)view {
@@ -720,6 +775,31 @@ def main():
     [NSUserDefaults.standardUserDefaults setBool:sender.isOn forKey:@"PiuLink.LeftHandleHidden"];
     _streamMenuHandle.hidden = !_streamMenuReady || _streamMenuOpen || sender.isOn;
     [self wakeStreamHandleAndScheduleDim];
+    if (sender.isOn) {
+        UILabel *toast = [UILabel new];
+        toast.text = PLClientText(@"Left handle hidden — swipe right from the left edge to open the stream menu",
+                                  @"已隐藏左侧悬浮球，可从屏幕左边缘向右滑动打开串流菜单");
+        toast.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+        toast.textColor = UIColor.whiteColor;
+        toast.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.86];
+        toast.textAlignment = NSTextAlignmentCenter;
+        toast.numberOfLines = 0;
+        toast.layer.cornerRadius = 12;
+        toast.layer.masksToBounds = YES;
+        toast.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.view addSubview:toast];
+        [NSLayoutConstraint activateConstraints:@[
+            [toast.centerXAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.centerXAnchor],
+            [toast.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16],
+            [toast.widthAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.widthAnchor constant:-32],
+            [toast.heightAnchor constraintGreaterThanOrEqualToConstant:36],
+        ]];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.25 animations:^{ toast.alpha = 0.0; } completion:^(BOOL finished) {
+                [toast removeFromSuperview];
+            }];
+        });
+    }
 }
 
 - (NSInteger)streamOrientationMode {
@@ -882,6 +962,9 @@ def main():
                 "    }\n"
                 "    return UIInterfaceOrientationMaskLandscape;\n"
                 "}",
+                "- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {\n"
+                "    return UIRectEdgeAll;\n"
+                "}\n\n"
                 "- (UIInterfaceOrientationMask)supportedInterfaceOrientations {\n"
                 "    NSInteger mode = [NSUserDefaults.standardUserDefaults integerForKey:@\"PiuLink.StreamOrientation\"];\n"
                 "    if (mode == 1) return UIInterfaceOrientationMaskLandscape;\n"
@@ -897,6 +980,38 @@ def main():
                 "    return UIInterfaceOrientationMaskLandscape;\n"
                 "}",
                 1,
+            )
+            vc_text = replace_checked(
+                vc_text,
+                "- (void)endStreamFromMenu {\n    [self closeStreamMenu];\n    [self returnToMainFrame];\n}",
+                "- (void)endStreamFromMenu {\n"
+                "    UIAlertController *alert = [UIAlertController alertControllerWithTitle:PLClientText(@\"Disconnect Stream?\", @\"退出串流？\")\n"
+                "                                                                   message:PLClientText(@\"Are you sure you want to end the current streaming session?\", @\"确定要结束当前串流会话吗？\")\n"
+                "                                                            preferredStyle:UIAlertControllerStyleAlert];\n"
+                "    [alert addAction:[UIAlertAction actionWithTitle:PLClientText(@\"Cancel\", @\"取消\") style:UIAlertActionStyleCancel handler:nil]];\n"
+                "    __weak typeof(self) weakSelf = self;\n"
+                "    [alert addAction:[UIAlertAction actionWithTitle:PLClientText(@\"Disconnect\", @\"退出串流\") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {\n"
+                "        StreamFrameViewController *owner = weakSelf;\n"
+                "        if (!owner) return;\n"
+                "        ++owner->_rightDockChordGen;\n"
+                "        [owner->_streamView releaseAllStreamInput];\n"
+                "        [owner->_virtualWasdView releaseAllKeys];\n"
+                "        [owner->_customButtonsView releaseAllKeys];\n"
+                "        [owner closeStreamMenu];\n"
+                "        [owner returnToMainFrame];\n"
+                "    }]];\n"
+                "    [self presentViewController:alert animated:YES completion:nil];\n"
+                "}",
+                "endStreamFromMenu confirmation dialog",
+            )
+            vc_text = replace_checked(
+                vc_text,
+                "    _streamMenuBackground.frame = _streamMenuPanel.bounds;",
+                "    _streamMenuBackground.frame = _streamMenuPanel.bounds;\n"
+                "    [self clampStreamEdgeOverlayOffsets];\n"
+                "    [_gamepadLayoutView reapplyLayout];\n"
+                "    if (@available(iOS 11.0, *)) [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];",
+                "viewDidLayoutSubviews clamp & layout",
             )
             # Add Gesture Guide, Bottom Bar toggle, Right Dock toggle, Left Handle toggle, and Right Dock Editor to Input tab (case 1)
             vc_text = vc_text.replace(

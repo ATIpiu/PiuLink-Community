@@ -28,9 +28,16 @@ public final class FileReceiveService extends Service {
     private android.net.ConnectivityManager.NetworkCallback networkCallback;
     private final Runnable refreshAddress = () -> FileTransferClient.refreshKnownPairings(this, true);
     private android.net.wifi.WifiManager.WifiLock wifiLock;
-    private final ExecutorService workers = Executors.newFixedThreadPool(4);
+    private final ExecutorService workers = Executors.newFixedThreadPool(8);
     private final ScheduledExecutorService deadlines = Executors.newSingleThreadScheduledExecutor();
     private final java.util.Set<Socket> clients = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger> clientsPerIp = new ConcurrentHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicInteger nextNotifyReqCode =
+            new java.util.concurrent.atomic.AtomicInteger(49000);
+    private static final int MAX_CONCURRENT_CLIENTS = 8;
+    private static final int MAX_CONCURRENT_PER_IP = 2;
+    private static final int AUTH_HEADER_TIMEOUT_MS = 2000;
+    private static final long MIN_FREE_SPACE_HEADROOM_BYTES = 100L * 1024L * 1024L;
     public static void start(Context context) {
         // A paired streaming identity is enough to request a transfer token.
         // Start the receiver on the first launch after pairing or loss of its cache.
@@ -75,7 +82,10 @@ public final class FileReceiveService extends Service {
         if (!ensureForeground()) return;
         android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager)getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         if (wifi != null) {
-            wifiLock = wifi.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "PiuLink:FileReceiver");
+            int wifiMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    ? android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    : android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+            wifiLock = wifi.createWifiLock(wifiMode, "PiuLink:FileReceiver");
             wifiLock.setReferenceCounted(false);
             // Acquire only for authorized transfers, not for the lifetime of the service.
         }
@@ -117,11 +127,27 @@ public final class FileReceiveService extends Service {
                 }
                 while (!stopping) {
                     Socket socket = server.accept();
+                    String remoteIp = socket.getInetAddress() != null
+                            ? socket.getInetAddress().getHostAddress() : "";
                     synchronized (lifecycle) {
-                        if (stopping || clients.size() >= 2) { socket.close(); continue; }
+                        if (stopping || clients.size() >= MAX_CONCURRENT_CLIENTS) {
+                            socket.close();
+                            continue;
+                        }
+                        java.util.concurrent.atomic.AtomicInteger ipCount = clientsPerIp.computeIfAbsent(
+                                remoteIp, ignored -> new java.util.concurrent.atomic.AtomicInteger());
+                        if (ipCount.get() >= MAX_CONCURRENT_PER_IP) {
+                            socket.close();
+                            continue;
+                        }
+                        ipCount.incrementAndGet();
                         clients.add(socket);
-                        try { workers.execute(() -> receive(socket)); }
-                        catch (RejectedExecutionException error) { clients.remove(socket); socket.close(); }
+                        try { workers.execute(() -> receive(socket, remoteIp)); }
+                        catch (RejectedExecutionException error) {
+                            clients.remove(socket);
+                            if (ipCount.decrementAndGet() <= 0) clientsPerIp.remove(remoteIp, ipCount);
+                            socket.close();
+                        }
                     }
                 }
                 return;
@@ -183,7 +209,8 @@ public final class FileReceiveService extends Service {
         }
         if (uri == null) throw new IllegalStateException("Missing committed download URI");
         Intent open = new Intent(this, OpenReceivedFileActivity.class).setDataAndType(uri, type);
-        PendingIntent action = PendingIntent.getActivity(this, 0, open,
+        int reqCode = nextNotifyReqCode.getAndIncrement();
+        PendingIntent action = PendingIntent.getActivity(this, reqCode, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder builder = Build.VERSION.SDK_INT >= 26 ?
                 new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
@@ -193,7 +220,7 @@ public final class FileReceiveService extends Service {
         notifications().notify(uri.toString(), 48013, builder.build());
     }
 
-    private void receive(Socket socket) {
+    private void receive(Socket socket, String remoteIp) {
         Uri pending = null; File temporary = null;
         Uri savedUri = null;
         File savedLegacyFile = null;
@@ -211,12 +238,13 @@ public final class FileReceiveService extends Service {
         Socket connection = socket;
         ScheduledFuture<?> headerDeadline = null;
         try {
-            headerDeadline = deadlines.schedule(() -> { try { socket.close(); } catch (IOException ignored) { } }, 10, TimeUnit.SECONDS);
+            headerDeadline = deadlines.schedule(() -> { try { socket.close(); } catch (IOException ignored) { } },
+                    AUTH_HEADER_TIMEOUT_MS, TimeUnit.MILLISECONDS);
             // Tailscale routes and phones waking from doze can pause an otherwise healthy
             // transfer. Keep reads bounded, but don't abort a valid payload after 30 seconds.
             connection.setKeepAlive(true);
             connection.setTcpNoDelay(true);
-            connection.setSoTimeout(10000); // Short unauthenticated handshake timeout.
+            connection.setSoTimeout(AUTH_HEADER_TIMEOUT_MS); // Short unauthenticated handshake timeout.
             final long headerStarted = SystemClock.elapsedRealtime();
             java.util.List<com.limelight.nvstream.http.ComputerDetails> computers = FileTransferTls.pairedComputers(this);
             javax.net.ssl.SSLSocket tls = FileTransferTls.handshake(this, socket, computers, false);
@@ -232,7 +260,7 @@ public final class FileReceiveService extends Service {
             if (deviceLength < 8 || deviceLength > 128 || tokenLength < 32 || tokenLength > 128 || nameLength < 1 || nameLength > 512 || size < 0 || size > 2147483648L) throw new IOException("Invalid header");
             String device = readText(input, deviceLength), token = readText(input, tokenLength), name = readText(input, nameLength);
             if (!device.equals(FileTransferClient.deviceId(this))) throw new IOException("Wrong device");
-            if (SystemClock.elapsedRealtime() - headerStarted > 10000) throw new IOException("Handshake timeout");
+            if (SystemClock.elapsedRealtime() - headerStarted > AUTH_HEADER_TIMEOUT_MS) throw new IOException("Handshake timeout");
             headerDeadline.cancel(false);
             String savedToken = FileTransferTokenStore.loadToken(this, sender.uuid);
             byte[] wireToken = token.getBytes(StandardCharsets.UTF_8);
@@ -247,6 +275,7 @@ public final class FileReceiveService extends Service {
             stage = "authorized"; LimeLog.infoEvent("transfer.android.authorized", "file-transfer",
                     "incoming file transfer authorized", operationId, LimeLog.fields("size_bytes", size));
             authorized = true;
+            ensureEnoughFreeSpace(size);
             connection.setSoTimeout(120000);
             name = TransferIo.safeName(name);
             savedName = name;
@@ -290,8 +319,8 @@ public final class FileReceiveService extends Service {
             byte[] hash = digest.digest();
             if (Build.VERSION.SDK_INT >= 29) {
                 stage = "publish";
-                Uri existing = findPublished(name, size, hash);
                 synchronized (commitLock) {
+                    Uri existing = findPublished(name, size, hash);
                     if (existing != null) {
                         if (getContentResolver().delete(pending, null, null) != 1) throw new IOException("Cannot discard duplicate download");
                         savedUri = existing;
@@ -328,6 +357,10 @@ public final class FileReceiveService extends Service {
             try { socket.close(); } catch (IOException ignored) { }
             synchronized (lifecycle) {
                 clients.remove(socket);
+                java.util.concurrent.atomic.AtomicInteger ipCount = clientsPerIp.get(remoteIp);
+                if (ipCount != null && ipCount.decrementAndGet() <= 0) {
+                    clientsPerIp.remove(remoteIp, ipCount);
+                }
                 if (clients.isEmpty() && wifiLock != null && wifiLock.isHeld()) wifiLock.release();
             }
             if (transferWake != null && transferWake.isHeld()) transferWake.release();
@@ -341,6 +374,24 @@ public final class FileReceiveService extends Service {
             }
         }
     }
+    private void ensureEnoughFreeSpace(long fileBytes) throws IOException {
+        File targetDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        if (targetDir == null || !targetDir.exists()) {
+            targetDir = getFilesDir();
+        }
+        if (targetDir == null) return;
+        try {
+            StatFs stats = new StatFs(targetDir.getAbsolutePath());
+            long available = stats.getAvailableBytes();
+            long required = fileBytes + MIN_FREE_SPACE_HEADROOM_BYTES;
+            if (available < required) {
+                throw new IOException("手机可用存储空间不足（需要至少 "
+                        + android.text.format.Formatter.formatFileSize(this, required) + "）");
+            }
+        } catch (IllegalArgumentException ignored) {
+        }
+    }
+
     private static String readText(DataInputStream input, int length) throws IOException {
         byte[] bytes = new byte[length]; input.readFully(bytes); return new String(bytes, StandardCharsets.UTF_8);
     }

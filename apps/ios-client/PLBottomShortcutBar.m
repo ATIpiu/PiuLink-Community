@@ -3,6 +3,8 @@
 #import "PLRightDock.h"
 
 static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShortcuts";
+static const NSUInteger kPLBottomMaxCustomShortcuts = 24;
+static const NSUInteger kPLBottomMaxLabelLength = 32;
 
 @interface PLBottomShortcutBarView ()
 @property (nonatomic, strong) UIVisualEffectView *glassView;
@@ -202,14 +204,24 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
     NSArray *saved = [NSUserDefaults.standardUserDefaults arrayForKey:kPLBottomCustomShortcutsKey];
     if ([saved isKindOfClass:NSArray.class]) {
         for (id item in saved) {
-            if ([item isKindOfClass:NSDictionary.class] &&
-                [item[@"vk"] isKindOfClass:NSNumber.class] &&
-                [item[@"vk"] integerValue] > 0) {
-                NSMutableDictionary *copy = [item mutableCopy];
-                NSInteger rawMods = [item[@"mods"] isKindOfClass:NSNumber.class] ? [item[@"mods"] integerValue] : 0;
-                copy[@"mods"] = @(rawMods & 0x0F);
-                [self.customShortcuts addObject:copy];
+            if (self.customShortcuts.count >= kPLBottomMaxCustomShortcuts) break;
+            if (![item isKindOfClass:NSDictionary.class] ||
+                ![item[@"vk"] isKindOfClass:NSNumber.class]) {
+                continue;
             }
+            NSInteger vk = [item[@"vk"] integerValue];
+            if (vk <= 0 || vk > 255) continue;
+            NSInteger rawMods = [item[@"mods"] isKindOfClass:NSNumber.class] ? [item[@"mods"] integerValue] : 0;
+            NSString *rawLabel = [item[@"label"] isKindOfClass:NSString.class] ? item[@"label"] : @"";
+            NSString *cleanLabel = [rawLabel stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (cleanLabel.length > kPLBottomMaxLabelLength) {
+                cleanLabel = [cleanLabel substringToIndex:kPLBottomMaxLabelLength];
+            }
+            [self.customShortcuts addObject:[@{
+                @"label": cleanLabel ?: @"",
+                @"vk": @(vk),
+                @"mods": @(rawMods & 0x0F),
+            } mutableCopy]];
         }
     }
 }
@@ -529,9 +541,16 @@ static NSString *const kPLBottomCustomShortcutsKey = @"piulink.stream.customShor
 }
 
 - (void)addShortcutWithLabel:(NSString *)label vk:(NSInteger)vk mods:(NSInteger)mods {
-    if (vk <= 0) return;
+    if (vk <= 0 || vk > 255) return;
+    if (self.customShortcuts.count >= kPLBottomMaxCustomShortcuts) return;
+    NSString *cleanLabel = [label isKindOfClass:NSString.class]
+        ? [label stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        : @"";
+    if (cleanLabel.length > kPLBottomMaxLabelLength) {
+        cleanLabel = [cleanLabel substringToIndex:kPLBottomMaxLabelLength];
+    }
     [self.customShortcuts addObject:@{
-        @"label": label ?: @"",
+        @"label": cleanLabel ?: @"",
         @"vk": @(vk),
         @"mods": @(mods & 0x0F),
     }];

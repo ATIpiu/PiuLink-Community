@@ -968,3 +968,52 @@ fn b321_schema_contract_validation_patch_rollback_and_merge_semantics() {
     assert_eq!(eff_wan.video.resolution_mode, ResolutionMode::Fixed);
 }
 
+#[test]
+fn corrupt_primary_without_bak_is_archived_before_overwrite_and_migration_edge_cases() {
+    let dir = TempDir::new().unwrap();
+    let primary = dir.path().join("settings.json");
+    let corrupt_payload = b"{ corrupt json from power loss";
+    fs::write(&primary, corrupt_payload).unwrap();
+
+    let store = SettingsStore::at_path(PrivilegeScope::UserClient, primary.clone());
+    let mut fresh = SettingsDocument::new_client_only();
+    let rev = store.save_cas(&mut fresh, 0).unwrap();
+    assert_eq!(rev, 1);
+
+    let archived_corrupt: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains("settings.json.corrupt."))
+        .collect();
+    assert_eq!(archived_corrupt.len(), 1);
+    assert_eq!(fs::read(archived_corrupt[0].path()).unwrap(), corrupt_payload);
+
+    // P2-125: archive_migrated_file preserves existing .migrated.v1
+    let legacy = dir.path().join("hosts.json");
+    fs::write(&legacy, b"[1]").unwrap();
+    let first = archive_migrated_file(&legacy).unwrap();
+    assert!(first.ends_with("hosts.json.migrated.v1"));
+    fs::write(&legacy, b"[2]").unwrap();
+    let second = archive_migrated_file(&legacy).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(fs::read(&first).unwrap(), b"[1]");
+    assert_eq!(fs::read(&second).unwrap(), b"[2]");
+
+    // P2-153 & P2-154: unknown theme warning + clamping out-of-range fps/bitrate
+    let mut doc = SettingsDocument::new_client_only();
+    let mut report = MigrationReport::default();
+    migrate_legacy_ui_prefs_json(r#"{"theme":"sepia"}"#, &mut doc, &mut report).unwrap();
+    assert!(report.warnings.iter().any(|w| w.contains("sepia")));
+    migrate_legacy_default_stream_settings_json(
+        r#"{"framesPerSecond":1000,"bitrateKbps":10}"#,
+        &mut doc,
+        &mut report,
+    )
+    .unwrap();
+    let video = doc.client_ref().unwrap().defaults.video.as_ref().unwrap();
+    assert_eq!(video.fps, Some(480));
+    assert_eq!(video.bitrate_kbps, Some(500));
+    assert!(report.warnings.iter().any(|w| w.contains("framesPerSecond")));
+    assert!(report.warnings.iter().any(|w| w.contains("bitrateKbps")));
+}
+

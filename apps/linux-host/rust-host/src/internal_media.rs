@@ -410,6 +410,7 @@ fn try_run_gstreamer_video(
         .status()
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn advance_silence_deadline(next_due: &mut Instant, now: Instant, period: Duration) -> Duration {
     *next_due += period;
     if now.saturating_duration_since(*next_due) > Duration::from_millis(50) {
@@ -418,10 +419,12 @@ fn advance_silence_deadline(next_due: &mut Instant, now: Instant, period: Durati
     next_due.saturating_duration_since(now)
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn next_reconnect_backoff(current: Duration) -> Duration {
     (current * 2).min(Duration::from_secs(5))
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn surround_channel_mapping(channels: u8) -> (i32, i32, [u8; 8]) {
     match channels {
         // 5.1 Vorbis order: FL, FC, FR, RL, RR, LFE
@@ -464,11 +467,79 @@ fn run_audio_stream(
     bitrate_bps: u32,
     channels: u8,
 ) -> Result<()> {
+    use std::collections::VecDeque;
     use std::ffi::{c_char, c_int, c_void, CString};
     use std::mem::transmute;
     use std::ptr::null;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct DlGuard(*mut c_void);
+    impl Drop for DlGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    libc::dlclose(self.0);
+                }
+            }
+        }
+    }
+
+    struct OpusEncGuard {
+        ptr: *mut c_void,
+        destroy: OpusEncoderDestroyFn,
+    }
+    impl Drop for OpusEncGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe {
+                    (self.destroy)(self.ptr);
+                }
+            }
+        }
+    }
+
+    struct BoundedAudioQueue {
+        frames: Mutex<VecDeque<Vec<i16>>>,
+        cv: Condvar,
+        closed: AtomicBool,
+    }
+    impl BoundedAudioQueue {
+        fn new() -> Self {
+            Self {
+                frames: Mutex::new(VecDeque::with_capacity(2)),
+                cv: Condvar::new(),
+                closed: AtomicBool::new(false),
+            }
+        }
+        fn push(&self, frame: Vec<i16>) {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(mut guard) = self.frames.lock() {
+                while guard.len() >= 2 {
+                    guard.pop_front();
+                }
+                guard.push_back(frame);
+                self.cv.notify_one();
+            }
+        }
+        fn pop_timeout(&self, timeout: Duration) -> Option<Vec<i16>> {
+            let mut guard = self.frames.lock().ok()?;
+            if let Some(frame) = guard.pop_front() {
+                return Some(frame);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            let (mut guard, _) = self.cv.wait_timeout(guard, timeout).ok()?;
+            guard.pop_front()
+        }
+        fn close(&self) {
+            self.closed.store(true, Ordering::Release);
+            self.cv.notify_all();
+        }
+    }
 
     const RTLD_LAZY: c_int = 1;
     const RTLD_LOCAL: c_int = 0;
@@ -540,10 +611,12 @@ fn run_audio_stream(
     }
 
     unsafe {
-        let opus_lib = libc::dlopen(c"libopus.so.0".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
-        if opus_lib.is_null() {
+        let opus_lib_raw = libc::dlopen(c"libopus.so.0".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
+        if opus_lib_raw.is_null() {
             bail!("libopus.so.0 not available");
         }
+        let opus_lib_guard = DlGuard(opus_lib_raw);
+        let opus_lib = opus_lib_guard.0;
         let pad: OpusPacketPadFn = transmute(load_sym(opus_lib, c"opus_packet_pad")?);
 
         let use_multistream = channels > 2;
@@ -594,17 +667,25 @@ fn run_audio_stream(
             }
             (handle, st_ctl, st_encode, st_destroy)
         };
-        ctl(enc, OPUS_SET_VBR_REQUEST, 0);
-        ctl(enc, OPUS_SET_BITRATE_REQUEST, bitrate_bps as i32);
+        let enc_guard = OpusEncGuard { ptr: enc, destroy };
+        let vbr_rc = ctl(enc_guard.ptr, OPUS_SET_VBR_REQUEST, 0);
+        if vbr_rc < 0 {
+            bail!("OPUS_SET_VBR_REQUEST failed with code {vbr_rc}");
+        }
+        let br_rc = ctl(enc_guard.ptr, OPUS_SET_BITRATE_REQUEST, bitrate_bps as i32);
+        if br_rc < 0 {
+            bail!("OPUS_SET_BITRATE_REQUEST failed with code {br_rc}");
+        }
 
         // Optional PulseAudio / PipeWire-Pulse capture on a dedicated reader thread
         // with explicit monitor selection, bounded buffering, reconnect backoff, and
         // silence keepalive on module-suspend-on-idle.
-        let pa_lib = libc::dlopen(c"libpulse-simple.so.0".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
-        let pa_fns: Option<(PaSimpleNewFn, PaSimpleReadFn, PaSimpleFreeFn)> = if !pa_lib.is_null() {
-            let pa_new_ptr = libc::dlsym(pa_lib, c"pa_simple_new".as_ptr());
-            let pa_read_ptr = libc::dlsym(pa_lib, c"pa_simple_read".as_ptr());
-            let pa_free_ptr = libc::dlsym(pa_lib, c"pa_simple_free".as_ptr());
+        let pa_lib_raw = libc::dlopen(c"libpulse-simple.so.0".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
+        let _pa_lib_guard = DlGuard(pa_lib_raw);
+        let pa_fns: Option<(PaSimpleNewFn, PaSimpleReadFn, PaSimpleFreeFn)> = if !pa_lib_raw.is_null() {
+            let pa_new_ptr = libc::dlsym(pa_lib_raw, c"pa_simple_new".as_ptr());
+            let pa_read_ptr = libc::dlsym(pa_lib_raw, c"pa_simple_read".as_ptr());
+            let pa_free_ptr = libc::dlsym(pa_lib_raw, c"pa_simple_free".as_ptr());
             if !pa_new_ptr.is_null() && !pa_read_ptr.is_null() && !pa_free_ptr.is_null() {
                 Some((
                     transmute(pa_new_ptr),
@@ -619,9 +700,10 @@ fn run_audio_stream(
         };
 
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(2);
+        let queue = Arc::new(BoundedAudioQueue::new());
         let reader_thread = if let Some((pa_new, pa_read, pa_free)) = pa_fns {
             let stop_flag = Arc::clone(&stop);
+            let queue_tx = Arc::clone(&queue);
             let requested_monitor = monitor.to_string();
             let pa_new_addr = pa_new as usize;
             let pa_read_addr = pa_read as usize;
@@ -748,9 +830,7 @@ fn run_audio_stream(
                             continue;
                         }
                         consecutive_read_errors = 0;
-                        if tx.send(buf.clone()).is_err() {
-                            break;
-                        }
+                        queue_tx.push(buf.clone());
                     }
 
                     if !pa_handle.is_null() {
@@ -768,34 +848,31 @@ fn run_audio_stream(
         let mut stdout = io::stdout().lock();
         let mut next_due = Instant::now();
         loop {
-            match rx.recv_timeout(period) {
-                Ok(frame) => {
-                    next_due = Instant::now();
-                    let written = encode(
-                        enc,
-                        frame.as_ptr(),
-                        frame_samples as c_int,
-                        encoded.as_mut_ptr(),
-                        opus_bytes as i32,
-                    );
-                    if written > 0 {
-                        let w = written as usize;
-                        if w < opus_bytes {
-                            let _ = pad(encoded.as_mut_ptr(), written, opus_bytes as i32);
-                        }
-                        if stdout.write_all(&encoded[..opus_bytes]).is_err()
-                            || stdout.flush().is_err()
-                        {
-                            break;
-                        }
+            if let Some(frame) = queue.pop_timeout(period) {
+                next_due = Instant::now();
+                let written = encode(
+                    enc_guard.ptr,
+                    frame.as_ptr(),
+                    frame_samples as c_int,
+                    encoded.as_mut_ptr(),
+                    opus_bytes as i32,
+                );
+                if written > 0 {
+                    let w = written as usize;
+                    if w < opus_bytes {
+                        let _ = pad(encoded.as_mut_ptr(), written, opus_bytes as i32);
                     }
-                    continue;
+                    if stdout.write_all(&encoded[..opus_bytes]).is_err()
+                        || stdout.flush().is_err()
+                    {
+                        break;
+                    }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {}
+                continue;
             }
 
             let written = encode(
-                enc,
+                enc_guard.ptr,
                 silence.as_ptr(),
                 frame_samples as c_int,
                 encoded.as_mut_ptr(),
@@ -818,11 +895,11 @@ fn run_audio_stream(
         }
 
         stop.store(true, Ordering::Release);
-        drop(rx);
+        queue.close();
         if let Some(handle) = reader_thread {
             let _ = handle.join();
         }
-        destroy(enc);
+        drop(enc_guard);
     }
     Ok(())
 }

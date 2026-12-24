@@ -99,7 +99,9 @@ pub unsafe extern "C" fn pl_client_stream_bar_draw(
     pixel_count: usize,
     chinese: bool,
 ) -> bool {
-    let required = (WIDTH * HEIGHT) as usize;
+    let Some(required) = WIDTH.checked_mul(HEIGHT).and_then(|v| usize::try_from(v).ok()) else {
+        return false;
+    };
     if pixels.is_null() || !pixels.is_aligned() || pixel_count < required {
         return false;
     }

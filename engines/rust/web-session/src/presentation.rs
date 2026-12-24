@@ -6,7 +6,8 @@ use base64::Engine;
 use bytes::Bytes;
 use rand::RngCore;
 use serde::Deserialize;
-use tokio::sync::watch;
+use subtle::ConstantTimeEq;
+use tokio::sync::{mpsc, watch};
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_PCMU};
 use webrtc::api::setting_engine::SettingEngine;
@@ -129,9 +130,30 @@ impl PresentationSession {
             while sender.read(&mut rtcp_buf).await.is_ok() {}
         });
 
+        let (voice_tx, mut voice_rx) = mpsc::channel::<Vec<u8>>(32);
+        let mut voice_cancel = cancel_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = voice_cancel.changed() => {
+                        if *voice_cancel.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_pkt = voice_rx.recv() => {
+                        let Some(payload) = maybe_pkt else {
+                            break;
+                        };
+                        notify("voice", &BASE64.encode(&payload));
+                    }
+                }
+            }
+        });
+
         pc.on_track(Box::new(
             move |remote: Arc<TrackRemote>, _: Arc<RTCRtpReceiver>, _| {
                 let mut rx = cancel_rx.clone();
+                let vtx = voice_tx.clone();
                 Box::pin(async move {
                     if !remote.codec().capability.mime_type.eq_ignore_ascii_case(MIME_TYPE_PCMU) {
                         return;
@@ -148,7 +170,8 @@ impl PresentationSession {
                                     return;
                                 };
                                 if !packet.payload.is_empty() && packet.payload.len() <= 480 {
-                                    notify("voice", &BASE64.encode(&packet.payload));
+                                    // Drop excess voice frames under backpressure instead of blocking RTP reads.
+                                    let _ = vtx.try_send(packet.payload.to_vec());
                                 }
                             }
                         }
@@ -239,7 +262,10 @@ impl PresentationSession {
                     }
                 }
                 _ => {
-                    if !st.grant.is_empty() && st.grant == msg.grant {
+                    if !st.grant.is_empty()
+                        && st.grant.len() == msg.grant.len()
+                        && bool::from(st.grant.as_bytes().ct_eq(msg.grant.as_bytes()))
+                    {
                         self.input.handle(data);
                     }
                 }
@@ -258,11 +284,17 @@ impl PresentationSession {
                 }
             }
             "control" => {
-                if !cmd.id.is_empty() && cmd.id != st.request {
+                if !cmd.id.is_empty()
+                    && (cmd.id.len() != st.request.len()
+                        || !bool::from(cmd.id.as_bytes().ct_eq(st.request.as_bytes())))
+                {
                     return;
                 }
                 if cmd.allow {
-                    if st.request.is_empty() || cmd.id != st.request {
+                    if st.request.is_empty()
+                        || cmd.id.len() != st.request.len()
+                        || !bool::from(cmd.id.as_bytes().ct_eq(st.request.as_bytes()))
+                    {
                         return;
                     }
                     let mut token = [0u8; 16];

@@ -217,8 +217,12 @@ static const char PLGamepadBaseBoundsKey = 0;
         return @[];
     }
     NSDictionary *env = parsed;
-    if (![env[@"format"] isEqualToString:PLPresetFormat]) {
+    if (![env[@"format"] isKindOfClass:NSString.class] || ![env[@"format"] isEqualToString:PLPresetFormat]) {
         if (error) *error = [NSError errorWithDomain:@"PiuLink.VirtualControlPreset" code:3 userInfo:@{NSLocalizedDescriptionKey: @"不是 PiuLink 虚拟控制预设文件"}];
+        return @[];
+    }
+    if (![env[@"version"] isKindOfClass:NSNumber.class] || [env[@"version"] integerValue] != PLPresetVersion) {
+        if (error) *error = [NSError errorWithDomain:@"PiuLink.VirtualControlPreset" code:4 userInfo:@{NSLocalizedDescriptionKey: @"不支持的虚拟控制预设版本"}];
         return @[];
     }
     NSString *expectedKind = [self kindId:kind];
@@ -238,8 +242,15 @@ static const char PLGamepadBaseBoundsKey = 0;
         NSString *name = [item[@"name"] isKindOfClass:NSString.class] ? item[@"name"] : nil;
         NSString *data = [item[@"data"] isKindOfClass:NSString.class] ? item[@"data"] : nil;
         if (name.length == 0 || data.length == 0) continue;
+        if (kind == PLVirtualControlKindGamepad && ![PLGamepadLayoutConfig fromJSONString:data]) {
+            continue;
+        }
         PLVirtualControlPresetRecord *rec = [self addOrUpdatePresetWithName:name data:data forKind:kind];
         [imported addObject:rec];
+    }
+    if (imported.count == 0) {
+        if (error) *error = [NSError errorWithDomain:@"PiuLink.VirtualControlPreset" code:6 userInfo:@{NSLocalizedDescriptionKey: @"没有可导入的有效预设"}];
+        return @[];
     }
     return imported;
 }
@@ -305,6 +316,44 @@ static const char PLGamepadBaseBoundsKey = 0;
     }
 }
 
++ (NSString *)presetSlugForPreset:(PLGamepadLayoutPreset)preset {
+    switch (preset) {
+        case PLGamepadLayoutPresetCompact:    return @"compact";
+        case PLGamepadLayoutPresetLeftHanded: return @"left_handed";
+        case PLGamepadLayoutPresetCustom:     return @"custom";
+        case PLGamepadLayoutPresetStandard:
+        default:                              return @"standard";
+    }
+}
+
++ (PLGamepadLayoutPreset)presetFromValue:(id)value {
+    if ([value isKindOfClass:NSString.class]) {
+        NSString *slug = [[(NSString *)value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+        if ([slug isEqualToString:@"compact"]) return PLGamepadLayoutPresetCompact;
+        if ([slug isEqualToString:@"left_handed"] || [slug isEqualToString:@"lefthanded"] || [slug isEqualToString:@"left-handed"]) return PLGamepadLayoutPresetLeftHanded;
+        if ([slug isEqualToString:@"custom"]) return PLGamepadLayoutPresetCustom;
+        if ([slug isEqualToString:@"standard"]) return PLGamepadLayoutPresetStandard;
+        NSInteger parsed = 0;
+        NSScanner *scanner = [NSScanner scannerWithString:slug];
+        if ([scanner scanInteger:&parsed] && scanner.isAtEnd) {
+            if (parsed == PLGamepadLayoutPresetCompact) return PLGamepadLayoutPresetCompact;
+            if (parsed == PLGamepadLayoutPresetLeftHanded) return PLGamepadLayoutPresetLeftHanded;
+            if (parsed == PLGamepadLayoutPresetCustom || parsed == 3) return PLGamepadLayoutPresetCustom;
+        }
+        return PLGamepadLayoutPresetStandard;
+    }
+    if ([value isKindOfClass:NSNumber.class]) {
+        switch ([(NSNumber *)value integerValue]) {
+            case PLGamepadLayoutPresetCompact:    return PLGamepadLayoutPresetCompact;
+            case PLGamepadLayoutPresetLeftHanded: return PLGamepadLayoutPresetLeftHanded;
+            case PLGamepadLayoutPresetCustom:
+            case 3:                               return PLGamepadLayoutPresetCustom;
+            default:                              return PLGamepadLayoutPresetStandard;
+        }
+    }
+    return PLGamepadLayoutPresetStandard;
+}
+
 + (NSString *)keyForLandscape:(BOOL)landscape {
     return landscape ? PLGamepadLayoutLandscapeKey : PLGamepadLayoutPortraitKey;
 }
@@ -318,7 +367,7 @@ static const char PLGamepadBaseBoundsKey = 0;
         if (dict[@"scale"])   cfg.scale   = MAX(0.65, MIN(1.45, [dict[@"scale"] doubleValue]));
         if (dict[@"opacity"]) cfg.opacity = MAX(0.20, MIN(1.0,  [dict[@"opacity"] doubleValue]));
         if (dict[@"mirrorX"]) cfg.mirrorX = [dict[@"mirrorX"] boolValue];
-        if (dict[@"preset"])  cfg.preset  = (PLGamepadLayoutPreset)[dict[@"preset"] integerValue];
+        if (dict[@"preset"])  cfg.preset  = [self presetFromValue:dict[@"preset"]];
     }
     return cfg;
 }
@@ -330,7 +379,7 @@ static const char PLGamepadBaseBoundsKey = 0;
         @"scale": @(self.scale),
         @"opacity": @(self.opacity),
         @"mirrorX": @(self.mirrorX),
-        @"preset": @(self.preset),
+        @"preset": [PLGamepadLayoutConfig presetSlugForPreset:self.preset],
     } forKey:[PLGamepadLayoutConfig keyForLandscape:landscape]];
 }
 
@@ -345,7 +394,7 @@ static const char PLGamepadBaseBoundsKey = 0;
         @"scale": @(self.scale),
         @"opacity": @(self.opacity),
         @"mirrorX": @(self.mirrorX),
-        @"preset": @(self.preset),
+        @"preset": [PLGamepadLayoutConfig presetSlugForPreset:self.preset],
     };
     NSData *data = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
     return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"{}";
@@ -363,7 +412,7 @@ static const char PLGamepadBaseBoundsKey = 0;
     if (dict[@"scale"])   cfg.scale   = MAX(0.65, MIN(1.45, [dict[@"scale"] doubleValue]));
     if (dict[@"opacity"]) cfg.opacity = MAX(0.20, MIN(1.0,  [dict[@"opacity"] doubleValue]));
     if (dict[@"mirrorX"]) cfg.mirrorX = [dict[@"mirrorX"] boolValue];
-    if (dict[@"preset"])  cfg.preset  = (PLGamepadLayoutPreset)[dict[@"preset"] integerValue];
+    if (dict[@"preset"])  cfg.preset  = [self presetFromValue:dict[@"preset"]];
     return cfg;
 }
 

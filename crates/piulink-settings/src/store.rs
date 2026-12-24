@@ -165,7 +165,8 @@ impl SettingsStore {
         doc.validate()?;
 
         // Step 2: CAS check against current on-disk state (primary, or backup if primary corrupt).
-        let (current_on_disk, current_primary_valid_bytes) = self.inspect_existing_for_cas()?;
+        let (current_on_disk, current_primary_valid_bytes, corrupt_primary_to_archive) =
+            self.inspect_existing_for_cas()?;
         if current_on_disk != expected_revision {
             return Err(SettingsError::RevisionConflict {
                 expected: expected_revision,
@@ -202,25 +203,33 @@ impl SettingsStore {
         }
 
         // Step 4: Rolling `.bak` backup ONLY if current primary parsed as valid v2 JSON.
+        // Abort before overwriting primary if writing or replacing the rolling `.bak` fails.
         if let Some(valid_bytes) = current_primary_valid_bytes {
             let bak_tmp = unique_temp_path(&self.paths.backup);
-            match write_private_synced(&bak_tmp, &valid_bytes) {
-                Ok(()) => {
-                    if let Err(err) = atomic_replace_file(&bak_tmp, &self.paths.backup) {
-                        eprintln!(
-                            "[piulink-settings] WARN: failed to replace backup {}: {err}",
-                            self.paths.backup.display()
-                        );
-                        let _ = fs::remove_file(&bak_tmp);
-                    }
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[piulink-settings] WARN: failed to write backup temp file {}: {err}",
-                        bak_tmp.display()
-                    );
-                    let _ = fs::remove_file(&bak_tmp);
-                }
+            if let Err(err) = write_private_synced(&bak_tmp, &valid_bytes) {
+                eprintln!(
+                    "[piulink-settings] ERROR: failed to write backup temp file {}: {err}",
+                    bak_tmp.display()
+                );
+                let _ = fs::remove_file(&bak_tmp);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            if let Err(err) = atomic_replace_file(&bak_tmp, &self.paths.backup) {
+                eprintln!(
+                    "[piulink-settings] ERROR: failed to replace backup {}: {err}",
+                    self.paths.backup.display()
+                );
+                let _ = fs::remove_file(&bak_tmp);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        } else if corrupt_primary_to_archive {
+            if let Err(err) = archive_corrupt_primary(&self.paths.primary) {
+                eprintln!(
+                    "[piulink-settings] WARN: failed to archive corrupt primary {}: {err}",
+                    self.paths.primary.display()
+                );
             }
         }
 
@@ -237,37 +246,37 @@ impl SettingsStore {
         Ok(next_revision)
     }
 
-    fn inspect_existing_for_cas(&self) -> Result<(u64, Option<Vec<u8>>)> {
+    fn inspect_existing_for_cas(&self) -> Result<(u64, Option<Vec<u8>>, bool)> {
         match fs::read(&self.paths.primary) {
             Ok(bytes) => match parse_and_validate_bytes(&bytes) {
-                Ok(existing) => Ok((existing.revision, Some(bytes))),
+                Ok(existing) => Ok((existing.revision, Some(bytes), false)),
                 // Never treat an unsupported schema version as corrupt or revision 0.
                 Err(err @ SettingsError::UnsupportedSchemaVersion { .. }) => Err(err),
                 // Primary exists but is corrupt; check `.bak` for revision continuity,
                 // and do NOT return primary bytes so `.bak` is never poisoned.
                 Err(_) => match read_and_validate_document(&self.paths.backup) {
-                    Ok(bak_doc) => Ok((bak_doc.revision, None)),
+                    Ok(bak_doc) => Ok((bak_doc.revision, None, false)),
                     Err(SettingsError::Io { source, .. })
                         if source.kind() == ErrorKind::NotFound =>
                     {
-                        Ok((0, None))
+                        Ok((0, None, true))
                     }
                     Err(err @ SettingsError::UnsupportedSchemaVersion { .. }) => Err(err),
                     Err(err @ SettingsError::Io { .. }) => Err(err),
-                    Err(_) => Ok((0, None)),
+                    Err(_) => Ok((0, None, true)),
                 },
             },
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 match read_and_validate_document(&self.paths.backup) {
-                    Ok(bak_doc) => Ok((bak_doc.revision, None)),
+                    Ok(bak_doc) => Ok((bak_doc.revision, None, false)),
                     Err(SettingsError::Io { source, .. })
                         if source.kind() == ErrorKind::NotFound =>
                     {
-                        Ok((0, None))
+                        Ok((0, None, false))
                     }
                     Err(err @ SettingsError::UnsupportedSchemaVersion { .. }) => Err(err),
                     Err(err @ SettingsError::Io { .. }) => Err(err),
-                    Err(_) => Ok((0, None)),
+                    Err(_) => Ok((0, None, false)),
                 }
             }
             Err(source) => Err(SettingsError::Io {
@@ -337,6 +346,24 @@ fn parse_and_validate_bytes(bytes: &[u8]) -> Result<SettingsDocument> {
     Ok(doc)
 }
 
+fn archive_corrupt_primary(primary: &Path) -> Result<PathBuf> {
+    let bytes = fs::read(primary).map_err(|source| SettingsError::Io {
+        path: primary.to_path_buf(),
+        source,
+    })?;
+    let ts = Utc::now().timestamp_millis();
+    let mut os = primary.as_os_str().to_os_string();
+    os.push(format!(".corrupt.{ts}"));
+    let mut dest = PathBuf::from(os);
+    if dest.exists() {
+        let mut alt = primary.as_os_str().to_os_string();
+        alt.push(format!(".corrupt.{ts}.{}", Uuid::new_v4().simple()));
+        dest = PathBuf::from(alt);
+    }
+    write_private_synced(&dest, &bytes)?;
+    Ok(dest)
+}
+
 fn unique_temp_path(target: &Path) -> PathBuf {
     let pid = std::process::id();
     let suffix = Uuid::new_v4().simple();
@@ -353,10 +380,24 @@ fn open_private_rw(path: &Path) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path).map_err(|source| SettingsError::Io {
+    let file = opts.open(path).map_err(|source| SettingsError::Io {
         path: path.to_path_buf(),
         source,
-    })
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = file.metadata() {
+            if (meta.permissions().mode() & 0o077) != 0 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|source| SettingsError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    })?;
+            }
+        }
+    }
+    Ok(file)
 }
 
 fn write_private_synced(path: &Path, data: &[u8]) -> Result<()> {

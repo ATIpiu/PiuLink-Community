@@ -27,6 +27,7 @@ import android.widget.Toast;
 import androidx.core.content.ContextCompat;
 
 import com.limelight.R;
+import com.limelight.nvstream.input.KeyboardPacket;
 import com.limelight.utils.FluidMotion;
 import com.limelight.utils.TouchDialog;
 
@@ -37,12 +38,25 @@ import java.util.List;
 public final class StreamRightDockEditor {
     private StreamRightDockEditor() {}
 
+    private static boolean isContextAlive(Context context) {
+        if (context == null) return false;
+        if (context instanceof android.app.Activity) {
+            android.app.Activity a = (android.app.Activity) context;
+            return !a.isFinishing() && !a.isDestroyed();
+        }
+        return true;
+    }
+
     public static void show(Context context, Runnable onChanged) {
+        if (!isContextAlive(context)) return;
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
         boolean zh = StreamRightDockConfig.isChinese(context);
         List<StreamRightDockConfig.Item> working = new ArrayList<>();
         for (StreamRightDockConfig.Item item : StreamRightDockConfig.load(prefs)) {
             working.add(item.copy());
+        }
+        if (StreamRightDockConfig.consumeLoadCorrupted()) {
+            Toast.makeText(context, R.string.right_dock_config_corrupt, Toast.LENGTH_LONG).show();
         }
 
         LinearLayout root = new LinearLayout(context);
@@ -153,7 +167,7 @@ public final class StreamRightDockEditor {
 
         Button addFn = pillButton(context, zh ? "+ 功能键" : "+ Action", v -> {
             if (working.size() >= StreamRightDockConfig.MAX_ITEMS) {
-                Toast.makeText(context, zh ? "最多添加 12 个按钮" : "Maximum 12 buttons", Toast.LENGTH_SHORT).show();
+                Toast.makeText(context, R.string.right_dock_max_items, Toast.LENGTH_SHORT).show();
                 return;
             }
             StreamRightDockConfig.Item draft = StreamRightDockConfig.Item.function(StreamRightDockConfig.FN_SHOW_DESKTOP);
@@ -164,11 +178,11 @@ public final class StreamRightDockEditor {
         });
         Button addKey = pillButton(context, zh ? "+ 快捷键" : "+ Shortcut", v -> {
             if (working.size() >= StreamRightDockConfig.MAX_ITEMS) {
-                Toast.makeText(context, zh ? "最多添加 12 个按钮" : "Maximum 12 buttons", Toast.LENGTH_SHORT).show();
+                Toast.makeText(context, R.string.right_dock_max_items, Toast.LENGTH_SHORT).show();
                 return;
             }
             StreamRightDockConfig.Item draft = StreamRightDockConfig.Item.shortcut(
-                    KeyEvent.KEYCODE_C, (byte) 2, "copy", "");
+                    KeyEvent.KEYCODE_C, KeyboardPacket.MODIFIER_CTRL, "copy", "");
             showItemEditor(context, draft, created -> {
                 working.add(created);
                 rebuildRef[0].run();
@@ -185,6 +199,7 @@ public final class StreamRightDockEditor {
 
         ScrollView scroll = new ScrollView(context);
         scroll.addView(root);
+        if (!isContextAlive(context)) return;
         new TouchDialog(context)
                 .setTitle(zh ? "右侧按钮自定义" : "Customize right buttons")
                 .setView(scroll)
@@ -192,21 +207,20 @@ public final class StreamRightDockEditor {
                 .setNeutralButton(zh ? "恢复默认" : "Reset", (d, w) -> {
                     prefs.edit().putBoolean(StreamLayout.RIGHT_DOCK, true).apply();
                     StreamRightDockConfig.save(prefs, StreamRightDockConfig.defaults());
-                    if (onChanged != null) onChanged.run();
+                    if (isContextAlive(context) && onChanged != null) onChanged.run();
                 })
                 .setPositiveButton(android.R.string.ok, (d, w) -> {
                     boolean showDock = showDockToggle.isChecked();
                     SharedPreferences.Editor editor = prefs.edit().putBoolean(StreamLayout.RIGHT_DOCK, showDock);
                     if (!showDock && StreamLayout.leftHandleHidden(prefs)) {
                         editor.putBoolean(StreamLayout.LEFT_HANDLE_HIDDEN, false);
-                        Toast.makeText(context,
-                                zh ? "已自动恢复左侧悬浮球，避免隐藏所有菜单入口"
-                                        : "Restored left menu button so the menu stays accessible",
-                                Toast.LENGTH_SHORT).show();
+                        if (isContextAlive(context)) {
+                            Toast.makeText(context, R.string.right_dock_restored_left_handle, Toast.LENGTH_SHORT).show();
+                        }
                     }
                     editor.apply();
                     StreamRightDockConfig.save(prefs, working);
-                    if (onChanged != null) onChanged.run();
+                    if (isContextAlive(context) && onChanged != null) onChanged.run();
                 })
                 .show();
     }
@@ -216,6 +230,7 @@ public final class StreamRightDockEditor {
     }
 
     private static void showItemEditor(Context context, StreamRightDockConfig.Item original, ItemCallback callback) {
+        if (!isContextAlive(context)) return;
         boolean zh = StreamRightDockConfig.isChinese(context);
         StreamRightDockConfig.Item draft = original.copy();
 
@@ -281,7 +296,12 @@ public final class StreamRightDockEditor {
         keySection.addView(modRow, mLp);
         CheckBox[] modBoxes = new CheckBox[4];
         String[] modNames = {"Ctrl", "Alt", "Shift", "Win"};
-        int[] modMasks = {2, 4, 1, 8};
+        byte[] modMasks = {
+                KeyboardPacket.MODIFIER_CTRL,
+                KeyboardPacket.MODIFIER_ALT,
+                KeyboardPacket.MODIFIER_SHIFT,
+                KeyboardPacket.MODIFIER_META
+        };
         Runnable refreshMods = () -> {
             int blue = ContextCompat.getColor(context, R.color.piulink_blue);
             int onAccent = ContextCompat.getColor(context, R.color.piulink_on_accent);
@@ -454,6 +474,7 @@ public final class StreamRightDockEditor {
 
         // Update icon when function changes
         fnSelector.setOnClickListener(v -> {
+            if (!isContextAlive(context)) return;
             ArrayAdapter<String> adapter = new ArrayAdapter<>(context, R.layout.detail_sheet_option, fnLabels);
             new TouchDialog(context)
                     .setTitle(zh ? "选择功能" : "Select action")
@@ -491,6 +512,7 @@ public final class StreamRightDockEditor {
 
         ScrollView scroll = new ScrollView(context);
         scroll.addView(form);
+        if (!isContextAlive(context)) return;
         new TouchDialog(context)
                 .setTitle(zh ? "编辑右侧按钮" : "Edit right button")
                 .setView(scroll)
@@ -607,6 +629,7 @@ public final class StreamRightDockEditor {
         }
         FluidMotion.installPressSpring(selector);
         selector.setOnClickListener(v -> {
+            if (!isContextAlive(ctx)) return;
             ArrayAdapter<String> adapter = new ArrayAdapter<>(ctx, R.layout.detail_sheet_option, entries);
             new TouchDialog(ctx)
                     .setTitle(title)

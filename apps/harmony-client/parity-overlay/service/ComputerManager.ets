@@ -1230,14 +1230,30 @@ export class ComputerManager {
         if (fileIo.accessSync(certPath) && fileIo.accessSync(keyPath)) {
           const readAll = (path: string): Uint8Array => {
             const st = fileIo.statSync(path);
-            const buf = new ArrayBuffer(st.size);
+            if (st.size <= 0 || st.size > 65536) {
+              throw new Error(`Invalid credential size: ${st.size}`);
+            }
+            const out = new Uint8Array(st.size);
+            const chunkBuf = new ArrayBuffer(Math.min(16384, st.size));
+            const chunkView = new Uint8Array(chunkBuf);
             const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
             try {
-              fileIo.readSync(file.fd, buf);
+              let totalRead = 0;
+              while (totalRead < st.size) {
+                const n = fileIo.readSync(file.fd, chunkBuf, {
+                  offset: totalRead,
+                  length: Math.min(chunkBuf.byteLength, st.size - totalRead)
+                });
+                if (n <= 0) {
+                  throw new Error(`Short read on credential (${totalRead}/${st.size})`);
+                }
+                out.set(chunkView.subarray(0, n), totalRead);
+                totalRead += n;
+              }
             } finally {
               fileIo.closeSync(file);
             }
-            return new Uint8Array(buf);
+            return out;
           };
           const certPem = readAll(certPath);
           const keyPem = readAll(keyPath);

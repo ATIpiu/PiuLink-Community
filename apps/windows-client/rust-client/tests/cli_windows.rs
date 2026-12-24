@@ -243,3 +243,126 @@ fn invalid_usage_writes_only_to_stderr() {
         assert!(!result.stderr.is_empty());
     }
 }
+
+#[test]
+fn client_package_wxs_hardens_custom_actions_and_firewall_scope() {
+    use base64::Engine as _;
+    let wxs_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../installers/PiuLink.Client.Setup/Package.wxs");
+    let wxs = fs::read_to_string(&wxs_path).expect("read Client Package.wxs");
+
+    // Extract and strictly validate EVERY -EncodedCommand payload in Package.wxs.
+    let enc_flag = "-EncodedCommand ";
+    let mut encoded_cmds = Vec::new();
+    let mut scan = wxs.as_str();
+    while let Some(pos) = scan.find(enc_flag) {
+        let rest = &scan[pos + enc_flag.len()..];
+        let b64 = rest
+            .split(&['"', ' ', '\r', '\n', '\t'][..])
+            .next()
+            .expect("base64 payload");
+        assert!(!b64.is_empty(), "empty -EncodedCommand payload");
+        assert_eq!(b64.len() % 4, 0, "Base64 payload length must be multiple of 4: len={}", b64.len());
+        let raw_bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid Base64 for -EncodedCommand");
+        assert_eq!(raw_bytes.len() % 2, 0, "UTF-16LE payload must have even byte count");
+        let code_units: Vec<u16> = raw_bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let decoded_ps = String::from_utf16(&code_units).expect("valid UTF-16LE script");
+        assert!(
+            decoded_ps.contains("[Environment]::CurrentDirectory"),
+            "EncodedCommand script must derive path from [Environment]::CurrentDirectory"
+        );
+        encoded_cmds.push((b64, decoded_ps));
+        scan = rest;
+    }
+    assert_eq!(encoded_cmds.len(), 2, "expected 2 -EncodedCommand custom actions in Package.wxs");
+
+    for action_id in [
+        "StopPiuLinkClientBeforeInstall",
+        "StopPiuLinkClientOnUninstall",
+    ] {
+        let marker = format!("Id=\"{action_id}\"");
+        let start = wxs
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing {action_id}"));
+        let end = wxs[start..]
+            .find("/>")
+            .map(|rel| start + rel + 2)
+            .expect("closing tag");
+        let tag = &wxs[start..end];
+        assert!(
+            tag.contains("Directory=\"INSTALLFOLDER\""),
+            "{action_id} must run with WorkingDirectory=INSTALLFOLDER"
+        );
+        assert!(
+            !tag.contains("[INSTALLFOLDER]"),
+            "{action_id} must not interpolate [INSTALLFOLDER] on command line"
+        );
+        assert!(
+            !tag.to_ascii_lowercase().contains("cmd.exe"),
+            "{action_id} must not invoke cmd.exe (avoids %VAR% expansion)"
+        );
+        let enc_start = tag
+            .find(enc_flag)
+            .unwrap_or_else(|| panic!("{action_id} must use -EncodedCommand"))
+            + enc_flag.len();
+        let b64 = tag[enc_start..]
+            .split(&['"', ' '][..])
+            .next()
+            .expect("base64 payload");
+
+        // Verify PowerShell AST parses cleanly and executes safely in a path with ', $, &, spaces, and %TEMP%.
+        let probe_root = UserData::new();
+        let weird_dir = probe_root.0.join("O'Brien $evil & %TEMP% dir");
+        fs::create_dir_all(&weird_dir).unwrap();
+        let probe_script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             $err = $null; \
+             $ps = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{b64}')); \
+             $null = [System.Management.Automation.Language.Parser]::ParseInput($ps, [ref]$null, [ref]$err); \
+             if ($err.Count -ne 0) {{ throw \"AST errors: $($err.Count)\" }}; \
+             if ([Environment]::CurrentDirectory -notlike '*%TEMP%*') {{ throw 'CurrentDirectory lost literal %TEMP%' }}; \
+             & ([ScriptBlock]::Create($ps))"
+        );
+        let out = Command::new("powershell.exe")
+            .current_dir(&weird_dir)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &probe_script,
+            ])
+            .output()
+            .expect("run powershell AST/injection probe");
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{action_id} PowerShell probe failed: status={:?} stdout={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    assert!(
+        wxs.contains("<Custom Action=\"SecureClientInstallFolder\" After=\"CreateFolders\""),
+        "SecureClientInstallFolder must run After=\"CreateFolders\""
+    );
+    assert!(
+        !wxs.contains("NativeClientFileTransferTcp\" Name=\"PiuLink native file transfer\"\n                Program=\"[INSTALLFOLDER]PiuLink.Client.Rust.exe\" Port=\"48012-48013\" Protocol=\"tcp\" Profile=\"all\"")
+            && !wxs.contains("Profile=\"all\""),
+        "Client firewall exception must not open Profile=\"all\""
+    );
+    assert!(
+        wxs.contains("NativeClientFileTransferTcpPrivate")
+            && wxs.contains("Profile=\"private\"")
+            && wxs.contains("NativeClientFileTransferTcpDomain")
+            && wxs.contains("Profile=\"domain\""),
+        "Client file transfer firewall rules must be scoped to private and domain profiles"
+    );
+}

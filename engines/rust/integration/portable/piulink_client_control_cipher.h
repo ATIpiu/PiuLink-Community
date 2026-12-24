@@ -10,3 +10,4 @@
 bool pl_client_control_seal(const uint8_t key[16], bool modern, uint64_t *sequence,
                             uint16_t kind, uint8_t *data, size_t len);
 size_t pl_client_control_open(const uint8_t key[16], bool modern, uint8_t *data, size_t len);
+void pl_client_control_open_reset(void);

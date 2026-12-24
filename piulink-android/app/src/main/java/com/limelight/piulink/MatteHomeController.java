@@ -105,6 +105,8 @@ public final class MatteHomeController {
     });
 
     private boolean pageLoaded;
+    private final java.util.List<String> pendingJsScripts = new java.util.ArrayList<>();
+    private final Object announcementLock = new Object();
     private float lastTopDp = 24f;
     private float lastBottomDp = 16f;
     private float lastImeDp = 0f;
@@ -177,6 +179,14 @@ public final class MatteHomeController {
                 refreshNoticesAsync(false);
                 com.limelight.piulink.host.PhoneHostService.addStatusListener(phoneHostListener);
                 pushPhoneHostState(com.limelight.piulink.host.PhoneHostService.getLatestSnapshot());
+                java.util.List<String> queued;
+                synchronized (pendingJsScripts) {
+                    queued = new java.util.ArrayList<>(pendingJsScripts);
+                    pendingJsScripts.clear();
+                }
+                for (String script : queued) {
+                    evalJs(script);
+                }
             }
         });
 
@@ -244,7 +254,8 @@ public final class MatteHomeController {
                     item.put("hasAutoUnlock", details.serverCert != null
                             && UnlockCredentialStore.has(activity, details.uuid, details.serverCert));
                     array.put(item);
-                } catch (JSONException ignored) {
+                } catch (JSONException e) {
+                    LimeLog.warning("MatteHomeController.syncComputers JSON error: " + e.getMessage());
                 }
             }
         }
@@ -269,7 +280,8 @@ public final class MatteHomeController {
                     accessPassword = st.optString("access_password", "");
                     pendingApproval = st.isNull("pending_approval_client") ? "" : st.optString("pending_approval_client", "");
                     pairedCount = st.optInt("paired_count", 0);
-                } catch (Exception ignored) {
+                } catch (JSONException e) {
+                    LimeLog.warning("MatteHomeController.pushPhoneHostState status JSON error: " + e.getMessage());
                 }
             }
             obj.put("localIp", localIp);
@@ -287,13 +299,15 @@ public final class MatteHomeController {
                     JSONObject inv = new JSONObject(com.limelight.piulink.host.HostNativeBridge.updateInvite("status", ""));
                     inviteEnabled = inv.optBoolean("enabled", false);
                     inviteCode = inv.optString("inviteCode", "");
-                } catch (Exception ignored) {
+                } catch (JSONException e) {
+                    LimeLog.warning("MatteHomeController.pushPhoneHostState invite JSON error: " + e.getMessage());
                 }
             }
             obj.put("inviteEnabled", inviteEnabled);
             obj.put("inviteCode", inviteCode);
             evalJs("if(window.onPhoneHostState)window.onPhoneHostState(" + jsQuote(obj.toString()) + ");");
-        } catch (Exception ignored) {
+        } catch (JSONException e) {
+            LimeLog.warning("MatteHomeController.pushPhoneHostState build JSON error: " + e.getMessage());
         }
     }
 
@@ -476,7 +490,8 @@ public final class MatteHomeController {
                 out.put(row);
             }
             return out.toString();
-        } catch (Exception ignored) {
+        } catch (JSONException e) {
+            LimeLog.warning("MatteHomeController.filterAnnouncementsJson error: " + e.getMessage());
             return null;
         }
     }
@@ -498,7 +513,8 @@ public final class MatteHomeController {
                 filtered.put(item);
             }
             return filtered.toString();
-        } catch (Exception ignored) {
+        } catch (JSONException e) {
+            LimeLog.warning("MatteHomeController.filterCachedAnnouncementsJson error: " + e.getMessage());
             return "[]";
         }
     }
@@ -515,7 +531,8 @@ public final class MatteHomeController {
                 return "null";
             }
             return payload.toString();
-        } catch (Exception ignored) {
+        } catch (JSONException e) {
+            LimeLog.warning("MatteHomeController.filterUpdatePayloadJson error: " + e.getMessage());
             return "null";
         }
     }
@@ -584,9 +601,16 @@ public final class MatteHomeController {
     }
 
     private void evalJs(String script) {
-        if (!activity.isFinishing() && !activity.isDestroyed()) {
-            webView.evaluateJavascript(script, null);
+        if (activity.isFinishing() || activity.isDestroyed() || script == null) return;
+        if (!pageLoaded) {
+            synchronized (pendingJsScripts) {
+                if (pendingJsScripts.size() < 64) {
+                    pendingJsScripts.add(script);
+                }
+            }
+            return;
         }
+        webView.evaluateJavascript(script, null);
     }
 
     private void runOnUi(Runnable action) {
@@ -976,20 +1000,29 @@ public final class MatteHomeController {
                         try {
                             res.put("items", items);
                             res.put("error", error);
-                        } catch (JSONException ignored) {
+                        } catch (JSONException e) {
+                            LimeLog.warning("MatteHomeController.loadApps response JSON error: " + e.getMessage());
                         }
                         final String payload = res.toString();
                         final boolean shouldTriggerRepair = certRejected && pc != null;
                         runOnUi(() -> {
-                            if (pageLoaded) {
-                                evalJs("if(window.onAppsLoaded)window.onAppsLoaded(" + jsQuote(payload) + ");");
-                            }
+                            evalJs("if(window.onAppsLoaded)window.onAppsLoaded(" + jsQuote(payload) + ");");
                             if (shouldTriggerRepair) {
                                 callbacks.onClientCertRejected(pc);
                             }
                         });
                     });
-                } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                } catch (java.util.concurrent.RejectedExecutionException rej) {
+                    LimeLog.warning("MatteHomeController.loadApps executor rejected: " + rej.getMessage());
+                    try {
+                        JSONObject errObj = new JSONObject();
+                        errObj.put("uuid", reqUuid);
+                        errObj.put("items", new JSONArray());
+                        errObj.put("error", activity.getString(R.string.error_manager_not_running));
+                        final String payload = errObj.toString();
+                        evalJs("if(window.onAppsLoaded)window.onAppsLoaded(" + jsQuote(payload) + ");");
+                    } catch (JSONException ignored) {
+                    }
                 }
             });
         }
@@ -1047,7 +1080,8 @@ public final class MatteHomeController {
                 obj.put("defaultPort", NvHTTP.DEFAULT_HTTP_PORT);
                 obj.put("autoUnlockSummary", AutoUnlockDialog.summary(activity));
                 obj.put("version", BuildConfig.VERSION_NAME);
-            } catch (JSONException ignored) {
+            } catch (JSONException e) {
+                LimeLog.warning("MatteHomeController.getSettingsJson error: " + e.getMessage());
             }
             return obj.toString();
         }
@@ -1073,14 +1107,21 @@ public final class MatteHomeController {
                     String trimmed = val.trim();
                     if (!"auto".equals(trimmed) && !"match_client".equals(trimmed)) {
                         String[] parts = trimmed.split("x", -1);
-                        if (parts.length != 2) return;
+                        if (parts.length != 2) {
+                            reloadSettings();
+                            return;
+                        }
                         try {
                             int w = Integer.parseInt(parts[0]);
                             int h = Integer.parseInt(parts[1]);
                             if (w < 320 || w > 8192 || h < 240 || h > 8192 || (w % 2) != 0 || (h % 2) != 0) {
+                                showToast(activity.getString(R.string.invalid_resolution_error));
+                                reloadSettings();
                                 return;
                             }
                         } catch (NumberFormatException ignored) {
+                            showToast(activity.getString(R.string.invalid_resolution_error));
+                            reloadSettings();
                             return;
                         }
                     }
@@ -1094,9 +1135,13 @@ public final class MatteHomeController {
                     try {
                         int fps = Integer.parseInt(trimmed);
                         if (fps < 24 || fps > 240) {
+                            showToast(activity.getString(R.string.invalid_fps_error));
+                            reloadSettings();
                             return;
                         }
                     } catch (NumberFormatException ignored) {
+                        showToast(activity.getString(R.string.invalid_fps_error));
+                        reloadSettings();
                         return;
                     }
                     editor.putString(key, trimmed);
@@ -1107,6 +1152,7 @@ public final class MatteHomeController {
                 case "video_format":
                     if (!"auto".equals(val) && !"forceav1".equals(val)
                             && !"forceh265".equals(val) && !"neverh265".equals(val)) {
+                        reloadSettings();
                         return;
                     }
                     editor.putString(key, val);
@@ -1114,9 +1160,19 @@ public final class MatteHomeController {
                     break;
                 case "seekbar_bitrate_kbps":
                     try {
-                        int kbps = Math.max(500, Math.min(150000, Math.round(Float.parseFloat(val))));
-                        editor.putInt(key, kbps);
+                        float parsed = Float.parseFloat(val);
+                        if (!Float.isFinite(parsed) || parsed < 500f || parsed > 150000f) {
+                            int clamped = Math.max(500, Math.min(150000, Math.round(Float.isFinite(parsed) ? parsed : 20000f)));
+                            editor.putInt(key, clamped);
+                            val = Integer.toString(clamped);
+                            reloadSettings();
+                        } else {
+                            int kbps = Math.round(parsed);
+                            editor.putInt(key, kbps);
+                            val = Integer.toString(kbps);
+                        }
                     } catch (NumberFormatException ignored) {
+                        reloadSettings();
                         return;
                     }
                     break;
@@ -1128,9 +1184,13 @@ public final class MatteHomeController {
                         } else if (port >= NvHTTP.MIN_CUSTOM_PORT && port <= NvHTTP.MAX_CUSTOM_PORT) {
                             editor.putInt(NvHTTP.PREF_CUSTOM_HTTP_PORT, port);
                         } else {
+                            showToast(activity.getString(R.string.custom_port_invalid_toast));
+                            reloadSettings();
                             return;
                         }
                     } catch (NumberFormatException ignored) {
+                        showToast(activity.getString(R.string.custom_port_invalid_toast));
+                        reloadSettings();
                         return;
                     }
                     break;
@@ -1170,11 +1230,7 @@ public final class MatteHomeController {
                     final String jsClassSync = PREF_TRANSPARENT.equals(key)
                             ? "var a=document.getElementById('piulink-app');if(a)a.classList.toggle('p-solid'," + (!enabled) + ");"
                             : "var a=document.getElementById('piulink-app');if(a){a.classList.toggle('p-reduced'," + enabled + ");a.classList.toggle('pl-reduced-motion'," + enabled + ");}";
-                    runOnUi(() -> {
-                        if (pageLoaded) {
-                            evalJs(jsClassSync);
-                        }
-                    });
+                    runOnUi(() -> evalJs(jsClassSync));
                     break;
                 }
                 case MonitorSelection.PREF_GLOBAL_DEFAULT_VIRTUAL_SCREEN:
@@ -1183,13 +1239,27 @@ public final class MatteHomeController {
                 default:
                     return;
             }
+            Object previousValue = prefs.getAll().get(key);
             editor.apply();
-            try {
-                JSONObject p = new JSONObject();
-                p.put("key", key);
-                p.put("value", val);
-                PiuLinkRustBridge.invoke("setPref", p.toString());
-            } catch (Exception ignored) {
+            if (PiuLinkRustBridge.isLibraryLoaded()) {
+                try {
+                    JSONObject p = new JSONObject();
+                    p.put("key", key);
+                    p.put("value", val);
+                    JSONObject resp = new JSONObject(PiuLinkRustBridge.invoke("setPref", p.toString()));
+                    if (!resp.optBoolean("ok", false)) {
+                        throw new IllegalStateException(resp.optString("error", "Rust setPref failed"));
+                    }
+                } catch (Exception e) {
+                    LimeLog.warning("MatteHomeController.setPref Rust sync failed for " + key + ": " + e.getMessage());
+                    SharedPreferences.Editor revert = prefs.edit();
+                    if (previousValue instanceof Boolean) revert.putBoolean(key, (Boolean) previousValue);
+                    else if (previousValue instanceof Integer) revert.putInt(key, (Integer) previousValue);
+                    else if (previousValue instanceof String) revert.putString(key, (String) previousValue);
+                    else revert.remove(key);
+                    revert.apply();
+                    reloadSettings();
+                }
             }
         }
 
@@ -1246,11 +1316,14 @@ public final class MatteHomeController {
         @JavascriptInterface
         public void dismissAnnouncement(String id) {
             if (id == null || id.trim().isEmpty()) return;
-            SharedPreferences prefs = activity.getSharedPreferences(PREF_ANNOUNCEMENTS, android.content.Context.MODE_PRIVATE);
-            java.util.Set<String> next = new java.util.HashSet<>(
-                    prefs.getStringSet(PREF_DISMISSED_ANNOUNCEMENTS, java.util.Collections.emptySet()));
-            next.add(id.trim());
-            prefs.edit().putStringSet(PREF_DISMISSED_ANNOUNCEMENTS, next).apply();
+            String trimmedId = id.trim();
+            synchronized (announcementLock) {
+                SharedPreferences prefs = activity.getSharedPreferences(PREF_ANNOUNCEMENTS, android.content.Context.MODE_PRIVATE);
+                java.util.Set<String> next = new java.util.HashSet<>(
+                        prefs.getStringSet(PREF_DISMISSED_ANNOUNCEMENTS, java.util.Collections.emptySet()));
+                next.add(trimmedId);
+                prefs.edit().putStringSet(PREF_DISMISSED_ANNOUNCEMENTS, next).apply();
+            }
             String filtered = filterCachedAnnouncementsJson(lastAnnouncementsJson);
             lastAnnouncementsJson = filtered;
             pushAnnouncements(filtered);

@@ -427,11 +427,15 @@ impl AutoBitrate {
             if self
                 .last_change_ms
                 .is_some_and(|last| now_ms.saturating_sub(last) < DOWNGRADE_COOLDOWN_MS)
-                && !(emergency && failed_probe)
+                && !emergency
             {
                 return 0;
             }
-            let floor = (self.initial / 2).clamp(MIN_KBPS, SAFE_FLOOR_KBPS);
+            let floor = if emergency {
+                MIN_KBPS
+            } else {
+                (self.initial / 2).clamp(MIN_KBPS, SAFE_FLOOR_KBPS)
+            };
             let (downgrade_num, downgrade_den) = self.preference.downgrade_factor();
             let next = if emergency {
                 (acknowledged / 4).min(10_000).max(floor.min(acknowledged))

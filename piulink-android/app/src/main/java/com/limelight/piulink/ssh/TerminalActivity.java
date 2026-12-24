@@ -94,8 +94,16 @@ public final class TerminalActivity extends Activity {
         web.setBackgroundColor(0xff101113);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
-        settings.setAllowFileAccess(false); settings.setAllowContentAccess(false);
-        settings.setBlockNetworkLoads(true); settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
+        settings.setDomStorageEnabled(false);
+        settings.setDatabaseEnabled(false);
+        settings.setGeolocationEnabled(false);
+        settings.setSupportMultipleWindows(false);
+        settings.setBlockNetworkLoads(true);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setSaveFormData(false);
         web.addJavascriptInterface(new Bridge(), "PiuTerminal");
         web.setWebViewClient(new WebViewClient() {
@@ -105,10 +113,14 @@ public final class TerminalActivity extends Activity {
                 try {
                     if (!"https".equals(request.getUrl().getScheme()) || !"terminal.piulink.invalid".equals(request.getUrl().getHost()) ||
                             path == null || !path.matches("/terminal/[A-Za-z0-9_./-]+") || path.contains(".."))
-                        return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
+                        return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found",
+                                Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
                     String mime = path.endsWith(".js") ? "application/javascript" : path.endsWith(".css") ? "text/css" : "text/html";
                     return new WebResourceResponse(mime, "UTF-8", getAssets().open(path.substring(1)));
-                } catch (IOException e) { return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0])); }
+                } catch (IOException e) {
+                    return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found",
+                            Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
+                }
             }
         });
         root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -130,7 +142,7 @@ public final class TerminalActivity extends Activity {
     private void leaveTerminal() {
         if (companionMode && !companionSessionExited && !leaveNoticeShown) {
             leaveNoticeShown = true;
-            Toast.makeText(this, "会话保持在远端后台运行，可随时继续", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, R.string.terminal_background_running_notice, Toast.LENGTH_SHORT).show();
         }
         finish();
     }
@@ -154,24 +166,33 @@ public final class TerminalActivity extends Activity {
         companionBadge.setTextColor(isCompanionAdmin() ? 0xFFF59E0B : 0xFF60A5FA);
     }
     private void openCompanionLocalWindow() {
-        if (!companionMode) return;
+        if (!companionMode || isFinishing() || isDestroyed()) return;
         Toast.makeText(this, "正在打开远端终端窗口…", Toast.LENGTH_SHORT).show();
-        new Thread(() -> {
+        final java.lang.ref.WeakReference<TerminalActivity> selfRef = new java.lang.ref.WeakReference<>(this);
+        final String host = companionHost;
+        final String uid = companionUniqueId;
+        final String sid = companionSessionId;
+        final String shortId = companionShortId;
+        work.execute(() -> {
+            TerminalActivity act = selfRef.get();
+            if (act == null || act.isFinishing() || act.isDestroyed()) return;
             try {
-                CompanionTerminalClient.openLocalWindow(this, companionHost, companionUniqueId, null, companionSessionId);
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed()) {
-                        Toast.makeText(this, "已在远端电脑打开终端窗口 #" + companionShortId, Toast.LENGTH_SHORT).show();
+                CompanionTerminalClient.openLocalWindow(act.getApplicationContext(), host, uid, null, sid);
+                act.runOnUiThread(() -> {
+                    TerminalActivity cur = selfRef.get();
+                    if (cur != null && !cur.isFinishing() && !cur.isDestroyed()) {
+                        Toast.makeText(cur, "已在远端电脑打开终端窗口 #" + shortId, Toast.LENGTH_SHORT).show();
                     }
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed()) {
-                        Toast.makeText(this, "打开远端窗口失败：" + (e.getMessage() != null ? e.getMessage() : "请重试"), Toast.LENGTH_LONG).show();
+                act.runOnUiThread(() -> {
+                    TerminalActivity cur = selfRef.get();
+                    if (cur != null && !cur.isFinishing() && !cur.isDestroyed()) {
+                        Toast.makeText(cur, "打开远端窗口失败：" + (e.getMessage() != null ? e.getMessage() : "请重试"), Toast.LENGTH_LONG).show();
                     }
                 });
             }
-        }, "companion-term-window").start();
+        });
     }
     @Override protected void onStart() {
         super.onStart(); active = true;

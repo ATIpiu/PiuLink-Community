@@ -4,10 +4,10 @@ use piulink_client_engine::{
     playout_ring::{AudioPlayoutRing, PlayoutProfile},
 };
 use serde::Serialize;
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,9 @@ type FnPaSimpleDrain = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
 type FnPaSimpleFree = unsafe extern "C" fn(*mut c_void);
 type FnPaSimpleGetLatency = unsafe extern "C" fn(*mut c_void, *mut c_int) -> u64;
 type FnPaSimpleFlush = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
+type FnPaStrerror = unsafe extern "C" fn(c_int) -> *const c_char;
+
+pub const PULSE_CORE_CANDIDATES: &[&str] = &["libpulse.so.0", "libpulse.so"];
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,12 +87,14 @@ pub struct AudioProbeReport {
 
 struct PulseSimpleApi {
     _lib: DynLib,
+    _pulse_lib: Option<DynLib>,
     pa_simple_new: FnPaSimpleNew,
     pa_simple_write: FnPaSimpleWrite,
     _pa_simple_drain: Option<FnPaSimpleDrain>,
     pa_simple_free: FnPaSimpleFree,
     _pa_simple_get_latency: Option<FnPaSimpleGetLatency>,
     pa_simple_flush: Option<FnPaSimpleFlush>,
+    pa_strerror: Option<FnPaStrerror>,
 }
 
 unsafe impl Send for PulseSimpleApi {}
@@ -97,6 +102,16 @@ unsafe impl Send for PulseSimpleApi {}
 impl PulseSimpleApi {
     fn load() -> Result<Self, String> {
         let lib = DynLib::open_first(PULSE_SIMPLE_CANDIDATES)?;
+        let (pulse_lib, pa_strerror) = match unsafe { lib.symbol::<FnPaStrerror>("pa_strerror") } {
+            Ok(sym) => (None, Some(sym)),
+            Err(_) => match DynLib::open_first(PULSE_CORE_CANDIDATES) {
+                Ok(pl) => {
+                    let sym = unsafe { pl.symbol::<FnPaStrerror>("pa_strerror").ok() };
+                    (Some(pl), sym)
+                }
+                Err(_) => (None, None),
+            },
+        };
         unsafe {
             Ok(Self {
                 pa_simple_new: lib.symbol("pa_simple_new")?,
@@ -105,9 +120,22 @@ impl PulseSimpleApi {
                 pa_simple_free: lib.symbol("pa_simple_free")?,
                 _pa_simple_get_latency: lib.symbol("pa_simple_get_latency").ok(),
                 pa_simple_flush: lib.symbol("pa_simple_flush").ok(),
+                pa_strerror,
+                _pulse_lib: pulse_lib,
                 _lib: lib,
             })
         }
+    }
+
+    fn format_error(&self, err: c_int) -> String {
+        if let Some(strerror_fn) = self.pa_strerror {
+            let ptr = unsafe { strerror_fn(err) };
+            if !ptr.is_null() {
+                let msg = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+                return format!("code {err} ({msg})");
+            }
+        }
+        format!("code {err}")
     }
 }
 
@@ -181,8 +209,8 @@ fn next_reopen_backoff(current: Duration) -> Duration {
 
 unsafe fn open_pa_stream(
     api: &PulseSimpleApi,
-    app_name: &CString,
-    stream_name: &CString,
+    app_name: &CStr,
+    stream_name: &CStr,
     spec: &PaSampleSpec,
     channel_map: Option<&PaChannelMap>,
     attr: &PaBufferAttr,
@@ -211,6 +239,7 @@ pub struct PulseAudioSink {
     frames_played: Arc<AtomicU64>,
     muted: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -222,8 +251,8 @@ impl PulseAudioSink {
         muted: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let api = PulseSimpleApi::load()?;
-        let app_name = CString::new("PiuLink").unwrap();
-        let stream_name = CString::new("PiuLink Stream Audio").unwrap();
+        let app_name = c"PiuLink";
+        let stream_name = c"PiuLink Stream Audio";
         let rate = sample_rate.max(8000);
         let ch = channels.clamp(1, 8);
         let spec = PaSampleSpec {
@@ -237,8 +266,8 @@ impl PulseAudioSink {
         let handle = unsafe {
             open_pa_stream(
                 &api,
-                &app_name,
-                &stream_name,
+                app_name,
+                stream_name,
                 &spec,
                 channel_map.as_ref(),
                 &attr,
@@ -246,7 +275,10 @@ impl PulseAudioSink {
             )
         };
         if handle.is_null() {
-            return Err(format!("pa_simple_new failed with error code {err}"));
+            eprintln!(
+                "piulink-linux-player: initial PulseAudio stream open failed ({}); starting in reconnect mode",
+                api.format_error(err)
+            );
         }
 
         let ring = Arc::new(AudioPlayoutRing::with_profile(
@@ -256,9 +288,11 @@ impl PulseAudioSink {
             PlayoutProfile::LowLatencyWired,
         ));
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let worker_ring = Arc::clone(&ring);
         let worker_muted = Arc::clone(&muted);
         let worker_stop = Arc::clone(&stop);
+        let worker_wake = Arc::clone(&wake);
         let initial_handle = SendPtr(handle);
         let slice_samples =
             ((rate as usize * PLAYBACK_SLICE_MS) / 1000).max(1) * usize::from(ch);
@@ -270,28 +304,37 @@ impl PulseAudioSink {
                 let initial_handle = initial_handle;
                 let mut handle = initial_handle.0;
                 let mut backoff = REOPEN_BACKOFF_INITIAL;
-                let mut next_retry = Instant::now();
+                let mut next_retry = if handle.is_null() {
+                    Instant::now() + backoff
+                } else {
+                    Instant::now()
+                };
                 let mut slice_buf = vec![0i16; slice_samples];
 
                 while !worker_stop.load(Ordering::Acquire) {
                     if worker_muted.load(Ordering::Acquire) {
                         worker_ring.reset_mute();
-                        thread::sleep(Duration::from_millis(5));
+                        if let Ok(guard) = worker_wake.0.lock() {
+                            let _ = worker_wake.1.wait_timeout(guard, Duration::from_millis(25));
+                        }
                         continue;
                     }
 
                     if handle.is_null() {
                         let now = Instant::now();
                         if now < next_retry {
-                            thread::sleep((next_retry - now).min(Duration::from_millis(25)));
+                            let wait = (next_retry - now).min(Duration::from_millis(50));
+                            if let Ok(guard) = worker_wake.0.lock() {
+                                let _ = worker_wake.1.wait_timeout(guard, wait);
+                            }
                             continue;
                         }
                         let mut open_err: c_int = 0;
                         handle = unsafe {
                             open_pa_stream(
                                 &api,
-                                &app_name,
-                                &stream_name,
+                                app_name,
+                                stream_name,
                                 &spec,
                                 channel_map.as_ref(),
                                 &attr,
@@ -299,15 +342,20 @@ impl PulseAudioSink {
                             )
                         };
                         if handle.is_null() {
+                            eprintln!(
+                                "piulink-linux-player: PulseAudio reconnect failed ({})",
+                                api.format_error(open_err)
+                            );
                             backoff = next_reopen_backoff(backoff);
                             next_retry = Instant::now() + backoff;
                             continue;
                         }
-                        backoff = REOPEN_BACKOFF_INITIAL;
                     }
 
                     if worker_ring.available_samples() < slice_samples && !worker_ring.is_primed() {
-                        thread::sleep(Duration::from_millis(2));
+                        if let Ok(guard) = worker_wake.0.lock() {
+                            let _ = worker_wake.1.wait_timeout(guard, Duration::from_millis(10));
+                        }
                         continue;
                     }
 
@@ -322,12 +370,18 @@ impl PulseAudioSink {
                         )
                     };
                     if rc < 0 {
+                        eprintln!(
+                            "piulink-linux-player: pa_simple_write failed ({}); closing handle for backoff retry",
+                            api.format_error(write_err)
+                        );
                         unsafe {
                             (api.pa_simple_free)(handle);
                         }
                         handle = null_mut();
-                        backoff = REOPEN_BACKOFF_INITIAL;
+                        backoff = next_reopen_backoff(backoff);
                         next_retry = Instant::now() + backoff;
+                    } else {
+                        backoff = REOPEN_BACKOFF_INITIAL;
                     }
                 }
 
@@ -335,15 +389,22 @@ impl PulseAudioSink {
                     unsafe {
                         if let Some(flush_fn) = api.pa_simple_flush {
                             let mut flush_err: c_int = 0;
-                            let _ = flush_fn(handle, &mut flush_err);
+                            if flush_fn(handle, &mut flush_err) < 0 {
+                                eprintln!(
+                                    "piulink-linux-player: pa_simple_flush failed ({})",
+                                    api.format_error(flush_err)
+                                );
+                            }
                         }
                         (api.pa_simple_free)(handle);
                     }
                 }
             })
             .map_err(|e| {
-                unsafe {
-                    pa_free_on_spawn_err(handle);
+                if !handle.is_null() {
+                    unsafe {
+                        pa_free_on_spawn_err(handle);
+                    }
                 }
                 format!("failed to spawn pulse playback thread: {e}")
             })?;
@@ -353,6 +414,7 @@ impl PulseAudioSink {
             frames_played,
             muted,
             stop,
+            wake,
             worker: Some(worker),
         })
     }
@@ -373,6 +435,7 @@ impl AudioSink for PulseAudioSink {
             return;
         }
         self.ring.push(pcm);
+        self.wake.1.notify_one();
         self.frames_played.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -380,6 +443,7 @@ impl AudioSink for PulseAudioSink {
 impl Drop for PulseAudioSink {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.wake.1.notify_all();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }

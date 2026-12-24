@@ -143,11 +143,14 @@ impl CaptureFeeds {
 
     /// A changed display invalidates existing publishers before readers can resume.
     pub(crate) fn reconfigure<T>(&self, operation: impl FnOnce() -> (T, bool)) -> T {
-        let mut generation = self.display_generation.write().unwrap();
+        let mut generation = self
+            .display_generation
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let (result, changed) = operation();
         if changed {
             let pending_starts: Vec<Arc<PendingStart>> = {
-                let mut registry = self.registry.lock().unwrap();
+                let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                 registry.generation = registry.generation.wrapping_add(1);
                 registry
                     .entries
@@ -158,10 +161,11 @@ impl CaptureFeeds {
                     })
                     .collect()
             };
+            *generation = generation.wrapping_add(1);
+            drop(generation);
             for pending in pending_starts {
                 pending.finish(PendingState::Invalidated);
             }
-            *generation = generation.wrapping_add(1);
         }
         result
     }
@@ -335,19 +339,20 @@ impl Publisher {
             worker: Mutex::new(Worker::Process(child)),
             token: String::new(),
         };
-        let Worker::Process(child) = publisher.worker.get_mut().unwrap() else {
+        let Worker::Process(child) = publisher.worker.get_mut().unwrap_or_else(|e| e.into_inner())
+        else {
             unreachable!()
         };
         let pid = child.id();
         let stdout = child.stdout.take().context("missing capture publisher reply")?;
         let (send, ready) = mpsc::sync_channel(1);
-        thread::spawn(move || {
+        let reader_thread = thread::spawn(move || {
             let mut line = String::new();
             let result = (|| {
-                BufReader::new(stdout.take(256)).read_line(&mut line)?;
+                BufReader::new(stdout.take(1024)).read_line(&mut line)?;
                 ensure!(line.ends_with('\n'), "capture publisher did not produce handles");
                 let mut handles = line.split_ascii_whitespace();
-                for _ in 0..5 {
+                for _ in 0..21 {
                     let handle = handles.next().context("missing capture publisher handle")?.parse::<usize>()?;
                     ensure!(handle != 0 && handle != usize::MAX, "invalid capture publisher handle");
                 }
@@ -356,9 +361,20 @@ impl Publisher {
             })();
             let _ = send.send(result);
         });
-        let handles = ready
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .context("shared capture startup")??;
+        let handles = match ready.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(handles)) => handles,
+            Ok(Err(err)) => {
+                stop_worker(child);
+                let _ = reader_thread.join();
+                return Err(err).context("shared capture startup");
+            }
+            Err(err) => {
+                stop_worker(child);
+                let _ = reader_thread.join();
+                return Err(err).context("shared capture startup timeout");
+            }
+        };
+        let _ = reader_thread.join();
         publisher.token = format!("{pid} {handles}");
         Ok(publisher)
     }
@@ -375,7 +391,7 @@ impl Publisher {
     }
 
     fn running(&self) -> Result<bool> {
-        match &mut *self.worker.lock().unwrap() {
+        match &mut *self.worker.lock().unwrap_or_else(|e| e.into_inner()) {
             Worker::Process(child) => Ok(child.try_wait()?.is_none()),
             #[cfg(test)]
             Worker::Stub { running, .. } => Ok(*running),
@@ -387,7 +403,7 @@ impl Publisher {
     }
 
     pub(crate) fn set_cursor(&self, visible: bool) {
-        if let Worker::Process(child) = &mut *self.worker.lock().unwrap() {
+        if let Worker::Process(child) = &mut *self.worker.lock().unwrap_or_else(|e| e.into_inner()) {
             if let Some(pipe) = child.stdin.as_mut() {
                 let _ = writeln!(pipe, "cursor {}", u8::from(visible));
             }
@@ -397,7 +413,7 @@ impl Publisher {
 
 impl Drop for Publisher {
     fn drop(&mut self) {
-        match self.worker.get_mut().unwrap() {
+        match self.worker.get_mut().unwrap_or_else(|e| e.into_inner()) {
             Worker::Process(child) => stop_worker(child),
             #[cfg(test)]
             Worker::Stub { dropped, .. } => {

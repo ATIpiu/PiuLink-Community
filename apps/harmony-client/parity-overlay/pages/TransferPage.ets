@@ -137,6 +137,9 @@ struct TransferPage {
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       this.isDarkMode = ctx?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+      if (ctx?.cacheDir) {
+        HostCompanionService.cleanupStaleUploadStaging(ctx.cacheDir);
+      }
     } catch (_e) {
       this.isDarkMode = false;
     }
@@ -278,33 +281,12 @@ struct TransferPage {
     }
   }
 
-  private resolveUniqueDownloadPath(downloadDir: string, safeName: string): string {
-    const dotIdx = safeName.lastIndexOf('.');
-    const base = dotIdx > 0 ? safeName.substring(0, dotIdx) : safeName;
-    const ext = dotIdx > 0 ? safeName.substring(dotIdx) : '';
-    let candidate = `${downloadDir}/${safeName}`;
-    let idx = 1;
-    while (idx < 1000) {
-      try {
-        if (!fileIo.accessSync(candidate)) {
-          return candidate;
-        }
-      } catch (_e) {
-        return candidate;
-      }
-      candidate = `${downloadDir}/${base} (${idx})${ext}`;
-      idx++;
-    }
-    return `${downloadDir}/${base}_${Date.now()}${ext}`;
-  }
-
   private async downloadRemoteFile(entry: TransferFileEntry): Promise<void> {
     if (this.downloadingRemotePath || !this.host) {
       return;
     }
     this.downloadingRemotePath = entry.path;
     this.downloadProgressLabel = `正在下载 ${entry.name}...`;
-    let partPath = '';
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const downloadDir = `${ctx.filesDir}/downloads`;
@@ -313,14 +295,13 @@ struct TransferPage {
       } catch (_e) {
         // 已存在
       }
-      const safeName = entry.name.replace(/[\\/:*?"<>|]/g, '_').trim() || 'download.bin';
-      const destPath = this.resolveUniqueDownloadPath(downloadDir, safeName);
-      partPath = `${destPath}.part`;
+      const safeName = HostCompanionService.sanitizeTransferFileName(entry.name, 'download.bin');
+      const destPath = HostCompanionService.resolveUniquePath(downloadDir, safeName);
       const result = await HostCompanionService.downloadTransferFile(
         this.host,
         this.companionPort,
         entry.path,
-        partPath,
+        destPath,
         this.serverCert,
         (received: number, total: number) => {
           if (total > 0) {
@@ -332,20 +313,17 @@ struct TransferPage {
         }
       );
       if (result.ok) {
-        fileIo.renameSync(partPath, destPath);
-        partPath = '';
+        const finalDest = result.destPath || destPath;
         const sizeStr = formatByteSize(result.bytesWritten ?? entry.size);
-        const savedName = destPath.substring(destPath.lastIndexOf('/') + 1);
+        const savedName = finalDest.substring(finalDest.lastIndexOf('/') + 1);
         ToastQueue.show({ message: `已下载 ${savedName} (${sizeStr})`, duration: 2200 });
-        this.appendLog('file', `下载: ${savedName}`, `${sizeStr} · 已保存到 ${destPath}`, 'success');
+        this.appendLog('file', `下载: ${savedName}`, `${sizeStr} · 已保存到 ${finalDest}`, 'success');
       } else {
-        try { if (partPath) fileIo.unlinkSync(partPath); } catch (_cleanupErr) {}
         const errText = result.error || '未知错误';
         ToastQueue.show({ message: `下载失败: ${errText}`, duration: 2400 });
         this.appendLog('file', `下载失败: ${entry.name}`, errText, 'error');
       }
     } catch (err) {
-      try { if (partPath) fileIo.unlinkSync(partPath); } catch (_cleanupErr) {}
       const msg = (err as Error).message || '下载异常';
       ToastQueue.show({ message: `下载失败: ${msg}`, duration: 2400 });
       this.appendLog('file', `下载失败: ${entry.name}`, msg, 'error');

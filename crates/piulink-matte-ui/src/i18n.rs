@@ -525,6 +525,15 @@ mod tests {
         assert_eq!(cat.languages.len(), 12);
         assert!(cat.languages.iter().any(|l| l.code == "zh-CN" && l.name == "中文（简体）"));
         assert!(cat.languages.iter().any(|l| l.code == "en-US" && l.android == "en"));
+        assert!(cat.languages.iter().any(|l| l.code == cat.fallback));
+        let mut codes = std::collections::HashSet::new();
+        for l in &cat.languages {
+            assert!(!l.code.trim().is_empty());
+            assert!(!l.android.trim().is_empty());
+            assert!(!l.windows.trim().is_empty());
+            assert!(!l.name.trim().is_empty());
+            assert!(codes.insert(l.code.as_str()), "duplicate language code {}", l.code);
+        }
     }
 
     #[test]

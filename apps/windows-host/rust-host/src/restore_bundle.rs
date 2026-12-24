@@ -152,13 +152,12 @@ fn assemble(root: &Path, output: &Path) -> Result<()> {
         let offset: u64 = fields[1].parse()?;
         let mut remaining: usize = fields[2].parse()?;
 
-        let input = match inputs.get_mut(source_name) {
-            Some(file) => file,
-            None => {
+        let input = match inputs.entry(source_name.to_string()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 let safe_path = validate_safe_rel_path(root, source_name)?;
                 let file = File::open(&safe_path)?;
-                inputs.insert(source_name.to_string(), file);
-                inputs.get_mut(source_name).unwrap()
+                entry.insert(file)
             }
         };
         input.seek(SeekFrom::Start(offset))?;

@@ -76,6 +76,44 @@ impl AndroidAppEngine {
                 Ok(json!({ "publicOpenssh": pub_key }))
             }
 
+            "sshBeginConnect" => {
+                let host = req_str(params, "host")?;
+                let port = params.get("port").and_then(|v| v.as_u64()).unwrap_or(22) as u16;
+                let user = req_str(params, "user")?;
+                let private_pem = req_str(params, "privatePem")?;
+                let expected_host_key_b64 = params
+                    .get("expectedHostKeyB64")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let cols = params.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u32;
+                let rows = params.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u32;
+                let step = ssh::begin_connect_shell(
+                    host,
+                    port,
+                    user,
+                    private_pem,
+                    expected_host_key_b64,
+                    cols,
+                    rows,
+                )?;
+                Ok(serde_json::to_value(step)?)
+            }
+
+            "sshCompleteTrust" => {
+                let pending_id = req_str(params, "pendingId")?;
+                let accepted = params
+                    .get("accepted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let (session_id, host_key, fp) = ssh::complete_connect_trust(pending_id, accepted)?;
+                Ok(json!({
+                    "sessionId": session_id,
+                    "hostKeyB64": host_key,
+                    "fingerprint": fp,
+                }))
+            }
+
             "sshConnect" => {
                 let host = req_str(params, "host")?;
                 let port = params.get("port").and_then(|v| v.as_u64()).unwrap_or(22) as u16;
@@ -420,7 +458,7 @@ impl AndroidAppEngine {
                 for item in arr {
                     if let Ok(pc) = serde_json::from_value::<AndroidComputer>(item) {
                         if !pc.uuid.trim().is_empty() {
-                            guard.upsert_computer(pc);
+                            guard.upsert_computer(pc)?;
                             imported += 1;
                         }
                     }
@@ -447,7 +485,7 @@ impl AndroidAppEngine {
                     };
                     guard.state.prefs.insert(k, s);
                 }
-                let _ = guard.save();
+                guard.save()?;
                 Ok(json!({ "count": guard.state.prefs.len() }))
             }
 
@@ -467,7 +505,7 @@ impl AndroidAppEngine {
                     .ok_or_else(|| anyhow::anyhow!("missing value"))?;
                 {
                     let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.set_pref(key, val);
+                    guard.set_pref(key, val)?;
                 }
                 if key == "checkbox_aaudio_enabled" {
                     crate::bridge::set_aaudio_enabled(val == "true" || val == "1");
@@ -479,14 +517,14 @@ impl AndroidAppEngine {
                 let uuid = req_str(params, "uuid")?;
                 let remark = params.get("remark").and_then(|v| v.as_str()).unwrap_or("");
                 let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
-                guard.set_remark(uuid, remark);
+                guard.set_remark(uuid, remark)?;
                 Ok(json!({ "computers": guard.computers_matte_json() }))
             }
 
             "removeComputer" => {
                 let uuid = req_str(params, "uuid")?;
                 let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
-                let removed = guard.remove_computer(uuid);
+                let removed = guard.remove_computer(uuid)?;
                 Ok(json!({
                     "removed": removed,
                     "computers": guard.computers_matte_json(),
@@ -497,14 +535,14 @@ impl AndroidAppEngine {
                 let uuid = req_str(params, "uuid")?;
                 let cred = req_str(params, "credential")?;
                 let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
-                guard.save_auto_unlock(uuid, cred);
+                guard.save_auto_unlock(uuid, cred)?;
                 Ok(json!({ "computers": guard.computers_matte_json() }))
             }
 
             "clearAutoUnlock" => {
                 let uuid = req_str(params, "uuid")?;
                 let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
-                guard.clear_auto_unlock(uuid);
+                guard.clear_auto_unlock(uuid)?;
                 Ok(json!({ "computers": guard.computers_matte_json() }))
             }
 
@@ -637,7 +675,7 @@ impl AndroidAppEngine {
 
                 let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
                 for pc in probed {
-                    guard.upsert_computer(pc);
+                    guard.upsert_computer(pc)?;
                 }
                 Ok(json!({ "computers": guard.computers_matte_json() }))
             }
@@ -681,7 +719,7 @@ impl AndroidAppEngine {
                 };
                 let uuid = pc.uuid.clone();
                 let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
-                guard.upsert_computer(pc);
+                guard.upsert_computer(pc)?;
                 Ok(json!({
                     "uuid": uuid,
                     "computers": guard.computers_matte_json(),
@@ -1004,7 +1042,7 @@ impl AndroidAppEngine {
                 let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(c) = guard.find_computer_mut(uuid) {
                     c.running_game_id = 0;
-                    let _ = guard.save();
+                    guard.save()?;
                 }
                 Ok(json!({ "computers": guard.computers_matte_json() }))
             }
@@ -1040,7 +1078,7 @@ impl AndroidAppEngine {
                         if let Some(cert_b64) = &status.server_cert_der_b64 {
                             c.server_cert_der_b64 = Some(cert_b64.clone());
                         }
-                        let _ = guard.save();
+                        guard.save()?;
                     }
                 }
                 Ok(serde_json::to_value(status)?)
@@ -1071,7 +1109,7 @@ impl AndroidAppEngine {
                         route: route.to_string(),
                         timestamp_ms: now_ms,
                     };
-                    guard.push_history(entry);
+                    guard.push_history(entry)?;
                 }
                 Ok(json!({ "ok": true }))
             }

@@ -424,8 +424,8 @@ impl AppleAppController {
             }
             "openExternalUrl" => {
                 let url = payload.get("url").and_then(Value::as_str).unwrap_or("");
-                if !(url.starts_with("https://") || url.starts_with("http://")) {
-                    return DispatchResult::err(command, "外部链接协议无效。");
+                if !url.starts_with("https://") {
+                    return DispatchResult::err(command, "外部链接协议无效，仅支持 HTTPS 链接。");
                 }
                 self.state.last_external_url = Some(url.to_owned());
                 let mut res = DispatchResult::ok(command, "已打开外部链接。");

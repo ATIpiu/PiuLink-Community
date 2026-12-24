@@ -3,9 +3,12 @@ package com.limelight.piulink;
 import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Base64;
 
 import com.limelight.LimeLog;
@@ -33,6 +36,7 @@ public final class RemoteMicrophone {
     private final Listener listener;
     private volatile boolean stopped;
     private volatile String rustSessionId;
+    private volatile AudioDeviceCallback audioDeviceCallback;
     private final Thread worker = new Thread(this::run, "PiuLink microphone");
 
     public RemoteMicrophone(Context context, String host, int port, String session,
@@ -52,30 +56,64 @@ public final class RemoteMicrophone {
 
     public void stop() {
         stopped = true;
-        String id = rustSessionId;
+        final String id = rustSessionId;
         if (id != null) {
-            try {
-                JSONObject p = new JSONObject();
-                p.put("sessionId", id);
-                PiuLinkRustBridge.invoke("micStop", p);
-            } catch (Exception ignored) { }
+            Thread stopper = new Thread(() -> {
+                try {
+                    JSONObject p = new JSONObject();
+                    p.put("sessionId", id);
+                    PiuLinkRustBridge.invoke("micStop", p);
+                } catch (Exception e) {
+                    LimeLog.warning("RemoteMicrophone micStop error: " + e.getMessage());
+                }
+            }, "PiuLink-mic-stop");
+            stopper.setDaemon(true);
+            stopper.start();
         }
         worker.interrupt();
     }
 
     private void run() {
         int message = R.string.mic_connection_lost;
+        AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && am != null) {
+            AudioDeviceCallback cb = new AudioDeviceCallback() {
+                @Override
+                public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+                    if (!stopped && addedDevices != null && addedDevices.length > 0) {
+                        LimeLog.info("RemoteMicrophone audio devices added: " + addedDevices.length);
+                    }
+                }
+                @Override
+                public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                    if (!stopped && removedDevices != null && removedDevices.length > 0) {
+                        LimeLog.info("RemoteMicrophone audio devices removed: " + removedDevices.length);
+                    }
+                }
+            };
+            audioDeviceCallback = cb;
+            am.registerAudioDeviceCallback(cb, new Handler(Looper.getMainLooper()));
+        }
         try {
             if (context.checkCallingOrSelfPermission(Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED) {
                 message = R.string.mic_capture_failed;
                 return;
             }
+            if (pinnedHost == null) {
+                message = R.string.mic_secure_connection;
+                return;
+            }
+            byte[] encodedCert = pinnedHost.getEncoded();
+            if (encodedCert == null || encodedCert.length == 0) {
+                message = R.string.mic_secure_connection;
+                return;
+            }
             JSONObject params = new JSONObject();
             params.put("host", NetHelper.stripIpv6Zone(host));
             params.put("port", port);
             params.put("session", session);
-            params.put("serverCertDerB64", Base64.encodeToString(pinnedHost.getEncoded(), Base64.NO_WRAP));
+            params.put("serverCertDerB64", Base64.encodeToString(encodedCert, Base64.NO_WRAP));
             if (requestedBackend != null && !requestedBackend.isEmpty()) {
                 params.put("requestedBackend", requestedBackend);
             }
@@ -115,19 +153,29 @@ public final class RemoteMicrophone {
                 Thread.sleep(150);
             }
         } catch (InterruptedException ignored) {
-            // Normal stop
+            Thread.currentThread().interrupt();
         } catch (Exception e) {
             if (!stopped) {
                 LimeLog.warning("RemoteMicrophone (Rust) error: " + e.getMessage());
             }
         } finally {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && am != null && audioDeviceCallback != null) {
+                try {
+                    am.unregisterAudioDeviceCallback(audioDeviceCallback);
+                } catch (Exception e) {
+                    LimeLog.warning("RemoteMicrophone unregisterAudioDeviceCallback: " + e.getMessage());
+                }
+                audioDeviceCallback = null;
+            }
             String id = rustSessionId;
             if (id != null) {
                 try {
                     JSONObject p = new JSONObject();
                     p.put("sessionId", id);
                     PiuLinkRustBridge.invoke("micStop", p);
-                } catch (Exception ignored) { }
+                } catch (Exception e) {
+                    LimeLog.warning("RemoteMicrophone cleanup micStop error: " + e.getMessage());
+                }
             }
             if (!stopped) {
                 listener.onStopped(this, message);

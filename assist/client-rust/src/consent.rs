@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
@@ -15,6 +17,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
@@ -28,8 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LWA_ALPHA, SM_CXSCREEN, SM_CYSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOW,
     WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::gdi::{to_wide, Graphics, Rect};
@@ -38,6 +43,7 @@ use crate::theme::*;
 const CONSENT_CLASS: &str = "PiuLinkRustConsentPopupClass";
 const TIMER_TICK_ID: usize = 101;
 const CONSENT_TIMEOUT_SECS: u64 = 60;
+const ENTER_ALLOW_COOLDOWN_MS: u64 = 1500;
 const HTCAPTION_VAL: isize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -57,6 +63,7 @@ struct ConsentPopupState {
     pressed: Option<ConsentBtn>,
     tracking_mouse: bool,
     preview_mode: bool,
+    freed_in_wndproc: Arc<AtomicBool>,
 }
 
 impl ConsentPopupState {
@@ -90,15 +97,6 @@ impl ConsentPopupState {
             Some(ConsentBtn::Deny)
         } else {
             None
-        }
-    }
-
-    fn respond(&self, allow: bool) {
-        if let Some(dlg) = self.target_dlg {
-            respond_legacy_dialog(dlg, allow);
-        }
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
         }
     }
 
@@ -380,6 +378,7 @@ fn spawn_consent_window(
 
     let class_wide = to_wide(CONSENT_CLASS);
     let title_wide = to_wide("PiuLink 终端接入授权");
+    let freed_in_wndproc = Arc::new(AtomicBool::new(false));
     let state = Box::new(ConsentPopupState {
         hwnd: HWND::default(),
         dpi,
@@ -390,6 +389,7 @@ fn spawn_consent_window(
         pressed: None,
         tracking_mouse: false,
         preview_mode,
+        freed_in_wndproc: freed_in_wndproc.clone(),
     });
     let state_ptr = Box::into_raw(state);
 
@@ -410,7 +410,10 @@ fn spawn_consent_window(
         )
     };
     let Ok(hwnd) = hwnd else {
-        unsafe { drop(Box::from_raw(state_ptr)) };
+        // Only reclaim state_ptr if WM_NCDESTROY has not already freed it.
+        if !freed_in_wndproc.swap(true, Ordering::AcqRel) {
+            unsafe { drop(Box::from_raw(state_ptr)) };
+        }
         return None;
     };
 
@@ -492,8 +495,99 @@ fn is_hwnd_in_process_tree(hwnd: HWND, root_pid: u32) -> bool {
             return false;
         }
         let pids = collect_process_tree(root_pid);
-        pids.contains(&pid)
+        pids.contains(&pid) && is_piulink_agent_process(pid) && is_agent_consent_dialog(hwnd)
     }
+}
+
+fn read_window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())])
+        .trim()
+        .to_string()
+}
+
+fn is_agent_consent_dialog(hwnd: HWND) -> bool {
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rc).is_err() } {
+        return false;
+    }
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w < 200 || h < 100 {
+        return false;
+    }
+    let mut cls = [0u16; 64];
+    let clen = unsafe { GetClassNameW(hwnd, &mut cls) };
+    if clen <= 0 {
+        return false;
+    }
+    let cls_name = String::from_utf16_lossy(&cls[..(clen as usize).min(cls.len())]);
+    if cls_name.eq_ignore_ascii_case("ConsoleWindowClass") {
+        return false;
+    }
+    let has_allow = find_dialog_button(hwnd, true).is_some();
+    let has_deny = find_dialog_button(hwnd, false).is_some();
+    if !has_allow || !has_deny {
+        return false;
+    }
+    let prompt = read_dialog_prompt(hwnd);
+    let title = read_window_title(hwnd);
+    prompt_matches_consent(&prompt) || prompt_matches_consent(&title)
+}
+
+fn is_piulink_agent_process(pid: u32) -> bool {
+    unsafe {
+        let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_handle);
+        if !ok || len == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+        let exe_name = path.rsplit(['\\', '/']).next().unwrap_or("");
+        exe_name.eq_ignore_ascii_case("piulink-agent.exe")
+    }
+}
+
+fn prompt_matches_consent(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const KEYWORDS: &[&str] = &[
+        "consent",
+        "terminal",
+        "permission",
+        "remote",
+        "allow",
+        "piulink",
+        "mesh",
+        "协助",
+        "授权",
+        "终端",
+        "远程",
+        "允许",
+        "请求",
+    ];
+    KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn should_allow_vk_return(created_tick: u64, now_tick: u64) -> bool {
+    now_tick.saturating_sub(created_tick) >= ENTER_ALLOW_COOLDOWN_MS
 }
 
 fn find_agent_consent_dialogs(pids: &HashSet<u32>) -> Vec<HWND> {
@@ -508,29 +602,11 @@ fn find_agent_consent_dialogs(pids: &HashSet<u32>) -> Vec<HWND> {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if !ctx.pids.contains(&pid) {
+        if !ctx.pids.contains(&pid) || !is_piulink_agent_process(pid) {
             return true.into();
         }
-        let mut rc = RECT::default();
-        if GetWindowRect(hwnd, &mut rc).is_ok() {
-            let w = rc.right - rc.left;
-            let h = rc.bottom - rc.top;
-            if w >= 200 && h >= 100 {
-                let mut cls = [0u16; 64];
-                let clen = GetClassNameW(hwnd, &mut cls);
-                let cls_name = String::from_utf16_lossy(&cls[..clen.max(0) as usize]);
-                if cls_name.eq_ignore_ascii_case("ConsoleWindowClass") {
-                    return true.into();
-                }
-                let is_std_dialog = cls_name == "#32770";
-                let has_consent_btn =
-                    find_dialog_button(hwnd, true).is_some() || find_dialog_button(hwnd, false).is_some();
-                if is_std_dialog && has_consent_btn {
-                    ctx.found.push(hwnd);
-                } else if !is_std_dialog && has_consent_btn && !read_dialog_prompt(hwnd).is_empty() {
-                    ctx.found.push(hwnd);
-                }
-            }
+        if is_agent_consent_dialog(hwnd) {
+            ctx.found.push(hwnd);
         }
         true.into()
     }
@@ -554,7 +630,10 @@ fn find_dialog_button(dlg: HWND, allow: bool) -> Option<HWND> {
         let ctx = &mut *(lparam.0 as *mut BtnCtx);
         let mut cls = [0u16; 64];
         let clen = GetClassNameW(hwnd, &mut cls);
-        let cls_name = String::from_utf16_lossy(&cls[..clen as usize]);
+        if clen <= 0 {
+            return true.into();
+        }
+        let cls_name = String::from_utf16_lossy(&cls[..(clen as usize).min(cls.len())]);
         if !cls_name.eq_ignore_ascii_case("Button") {
             return true.into();
         }
@@ -563,7 +642,7 @@ fn find_dialog_button(dlg: HWND, allow: bool) -> Option<HWND> {
         if tlen <= 0 {
             return true.into();
         }
-        let text = String::from_utf16_lossy(&buf[..tlen as usize]).to_ascii_lowercase();
+        let text = String::from_utf16_lossy(&buf[..(tlen as usize).min(buf.len())]).to_ascii_lowercase();
         let matched = if ctx.allow {
             text.contains("allow") || text.contains("yes") || text.contains("允许") || text.contains("是")
         } else {
@@ -587,12 +666,15 @@ fn read_dialog_prompt(dlg: HWND) -> String {
         let texts = &mut *(lparam.0 as *mut Vec<String>);
         let mut cls = [0u16; 64];
         let len = GetClassNameW(hwnd, &mut cls);
-        let cls_name = String::from_utf16_lossy(&cls[..len as usize]);
+        if len <= 0 {
+            return true.into();
+        }
+        let cls_name = String::from_utf16_lossy(&cls[..(len as usize).min(cls.len())]);
         if cls_name.eq_ignore_ascii_case("Static") {
             let mut buf = [0u16; 512];
             let tlen = GetWindowTextW(hwnd, &mut buf);
             if tlen > 0 {
-                let s = String::from_utf16_lossy(&buf[..tlen as usize]).trim().to_string();
+                let s = String::from_utf16_lossy(&buf[..(tlen as usize).min(buf.len())]).trim().to_string();
                 if !s.is_empty() {
                     texts.push(s);
                 }
@@ -663,6 +745,19 @@ fn hide_legacy_dialog(dlg: HWND) {
     }
 }
 
+unsafe fn respond_and_close(ptr: *mut ConsentPopupState, allow: bool) {
+    // Copy target handles out inside a minimal scope and drop the reference
+    // before calling DestroyWindow (which dispatches WM_DESTROY/WM_NCDESTROY synchronously).
+    let (target_dlg, hwnd) = {
+        let state = &*ptr;
+        (state.target_dlg, state.hwnd)
+    };
+    if let Some(dlg) = target_dlg {
+        respond_legacy_dialog(dlg, allow);
+    }
+    let _ = DestroyWindow(hwnd);
+}
+
 unsafe extern "system" fn consent_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -687,7 +782,6 @@ unsafe extern "system" fn consent_wnd_proc(
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let state = &mut *ptr;
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -702,6 +796,7 @@ unsafe extern "system" fn consent_wnd_proc(
             let mem_bmp = CreateCompatibleBitmap(hdc, cw, ch);
             let old = SelectObject(mem_dc, mem_bmp.into());
             if let Some(g) = Graphics::from_hdc(mem_dc) {
+                let state = &*ptr;
                 state.paint(&g, cw as f32, ch as f32);
             }
             let _ = BitBlt(hdc, 0, 0, cw, ch, Some(mem_dc), 0, 0, SRCCOPY);
@@ -722,14 +817,26 @@ unsafe extern "system" fn consent_wnd_proc(
             };
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
             let (cw, ch) = ((rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32);
-            if state.hit_test(pt.x as f32, pt.y as f32, cw, ch).is_some() {
+            let hit = {
+                let state = &*ptr;
+                state.hit_test(pt.x as f32, pt.y as f32, cw, ch)
+            };
+            if hit.is_some() {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             } else {
                 LRESULT(HTCAPTION_VAL)
             }
         }
         WM_MOUSEMOVE => {
-            if !state.tracking_mouse {
+            let tracking = {
+                let state = &mut *ptr;
+                let was = state.tracking_mouse;
+                if !was {
+                    state.tracking_mouse = true;
+                }
+                was
+            };
+            if !tracking {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -737,17 +844,20 @@ unsafe extern "system" fn consent_wnd_proc(
                     dwHoverTime: 0,
                 };
                 let _ = TrackMouseEvent(&mut tme);
-                state.tracking_mouse = true;
             }
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let next = state.hit_test(x, y, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32);
-            if next != state.hovered {
-                state.hovered = next;
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
+            let next = {
+                let state = &mut *ptr;
+                let n = state.hit_test(x, y, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32);
+                if n != state.hovered {
+                    state.hovered = n;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                n
+            };
             let cur = if next.is_some() { IDC_HAND } else { IDC_ARROW };
             if let Ok(hc) = LoadCursorW(None, cur) {
                 let _ = SetCursor(Some(hc));
@@ -755,6 +865,7 @@ unsafe extern "system" fn consent_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            let state = &mut *ptr;
             state.tracking_mouse = false;
             if state.hovered.is_some() {
                 state.hovered = None;
@@ -767,8 +878,12 @@ unsafe extern "system" fn consent_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let hit = state.hit_test(x, y, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32);
-            state.pressed = hit;
+            let hit = {
+                let state = &mut *ptr;
+                let h = state.hit_test(x, y, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32);
+                state.pressed = h;
+                h
+            };
             if hit.is_some() {
                 let _ = SetCapture(hwnd);
             }
@@ -781,13 +896,17 @@ unsafe extern "system" fn consent_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let hit = state.hit_test(x, y, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32);
-            let pressed = state.pressed.take();
+            let (hit, pressed) = {
+                let state = &mut *ptr;
+                let h = state.hit_test(x, y, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32);
+                let p = state.pressed.take();
+                (h, p)
+            };
             let _ = InvalidateRect(Some(hwnd), None, false);
             if pressed.is_some() && pressed == hit {
                 match hit {
-                    Some(ConsentBtn::Allow) => state.respond(true),
-                    Some(ConsentBtn::Deny) => state.respond(false),
+                    Some(ConsentBtn::Allow) => respond_and_close(ptr, true),
+                    Some(ConsentBtn::Deny) => respond_and_close(ptr, false),
                     None => {}
                 }
             }
@@ -797,21 +916,35 @@ unsafe extern "system" fn consent_wnd_proc(
             let vk = wparam.0 as u32;
             if vk == 0x1B {
                 // Escape -> Deny
-                state.respond(false);
+                respond_and_close(ptr, false);
             } else if vk == 0x0D {
-                // Enter -> Allow
-                state.respond(true);
+                let created_tick = {
+                    let state = &*ptr;
+                    state.created_tick
+                };
+                if should_allow_vk_return(created_tick, GetTickCount64()) {
+                    // Enter -> Allow (only after initial focus-steal cooldown)
+                    respond_and_close(ptr, true);
+                }
             }
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == TIMER_TICK_ID {
-                if !state.preview_mode {
-                    if let Some(dlg) = state.target_dlg {
+                let (preview_mode, target_dlg, remaining) = {
+                    let state = &*ptr;
+                    (state.preview_mode, state.target_dlg, state.remaining_secs())
+                };
+                if !preview_mode {
+                    if let Some(dlg) = target_dlg {
                         if !IsWindow(Some(dlg)).as_bool() {
                             let _ = DestroyWindow(hwnd);
                             return LRESULT(0);
                         }
+                    }
+                    if remaining == 0 {
+                        respond_and_close(ptr, false);
+                        return LRESULT(0);
                     }
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -820,10 +953,33 @@ unsafe extern "system" fn consent_wnd_proc(
         }
         WM_DESTROY => {
             let _ = KillTimer(Some(hwnd), TIMER_TICK_ID);
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
+            let guard = (&*ptr).freed_in_wndproc.clone();
+            if !guard.swap(true, Ordering::AcqRel) {
+                drop(Box::from_raw(ptr));
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consent_prompt_matching_and_enter_cooldown() {
+        assert!(prompt_matches_consent("Remote terminal access request"));
+        assert!(prompt_matches_consent("是否允许远程终端接入？"));
+        assert!(!prompt_matches_consent("Settings"));
+        assert!(!prompt_matches_consent(""));
+
+        assert!(!should_allow_vk_return(10_000, 10_000));
+        assert!(!should_allow_vk_return(10_000, 11_499));
+        assert!(should_allow_vk_return(10_000, 11_500));
     }
 }

@@ -4,35 +4,42 @@ use crate::redact::redact_str;
 use std::ffi::{c_char, CStr};
 use std::path::PathBuf;
 
+#[inline]
+fn ffi_guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
 /// Initialize the global telemetry runtime.
 ///
 /// Returns `0` on success, negative error codes on invalid arguments or I/O error.
 #[no_mangle]
 pub extern "C" fn pl_diag_init(log_dir: *const c_char, role: *const c_char) -> i32 {
-    if log_dir.is_null() {
-        return -1;
-    }
-    let dir_str = unsafe {
-        match CStr::from_ptr(log_dir).to_str() {
-            Ok(s) => s,
-            Err(_) => return -2,
+    ffi_guard(-4, || {
+        if log_dir.is_null() {
+            return -1;
         }
-    };
-    let role_str = if role.is_null() {
-        "ffi"
-    } else {
-        unsafe { CStr::from_ptr(role).to_str().unwrap_or("ffi") }
-    };
+        let dir_str = unsafe {
+            match CStr::from_ptr(log_dir).to_str() {
+                Ok(s) => s,
+                Err(_) => return -2,
+            }
+        };
+        let role_str = if role.is_null() {
+            "ffi"
+        } else {
+            unsafe { CStr::from_ptr(role).to_str().unwrap_or("ffi") }
+        };
 
-    match crate::init(crate::TelemetryConfig {
-        log_dir: PathBuf::from(dir_str),
-        role: role_str.to_string(),
-        prefix: role_str.to_string(),
-        session_id: String::new(),
-    }) {
-        Ok(()) => 0,
-        Err(_) => -3,
-    }
+        match crate::init(crate::TelemetryConfig {
+            log_dir: PathBuf::from(dir_str),
+            role: role_str.to_string(),
+            prefix: role_str.to_string(),
+            session_id: String::new(),
+        }) {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
+    })
 }
 
 /// Drain complete recently flushed redacted JSONL lines that fit into
@@ -44,18 +51,20 @@ pub extern "C" fn pl_diag_init(log_dir: *const c_char, role: *const c_char) -> i
 /// next line exceeds `out_cap - 1`, or negative on error.
 #[no_mangle]
 pub extern "C" fn pl_diag_drain_jsonl(out_buf: *mut c_char, out_cap: usize) -> isize {
-    if out_buf.is_null() || out_cap == 0 {
-        return -1;
-    }
-    let max_bytes = out_cap.saturating_sub(1);
-    let joined = crate::drain_recent_jsonl_bounded(max_bytes);
-    if joined.is_empty() {
-        unsafe {
-            *out_buf = 0;
+    ffi_guard(-1, || {
+        if out_buf.is_null() || out_cap == 0 {
+            return -1;
         }
-        return 0;
-    }
-    write_c_string(&joined, out_buf, out_cap)
+        let max_bytes = out_cap.saturating_sub(1);
+        let joined = crate::drain_recent_jsonl_bounded(max_bytes);
+        if joined.is_empty() {
+            unsafe {
+                *out_buf = 0;
+            }
+            return 0;
+        }
+        write_c_string(&joined, out_buf, out_cap)
+    })
 }
 
 /// Alias for [`pl_diag_drain_jsonl`] exporting only complete JSONL lines that
@@ -75,17 +84,19 @@ pub extern "C" fn pl_diag_redact_str(
     out_buf: *mut c_char,
     out_cap: usize,
 ) -> isize {
-    if input.is_null() || out_buf.is_null() || out_cap == 0 {
-        return -1;
-    }
-    let inp = unsafe {
-        match CStr::from_ptr(input).to_str() {
-            Ok(s) => s,
-            Err(_) => return -2,
+    ffi_guard(-1, || {
+        if input.is_null() || out_buf.is_null() || out_cap == 0 {
+            return -1;
         }
-    };
-    let redacted = redact_str(inp);
-    write_c_string(&redacted, out_buf, out_cap)
+        let inp = unsafe {
+            match CStr::from_ptr(input).to_str() {
+                Ok(s) => s,
+                Err(_) => return -2,
+            }
+        };
+        let redacted = redact_str(inp);
+        write_c_string(&redacted, out_buf, out_cap)
+    })
 }
 
 fn write_c_string(s: &str, out_buf: *mut c_char, out_cap: usize) -> isize {

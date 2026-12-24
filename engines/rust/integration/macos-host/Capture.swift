@@ -289,6 +289,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
     private let completion: AsyncStream<Void>.Continuation
     private let lock = NSLock()
     private var session: VTCompressionSession?
+    private var sessionRefcon: Unmanaged<CaptureOutput>?
     #if PIULINK_AV1
     private var av1Encoder: Av1Encoder?
     #endif
@@ -321,8 +322,11 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         try createEncoder(width: width, height: height, fps: fps, bitrate: bitrate)
     }
 
-    private func buildVideoToolboxEncoder(width: Int, height: Int, fps: Int, bitrate: Int) throws -> VTCompressionSession {
+    private func buildVideoToolboxEncoder(
+        width: Int, height: Int, fps: Int, bitrate: Int
+    ) throws -> (VTCompressionSession, Unmanaged<CaptureOutput>) {
         var encoder: VTCompressionSession?
+        let retainedSelf = Unmanaged.passRetained(self)
         let status = VTCompressionSessionCreate(
             allocator: nil, width: Int32(width), height: Int32(height), codecType: codec.type,
             encoderSpecification: codec.encoderSpecification, imageBufferAttributes: codec.imageBufferAttributes,
@@ -334,9 +338,10 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
                     output.requestKeyframe()
                 }
                 output.writeEncodedFrame(status: status, sample: sample)
-            }, refcon: Unmanaged.passUnretained(self).toOpaque(), compressionSessionOut: &encoder
+            }, refcon: retainedSelf.toOpaque(), compressionSessionOut: &encoder
         )
         guard status == noErr, let encoder else {
+            retainedSelf.release()
             throw CaptureFailure("Unable to create a VideoToolbox \(codec.rawValue) encoder (\(status)).")
         }
 
@@ -357,9 +362,10 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             }
         } catch {
             VTCompressionSessionInvalidate(encoder)
+            retainedSelf.release()
             throw error
         }
-        return encoder
+        return (encoder, retainedSelf)
     }
 
     private func createEncoder(width: Int, height: Int, fps: Int, bitrate: Int) throws {
@@ -377,12 +383,15 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             #endif
         }
 
-        let newSession = try buildVideoToolboxEncoder(width: width, height: height, fps: fps, bitrate: bitrate)
+        let (newSession, newRefcon) = try buildVideoToolboxEncoder(width: width, height: height, fps: fps, bitrate: bitrate)
         let oldSession = session
+        let oldRefcon = sessionRefcon
         session = newSession
+        sessionRefcon = newRefcon
         if let oldSession {
             _ = VTCompressionSessionCompleteFrames(oldSession, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(oldSession)
+            oldRefcon?.release()
         }
     }
 
@@ -568,6 +577,8 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             let status = VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(encoder)
             session = nil
+            sessionRefcon?.release()
+            sessionRefcon = nil
             if status != noErr { fail("VideoToolbox could not finish encoding (\(status)).") }
         }
 

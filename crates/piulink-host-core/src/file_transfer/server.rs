@@ -416,12 +416,10 @@ fn handle_tls_transfer(
     let size = i64::from_be_bytes(header[14..22].try_into()?);
 
     let cfg_max_bytes = cfg.max_file_size_mb.saturating_mul(1024 * 1024);
-    let max_bytes = if is_dir {
-        if cfg_max_bytes == 0 {
-            MAX_DIRECTORY_BYTES
-        } else {
-            cfg_max_bytes.min(MAX_DIRECTORY_BYTES)
-        }
+    let max_bytes = if cfg_max_bytes == 0 {
+        MAX_DIRECTORY_BYTES
+    } else if is_dir {
+        cfg_max_bytes.min(MAX_DIRECTORY_BYTES)
     } else {
         cfg_max_bytes
     };
@@ -659,7 +657,23 @@ fn create_unique_dir(inbox_dir: &Path, dir_name: &str) -> Result<PathBuf> {
     bail!("Exhausted unique directory attempts in inbox.");
 }
 
+fn ensure_safe_subdir_no_reparse(root: &Path, rel: &Path) -> Result<PathBuf> {
+    validate_no_reparse_components(root)?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        match fs::create_dir(&cur) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+        validate_no_reparse_components(&cur)?;
+    }
+    Ok(cur)
+}
+
 fn unpack_directory_stream(temp_path: &Path, inbox_dir: &Path, dir_name: &str) -> Result<PathBuf> {
+    validate_no_reparse_components(inbox_dir)?;
     let mut f = File::open(temp_path)?;
     let archive_len = f.metadata()?.len();
     if archive_len < (TRANSFER_ARCHIVE_MAGIC_DIR.len() as u64) + 1 {
@@ -707,10 +721,8 @@ fn unpack_directory_stream(temp_path: &Path, inbox_dir: &Path, dir_name: &str) -
                     if !seen_paths.insert(key) {
                         bail!("Duplicate entry path in directory transfer.");
                     }
-                    let dest = target_root.join(&rel);
                     if tag_buf[0] == 1 {
-                        fs::create_dir_all(&dest)?;
-                        validate_no_reparse_components(&dest)?;
+                        ensure_safe_subdir_no_reparse(&target_root, &rel)?;
                     } else {
                         let mut size_buf = [0u8; 8];
                         f.read_exact(&mut size_buf)?;
@@ -719,11 +731,16 @@ fn unpack_directory_stream(temp_path: &Path, inbox_dir: &Path, dir_name: &str) -
                         if unpacked_bytes > archive_len {
                             bail!("Directory archive entry size exceeds archive length.");
                         }
-                        if let Some(parent) = dest.parent() {
-                            fs::create_dir_all(parent)?;
-                            validate_no_reparse_components(parent)?;
+                        if let Some(rel_parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+                            ensure_safe_subdir_no_reparse(&target_root, rel_parent)?;
+                        } else {
+                            validate_no_reparse_components(&target_root)?;
                         }
-                        let mut out = OpenOptions::new().write(true).create_new(true).open(&dest)?;
+                        let dest = target_root.join(&rel);
+                        let mut opts = OpenOptions::new();
+                        opts.write(true).create_new(true);
+                        let mut out = opts.open(&dest)?;
+                        validate_no_reparse_components(&dest)?;
                         let mut buf = [0u8; 65536];
                         while remaining > 0 {
                             let chunk = (remaining as usize).min(buf.len());

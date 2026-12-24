@@ -128,16 +128,22 @@ impl HostKeyPin {
             return Err(Error::InvalidPin);
         }
         let decoded = PublicKey::from_bytes(key).map_err(|_| Error::InvalidPin)?;
-        let pin = Self::from_key(profile.endpoint(), &decoded).ok_or(Error::InvalidPin)?;
+        let pin = Self::from_key(profile.endpoint(), &decoded)?;
         if pin.key != key {
             return Err(Error::InvalidPin);
         }
         Ok(pin)
     }
 
-    fn from_key(endpoint: String, key: &PublicKey) -> Option<Self> {
-        let bytes = key.to_bytes().ok()?;
-        (bytes.len() <= MAX_KEY_SIZE).then(|| Self {
+    fn from_key(endpoint: String, key: &PublicKey) -> Result<Self, Error> {
+        let bytes = key.to_bytes().map_err(|err| {
+            eprintln!("[piulink-ssh] WARN: failed to serialize SSH public key: {err}");
+            Error::InvalidPin
+        })?;
+        if bytes.len() > MAX_KEY_SIZE {
+            return Err(Error::InvalidPin);
+        }
+        Ok(Self {
             endpoint,
             key: bytes,
             fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
@@ -251,19 +257,19 @@ impl client::Handler for TrustCheck {
                 Algorithm::Rsa { .. } if hash_alg.is_some() => {
                     HostKeyPin::from_key(self.endpoint.clone(), key)
                 }
-                _ => None,
+                _ => Err(Error::UnsupportedHostKey),
             }
         } else {
-            None
+            Err(Error::UnsupportedHostKey)
         };
         let denied = match (observed, &self.pin) {
-            (Some(observed), Some(trusted)) if observed == *trusted => return Ok(true),
-            (Some(observed), Some(trusted)) => Error::HostKeyChanged {
+            (Ok(observed), Some(trusted)) if observed == *trusted => return Ok(true),
+            (Ok(observed), Some(trusted)) => Error::HostKeyChanged {
                 expected: trusted.fingerprint.clone(),
                 presented: observed.fingerprint,
             },
-            (Some(observed), None) => Error::TrustRequired(observed),
-            (None, _) => Error::UnsupportedHostKey,
+            (Ok(observed), None) => Error::TrustRequired(observed),
+            (Err(err), _) => err,
         };
         if let Ok(mut failure) = self.denied.lock() {
             *failure = Some(denied);

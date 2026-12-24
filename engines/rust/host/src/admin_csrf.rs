@@ -100,7 +100,7 @@ impl Tokens {
 
     fn remember(&self, scope: [u8; 32], token: Zeroizing<[u8; TOKEN_BYTES]>, now: Instant) {
         // The admin HTTPS server has exactly one configured Basic account.
-        *self.0.lock().unwrap() = Some(Entry {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Entry {
             scope,
             token,
             expires: now + LIFETIME,
@@ -112,7 +112,7 @@ impl Tokens {
     }
 
     fn verify_at(&self, scope: [u8; 32], presented: &str, now: Instant) -> Result<(), Rejected> {
-        let mut slot = self.0.lock().unwrap();
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let entry = slot.as_ref().ok_or(Rejected::Invalid)?;
         if entry.scope != scope {
             return Err(Rejected::Invalid);

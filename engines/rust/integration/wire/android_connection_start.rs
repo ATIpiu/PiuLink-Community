@@ -1,7 +1,9 @@
 //! Admission and completion of Android's public LiStartConnection path.
 
 use crate::connection::{pl_connection_reset, pl_connection_start, pl_rtsp_url_port};
-use std::ffi::{c_char, c_long, c_void, CStr};
+use std::ffi::{c_char, c_long, c_void};
+
+const MAX_VERSION_BYTES: usize = 64;
 
 const PULL_RENDERER: i32 = 0x20;
 const DIRECT_SUBMIT: i32 = 0x01;
@@ -89,6 +91,15 @@ fn version_quad(mut text: &[u8]) -> [i32; 4] {
     version
 }
 
+unsafe fn bounded_c_bytes<'a>(ptr: *const c_char, max_len: usize) -> Option<&'a [u8]> {
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), max_len);
+    let len = bytes.iter().position(|&b| b == 0)?;
+    Some(&bytes[..len])
+}
+
 unsafe fn start(context: *mut c_void, request: &Request, ops: &Ops) -> i32 {
     let diagnostic = |kind| (ops.log)(context, kind as u8, 0, 0);
     if request.decoder_capabilities & PULL_RENDERER != 0 {
@@ -105,11 +116,11 @@ unsafe fn start(context: *mut c_void, request: &Request, ops: &Ops) -> i32 {
         diagnostic(Diagnostic::MissingServerCodec);
         return -1;
     }
-    if request.version.is_null() {
+    let Some(version_bytes) = bounded_c_bytes(request.version, MAX_VERSION_BYTES) else {
         diagnostic(Diagnostic::MissingVersion);
         return -1;
-    }
-    let version = version_quad(CStr::from_ptr(request.version).to_bytes());
+    };
+    let version = version_quad(version_bytes);
     if !(ops.prepare)(context, version.as_ptr(), pl_rtsp_url_port(request.url)) {
         diagnostic(Diagnostic::AddressAllocationFailed);
         return -1;
@@ -122,6 +133,10 @@ unsafe fn start(context: *mut c_void, request: &Request, ops: &Ops) -> i32 {
         return -1;
     }
 
+    if request.packet_size.is_null() || request.height.is_null() || request.video_capabilities.is_null() {
+        diagnostic(Diagnostic::InvalidPacketSize);
+        return -1;
+    }
     let packet = request.packet_size.read();
     let aligned = packet - packet % 16;
     request.packet_size.write(aligned);
@@ -174,9 +189,16 @@ unsafe fn start(context: *mut c_void, request: &Request, ops: &Ops) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn pl_android_connection_start(
     context: *mut c_void,
-    request: &Request,
-    ops: &Ops,
+    request: *const Request,
+    ops: *const Ops,
 ) -> i32 {
+    let Some(ops) = ops.as_ref() else {
+        return -1;
+    };
+    let Some(request) = request.as_ref() else {
+        (ops.stop)();
+        return -1;
+    };
     let error = start(context, request, ops);
     if error != 0 {
         (ops.stop)();
@@ -186,10 +208,13 @@ pub unsafe extern "C" fn pl_android_connection_start(
 
 // Only the automatically discovered remote route uses Android's 1 KiB cap.
 #[no_mangle]
-pub extern "C" fn pl_android_connection_packet_cap(
-    route: &mut i32,
+pub unsafe extern "C" fn pl_android_connection_packet_cap(
+    route: *mut i32,
     private_route: extern "C" fn() -> bool,
 ) -> i32 {
+    let Some(route) = route.as_mut() else {
+        return 0;
+    };
     if *route != 2 {
         return 0;
     }

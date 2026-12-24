@@ -57,17 +57,64 @@ mod tests {
 
 #[cfg(feature = "client")]
 pub mod client {
-    use std::{error::Error, net::TcpStream};
-    use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
+    use std::{
+        error::Error,
+        net::{TcpStream, ToSocketAddrs},
+        time::Duration,
+    };
+    use tungstenite::{
+        Message, WebSocket, client::IntoClientRequest, client_tls, stream::MaybeTlsStream,
+    };
     pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
     pub type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
-    pub fn open(path: &str) -> Result<Socket> {
-        let base = if cfg!(debug_assertions) && std::env::var_os("ASSIST_LOCAL").is_some() {
-            "ws://127.0.0.1:5187"
+
+    fn assist_base_url() -> String {
+        if let Ok(custom) = std::env::var("PIULINK_ASSIST_URL") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return trimmed.trim_end_matches('/').to_string();
+            }
+        }
+        if cfg!(debug_assertions) && std::env::var_os("ASSIST_LOCAL").is_some() {
+            "ws://127.0.0.1:5187".to_string()
         } else {
-            "wss://47.93.41.226/assist/v1"
+            "wss://piulink.atipiu.org/assist/v1".to_string()
+        }
+    }
+
+    pub fn open(path: &str) -> Result<Socket> {
+        let base = assist_base_url();
+        let url = format!("{base}/{path}");
+        let req = url.as_str().into_client_request()?;
+        let host = req.uri().host().ok_or("missing host in assist URL")?;
+        let scheme = req.uri().scheme_str().unwrap_or("wss");
+        let port = req
+            .uri()
+            .port_u16()
+            .unwrap_or(if scheme == "ws" { 80 } else { 443 });
+        let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+        let mut last_err = None;
+        let mut stream_opt = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
+                Ok(s) => {
+                    stream_opt = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let stream = match stream_opt {
+            Some(s) => s,
+            None => {
+                return Err(Box::new(last_err.unwrap_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no resolved address")
+                })));
+            }
         };
-        let (mut ws, _) = tungstenite::connect(format!("{base}/{path}"))?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let (mut ws, _) = client_tls(req, stream)?;
         ws.set_config(|c| {
             c.max_message_size = Some(2048);
             c.max_frame_size = Some(2048)
@@ -79,6 +126,7 @@ pub mod client {
             match ws.read()? {
                 Message::Text(t) => return Ok(t.to_string()),
                 Message::Ping(_) => ws.flush()?,
+                Message::Pong(_) => continue,
                 _ => return Err("连接已结束".into()),
             }
         }

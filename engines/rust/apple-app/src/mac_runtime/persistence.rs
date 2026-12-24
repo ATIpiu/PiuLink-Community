@@ -996,6 +996,34 @@ fn apply_stream_settings_json(stream: &mut StreamSettingsState, ss: &Map<String,
     }
 }
 
+pub(crate) fn device_pins_json_path() -> PathBuf {
+    app_support_dir().join("device_pins.json")
+}
+
+pub(crate) fn load_device_pins() -> BTreeMap<String, String> {
+    let path = device_pins_json_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<BTreeMap<String, String>>(&raw).unwrap_or_default()
+}
+
+pub(crate) fn save_device_pin(device_id: &str, pin: &str) {
+    let id = device_id.trim().to_ascii_lowercase();
+    let norm = pin.trim().to_ascii_uppercase();
+    if id.is_empty() || norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let mut map = load_device_pins();
+    if map.get(&id).is_some_and(|existing| existing == &norm) {
+        return;
+    }
+    map.insert(id, norm);
+    if let Ok(json) = serde_json::to_string_pretty(&map) {
+        let _ = atomic_write_private(&device_pins_json_path(), (json + "\n").as_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

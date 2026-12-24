@@ -1,6 +1,9 @@
 import { PreferencesUtil } from '../utils/PreferencesUtil';
+import { Logger } from '../common/Logger';
+import { ToastQueue } from '../utils/ToastQueue';
 
 const SETTINGS_KEY: string = 'piulink.hardware.keyboardMappings';
+const CORRUPT_BACKUP_KEY: string = 'piulink.hardware.keyboardMappings.corruptBackup';
 
 export class KeyOption {
   code: number;
@@ -33,12 +36,38 @@ export class MappedKeyboardEvent {
 }
 
 export async function loadKeyMappings(): Promise<KeyPair[]> {
+  let raw = '[]';
   try {
-    const rows = JSON.parse(await PreferencesUtil.get<string>(SETTINGS_KEY, '[]')) as KeyPair[];
-    if (!Array.isArray(rows)) return [];
-    return rows.filter((row: KeyPair) => Number.isInteger(row.from) && row.from > 0 && row.from < 256 &&
-      Number.isInteger(row.to) && row.to > 0 && row.to < 256 && row.from !== row.to);
+    raw = await PreferencesUtil.get<string>(SETTINGS_KEY, '[]');
+    const parsed = JSON.parse(raw) as Object;
+    if (!Array.isArray(parsed)) {
+      if (raw && raw.trim().length > 0) {
+        await PreferencesUtil.put(CORRUPT_BACKUP_KEY, raw).catch(() => {});
+        Logger.warn('KeyMappings', 'loadKeyMappings: stored value is not an array; backed up');
+        ToastQueue.show({ message: '自定义键位映射配置异常，已保留原始备份', duration: 2500 });
+      }
+      return [];
+    }
+    const rows = parsed as KeyPair[];
+    const seenFrom = new Set<number>();
+    const valid: KeyPair[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row || typeof row !== 'object') continue;
+      if (Number.isInteger(row.from) && row.from > 0 && row.from < 256 &&
+          Number.isInteger(row.to) && row.to > 0 && row.to < 256 &&
+          row.from !== row.to && !seenFrom.has(row.from)) {
+        seenFrom.add(row.from);
+        valid.push(new KeyPair(row.from, row.to));
+      }
+    }
+    return valid;
   } catch (error) {
+    if (raw && raw.trim().length > 0) {
+      await PreferencesUtil.put(CORRUPT_BACKUP_KEY, raw).catch(() => {});
+    }
+    Logger.warn('KeyMappings', `loadKeyMappings JSON parse failed: ${(error as Error).message}`);
+    ToastQueue.show({ message: '自定义键位映射读取异常，已保留原始备份', duration: 2500 });
     return [];
   }
 }

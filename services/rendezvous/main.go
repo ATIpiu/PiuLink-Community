@@ -20,6 +20,69 @@ import (
 )
 
 var extraStunServers = parseExtraStun(os.Getenv("PIULINK_EXTRA_STUN"))
+var trustedProxies = parseTrustedProxies(os.Getenv("PIULINK_TRUSTED_PROXIES"))
+
+func parseTrustedProxies(raw string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		if pfx, err := netip.ParsePrefix(item); err == nil {
+			out = append(out, pfx)
+			continue
+		}
+		if addr, err := netip.ParseAddr(item); err == nil {
+			addr = addr.Unmap()
+			out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	return out
+}
+
+func isTrustedProxyAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if addr.IsLoopback() {
+		return true
+	}
+	for _, pfx := range trustedProxies {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolvePeerIP returns the peer IP derived from r.RemoteAddr, honoring
+// X-PiuLink-Peer only when the immediate TCP peer is loopback or an explicitly
+// configured trusted reverse proxy (PIULINK_TRUSTED_PROXIES).
+func resolvePeerIP(r *http.Request) string {
+	var remoteAddr netip.Addr
+	hasRemote := false
+	rawRemote := strings.TrimSpace(r.RemoteAddr)
+	if rawRemote != "" {
+		host := rawRemote
+		if h, _, err := net.SplitHostPort(rawRemote); err == nil {
+			host = h
+		}
+		if addr, err := netip.ParseAddr(host); err == nil {
+			remoteAddr = addr.Unmap()
+			hasRemote = true
+		}
+	}
+	if !hasRemote || isTrustedProxyAddr(remoteAddr) {
+		if rawHdr := strings.TrimSpace(r.Header.Get("X-PiuLink-Peer")); rawHdr != "" {
+			if addr, err := netip.ParseAddr(rawHdr); err == nil && addr.Zone() == "" {
+				return addr.Unmap().String()
+			}
+		}
+	}
+	if hasRemote {
+		return remoteAddr.String()
+	}
+	return ""
+}
 
 func parseExtraStun(raw string) []string {
 	out := []string{}
@@ -176,7 +239,7 @@ func (d *directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// The deployment proxy overwrites this header with its actual peer IP.
-		if ip, valid := candidate(r.Header.Get("X-PiuLink-Peer")); valid && !seen[ip] {
+		if ip, valid := candidate(resolvePeerIP(r)); valid && !seen[ip] {
 			addresses = append(addresses, ip)
 		}
 		if len(addresses) == 0 {
@@ -185,7 +248,7 @@ func (d *directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		p.Addresses = addresses
 		key := roomKey(bearer, p.HostID)
-		peer := r.Header.Get("X-PiuLink-Peer")
+		peer := resolvePeerIP(r)
 		d.Lock()
 		defer d.Unlock()
 		now := d.now()
@@ -237,7 +300,7 @@ func (d *directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(400)
 			return
 		}
-		if peer := r.Header.Get("X-PiuLink-Peer"); peer != "" {
+		if peer := resolvePeerIP(r); peer != "" {
 			if ok, retry := d.resolveRateLimiter().allow(peer, d.now()); !ok {
 				secs := int(retry.Seconds()) + 1
 				if secs < 1 {
@@ -260,7 +323,9 @@ func (d *directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(e.presence)
+		if err := json.NewEncoder(w).Encode(e.presence); err != nil {
+			log.Printf("encode v1/resolve response failed: %v", err)
+		}
 	default:
 		http.NotFound(w, r)
 	}

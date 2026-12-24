@@ -206,7 +206,7 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
                         .replace(R.id.appFragmentContainer, new AdapterFragment())
                         .commitAllowingStateLoss();
             } catch (IllegalStateException e) {
-                e.printStackTrace();
+                LimeLog.warning("AppView failed to reattach AdapterFragment: " + e.getMessage());
             }
         }
     }
@@ -318,7 +318,7 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
                     updateUiWithAppList(NvHTTP.getAppListByReader(new StringReader(details.rawAppList)));
                     updateUiWithServerinfo(details);
                 } catch (XmlPullParserException | IOException e) {
-                    e.printStackTrace();
+                    LimeLog.warning("AppView failed to parse server app list: " + e.getMessage());
                 } finally {
                     dismissBlockingLoadSpinner();
                 }
@@ -386,12 +386,20 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
         hiddenAppIds = readHiddenAppIds(this, uuidString);
 
         SharedPreferences favoriteAppsPrefs = getSharedPreferences(FAVORITE_APPS_PREF_FILENAME, MODE_PRIVATE);
-        for (String favoriteAppIdStr : favoriteAppsPrefs.getStringSet(uuidString, new HashSet<String>())) {
+        java.util.Set<String> rawFavs = favoriteAppsPrefs.getStringSet(uuidString, new HashSet<String>());
+        HashSet<String> validFavs = new HashSet<>();
+        boolean favDirty = false;
+        for (String favoriteAppIdStr : rawFavs) {
             try {
                 favoriteAppIds.add(Integer.parseInt(favoriteAppIdStr));
+                validFavs.add(favoriteAppIdStr);
             }
             catch (NumberFormatException ignored) {
+                favDirty = true;
             }
+        }
+        if (favDirty) {
+            favoriteAppsPrefs.edit().putStringSet(uuidString, validFavs).apply();
         }
 
         recentAppIds = readRecentApps(this, uuidString);
@@ -601,21 +609,49 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
 
     public static HashSet<Integer> readHiddenAppIds(Context context, String host) {
         HashSet<Integer> hidden = new HashSet<>();
-        for (String value : context.getSharedPreferences(HIDDEN_APPS_PREF_FILENAME, MODE_PRIVATE)
-                .getStringSet(host, java.util.Collections.emptySet())) {
-            try { hidden.add(Integer.parseInt(value)); }
-            catch (NumberFormatException ignored) { /* Ignore malformed legacy IDs. */ }
+        SharedPreferences prefs = context.getSharedPreferences(HIDDEN_APPS_PREF_FILENAME, MODE_PRIVATE);
+        java.util.Set<String> raw = prefs.getStringSet(host, java.util.Collections.emptySet());
+        HashSet<String> valid = new HashSet<>();
+        boolean dirty = false;
+        for (String value : raw) {
+            try {
+                hidden.add(Integer.parseInt(value));
+                valid.add(value);
+            } catch (NumberFormatException ignored) {
+                dirty = true;
+            }
+        }
+        if (dirty) {
+            prefs.edit().putStringSet(host, valid).apply();
         }
         return hidden;
     }
 
     static ArrayList<Integer> readRecentApps(Context context, String host) {
-        String value = context.getSharedPreferences(RECENT_APPS_PREF_FILENAME, MODE_PRIVATE).getString(host, "");
+        SharedPreferences prefs = context.getSharedPreferences(RECENT_APPS_PREF_FILENAME, MODE_PRIVATE);
+        String value = prefs.getString(host, "");
         ArrayList<Integer> result = new ArrayList<>();
-        if (value != null) {
+        if (value != null && !value.isEmpty()) {
+            StringBuilder cleaned = new StringBuilder();
+            boolean dirty = false;
             for (String entry : value.split(",")) {
-                try { result.add(Integer.parseInt(entry)); }
-                catch (NumberFormatException ignored) { /* Old preferences may contain malformed ids. */ }
+                if (entry.isEmpty()) {
+                    dirty = true;
+                    continue;
+                }
+                try {
+                    int id = Integer.parseInt(entry);
+                    result.add(id);
+                    if (cleaned.length() > 0) {
+                        cleaned.append(',');
+                    }
+                    cleaned.append(id);
+                } catch (NumberFormatException ignored) {
+                    dirty = true;
+                }
+            }
+            if (dirty) {
+                prefs.edit().putString(host, cleaned.toString()).apply();
             }
         }
         return result;

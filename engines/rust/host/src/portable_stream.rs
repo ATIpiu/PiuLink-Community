@@ -45,22 +45,29 @@ impl Drop for Input {
 
 impl Input {
     fn handle(&mut self, body: &[u8]) -> bool {
-        if body.len() < 8
-            || u32::from_be_bytes(body[..4].try_into().unwrap()) as usize != body.len() - 4
-        {
+        let Some(len_bytes) = body.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
+            return false;
+        };
+        let Some(kind_bytes) = body.get(4..8).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
+            return false;
+        };
+        if u32::from_be_bytes(len_bytes) as usize != body.len() - 4 {
             return false;
         }
-        let kind = u32::from_le_bytes(body[4..8].try_into().unwrap());
+        let kind = u32::from_le_bytes(kind_bytes);
         let word = |i: usize| i16::from_be_bytes([body[i], body[i + 1]]);
         match (kind, body.len()) {
             (3 | 4, 14) => {
+                let Ok(packet) = <[u8; 14]>::try_from(body) else {
+                    return false;
+                };
                 let mut key = keyboard::Key {
                     code: 0,
                     release: false,
                     flags: 0,
                     modifiers: 0,
                 };
-                if !keyboard::pl_read_key(body.try_into().unwrap(), &mut key) {
+                if !keyboard::pl_read_key(&packet, &mut key) {
                     return false;
                 }
                 let code = u16::from(key.code);
@@ -241,12 +248,22 @@ impl PortableStream {
                 let channel = match SetupChannel::from_target(target.as_bytes()) {
                     Some(SetupChannel::Video) => Some((
                         2,
-                        self.video.as_ref().unwrap().socket().local_addr()?.port(),
+                        self.video
+                            .as_ref()
+                            .context("video socket missing")?
+                            .socket()
+                            .local_addr()?
+                            .port(),
                         format!("X-SS-Ping-Payload: {}", self.ping),
                     )),
                     Some(SetupChannel::Audio) => Some((
                         1,
-                        self.audio.as_ref().unwrap().socket().local_addr()?.port(),
+                        self.audio
+                            .as_ref()
+                            .context("audio socket missing")?
+                            .socket()
+                            .local_addr()?
+                            .port(),
                         format!("X-SS-Ping-Payload: {}", self.ping),
                     )),
                     Some(SetupChannel::Control) => Some((
@@ -405,7 +422,7 @@ impl PortableStream {
         self.workers.push(start_worker(
             "piulink-linux-video",
             capture,
-            self.video.take().unwrap(),
+            self.video.take().context("video socket already consumed")?,
             self.stopped.clone(),
             true,
             move |pipe| {
@@ -444,7 +461,7 @@ impl PortableStream {
         self.workers.push(start_worker(
             "piulink-linux-audio",
             capture_audio,
-            self.audio.take().unwrap(),
+            self.audio.take().context("audio socket already consumed")?,
             self.stopped.clone(),
             false,
             move |mut pipe| {

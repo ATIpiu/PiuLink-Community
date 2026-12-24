@@ -1111,14 +1111,19 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piulink-apple-app"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "cc",
+ "libc",
  "piulink-client-core",
  "piulink-matte-ui",
+ "rsa",
  "serde",
  "serde_json",
+ "sha2",
  "uuid",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

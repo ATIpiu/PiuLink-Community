@@ -85,7 +85,11 @@ impl Sender {
             capacity + 32,
             m.fec_percentage,
         )
-        .context("encoded frame exceeds GameStream limit")?;
+        .ok_or_else(|| {
+            anyhow::Error::new(OversizedEncodedFrame(format!(
+                "{frame_len} bytes / {packets} packets"
+            )))
+        })?;
         let blocks = layout.blocks;
         let presented = captured
             .unwrap_or(self.next_frame_start)
@@ -142,6 +146,10 @@ impl Sender {
                 copy_video_payload(&mut packet[64..], offset + i * capacity, &header, au);
             }
             if parity != 0 {
+                ensure!(
+                    total <= 255,
+                    "video FEC shard count {total} exceeds 255-shard buffer limit"
+                );
                 let mut buffers = [std::ptr::null_mut(); 255];
                 let base = self.slab.as_mut_ptr();
                 for (i, slot) in buffers[..total].iter_mut().enumerate() {
@@ -253,6 +261,17 @@ pub(super) struct VideoTx {
     worker: Option<thread::JoinHandle<()>>,
 }
 
+#[derive(Debug)]
+struct OversizedEncodedFrame(String);
+
+impl std::fmt::Display for OversizedEncodedFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "encoded frame exceeds GameStream limit: {}", self.0)
+    }
+}
+
+impl std::error::Error for OversizedEncodedFrame {}
+
 impl VideoTx {
     pub(super) fn spawn(mut sender: Sender, sock: UdpSocket) -> Result<Self> {
         let initial_frame = sender.frame;
@@ -277,15 +296,14 @@ impl VideoTx {
                         break;
                     }
                     if let Err(err) = sender.send(&sock, job.to, &job.frame, job.captured, job.mode) {
-                        let msg = format!("{err:#}");
-                        let lower = msg.to_ascii_lowercase();
-                        if lower.contains("frame") && (lower.contains("exceed") || lower.contains("large") || lower.contains("limit") || lower.contains("fit")) {
-                            eprintln!("Video: dropping oversized encoded frame instead of aborting session: {msg}");
+                        if err.downcast_ref::<OversizedEncodedFrame>().is_some() {
+                            eprintln!("Video: dropping oversized encoded frame instead of aborting session: {err:#}");
                             if let Some(completion) = job.completion {
                                 let _ = completion.send(());
                             }
                             continue;
                         }
+                        let msg = format!("{err:#}");
                         if let Ok(mut slot) = worker_error.lock() {
                             if slot.is_none() {
                                 *slot = Some(msg);

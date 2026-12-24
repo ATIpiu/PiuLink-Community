@@ -44,37 +44,66 @@ public final class SshConnection implements TerminalTransport {
         openRustSession();
     }
 
+    private String trustedKey() {
+        return host + ":" + port;
+    }
+
     private void openRustSession() throws Exception {
-        String expectedKey = trustedPrefs != null ? trustedPrefs.getString(host, null) : null;
-        JSONObject rpc = new JSONObject();
-        rpc.put("host", host);
-        rpc.put("port", port);
-        rpc.put("user", user);
-        rpc.put("privatePem", privatePem);
-        if (expectedKey != null) {
-            rpc.put("expectedHostKeyB64", expectedKey);
-        }
-        rpc.put("cols", columns);
-        rpc.put("rows", rows);
-        String raw = PiuLinkRustBridge.invoke("sshConnect", rpc.toString());
-        JSONObject resp = new JSONObject(raw);
-        if (!resp.optBoolean("ok", false)) {
-            throw new IOException(resp.optString("error", "Rust SSH connect failed"));
-        }
-        JSONObject data = resp.getJSONObject("data");
-        String sid = data.getString("sessionId");
-        String observedKey = data.optString("hostKeyB64", "");
-        String fp = data.optString("fingerprint", "");
-        if (expectedKey == null && !observedKey.isEmpty() && trustPrompt != null) {
-            if (cancelled.get() || !trustPrompt.accept(host, fp) || cancelled.get()) {
-                closeRustSession(sid);
-                throw new IOException("Host key rejected");
+        try {
+            String keyId = trustedKey();
+            String expectedKey = trustedPrefs != null ? trustedPrefs.getString(keyId, null) : null;
+            JSONObject rpc = new JSONObject();
+            rpc.put("host", host);
+            rpc.put("port", port);
+            rpc.put("user", user);
+            rpc.put("privatePem", privatePem);
+            if (expectedKey != null) {
+                rpc.put("expectedHostKeyB64", expectedKey);
             }
-            if (trustedPrefs != null) {
-                trustedPrefs.edit().putString(host, observedKey).commit();
+            rpc.put("cols", columns);
+            rpc.put("rows", rows);
+            String raw = PiuLinkRustBridge.invoke("sshBeginConnect", rpc.toString());
+            JSONObject resp = new JSONObject(raw);
+            if (!resp.optBoolean("ok", false)) {
+                throw new IOException(resp.optString("error", "Rust SSH connect failed"));
             }
+            JSONObject data = resp.getJSONObject("data");
+            String status = data.optString("status", "");
+            String sid;
+            if ("needsTrust".equals(status)) {
+                String pendingId = data.getString("pendingId");
+                String observedKey = data.optString("hostKeyB64", "");
+                String fp = data.optString("fingerprint", "");
+                boolean accepted = false;
+                try {
+                    if (!cancelled.get() && trustPrompt != null && !observedKey.isEmpty()) {
+                        accepted = trustPrompt.accept(keyId, fp) && !cancelled.get();
+                    }
+                } finally {
+                    JSONObject trustRpc = new JSONObject();
+                    trustRpc.put("pendingId", pendingId);
+                    trustRpc.put("accepted", accepted);
+                    String trustRaw = PiuLinkRustBridge.invoke("sshCompleteTrust", trustRpc.toString());
+                    JSONObject trustResp = new JSONObject(trustRaw);
+                    if (!accepted) {
+                        throw new IOException("Host key rejected");
+                    }
+                    if (!trustResp.optBoolean("ok", false)) {
+                        throw new IOException(trustResp.optString("error", "Rust SSH trust completion failed"));
+                    }
+                    JSONObject trustData = trustResp.getJSONObject("data");
+                    sid = trustData.getString("sessionId");
+                    if (trustedPrefs != null && !observedKey.isEmpty()) {
+                        trustedPrefs.edit().putString(keyId, observedKey).apply();
+                    }
+                }
+            } else {
+                sid = data.getString("sessionId");
+            }
+            this.sessionId = sid;
+        } finally {
+            this.privatePem = null;
         }
-        this.sessionId = sid;
     }
 
     public InputStream openShell(boolean windows) throws Exception {
@@ -97,7 +126,12 @@ public final class SshConnection implements TerminalTransport {
                     JSONObject p = new JSONObject();
                     p.put("sessionId", sid);
                     p.put("dataB64", Base64.encodeToString(slice, Base64.NO_WRAP));
-                    PiuLinkRustBridge.invoke("sshSend", p.toString());
+                    JSONObject sendResp = new JSONObject(PiuLinkRustBridge.invoke("sshSend", p.toString()));
+                    if (!sendResp.optBoolean("ok", false)) {
+                        throw new IOException(sendResp.optString("error", "Rust sshSend failed"));
+                    }
+                } catch (IOException ioEx) {
+                    throw ioEx;
                 } catch (Exception e) {
                     throw new IOException(e);
                 }
@@ -176,6 +210,7 @@ public final class SshConnection implements TerminalTransport {
 
     public void detach() {
         input = null;
+        privatePem = null;
         String old = sessionId;
         sessionId = null;
         closeRustSession(old);

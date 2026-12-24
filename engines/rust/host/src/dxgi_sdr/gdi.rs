@@ -155,8 +155,10 @@ impl Desktop {
                     let _ = DeleteObject(HGDIOBJ(bitmap.0));
                 }
             }
-            let x = position.x - self.bounds.left - info.xHotspot as i32;
-            let y = position.y - self.bounds.top - info.yHotspot as i32;
+            let x = (i64::from(position.x) - i64::from(self.bounds.left) - i64::from(info.xHotspot))
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let y = (i64::from(position.y) - i64::from(self.bounds.top) - i64::from(info.yHotspot))
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             // GDI clips the icon at the bitmap boundary, including negative offsets.
             let _ = DrawIcon(self.destination, x, y, icon);
         }

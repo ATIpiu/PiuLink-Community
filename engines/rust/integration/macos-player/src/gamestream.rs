@@ -13,10 +13,11 @@ use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use roxmltree::Document;
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -47,10 +48,258 @@ pub struct ClientIdentity {
     pub fingerprint: String,
 }
 
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !dir.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| format!("create directory {}", dir.display()))?;
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("set 0700 permissions on {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("create directory {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .with_context(|| format!("create temp file {}", tmp_path.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .with_context(|| format!("create temp file {}", tmp_path.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)
+        .with_context(|| format!("persist file {}", path.display()))?;
+    Ok(())
+}
+
+fn normalize_sha256_pin(pin: &str) -> Result<String> {
+    let trimmed = pin.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("host certificate fingerprint must be 64 hex characters");
+    }
+    Ok(trimmed.to_ascii_uppercase())
+}
+
+fn pinned_hosts_path() -> PathBuf {
+    identity_dir()
+        .parent()
+        .map(|p| p.join("pinned_hosts.json"))
+        .unwrap_or_else(|| identity_dir().join("pinned_hosts.json"))
+}
+
+fn load_pinned_hosts_from(path: &Path) -> Result<BTreeMap<String, String>> {
+    if !path.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("read pinned hosts {}", path.display()))?;
+    let parsed: BTreeMap<String, String> = serde_json::from_str(&raw)
+        .with_context(|| format!("parse pinned hosts {}", path.display()))?;
+    Ok(parsed)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim().trim_matches(['[', ']']);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    false
+}
+
+fn pinned_host_store_key(host: &str, host_id: Option<&str>) -> Option<String> {
+    if let Some(id) = host_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("PIULINK_HOST_ID")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+    {
+        return Some(format!("id:{}", id.to_ascii_lowercase()));
+    }
+    if is_loopback_host(host) {
+        // Ephemeral P2P loopback tunnels (127.x.y.z / ::1 / localhost) must never
+        // collide in pinned_hosts.json under bare loopback IP.
+        return None;
+    }
+    let bare = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    (!bare.is_empty()).then_some(bare)
+}
+
+fn lookup_pinned_host_from(path: &Path, store_key: &str) -> Result<Option<String>> {
+    let key = store_key.trim().to_ascii_lowercase();
+    let map = load_pinned_hosts_from(path)?;
+    match map.get(&key) {
+        Some(pin) => Ok(Some(normalize_sha256_pin(pin)?)),
+        None => Ok(None),
+    }
+}
+
+fn verify_or_pin_host_at(
+    path: &Path,
+    store_key: Option<&str>,
+    pin: &str,
+    allow_new: bool,
+) -> Result<String> {
+    let normalized = normalize_sha256_pin(pin)?;
+    let Some(key) = store_key.map(str::trim).filter(|s| !s.is_empty()) else {
+        if !allow_new {
+            bail!(
+                "ephemeral loopback host has no logical host ID; pass --host-pin / PIULINK_HOST_PIN"
+            );
+        }
+        return Ok(normalized);
+    };
+    let canon_key = key.to_ascii_lowercase();
+    let mut map = load_pinned_hosts_from(path)?;
+    if let Some(existing) = map.get(&canon_key) {
+        let existing_norm = normalize_sha256_pin(existing)?;
+        if existing_norm != normalized {
+            bail!(
+                "TLS certificate fingerprint mismatch for {canon_key} (pinned {existing_norm}, got {normalized}); possible MITM — re-pair explicitly if host identity rotated"
+            );
+        }
+        return Ok(existing_norm);
+    }
+    if !allow_new {
+        bail!(
+            "host {canon_key} is not paired/pinned; authorize or pair first, or pass --host-pin / PIULINK_HOST_PIN"
+        );
+    }
+    map.insert(canon_key, normalized.clone());
+    let serialized = serde_json::to_vec_pretty(&map)?;
+    write_private_file(path, &serialized)?;
+    Ok(normalized)
+}
+
+fn resolve_host_pin_from(
+    path: &Path,
+    host: &str,
+    store_key: Option<&str>,
+    explicit_pin: Option<&str>,
+) -> Result<String> {
+    if let Some(raw) = explicit_pin.map(str::trim).filter(|s| !s.is_empty()) {
+        let pin = normalize_sha256_pin(raw)?;
+        if let Some(key) = store_key {
+            if let Some(existing) = lookup_pinned_host_from(path, key)? {
+                if existing != pin {
+                    bail!(
+                        "explicit --host-pin does not match pinned fingerprint for {host} (pinned {existing}, given {pin})"
+                    );
+                }
+            }
+        }
+        return Ok(pin);
+    }
+    if let Ok(env_pin) = std::env::var("PIULINK_HOST_PIN") {
+        let trimmed = env_pin.trim();
+        if !trimmed.is_empty() {
+            let pin = normalize_sha256_pin(trimmed)?;
+            if let Some(key) = store_key {
+                if let Some(existing) = lookup_pinned_host_from(path, key)? {
+                    if existing != pin {
+                        bail!(
+                            "PIULINK_HOST_PIN does not match pinned fingerprint for {host} (pinned {existing}, env {pin})"
+                        );
+                    }
+                }
+            }
+            return Ok(pin);
+        }
+    }
+    if let Some(key) = store_key {
+        if let Some(existing) = lookup_pinned_host_from(path, key)? {
+            return Ok(existing);
+        }
+    }
+    Err(anyhow::anyhow!(
+        "no pinned TLS fingerprint for host {host}; pair/authorize first or pass --host-pin / PIULINK_HOST_PIN"
+    ))
+}
+
+pub fn pair_and_pin_host(target: &str, pin_arg: Option<&str>, timeout: Duration) -> Result<String> {
+    let (host, _) = parse_target(target)?;
+    let _ = ClientIdentity::load_or_create()?;
+    let store_path = pinned_hosts_path();
+    let store_key = pinned_host_store_key(&host, None);
+
+    let explicit_hex = pin_arg
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|s| s.to_ascii_uppercase())
+        .or_else(|| {
+            std::env::var("PIULINK_HOST_PIN")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+
+    if let Some(ref hex_pin) = explicit_hex {
+        let normalized = normalize_sha256_pin(hex_pin)?;
+        return verify_or_pin_host_at(&store_path, store_key.as_deref(), &normalized, true);
+    }
+
+    let trust_first_use = std::env::var("PIULINK_TRUST_FIRST_USE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+    if !trust_first_use {
+        bail!(
+            "refusing unauthenticated pin lookup for {host}; pass explicit --pin <64-hex> / PIULINK_HOST_PIN or set PIULINK_TRUST_FIRST_USE=1"
+        );
+    }
+    let companion_pin = read_companion_host_pin(&host, 48011, timeout)?;
+    verify_or_pin_host_at(&store_path, store_key.as_deref(), &companion_pin, true)
+}
+
 pub fn identity_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+        .unwrap_or_else(|| std::env::temp_dir().join("piulink-client"));
     home.join("Library/Application Support/PiuLink/client-identity")
 }
 
@@ -71,16 +320,11 @@ impl ClientIdentity {
                 fingerprint: fp,
             });
         }
-        fs::create_dir_all(&dir)?;
+        ensure_private_dir(&dir)?;
         let generated = generate_client_identity(None, None)
             .map_err(|e| anyhow::anyhow!("generate client TLS identity: {e}"))?;
-        fs::write(&cert_path, &generated.cert_pem)?;
-        fs::write(&key_path, generated.pkcs8_pem.as_slice())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-        }
+        write_private_file(&cert_path, &generated.cert_pem)?;
+        write_private_file(&key_path, generated.pkcs8_pem.as_slice())?;
         let fp = cert_fingerprint_hex(&generated.cert_pem)?;
         Ok(Self {
             cert_pem: generated.cert_pem,
@@ -89,14 +333,16 @@ impl ClientIdentity {
         })
     }
 
-    pub fn rustls_config(&self) -> Result<Arc<rustls::ClientConfig>> {
-        self.rustls_config_pinned(None)
-    }
-
     pub fn rustls_config_pinned(
         &self,
         expected_host_pin: Option<&str>,
     ) -> Result<Arc<rustls::ClientConfig>> {
+        let pin = expected_host_pin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("refusing unpinned TLS connection without host SHA-256 fingerprint"))?;
+        let normalized_pin = normalize_sha256_pin(pin)?;
+
         let certs = certificates_from_pem(&self.cert_pem)
             .map_err(|_| anyhow::anyhow!("parse client cert PEM failed"))?;
         let mut key_reader = std::io::Cursor::new(&self.key_pem);
@@ -111,12 +357,9 @@ impl ClientIdentity {
             .context("configure rustls protocol versions")?;
 
         let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
-            match expected_host_pin.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(pin) => Arc::new(PinnedHostCertVerifier {
-                    expected_sha256_upper: pin.to_ascii_uppercase(),
-                }),
-                None => Arc::new(SelfSignedHostVerifier),
-            };
+            Arc::new(PinnedHostCertVerifier {
+                expected_sha256_upper: normalized_pin,
+            });
 
         let config = builder
             .dangerous()
@@ -130,7 +373,7 @@ impl ClientIdentity {
 /// Sign device-access proof using a persistent P-256 key (fallback when PiuLinkDeviceSigner is absent).
 pub fn sign_device_access_proof(host_pin: &str, nonce: &str, stream_pin: &str) -> Result<String> {
     let dir = identity_dir();
-    fs::create_dir_all(&dir)?;
+    ensure_private_dir(&dir)?;
     let key_path = dir.join("device-access-p256.pk8");
     let rng = ring::rand::SystemRandom::new();
     let pkcs8_bytes = if key_path.is_file() {
@@ -138,12 +381,7 @@ pub fn sign_device_access_proof(host_pin: &str, nonce: &str, stream_pin: &str) -
     } else {
         let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
             .map_err(|_| anyhow::anyhow!("failed to generate P-256 key"))?;
-        fs::write(&key_path, doc.as_ref())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-        }
+        write_private_file(&key_path, doc.as_ref())?;
         doc.as_ref().to_vec()
     };
     let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8_bytes, &rng)
@@ -180,7 +418,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedHostCertVerifier {
         _intermediates: &[rustls::pki_types::CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
+        now: rustls::pki_types::UnixTime,
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         // Hosts advertise the SHA-256 of the certificate's SPKI (not the whole
         // certificate DER), matching the Android/Windows/Linux pin verifiers.
@@ -192,6 +430,20 @@ impl rustls::client::danger::ServerCertVerifier for PinnedHostCertVerifier {
         if !rest.is_empty() {
             return Err(rustls::Error::General(
                 "host certificate has trailing data".into(),
+            ));
+        }
+        const CLOCK_SKEW_SECS: i64 = 300;
+        let now_secs = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+        let not_before = parsed.validity().not_before.timestamp();
+        let not_after = parsed.validity().not_after.timestamp();
+        if now_secs.saturating_add(CLOCK_SKEW_SECS) < not_before {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidYet,
+            ));
+        }
+        if now_secs.saturating_sub(CLOCK_SKEW_SECS) > not_after {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Expired,
             ));
         }
         let digest = Sha256::digest(parsed.public_key().raw);
@@ -213,51 +465,6 @@ impl rustls::client::danger::ServerCertVerifier for PinnedHostCertVerifier {
                 "host public key SHA-256 fingerprint mismatch".into(),
             ))
         }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        #[allow(deprecated)]
-        let algs = &rustls::crypto::ring::default_provider().signature_verification_algorithms;
-        rustls::crypto::verify_tls12_signature(message, cert, dss, algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        #[allow(deprecated)]
-        let algs = &rustls::crypto::ring::default_provider().signature_verification_algorithms;
-        rustls::crypto::verify_tls13_signature(message, cert, dss, algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        #[allow(deprecated)]
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-#[derive(Debug)]
-struct SelfSignedHostVerifier;
-
-impl rustls::client::danger::ServerCertVerifier for SelfSignedHostVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -418,13 +625,14 @@ fn https_get_mtls(
     https_port: u16,
     path: &str,
     identity: &ClientIdentity,
+    expected_host_pin: &str,
     timeout: Duration,
 ) -> Result<String> {
     let tcp = connect_with_timeout(host, https_port, timeout)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
 
-    let cfg = identity.rustls_config()?;
+    let cfg = identity.rustls_config_pinned(Some(expected_host_pin))?;
     let server_name = ServerName::try_from(host.to_string())
         .or_else(|_| ServerName::try_from("localhost".to_string()))
         .map_err(|e| anyhow::anyhow!("invalid TLS server name: {e}"))?;
@@ -448,7 +656,9 @@ pub fn fetch_server_info(host: &str, http_port: u16, timeout: Duration) -> Resul
     let body = http_get_plain(host, port, "/serverinfo", timeout)?;
     let parsed =
         parse_server_info(&body).map_err(|e| anyhow::anyhow!("parse /serverinfo XML: {e}"))?;
-    let https_port = parsed.https_port.unwrap_or_else(|| port.saturating_sub(5));
+    let https_port = parsed.https_port.ok_or_else(|| {
+        anyhow::anyhow!("/serverinfo from {host}:{port} did not advertise an HTTPS port")
+    })?;
     Ok(HostServerSummary {
         host: host.to_string(),
         http_port: port,
@@ -461,16 +671,30 @@ pub fn fetch_server_info(host: &str, http_port: u16, timeout: Duration) -> Resul
 }
 
 pub fn fetch_app_list(target: &str, timeout: Duration) -> Result<Vec<RemoteApp>> {
+    fetch_app_list_with_pin(target, None, timeout)
+}
+
+pub fn fetch_app_list_with_pin(
+    target: &str,
+    explicit_pin: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<RemoteApp>> {
     let (host, http_port) = parse_target(target)?;
-    let https_port = fetch_server_info(&host, http_port, timeout)
-        .map(|s| s.https_port)
-        .unwrap_or_else(|_| http_port.saturating_sub(5));
+    let info = fetch_server_info(&host, http_port, timeout)
+        .context("query host /serverinfo for HTTPS port")?;
+    let store_key = pinned_host_store_key(&host, None);
+    let host_pin = resolve_host_pin_from(
+        &pinned_hosts_path(),
+        &host,
+        store_key.as_deref(),
+        explicit_pin,
+    )?;
     let identity = ClientIdentity::load_or_create()?;
     let path = format!(
         "/applist?uniqueid={CLIENT_UNIQUE_ID}&uuid={}",
         uuid::Uuid::new_v4().simple()
     );
-    let body = https_get_mtls(&host, https_port, &path, &identity, timeout)?;
+    let body = https_get_mtls(&host, info.https_port, &path, &identity, &host_pin, timeout)?;
     parse_app_list_xml(&body)
 }
 
@@ -498,16 +722,30 @@ fn parse_app_list_xml(xml: &str) -> Result<Vec<RemoteApp>> {
 }
 
 pub fn quit_remote_app(target: &str, timeout: Duration) -> Result<()> {
+    quit_remote_app_with_pin(target, None, timeout)
+}
+
+pub fn quit_remote_app_with_pin(
+    target: &str,
+    explicit_pin: Option<&str>,
+    timeout: Duration,
+) -> Result<()> {
     let (host, http_port) = parse_target(target)?;
-    let https_port = fetch_server_info(&host, http_port, timeout)
-        .map(|s| s.https_port)
-        .unwrap_or_else(|_| http_port.saturating_sub(5));
+    let info = fetch_server_info(&host, http_port, timeout)
+        .context("query host /serverinfo for HTTPS port")?;
+    let store_key = pinned_host_store_key(&host, None);
+    let host_pin = resolve_host_pin_from(
+        &pinned_hosts_path(),
+        &host,
+        store_key.as_deref(),
+        explicit_pin,
+    )?;
     let identity = ClientIdentity::load_or_create()?;
     let path = format!(
         "/cancel?uniqueid={CLIENT_UNIQUE_ID}&uuid={}",
         uuid::Uuid::new_v4().simple()
     );
-    let body = https_get_mtls(&host, https_port, &path, &identity, timeout)?;
+    let body = https_get_mtls(&host, info.https_port, &path, &identity, &host_pin, timeout)?;
     let doc = Document::parse(&body).map_err(|e| anyhow::anyhow!("parse /cancel XML: {e}"))?;
     let root = doc.root_element();
     if let Some(code) = root.attribute("status_code") {
@@ -523,18 +761,39 @@ pub fn quit_remote_app(target: &str, timeout: Duration) -> Result<()> {
 /// `cfg` with `rtsp_url`, `ri_key`, `ri_key_id`, `app_version`, `server_codec_modes`.
 pub fn negotiate_stream_session(cfg: &mut PlayerConfig, timeout: Duration) -> Result<()> {
     let (host, http_port) = parse_target(&cfg.endpoint)?;
-    let info = fetch_server_info(&host, http_port, timeout).ok();
-    let https_port = info
-        .as_ref()
-        .map(|s| s.https_port)
-        .unwrap_or_else(|| http_port.saturating_sub(5));
+    let info = match fetch_server_info(&host, http_port, timeout) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            if cfg.https_port.is_some() {
+                None
+            } else {
+                return Err(err).context("query host /serverinfo before TLS stream negotiation");
+            }
+        }
+    };
+    let https_port = cfg
+        .https_port
+        .or_else(|| info.as_ref().map(|s| s.https_port))
+        .ok_or_else(|| anyhow::anyhow!("missing HTTPS port from /serverinfo and --https-port"))?;
+    let store_key = pinned_host_store_key(&host, None);
+    let host_pin = resolve_host_pin_from(
+        &pinned_hosts_path(),
+        &host,
+        store_key.as_deref(),
+        cfg.host_pin.as_deref(),
+    )?;
     let identity = ClientIdentity::load_or_create()?;
 
     let wanted_app = cfg.app_name.as_deref().unwrap_or("Desktop").trim();
     let app_id = if let Ok(parsed_id) = wanted_app.parse::<u32>() {
         parsed_id
     } else {
-        let apps = fetch_app_list(&cfg.endpoint, timeout).unwrap_or_default();
+        let applist_path = format!(
+            "/applist?uniqueid={CLIENT_UNIQUE_ID}&uuid={}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let applist_xml = https_get_mtls(&host, https_port, &applist_path, &identity, &host_pin, timeout)?;
+        let apps = parse_app_list_xml(&applist_xml).unwrap_or_default();
         apps.iter()
             .find(|a| a.title.eq_ignore_ascii_case(wanted_app))
             .or_else(|| apps.first())
@@ -639,7 +898,7 @@ pub fn negotiate_stream_session(cfg: &mut PlayerConfig, timeout: Duration) -> Re
         cfg.fps,
     );
 
-    let body = https_get_mtls(&host, https_port, &path, &identity, timeout)?;
+    let body = https_get_mtls(&host, https_port, &path, &identity, &host_pin, timeout)?;
 
     let doc = Document::parse(&body)
         .map_err(|e| anyhow::anyhow!("parse {verb} XML: {e}"))?;
@@ -726,7 +985,72 @@ pub fn authorize_device_access(
     request_approval: bool,
     timeout: Duration,
 ) -> Result<serde_json::Value> {
-    let host_pin = read_companion_host_pin(host, companion_port, timeout)?;
+    authorize_device_access_with_pin(host, companion_port, password, request_approval, None, timeout)
+}
+
+fn resolve_authorize_pin_with_tofu(
+    store_path: &Path,
+    host: &str,
+    host_id: Option<&str>,
+    explicit_pin: Option<&str>,
+    trust_first_use: bool,
+    probe_pin: impl FnOnce() -> Result<String>,
+) -> Result<(String, bool)> {
+    let store_key = pinned_host_store_key(host, host_id);
+    let has_explicit = explicit_pin.map(str::trim).is_some_and(|s| !s.is_empty())
+        || std::env::var("PIULINK_HOST_PIN")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+    if has_explicit {
+        // Explicit pin mismatch against a previously pinned host must fail closed
+        // and never fall through to TOFU.
+        let pinned = resolve_host_pin_from(store_path, host, store_key.as_deref(), explicit_pin)?;
+        return Ok((pinned, false));
+    }
+    if let Some(ref key) = store_key {
+        if let Some(existing) = lookup_pinned_host_from(store_path, key)? {
+            return Ok((existing, false));
+        }
+    }
+    if !trust_first_use {
+        bail!(
+            "host {host} is not paired/pinned; refusing unauthenticated companion 0x02 pin read without --host-pin / PIULINK_HOST_PIN or PIULINK_TRUST_FIRST_USE=1"
+        );
+    }
+    let probed = probe_pin()?;
+    if let Some(ref key) = store_key {
+        if let Some(existing) = lookup_pinned_host_from(store_path, key)? {
+            if existing != probed {
+                bail!(
+                    "Host certificate fingerprint mismatch for {host} (pinned {existing}, advertised {probed}); possible MITM"
+                );
+            }
+        }
+    }
+    Ok((probed, true))
+}
+
+pub fn authorize_device_access_with_pin(
+    host: &str,
+    companion_port: u16,
+    password: Option<&str>,
+    request_approval: bool,
+    explicit_pin: Option<&str>,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
+    let store_path = pinned_hosts_path();
+    let trust_first_use = std::env::var("PIULINK_TRUST_FIRST_USE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+    let store_key = pinned_host_store_key(host, None);
+    let (host_pin, used_tofu) = resolve_authorize_pin_with_tofu(
+        &store_path,
+        host,
+        None,
+        explicit_pin,
+        trust_first_use,
+        || read_companion_host_pin(host, companion_port, timeout),
+    )?;
     let identity = ClientIdentity::load_or_create()?;
     let tls_cfg = identity.rustls_config_pinned(Some(&host_pin))?;
 
@@ -775,6 +1099,9 @@ pub fn authorize_device_access(
     write_access_frame(&mut tls, &payload)?;
 
     let mut reply = read_access_frame(&mut tls)?;
+    if used_tofu && reply.get("status").and_then(|s| s.as_str()) == Some("Authorized") {
+        let _ = verify_or_pin_host_at(&store_path, store_key.as_deref(), &host_pin, true)?;
+    }
     if let Some(obj) = reply.as_object_mut() {
         obj.insert(
             "hostFingerprint".to_owned(),
@@ -859,9 +1186,10 @@ fn companion_get_inventory(
     host: &str,
     companion_port: u16,
     identity: &ClientIdentity,
+    expected_host_pin: &str,
     timeout: Duration,
 ) -> Result<serde_json::Value> {
-    let tls_cfg = identity.rustls_config()?;
+    let tls_cfg = identity.rustls_config_pinned(Some(expected_host_pin))?;
     let tcp = connect_with_timeout(host, companion_port, timeout)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
@@ -909,11 +1237,18 @@ fn resolve_companion_display_id(
     host: &str,
     companion_port: u16,
     identity: &ClientIdentity,
+    expected_host_pin: &str,
     timeout: Duration,
     preferred: Option<&str>,
 ) -> Option<String> {
-    let inventory = companion_get_inventory(host, companion_port, identity, timeout)
-        .unwrap_or(serde_json::Value::Null);
+    let inventory = companion_get_inventory(
+        host,
+        companion_port,
+        identity,
+        expected_host_pin,
+        timeout,
+    )
+    .unwrap_or(serde_json::Value::Null);
     pick_display_id_from_inventory(&inventory, preferred)
 }
 
@@ -931,9 +1266,17 @@ pub fn prepare_companion_display(
     identity: &ClientIdentity,
     timeout: Duration,
 ) -> Result<String> {
+    let store_key = pinned_host_store_key(host, None);
+    let host_pin = resolve_host_pin_from(&pinned_hosts_path(), host, store_key.as_deref(), None)?;
     let request_id = uuid::Uuid::new_v4().to_string();
-    let resolved_display =
-        resolve_companion_display_id(host, companion_port, identity, timeout, display_id);
+    let resolved_display = resolve_companion_display_id(
+        host,
+        companion_port,
+        identity,
+        &host_pin,
+        timeout,
+        display_id,
+    );
     let body_val = build_display_select_payload(
         &request_id,
         resolved_display.as_deref(),
@@ -943,7 +1286,7 @@ pub fn prepare_companion_display(
     );
     let body = body_val.to_string();
 
-    let tls_cfg = identity.rustls_config()?;
+    let tls_cfg = identity.rustls_config_pinned(Some(&host_pin))?;
     let tcp = connect_with_timeout(host, companion_port, timeout)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
@@ -1022,7 +1365,7 @@ mod pinned_verifier_tests {
         assert_eq!(spki_pin.len(), 64);
         assert_ne!(spki_pin, cert_pin);
         let name = ServerName::try_from("localhost").unwrap();
-        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_797_786_498));
+        let now = UnixTime::now();
 
         let verifier = PinnedHostCertVerifier {
             expected_sha256_upper: spki_pin,
@@ -1045,7 +1388,7 @@ mod pinned_verifier_tests {
     fn pinned_verifier_rejects_wrong_pin_and_malformed_certificate() {
         let (leaf, spki_pin, _) = test_certificate();
         let name = ServerName::try_from("localhost").unwrap();
-        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_797_786_498));
+        let now = UnixTime::now();
 
         let wrong = PinnedHostCertVerifier {
             expected_sha256_upper: "0".repeat(64),
@@ -1061,6 +1404,181 @@ mod pinned_verifier_tests {
         assert!(verifier
             .verify_server_cert(&malformed, &[], &name, &[], now)
             .is_err());
+    }
+
+    #[test]
+    fn rustls_config_pinned_fails_closed_without_valid_pin() {
+        let generated = generate_client_identity(None, None).unwrap();
+        let identity = ClientIdentity {
+            cert_pem: generated.cert_pem,
+            key_pem: generated.pkcs8_pem.to_vec(),
+            fingerprint: "0".repeat(64),
+        };
+        assert!(identity.rustls_config_pinned(None).is_err());
+        assert!(identity.rustls_config_pinned(Some("")).is_err());
+        assert!(identity.rustls_config_pinned(Some("not-hex")).is_err());
+        assert!(identity.rustls_config_pinned(Some(&"a".repeat(64))).is_ok());
+    }
+
+    #[test]
+    fn pinned_hosts_store_enforces_pinning_and_rejects_rotation_mismatch() {
+        let tmp = std::env::temp_dir().join(format!("piulink-pin-test-{}", uuid::Uuid::new_v4()));
+        let store = tmp.join("pinned_hosts.json");
+        let pin_a = "A".repeat(64);
+        let pin_b = "B".repeat(64);
+
+        assert!(resolve_host_pin_from(&store, "192.168.1.50", Some("192.168.1.50"), None).is_err());
+        assert!(verify_or_pin_host_at(&store, Some("192.168.1.50"), &pin_a, false).is_err());
+        assert_eq!(
+            verify_or_pin_host_at(&store, Some("192.168.1.50"), &pin_a, true).unwrap(),
+            pin_a
+        );
+        assert_eq!(
+            resolve_host_pin_from(&store, "192.168.1.50", Some("192.168.1.50"), None).unwrap(),
+            pin_a
+        );
+        assert!(verify_or_pin_host_at(&store, Some("192.168.1.50"), &pin_b, true).is_err());
+        assert!(
+            resolve_host_pin_from(&store, "192.168.1.50", Some("192.168.1.50"), Some(&pin_b))
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pinned_verifier_enforces_certificate_validity_window_with_skew() {
+        let (leaf, spki_pin, _) = test_certificate();
+        let name = ServerName::try_from("localhost").unwrap();
+        let verifier = PinnedHostCertVerifier {
+            expected_sha256_upper: spki_pin,
+        };
+        let (_, parsed) = x509_parser::parse_x509_certificate(leaf.as_ref()).unwrap();
+        let nb = parsed.validity().not_before.timestamp();
+        let na = parsed.validity().not_after.timestamp();
+
+        // Within validity window and within +-300s clock skew succeeds.
+        let valid_now = UnixTime::since_unix_epoch(Duration::from_secs(u64::try_from(nb + 60).unwrap_or(0)));
+        assert!(verifier.verify_server_cert(&leaf, &[], &name, &[], valid_now).is_ok());
+
+        let skew_before = UnixTime::since_unix_epoch(Duration::from_secs(u64::try_from((nb - 200).max(0)).unwrap_or(0)));
+        assert!(verifier.verify_server_cert(&leaf, &[], &name, &[], skew_before).is_ok());
+
+        let skew_after = UnixTime::since_unix_epoch(Duration::from_secs(u64::try_from(na + 200).unwrap_or(0)));
+        assert!(verifier.verify_server_cert(&leaf, &[], &name, &[], skew_after).is_ok());
+
+        // Outside +-300s clock skew is rejected.
+        if nb > 1000 {
+            let too_early = UnixTime::since_unix_epoch(Duration::from_secs(u64::try_from(nb - 600).unwrap()));
+            assert!(verifier.verify_server_cert(&leaf, &[], &name, &[], too_early).is_err());
+        }
+        let expired = UnixTime::since_unix_epoch(Duration::from_secs(u64::try_from(na + 600).unwrap_or(u64::MAX)));
+        assert!(verifier.verify_server_cert(&leaf, &[], &name, &[], expired).is_err());
+    }
+
+    #[test]
+    fn loopback_p2p_explicit_pin_does_not_collide_in_pin_store() {
+        let tmp = std::env::temp_dir().join(format!("piulink-loopback-pin-{}", uuid::Uuid::new_v4()));
+        let store = tmp.join("pinned_hosts.json");
+        let pin_host1 = "A".repeat(64);
+        let pin_host2 = "B".repeat(64);
+
+        // Bare loopback has store_key = None unless logical host ID is supplied.
+        assert_eq!(pinned_host_store_key("127.0.0.1", None), None);
+        assert_eq!(pinned_host_store_key("localhost", None), None);
+        assert_eq!(pinned_host_store_key("::1", None), None);
+        assert_eq!(
+            pinned_host_store_key("127.0.0.1", Some("Host-UUID-1")).as_deref(),
+            Some("id:host-uuid-1")
+        );
+
+        // Two different P2P hosts tunneled over 127.0.0.1 with explicit --host-pin succeed without colliding.
+        assert_eq!(
+            resolve_host_pin_from(&store, "127.0.0.1", None, Some(&pin_host1)).unwrap(),
+            pin_host1
+        );
+        assert_eq!(
+            resolve_host_pin_from(&store, "127.0.0.1", None, Some(&pin_host2)).unwrap(),
+            pin_host2
+        );
+        assert!(!store.exists(), "ephemeral loopback pins must not pollute pinned_hosts.json");
+
+        // Logical host IDs isolate cleanly in pinned_hosts.json even when both tunnel through 127.0.0.1.
+        let k1 = pinned_host_store_key("127.0.0.1", Some("host-1")).unwrap();
+        let k2 = pinned_host_store_key("127.0.0.1", Some("host-2")).unwrap();
+        verify_or_pin_host_at(&store, Some(&k1), &pin_host1, true).unwrap();
+        verify_or_pin_host_at(&store, Some(&k2), &pin_host2, true).unwrap();
+        assert_eq!(resolve_host_pin_from(&store, "127.0.0.1", Some(&k1), None).unwrap(), pin_host1);
+        assert_eq!(resolve_host_pin_from(&store, "127.0.0.1", Some(&k2), None).unwrap(), pin_host2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn authorize_device_access_rejects_unpinned_host_without_explicit_pin_or_tofu() {
+        let tmp = std::env::temp_dir().join(format!("piulink-auth-pin-{}", uuid::Uuid::new_v4()));
+        let store = tmp.join("pinned_hosts.json");
+        let pin_a = "C".repeat(64);
+        let pin_b = "D".repeat(64);
+
+        // Unpinned host with trust_first_use=false fails closed without invoking plaintext 0x02 probe.
+        let err = resolve_authorize_pin_with_tofu(&store, "192.168.1.99", None, None, false, || {
+            panic!("plaintext 0x02 probe must not be called when unpinned and TOFU is disabled");
+        });
+        assert!(err.is_err());
+
+        // Explicit pin succeeds without invoking 0x02 probe.
+        let (pin, used_tofu) = resolve_authorize_pin_with_tofu(
+            &store,
+            "192.168.1.99",
+            None,
+            Some(&pin_a),
+            false,
+            || panic!("0x02 probe must not run when explicit pin is provided"),
+        )
+        .unwrap();
+        assert_eq!(pin, pin_a);
+        assert!(!used_tofu);
+
+        // With trust_first_use=true on unpinned host, 0x02 probe runs.
+        let (tofu_pin, used_tofu) = resolve_authorize_pin_with_tofu(
+            &store,
+            "192.168.1.99",
+            None,
+            None,
+            true,
+            || Ok(pin_a.clone()),
+        )
+        .unwrap();
+        assert_eq!(tofu_pin, pin_a);
+        assert!(used_tofu);
+
+        // Once pinned, passing a conflicting explicit_pin must fail closed even with trust_first_use=true.
+        verify_or_pin_host_at(&store, Some("192.168.1.99"), &pin_a, true).unwrap();
+        let mismatch = resolve_authorize_pin_with_tofu(
+            &store,
+            "192.168.1.99",
+            None,
+            Some(&pin_b),
+            true,
+            || panic!("0x02 probe must not bypass conflicting explicit pin"),
+        );
+        assert!(mismatch.is_err());
+
+        // Once pinned, omitting explicit_pin returns the pinned key without running 0x02 probe.
+        let (saved_pin, saved_tofu) = resolve_authorize_pin_with_tofu(
+            &store,
+            "192.168.1.99",
+            None,
+            None,
+            true,
+            || panic!("0x02 probe must not run for already-pinned host"),
+        )
+        .unwrap();
+        assert_eq!(saved_pin, pin_a);
+        assert!(!saved_tofu);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
 

@@ -2,6 +2,15 @@ import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { KeyOption, KeyPair, loadKeyMappings, saveKeyMappings } from '../service/KeyMappings';
 import { keyboardCatalog } from '../service/KeyMappingCatalog';
 
+const RESERVED_SYSTEM_KEYS = new Set<number>([
+  0x10, 0xa0, 0xa1, // Shift / LShift / RShift
+  0x11, 0xa2, 0xa3, // Ctrl / LCtrl / RCtrl
+  0x12, 0xa4, 0xa5, // Alt / LAlt / RAlt
+  0x1b,             // Esc (Menu key)
+  0x2c,             // PrintScreen
+  0x5b, 0x5c,       // LWin / RWin
+]);
+
 @Component
 struct KeyMappingPage {
   @State private rows: KeyPair[] = [];
@@ -81,7 +90,7 @@ struct KeyMappingPage {
     }
   }
 
-  private save(): void {
+  private async save(): Promise<void> {
     if (this.source === 0 || this.target === 0 || this.source === this.target) {
       this.error = '请选择两个不同的按键';
       return;
@@ -89,10 +98,45 @@ struct KeyMappingPage {
     const rows = this.rows.filter((row: KeyPair) => row.from !== this.original);
     if (rows.some((row: KeyPair) => row.from === this.source)) {
       this.error = '这个本地按键已有映射，请编辑对应项';
+      try {
+        await this.getUIContext().getPromptAction().showDialog({
+          title: '按键重复绑定',
+          message: `本地按键「${this.label(this.source)}」已存在映射规则，请先编辑或删除原规则。`,
+          buttons: [{ text: '知道了', color: '#315FDF' }]
+        });
+      } catch (_dlgErr) {
+        // ignore dialog error
+      }
       return;
     }
+
+    const warnings: string[] = [];
+    if (RESERVED_SYSTEM_KEYS.has(this.source)) {
+      warnings.push(`「${this.label(this.source)}」属于系统/串流常用保留键，重映射可能影响菜单呼出或组合快捷键使用。`);
+    }
+    if (rows.some((row: KeyPair) => row.from === this.target || row.to === this.source)) {
+      warnings.push(`当前规则与已有映射存在链式或交叉关联（单次按键不会二次转发）。`);
+    }
+    if (warnings.length > 0) {
+      try {
+        const res = await this.getUIContext().getPromptAction().showDialog({
+          title: '按键冲突提示',
+          message: warnings.join('\n') + '\n\n确定仍要保存这条映射吗？',
+          buttons: [
+            { text: '取消', color: '#666666' },
+            { text: '仍然保存', color: '#315FDF' }
+          ]
+        });
+        if (res.index !== 1) {
+          return;
+        }
+      } catch (_dlgErr) {
+        return;
+      }
+    }
+
     rows.push(new KeyPair(this.source, this.target));
-    this.persist(rows);
+    await this.persist(rows);
   }
 
   build() {

@@ -7,7 +7,7 @@ use uuid::Uuid;
 pub fn certificate(pem: &[u8]) -> Result<CertificateDer<'static>> {
     let certs = rustls_pemfile::certs(&mut &pem[..]).collect::<std::io::Result<Vec<_>>>()?;
     ensure!(certs.len() == 1, "expected one certificate");
-    Ok(certs.into_iter().next().unwrap())
+    certs.into_iter().next().context("expected one certificate")
 }
 
 pub fn enabled(device: &Value) -> bool {

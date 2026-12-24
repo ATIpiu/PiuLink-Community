@@ -1,9 +1,12 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -13,14 +16,28 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use piulink_tunnel::assist_p2p::{self, AssistP2pHandle, PeerOffer};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const MAX_TRANSFER_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SHELL_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADER_LINES: usize = 64;
 const MAX_CONCURRENT_CONNS: usize = 8;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x00000001;
+const MOVEFILE_WRITE_THROUGH: u32 = 0x00000008;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn MoveFileExW(
+        lpExistingFileName: *const u16,
+        lpNewFileName: *const u16,
+        dwFlags: u32,
+    ) -> i32;
+}
 
 fn system_root_dir() -> PathBuf {
     std::env::var_os("SystemRoot")
@@ -114,8 +131,6 @@ impl ShellWorker {
             .args([
                 "-NoLogo",
                 "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
                 "-Command",
                 "-",
             ])
@@ -168,7 +183,9 @@ impl ShellWorker {
         expected_gen: u64,
     ) -> Result<(bool, String), String> {
         while self.line_rx.try_recv().is_ok() {}
-        let marker = format!("__PL_P2P_DONE_{:08x}__", rand::random::<u32>());
+        let mut token_bytes = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut token_bytes);
+        let marker = format!("__PL_P2P_DONE_{}__", hex_lower(&token_bytes));
         let payload = format!("{cmd}\r\nWrite-Output \"{marker}\"\r\n");
         self.stdin
             .write_all(payload.as_bytes())
@@ -177,6 +194,8 @@ impl ShellWorker {
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(500));
         let mut lines = Vec::new();
+        let mut acc_bytes: usize = 0;
+        let mut truncated = false;
         while Instant::now() < deadline {
             if interrupt_gen.load(Ordering::Acquire) != expected_gen {
                 return Err("shell interrupted".into());
@@ -184,10 +203,22 @@ impl ShellWorker {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.line_rx.recv_timeout(left.min(Duration::from_millis(150))) {
                 Ok(line) => {
-                    if line.trim() == marker {
-                        return Ok((true, lines.join("\n")));
+                    if line.trim_end_matches('\r') == marker {
+                        let mut out = lines.join("\n");
+                        if truncated {
+                            out.push_str("\n...[output truncated at 2 MiB limit]");
+                        }
+                        return Ok((true, out));
                     }
-                    lines.push(line);
+                    if !truncated {
+                        let add = line.len().saturating_add(1);
+                        if acc_bytes.saturating_add(add) <= MAX_SHELL_OUTPUT_BYTES {
+                            acc_bytes += add;
+                            lines.push(line);
+                        } else {
+                            truncated = true;
+                        }
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -195,7 +226,11 @@ impl ShellWorker {
                 }
             }
         }
-        Ok((false, lines.join("\n")))
+        let mut out = lines.join("\n");
+        if truncated {
+            out.push_str("\n...[output truncated at 2 MiB limit]");
+        }
+        Ok((false, out))
     }
 
     fn kill(mut self) {
@@ -216,10 +251,19 @@ fn terminate_process_tree(pid: u32) {
         .status();
 }
 
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct SharedState {
     token: String,
     port: u16,
     shell: Mutex<Option<ShellWorker>>,
+    shell_needs_reset: AtomicBool,
     active_shell_pid: AtomicU32,
     interrupt_gen: AtomicU64,
     p2p: Mutex<Option<AssistP2pHandle>>,
@@ -262,6 +306,7 @@ impl LocalAssistService {
             token,
             port,
             shell: Mutex::new(None),
+            shell_needs_reset: AtomicBool::new(false),
             active_shell_pid: AtomicU32::new(0),
             interrupt_gen: AtomicU64::new(0),
             p2p: Mutex::new(None),
@@ -281,17 +326,22 @@ impl LocalAssistService {
                     }
                     if let Ok(mut stream) = incoming {
                         let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                        let guard = ConnGuard(active_conns.clone());
                         if prev >= MAX_CONCURRENT_CONNS {
-                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                            drop(guard);
                             write_json(&mut stream, 503, r#"{"ok":false,"error":"too many connections"}"#);
                             continue;
                         }
                         let st = shared_bg.clone();
-                        let counter = active_conns.clone();
-                        let _ = thread::Builder::new().spawn(move || {
-                            handle_connection(stream, &st);
-                            counter.fetch_sub(1, Ordering::AcqRel);
-                        });
+                        if thread::Builder::new()
+                            .spawn(move || {
+                                let _conn_guard = guard;
+                                handle_connection(stream, &st);
+                            })
+                            .is_err()
+                        {
+                            // Closure was not launched; `guard` may still be dropped by `spawn` or here if moved.
+                        }
                     }
                 }
             })
@@ -468,6 +518,12 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                     return;
                 }
             };
+            if state.shell_needs_reset.swap(false, Ordering::AcqRel) {
+                state.active_shell_pid.store(0, Ordering::Release);
+                if let Some(stale) = guard.take() {
+                    stale.kill();
+                }
+            }
             let expected_gen = state.interrupt_gen.load(Ordering::Acquire);
             if guard.is_none() {
                 match ShellWorker::spawn() {
@@ -509,6 +565,7 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
         }
         ("POST", "/interrupt") => {
             state.interrupt_gen.fetch_add(1, Ordering::AcqRel);
+            state.shell_needs_reset.store(true, Ordering::Release);
             let pid = state.active_shell_pid.swap(0, Ordering::AcqRel);
             if pid != 0 {
                 terminate_process_tree(pid);
@@ -518,6 +575,7 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
             // until its timeout.
             if let Ok(mut guard) = state.shell.try_lock() {
                 if let Some(shell) = guard.take() {
+                    state.shell_needs_reset.store(false, Ordering::Release);
                     shell.kill();
                 }
             }
@@ -546,7 +604,11 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
             }
             if let Some(parent) = dest.parent() {
                 if !parent.as_os_str().is_empty() {
-                    let _ = fs::create_dir_all(parent);
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        let resp = serde_json::json!({ "ok": false, "error": format!("create directory failed: {e}") });
+                        write_json(&mut stream, 500, &resp.to_string());
+                        return;
+                    }
                 }
             }
             let tmp = dest.with_extension(format!("tmp.{:08x}", rand::random::<u32>()));
@@ -588,12 +650,14 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                     }
                 }
             }
-            let _ = file.flush();
-            drop(file);
-            if dest.exists() {
-                let _ = fs::remove_file(&dest);
+            if let Err(e) = file.flush() {
+                let _ = fs::remove_file(&tmp);
+                let resp = serde_json::json!({ "ok": false, "error": format!("flush failed: {e}") });
+                write_json(&mut stream, 500, &resp.to_string());
+                return;
             }
-            if let Err(e) = fs::rename(&tmp, &dest) {
+            drop(file);
+            if let Err(e) = atomic_replace_file(&tmp, &dest) {
                 let _ = fs::remove_file(&tmp);
                 let resp = serde_json::json!({ "ok": false, "error": format!("rename failed: {e}") });
                 write_json(&mut stream, 500, &resp.to_string());
@@ -632,7 +696,7 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                     return;
                 }
             };
-            if !meta.is_file() {
+            if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 write_json(&mut stream, 400, r#"{"ok":false,"error":"not a regular file"}"#);
                 return;
             }
@@ -642,11 +706,19 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                 return;
             }
             let mut hasher = Sha256::new();
+            let mut total_hashed: u64 = 0;
             let mut buf = [0u8; 64 * 1024];
             loop {
                 match file.read(&mut buf) {
                     Ok(0) => break,
-                    Ok(n) => hasher.update(&buf[..n]),
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        total_hashed = total_hashed.saturating_add(n as u64);
+                        if total_hashed > MAX_TRANSFER_BYTES {
+                            write_json(&mut stream, 413, r#"{"ok":false,"error":"file too large"}"#);
+                            return;
+                        }
+                    }
                     Err(_) => {
                         write_json(&mut stream, 500, r#"{"ok":false,"error":"read failed"}"#);
                         return;
@@ -654,26 +726,104 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                 }
             }
             let sha = hex_lower(&hasher.finalize());
-            if let Ok(mut f2) = File::open(&src) {
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nX-Sha256: {sha}\r\nConnection: close\r\n\r\n"
-                );
-                if stream.write_all(hdr.as_bytes()).is_err() {
-                    return;
-                }
-                while let Ok(n) = f2.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    if stream.write_all(&buf[..n]).is_err() {
-                        break;
-                    }
-                }
-                let _ = stream.flush();
+            if file.seek(SeekFrom::Start(0)).is_err() {
+                write_json(&mut stream, 500, r#"{"ok":false,"error":"seek failed"}"#);
+                return;
             }
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total_hashed}\r\nX-Sha256: {sha}\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(hdr.as_bytes()).is_err() {
+                return;
+            }
+            let mut remaining = total_hashed;
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(buf.len());
+                match file.read(&mut buf[..to_read]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if stream.write_all(&buf[..n]).is_err() {
+                            return;
+                        }
+                        remaining -= n as u64;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = stream.flush();
         }
         _ => write_json(&mut stream, 404, r#"{"ok":false,"error":"not found"}"#),
     }
+}
+
+fn to_wide_os(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn atomic_replace_file(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let src_w = to_wide_os(src.as_os_str());
+    let dest_w = to_wide_os(dest.as_os_str());
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dest_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn allowed_transfer_roots() -> Vec<PathBuf> {
+    let mut raw_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(custom) = std::env::var("PIULINK_ASSIST_TRANSFER_ROOTS") {
+        for part in custom.split(';') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                raw_roots.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    if raw_roots.is_empty() {
+        for key in ["USERPROFILE", "PUBLIC", "TEMP", "TMP"] {
+            if let Some(v) = std::env::var_os(key) {
+                if !v.is_empty() {
+                    raw_roots.push(PathBuf::from(v));
+                }
+            }
+        }
+        let pd = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        raw_roots.push(pd.join("PiuLink"));
+        raw_roots.push(pd.join("PiuLinkAssist"));
+        raw_roots.push(system_root_dir().join("Temp"));
+        raw_roots.push(std::env::temp_dir());
+    }
+    let mut out = Vec::new();
+    for root in raw_roots {
+        if let Ok(canon) = fs::canonicalize(&root) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+fn canonical_path_within_root(path: &Path, root: &Path) -> bool {
+    let p = path.to_string_lossy().to_ascii_lowercase();
+    let r = root.to_string_lossy().to_ascii_lowercase();
+    if p == r {
+        return true;
+    }
+    let r_slash = if r.ends_with('\\') || r.ends_with('/') {
+        r
+    } else {
+        format!("{r}\\")
+    };
+    p.starts_with(&r_slash)
 }
 
 fn validate_transfer_path(raw: &str) -> Result<PathBuf, &'static str> {
@@ -684,22 +834,73 @@ fn validate_transfer_path(raw: &str) -> Result<PathBuf, &'static str> {
     if trimmed.contains('\0') {
         return Err("invalid path character");
     }
-    if trimmed.starts_with(r"\\.\") || trimmed.starts_with(r"\\?\") {
-        return Err("device paths are not allowed");
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("UNC and device paths are not allowed");
     }
+    // Reject NTFS Alternate Data Streams (any ':' outside drive prefix `X:`)
+    let after_drive = if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        &trimmed[2..]
+    } else {
+        trimmed
+    };
+    if after_drive.contains(':') {
+        return Err("NTFS alternate data streams are not allowed");
+    }
+
     let path = PathBuf::from(trimmed);
-    if !path.is_absolute() {
-        return Err("path must be absolute");
+    let mut comps = path.components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Prefix(pfx)), Some(Component::RootDir)) => {
+            if !matches!(pfx.kind(), Prefix::Disk(_)) {
+                return Err("only local drive paths are allowed");
+            }
+        }
+        _ => return Err("path must be an absolute local drive path"),
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("parent directory traversal is not allowed");
     }
-    Ok(path)
+
+    // Reject reparse points along the path and any existing ancestors,
+    // and verify the deepest existing ancestor resolves inside an allowed root.
+    let mut existing_anchor: Option<PathBuf> = None;
+    for ancestor in path.ancestors() {
+        if let Ok(meta) = fs::symlink_metadata(ancestor) {
+            // Stop reparse check at drive root (e.g. `C:\`), which is not user-writable.
+            if ancestor.parent().is_some()
+                && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err("reparse points and symlinks are not allowed");
+            }
+            if existing_anchor.is_none() {
+                existing_anchor = Some(ancestor.to_path_buf());
+            }
+        }
+    }
+    let Some(anchor) = existing_anchor else {
+        return Err("no valid existing parent directory");
+    };
+    let Ok(canon_anchor) = fs::canonicalize(&anchor) else {
+        return Err("cannot resolve path");
+    };
+    let roots = allowed_transfer_roots();
+    if !roots
+        .iter()
+        .any(|r| canonical_path_within_root(&canon_anchor, r))
+    {
+        return Err("path outside allowed assist transfer directories");
+    }
+    let Ok(rel) = path.strip_prefix(&anchor) else {
+        return Err("invalid path structure");
+    };
+    Ok(canon_anchor.join(rel))
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if k == key {
             return Some(url_decode(v));
         }
@@ -748,4 +949,33 @@ fn write_json(stream: &mut TcpStream, status: u16, body: &str) {
     let _ = stream.write_all(hdr.as_bytes());
     let _ = stream.write_all(body.as_bytes());
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_transfer_path_blocks_unc_ads_traversal_and_system_dirs() {
+        assert!(validate_transfer_path(r"\\server\share\file.txt").is_err());
+        assert!(validate_transfer_path(r"\\.\C:\Windows\win.ini").is_err());
+        assert!(validate_transfer_path(r"\\?\C:\Windows\win.ini").is_err());
+        assert!(validate_transfer_path(r"C:\Temp\evil.txt:hidden").is_err());
+        assert!(validate_transfer_path(r"C:\Users\Public\..\Windows\System32\cmd.exe").is_err());
+        assert!(validate_transfer_path(r"C:\Windows\System32\drivers\etc\hosts").is_err());
+        assert!(validate_transfer_path("relative\\path.txt").is_err());
+
+        let temp_target = std::env::temp_dir().join("piulink_test_transfer_ok.txt");
+        let res = validate_transfer_path(&temp_target.to_string_lossy());
+        assert!(res.is_ok(), "temp path should be allowed: {res:?}");
+    }
+
+    #[test]
+    fn query_param_skips_flag_pairs_without_equals() {
+        assert_eq!(
+            query_param("flag&path=C%3A%5CTemp%5Ca.txt&x=1", "path").as_deref(),
+            Some(r"C:\Temp\a.txt")
+        );
+        assert_eq!(query_param("onlyflag", "path"), None);
+    }
 }

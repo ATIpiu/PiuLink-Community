@@ -469,7 +469,8 @@ fn parse(
     engine: &Path,
     global: &[Preparation],
 ) -> Result<Vec<Application>> {
-    let document: Document = serde_json::from_slice(data)?;
+    let clean = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
+    let document: Document = serde_json::from_slice(clean)?;
     let mut env: HashMap<_, _> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.to_str()?.to_uppercase(), v.into_string().ok()?)))
         .collect();

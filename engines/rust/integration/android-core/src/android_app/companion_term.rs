@@ -94,6 +94,24 @@ fn write_frame<W: Write>(writer: &mut W, frame_type: u8, payload: &[u8]) -> Resu
     Ok(())
 }
 
+pub fn is_valid_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 128
+        && session_id != "."
+        && !session_id.contains("..")
+        && session_id
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+}
+
+fn is_valid_host_token(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 255
+        && !host
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'/' || b == b'\\' || b == b'@')
+}
+
 pub fn connect(
     host: &str,
     port: u16,
@@ -103,11 +121,32 @@ pub fn connect(
     server_cert_der: &[u8],
     identity: &AndroidIdentity,
 ) -> Result<String> {
+    if !is_valid_host_token(host) {
+        bail!("invalid terminal host");
+    }
+    if !is_valid_session_id(session_id) {
+        bail!("invalid terminal session_id");
+    }
     let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
     if addrs.is_empty() {
         bail!("unable to resolve {host}:{port}");
     }
-    let tcp = TcpStream::connect_timeout(&addrs[0], Duration::from_secs(7))?;
+    let mut tcp = None;
+    let mut last_err = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, Duration::from_secs(7)) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| {
+        last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow::anyhow!("unable to connect to {host}:{port}"))
+    })?;
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
     tcp.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -352,5 +391,24 @@ pub fn close(conn_id: &str) {
         .remove(conn_id)
     {
         conn.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_id_validation_blocks_path_traversal_and_http_injection() {
+        assert!(is_valid_session_id("term-01_a.b"));
+        assert!(!is_valid_session_id(""));
+        assert!(!is_valid_session_id("."));
+        assert!(!is_valid_session_id(".."));
+        assert!(!is_valid_session_id("../admin"));
+        assert!(!is_valid_session_id("a..b"));
+        assert!(!is_valid_session_id("abc/def"));
+        assert!(!is_valid_session_id("abc?admin=1"));
+        assert!(!is_valid_session_id("abc\r\nHost: evil"));
+        assert!(!is_valid_host_token("127.0.0.1\r\n"));
     }
 }

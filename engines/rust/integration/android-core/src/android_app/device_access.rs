@@ -11,8 +11,9 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 
-use crate::android_app::identity::{sha256_bytes, AndroidIdentity};
+use crate::android_app::identity::{sha256_bytes, AndroidIdentity, ServerCertPin};
 
 const MAX_MESSAGE: usize = 4096;
 const LEGACY_APPROVAL_CLOSE_THRESHOLD_MS: u128 = 24_000;
@@ -122,13 +123,26 @@ fn write_framed_json<W: Write>(writer: &mut W, val: &serde_json::Value) -> Resul
     Ok(())
 }
 
+fn connect_first_reachable(addrs: &[SocketAddr], timeout: Duration) -> Result<TcpStream> {
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("no reachable address")))
+}
+
 /// Discover the 64-char uppercase hex host public key fingerprint on companion port (byte `2`).
 pub fn discover_key(host: &str, port: u16) -> Result<String> {
     let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
     if addrs.is_empty() {
         bail!("unable to resolve {host}:{port}");
     }
-    let mut tcp = TcpStream::connect_timeout(&addrs[0], Duration::from_millis(1800))?;
+    let mut tcp = connect_first_reachable(&addrs, Duration::from_millis(1800))?;
     tcp.set_read_timeout(Some(Duration::from_millis(1800)))?;
     tcp.set_write_timeout(Some(Duration::from_millis(1800)))?;
     tcp.write_all(&[2u8])?;
@@ -154,7 +168,7 @@ pub fn open_session(
     if addrs.is_empty() {
         bail!("unable to resolve {host}:{port}");
     }
-    let mut tcp = TcpStream::connect_timeout(&addrs[0], Duration::from_secs(4))?;
+    let mut tcp = connect_first_reachable(&addrs, Duration::from_secs(4))?;
     tcp.set_read_timeout(Some(Duration::from_secs(8)))?;
     tcp.set_write_timeout(Some(Duration::from_secs(8)))?;
     tcp.set_nodelay(true)?;
@@ -164,14 +178,17 @@ pub fn open_session(
         _ => false,
     };
 
+    // Pin the expected host key (cert DER or SPKI SHA-256) in the TLS verifier
+    // BEFORE completing the mTLS handshake or reading any application payload.
+    let tls_cfg = identity.build_tls_config_with_pin(ServerCertPin::CertOrSpkiSha256(expected_pin))?;
+    let server_name = ServerName::try_from(host.to_string())
+        .or_else(|_| ServerName::try_from("piulink.local".to_string()))
+        .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
+
     // Protocol selector byte 1 = DeviceAccess mTLS
     tcp.write_all(&[1u8])?;
     tcp.flush()?;
 
-    let tls_cfg = identity.build_tls_config(None)?;
-    let server_name = ServerName::try_from(host.to_string())
-        .or_else(|_| ServerName::try_from("piulink.local".to_string()))
-        .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
     let conn = rustls::ClientConnection::new(tls_cfg, server_name)?;
     let mut tls = rustls::StreamOwned::new(conn, tcp);
 
@@ -186,9 +203,9 @@ pub fn open_session(
     let cert_sha = sha256_bytes(&peer_cert_der);
     let spki_matches = x509_parser::parse_x509_certificate(&peer_cert_der)
         .ok()
-        .map(|(_, cert)| sha256_bytes(cert.public_key().raw) == expected_pin)
+        .map(|(_, cert)| bool::from(sha256_bytes(cert.public_key().raw).ct_eq(&expected_pin)))
         .unwrap_or(false);
-    if cert_sha != expected_pin && !spki_matches {
+    if !bool::from(cert_sha.ct_eq(&expected_pin)) && !spki_matches {
         bail!("host public key pin mismatch");
     }
 

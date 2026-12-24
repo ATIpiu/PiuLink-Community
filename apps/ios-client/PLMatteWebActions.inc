@@ -466,7 +466,13 @@
     if (!answer) return;
     BOOL approval = [command isEqualToString:@"requestOwnerApproval"];
     id password = args.firstObject;
-    if (!approval && (![password isKindOfClass:NSString.class] || ![password length])) return;
+    if (!approval) {
+        if (![password isKindOfClass:NSString.class] || ![password length]) return;
+        if (((NSString *)password).length > 256) {
+            [_plMatteWeb toast:@"连接密码长度不能超过 256 个字符。"];
+            return;
+        }
+    }
     // Keep _plWebAccessAnswer active while waiting for Host approval or retrying passwords;
     // it is cleared only on cancel, dismiss, or connection completion.
     answer(approval ? nil : password, approval, NO);
@@ -735,15 +741,28 @@
             @"https://github.com/ATIpiu/PiuLink-Community/issues/new/choose",
             @"https://www.xiaohongshu.com/user/profile/63610722000000001f01b8ac",
             @"https://www.douyin.com/user/MS4wLjABAAAAd4xTU3Y2zf-oWyxOcxvolhVusGsPYqmAVfRIlDwt38hJ6WEefz0eEJCE34MAHEtr"];
-        if ([allowed containsObject:value]) [UIApplication.sharedApplication openURL:[NSURL URLWithString:value] options:@{} completionHandler:nil];
+        if ([value isKindOfClass:NSString.class] && [allowed containsObject:value]) {
+            NSURL *url = [NSURL URLWithString:value];
+            if (url && [url.scheme.lowercaseString isEqualToString:@"https"] &&
+                [UIApplication.sharedApplication canOpenURL:url]) {
+                [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+            }
+        }
         return;
     }
     if ([command isEqualToString:@"addManual"]) {
         if (![args[0] isKindOfClass:NSString.class]) return;
         NSString *route = [args[0] trim];
         if ([PLDeviceAccess isPresentationLink:route]) {
-            [_plMatteWeb closeNewConnection];
-            [UIApplication.sharedApplication openURL:[NSURL URLWithString:route] options:@{} completionHandler:nil];
+            NSURL *url = [NSURL URLWithString:route];
+            NSString *scheme = url.scheme.lowercaseString;
+            if (url && ([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"piulink"]) &&
+                [UIApplication.sharedApplication canOpenURL:url]) {
+                [_plMatteWeb closeNewConnection];
+                [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+            } else {
+                [_plMatteWeb showAddressError:@"暂不支持打开此链接协议。"];
+            }
         } else if ([self plIsDirectRoute:route] || [PiuLinkInvite hostID:route].length) {
             [_plMatteWeb closeNewConnection];
             [self plWebDiscoverEnteredHost:route];
@@ -814,13 +833,13 @@
         [NSUserDefaults.standardUserDefaults removeObjectForKey:[self plSavedRoutesKey:host]];
         [NSUserDefaults.standardUserDefaults removeObjectForKey:[self plRouteHistoryKey:host]];
         if (lowerUuid.length) {
-            [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.HostDisplay." stringByAppendingString:host.uuid]];
-            [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.HostDisplay." stringByAppendingString:lowerUuid]];
-            [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.HostVideoMode." stringByAppendingString:host.uuid]];
-            [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.HostVideoMode." stringByAppendingString:lowerUuid]];
-            [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.WindowsPhysicalMode." stringByAppendingString:host.uuid]];
-            [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.WindowsPhysicalMode." stringByAppendingString:lowerUuid]];
-            [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"PiuLink.HostSettings." stringByAppendingString:lowerUuid]];
+            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+            for (NSString *prefKey in defaults.dictionaryRepresentation.allKeys) {
+                if ([prefKey hasPrefix:@"PiuLink."] &&
+                    [prefKey rangeOfString:lowerUuid options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                    [defaults removeObjectForKey:prefKey];
+                }
+            }
         }
         if (host.serverCert.length) {
             NSString *certPin = MobileCertificatePin(host.serverCert, nil);

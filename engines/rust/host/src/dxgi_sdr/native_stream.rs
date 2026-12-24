@@ -2,7 +2,7 @@ use super::{
     capture::{Desktop, Source},
     colorspace::{Colorspace, WgcMode},
     gpu::{surface_format, Converter},
-    gpu_feed::{Published, Reader},
+    gpu_feed::{Published, Reader, HANDLE_COUNT},
     nvenc::{Encoder, Settings},
     wgc, white,
 };
@@ -393,8 +393,13 @@ pub(super) fn publish_capture(method: &str, index: u32, monitor: usize) -> Resul
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
         );
     }
-    let [metadata, ready, first, second, third] = publisher.handles();
-    writeln!(stdout, "{metadata} {ready} {first} {second} {third}")?;
+    let handles = publisher.handles();
+    let line = handles
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    writeln!(stdout, "{line}")?;
     stdout.flush()?;
     eprintln!("Shared capture opened: {method} output {index}, pid {}", std::process::id());
     while active.load(Ordering::Acquire) {
@@ -565,6 +570,38 @@ impl LocalDuplicationRecovery {
     }
 }
 
+fn parse_capture_feed_token(
+    token: &std::ffi::OsStr,
+) -> Result<(u32, [usize; HANDLE_COUNT])> {
+    let token = token
+        .to_str()
+        .context("FEED_ERR_INVALID_UTF8: shared capture token is not valid UTF-8")?;
+    let (pid_str, handles_str) = token
+        .split_once(' ')
+        .context("FEED_ERR_MALFORMED_TOKEN: shared capture token missing PID delimiter")?;
+    let pid: u32 = pid_str
+        .parse()
+        .with_context(|| format!("FEED_ERR_INVALID_PID: invalid publisher pid '{pid_str}'"))?;
+    anyhow::ensure!(pid != 0, "FEED_ERR_INVALID_PID: publisher pid cannot be 0");
+    let parsed: Vec<usize> = handles_str
+        .split_ascii_whitespace()
+        .map(|s| {
+            s.parse::<usize>().with_context(|| {
+                format!("FEED_ERR_INVALID_HANDLE: unparseable handle value '{s}'")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let count = parsed.len();
+    let handles: [usize; HANDLE_COUNT] = parsed.try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "FEED_ERR_HANDLE_COUNT_MISMATCH: expected {} shared capture handles, got {}",
+            HANDLE_COUNT,
+            count
+        )
+    })?;
+    Ok((pid, handles))
+}
+
 impl Input {
     fn open(
         method: &str,
@@ -572,15 +609,18 @@ impl Input {
         min_update_interval: Option<Duration>,
     ) -> Result<Self> {
         if let Some(token) = std::env::var_os("PIULINK_CAPTURE_FEED") {
-            let token = token.to_str().context("invalid shared capture token")?;
-            let (pid, handles) = token.split_once(' ').context("invalid shared capture token")?;
-            let handles = handles
-                .split_ascii_whitespace()
-                .map(str::parse)
-                .collect::<std::result::Result<Vec<usize>, _>>()?
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid shared capture handles"))?;
-            return Ok(Self::Shared(Reader::open(&output.adapter, pid.parse()?, handles)?));
+            let (pid, handles) = match parse_capture_feed_token(&token) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!("Capture feed parse failed: {err:#}");
+                    return Err(err);
+                }
+            };
+            let reader = Reader::open(&output.adapter, pid, handles).map_err(|err| {
+                eprintln!("Capture feed open failed (FEED_ERR_OPEN_FAILED, pid={pid}): {err:#}");
+                err
+            })?;
+            return Ok(Self::Shared(reader));
         }
         Ok(Self::Local(LocalCapture::open(
             method, output, super::capture::initial_cursor_visibility(), min_update_interval,
@@ -890,7 +930,9 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
         eprintln!("Static low-Hz mode: default (~10 Hz idle keepalive)");
     }
     const MAX_RESIZE_RETRIES: u8 = 3;
+    const RESIZE_COOLDOWN: Duration = Duration::from_secs(5);
     let mut resize_retry_state: Option<((u32, u32), u8)> = None;
+    let mut resize_cooldown_until: Option<((u32, u32), Instant)> = None;
     loop {
         let (is_local_dup, expected_size) = match &stream_input {
             StreamInput::Local(local, _, _) if local.is_duplication() => (true, local.expected_size),
@@ -1025,6 +1067,16 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                             Ok(Some(next)) => {
                                 let (texture, slice) = next.texture()?;
                                 if let Some((raw_w, raw_h)) = src.take_pending_resize() {
+                                    let now = Instant::now();
+                                    if let Some((cd_size, until)) = resize_cooldown_until {
+                                        if cd_size == (raw_w, raw_h) && now < until {
+                                            src.restore_pending_resize((raw_w, raw_h));
+                                            converter.render(&texture, slice)?;
+                                            local.lost_since = None;
+                                            continue;
+                                        }
+                                        resize_cooldown_until = None;
+                                    }
                                     let step = if settings.codec == 2 { 8 } else { 2 };
                                     let new_w = ((raw_w / step) * step).clamp(64, 8192);
                                     let new_h = ((raw_h / step) * step).clamp(64, 8192);
@@ -1075,6 +1127,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                                                             converter = new_conv;
                                                             pending_idr = true;
                                                             resize_retry_state = None;
+                                                            resize_cooldown_until = None;
                                                             eprintln!("PLRESIZE {new_w} {new_h}");
                                                         }
                                                         Err(err) => {
@@ -1111,9 +1164,13 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                                             src.restore_pending_resize((raw_w, raw_h));
                                         } else {
                                             eprintln!(
-                                                "Hot encoder resize to {new_w}x{new_h} gave up after {attempt} attempts: {reason}"
+                                                "PLRESIZE_DEGRADED {new_w} {new_h} cooldown={}s after {attempt} attempts: {reason}",
+                                                RESIZE_COOLDOWN.as_secs()
                                             );
                                             resize_retry_state = None;
+                                            resize_cooldown_until =
+                                                Some(((raw_w, raw_h), Instant::now() + RESIZE_COOLDOWN));
+                                            src.restore_pending_resize((raw_w, raw_h));
                                         }
                                     }
                                 }

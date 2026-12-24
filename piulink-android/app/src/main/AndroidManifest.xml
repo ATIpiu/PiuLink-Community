@@ -151,7 +151,8 @@
             android:name=".PosterContentProvider"
             android:authorities="poster.${applicationId}"
             android:enabled="true"
-            android:exported="true">
+            android:exported="false"
+            android:grantUriPermissions="true">
         </provider>
 
         <!-- Samsung multi-window support -->
@@ -263,6 +264,7 @@
 
         <service
             android:name=".discovery.DiscoveryService"
+            android:exported="false"
             android:label="mDNS PC Auto-Discovery Service" />
         <service
             android:name=".piulink.BackgroundStreamService"
@@ -276,9 +278,11 @@
             android:exported="false" />
         <service
             android:name=".computers.ComputerManagerService"
+            android:exported="false"
             android:label="Computer Management Service" />
         <service
             android:name=".binding.input.driver.UsbDriverService"
+            android:exported="false"
             android:label="Usb Driver Service" />
 
         <service

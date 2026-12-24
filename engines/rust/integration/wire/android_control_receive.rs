@@ -240,7 +240,10 @@ unsafe fn dispatch(packet: &Payload<'_>, config: &Config, ops: &Ops) -> bool {
 /// The native stack owns ENet objects and deallocates through these paired
 /// callbacks. This sole receive worker owns each admitted packet to dispatch.
 #[no_mangle]
-pub unsafe extern "C" fn pl_android_control_receive(config: &Config, ops: &Ops) {
+pub unsafe extern "C" fn pl_android_control_receive(config: *const Config, ops: *const Ops) {
+    let (Some(config), Some(ops)) = (config.as_ref(), ops.as_ref()) else {
+        return;
+    };
     if !config.modern {
         return;
     }

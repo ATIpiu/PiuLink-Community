@@ -52,13 +52,14 @@ pub(super) fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
             Some(&mut errors),
         ) {
             if let Some(errors) = errors {
-                eprintln!(
-                    "{}",
-                    String::from_utf8_lossy(std::slice::from_raw_parts(
-                        errors.GetBufferPointer().cast(),
-                        errors.GetBufferSize()
-                    ))
-                );
+                let ptr = errors.GetBufferPointer();
+                let size = errors.GetBufferSize();
+                if size > 0 && !ptr.is_null() {
+                    eprintln!(
+                        "{}",
+                        String::from_utf8_lossy(std::slice::from_raw_parts(ptr.cast(), size))
+                    );
+                }
             }
             return Err(e.into());
         }
@@ -66,7 +67,14 @@ pub(super) fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     blob.context("compiling SDR conversion shader")
 }
 pub(super) fn bytecode(blob: &ID3DBlob) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()) }
+    unsafe {
+        let size = blob.GetBufferSize();
+        let ptr = blob.GetBufferPointer();
+        if size == 0 || ptr.is_null() {
+            return &[];
+        }
+        std::slice::from_raw_parts(ptr.cast(), size)
+    }
 }
 pub(super) fn texture(
     device: &ID3D11Device,

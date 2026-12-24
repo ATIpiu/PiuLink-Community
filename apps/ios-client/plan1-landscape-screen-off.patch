@@ -1,13 +1,12 @@
 --- a/Limelight/ViewControllers/StreamFrameViewController.m
 +++ b/Limelight/ViewControllers/StreamFrameViewController.m
-@@ -76,7 +76,15 @@
+@@ -76,7 +76,14 @@
      CAGradientLayer *_streamMenuBackground;
      NSArray<UIButton *> *_streamMenuTabs;
      UIScrollView *_streamMenuScroll;
      UIStackView *_streamMenuContent;
 +    UIStackView *_streamMenuHeader;
 +    UIStackView *_streamMenuFooter;
-+    UIButton *_streamMenuCompactExit;
 +    UIButton *_streamMenuCompactClose;
 +    NSLayoutConstraint *_streamMenuWidth;
 +    BOOL _hostScreenOff;
@@ -24,38 +23,24 @@
      header.alignment = UIStackViewAlignmentCenter;
      header.spacing = 8;
  
-@@ -540,6 +549,30 @@
+@@ -540,6 +548,16 @@
      tabs.layer.borderWidth = 1;
      tabs.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
  
-+    _streamMenuCompactExit = [self streamMenuButton:@"" symbol:@"rectangle.portrait.and.arrow.right"
-+                                             action:@selector(endStreamFromMenu)];
-+    UIButtonConfiguration *compactExitCfg = _streamMenuCompactExit.configuration;
-+    compactExitCfg.baseForegroundColor = PLStreamColor(0xf5827c, 1);
-+    compactExitCfg.contentInsets = NSDirectionalEdgeInsetsZero;
-+    compactExitCfg.imagePadding = 0;
-+    _streamMenuCompactExit.configuration = compactExitCfg;
-+    _streamMenuCompactExit.backgroundColor = PLStreamColor(0x281f22, 1);
-+    _streamMenuCompactExit.layer.borderColor = PLStreamColor(0xf5827c, 0.3).CGColor;
-+    _streamMenuCompactExit.accessibilityLabel = PLClientText(@"Disconnect", @"退出串流");
-+    _streamMenuCompactExit.accessibilityIdentifier = @"piulink.stream.compact-exit";
-+    [_streamMenuCompactExit.widthAnchor constraintEqualToConstant:40].active = YES;
-+    _streamMenuCompactExit.hidden = YES;
-+
 +    _streamMenuCompactClose = [self streamMenuButton:@"×" symbol:nil action:@selector(closeStreamMenu)];
 +    _streamMenuCompactClose.accessibilityLabel = PLClientText(@"Close stream menu", @"关闭串流菜单");
 +    _streamMenuCompactClose.accessibilityIdentifier = @"piulink.stream.compact-close";
 +    [_streamMenuCompactClose.widthAnchor constraintEqualToConstant:40].active = YES;
 +    _streamMenuCompactClose.hidden = YES;
 +
-+    UIStackView *tabsRow = [[UIStackView alloc] initWithArrangedSubviews:@[tabs, _streamMenuCompactExit, _streamMenuCompactClose]];
++    UIStackView *tabsRow = [[UIStackView alloc] initWithArrangedSubviews:@[tabs, _streamMenuCompactClose]];
 +    tabsRow.alignment = UIStackViewAlignmentCenter;
-+    tabsRow.spacing = 6;
++    tabsRow.spacing = 8;
 +
      _streamMenuScroll = [UIScrollView new];
      _streamMenuScroll.alwaysBounceVertical = NO;
      _streamMenuContent = [UIStackView new];
-@@ -565,16 +598,18 @@
+@@ -565,16 +583,18 @@
      _streamApplyVideoMode.accessibilityTraits &= ~UIAccessibilityTraitSelected;
      _streamApplyVideoMode.hidden = YES;
      UIStackView *footer = [[UIStackView alloc] initWithArrangedSubviews:@[exit, _streamApplyVideoMode]];
@@ -75,7 +60,7 @@
      preferredWidth.priority = UILayoutPriorityRequired - 1;
      [NSLayoutConstraint activateConstraints:@[
          [_streamMenuHandle.leftAnchor constraintEqualToAnchor:safe.leftAnchor],
-@@ -1171,6 +1206,64 @@
+@@ -1171,6 +1191,65 @@
          if (owner && owner->_streamMenuOpen && owner->_streamMenuReady) [owner updateStreamMenuPage];
      }];
  }
@@ -86,11 +71,12 @@
 +- (void)updateStreamMenuLandscapeChrome {
 +    BOOL compact = [self isCompactLandscapeStreamMenu];
 +    _streamMenuHeader.hidden = compact;
-+    _streamMenuCompactExit.hidden = !compact;
 +    _streamMenuCompactClose.hidden = !compact;
-+    _streamMenuFooter.hidden = compact && _streamApplyVideoMode.hidden;
++    _streamMenuFooter.hidden = NO;
++    CGFloat safeWidth = CGRectGetWidth(self.view.bounds) - self.view.safeAreaInsets.left - self.view.safeAreaInsets.right - 24.0;
++    CGFloat compactTarget = safeWidth > 160.0 ? MIN(430.0, safeWidth) : 430.0;
 +    _streamMenuWidth.constant = self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPad
-+        ? 380 : (compact ? 430 : 300);
++        ? 380.0 : (compact ? compactTarget : 300.0);
 +}
 +- (NSString *)hostScreenOffSessionKey {
 +    NSString *host = self.streamConfig.host ?: @"";

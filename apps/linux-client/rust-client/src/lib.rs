@@ -97,6 +97,29 @@ impl ClientPaths {
     pub fn shortcuts_file(&self) -> PathBuf {
         self.data_dir.join("custom-shortcuts.json")
     }
+
+    pub fn ssh_known_hosts_file(&self) -> PathBuf {
+        self.data_dir.join("ssh_known_hosts")
+    }
+}
+
+/// Extracts the locally persisted SHA-256 certificate fingerprint pin for a paired host.
+/// Fails closed if the host record has no pinned certificate PEM.
+pub fn require_pinned_host_fp(record: &ComputerRecord) -> Result<[u8; 32]> {
+    let Some(pem) = record.server_cert_pem.as_deref() else {
+        bail!(
+            "host '{}' ({}) has no pinned TLS certificate; run Authorize & Connect first",
+            record.name,
+            record.uuid
+        );
+    };
+    gamestream::cert_pem_fingerprint_bytes(pem).ok_or_else(|| {
+        anyhow::anyhow!(
+            "host '{}' ({}) has invalid pinned TLS certificate PEM; re-run Authorize & Connect",
+            record.name,
+            record.uuid
+        )
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -512,7 +535,27 @@ pub fn authorize_and_connect_host_with_options(
         anyhow::bail!("不能连接本机作为远程主机。");
     }
     let probe_timeout = timeout.min(Duration::from_secs(8));
-    let probe = probe_companion_fingerprint(&host, companion_port, probe_timeout)?;
+    let (pinned_fp_hex, is_existing_pin) = if let Some(pem) = record.server_cert_pem.as_deref() {
+        if let Some(fp_bytes) = gamestream::cert_pem_fingerprint_bytes(pem) {
+            let mut hex = String::with_capacity(64);
+            for b in fp_bytes {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{b:02X}");
+            }
+            (hex, true)
+        } else {
+            let probe = probe_companion_fingerprint(&host, companion_port, probe_timeout)?;
+            (probe.fingerprint, false)
+        }
+    } else {
+        let probe = probe_companion_fingerprint(&host, companion_port, probe_timeout)?;
+        (probe.fingerprint, false)
+    };
+    if is_existing_pin {
+        append_client_log(&format!(
+            "device-access using persisted TLS pin for host={host}:{companion_port}"
+        ));
+    }
 
     let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
     let device_key = device_access::DeviceKey::load_or_create(&paths.identity_dir())?;
@@ -520,7 +563,7 @@ pub fn authorize_and_connect_host_with_options(
     let outcome = device_access::exchange_device_access(
         &host,
         companion_port,
-        &probe.fingerprint,
+        &pinned_fp_hex,
         &identity,
         &device_key,
         password,
@@ -528,14 +571,23 @@ pub fn authorize_and_connect_host_with_options(
         request_approval,
         timeout,
     )?;
-    let (authorized, status, launch_permit) =
-        (outcome.authorized, outcome.status, outcome.launch_permit);
+    let (authorized, status, launch_permit, peer_cert_pem) = (
+        outcome.authorized,
+        outcome.status,
+        outcome.launch_permit,
+        outcome.peer_cert_pem,
+    );
     append_client_log(&format!(
         "device-access host={host}:{companion_port} status={status} authorized={authorized}"
     ));
 
     if authorized {
         record.pair_state = PairState::Paired;
+        if let Some(pem) = peer_cert_pem {
+            if gamestream::cert_pem_fingerprint_bytes(&pem).is_some() {
+                record.server_cert_pem = Some(pem);
+            }
+        }
         reg.upsert(record.clone())?;
         save_registry(paths, &reg)?;
     }
@@ -545,7 +597,7 @@ pub fn authorize_and_connect_host_with_options(
         name: record.name.clone(),
         host,
         companion_port,
-        fingerprint: probe.fingerprint,
+        fingerprint: pinned_fp_hex,
         pair_state: record.pair_state,
         ready_for_app_list: authorized,
         action: host_primary_action(&record),

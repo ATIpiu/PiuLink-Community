@@ -2,6 +2,7 @@
 #import "PLStreamEngine.h"
 
 #include "../PiuLinkRust/integration/portable/piulink_portable.h"
+#include <arpa/inet.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -15,6 +16,7 @@ typedef struct {
 
 static atomic_bool usingRust;
 static atomic_uintptr_t callbackGeneration;
+static pthread_mutex_t callbackLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t frameLock = PTHREAD_MUTEX_INITIALIZER;
 static Frame *frames[maxFrames];
 static size_t frameCount;
@@ -22,6 +24,7 @@ static Frame *assembling;
 static bool needsKeyframe;
 static bool hasDiscardedFrame;
 static int32_t discardedFrameNumber;
+static uint32_t oversizeDropCount;
 static bool hasFirstFrame;
 static uint32_t timelineFrameNumber;
 static uint64_t timelinePositionUs;
@@ -69,6 +72,12 @@ static int submitFragment(void *context, const uint8_t *bytes, size_t size, int3
         if (number == discardedFrameNumber) goto needKeyframe;
         hasDiscardedFrame = false;
     }
+    if (type == BUFFER_TYPE_PICDATA && needsKeyframe && kind != FRAME_TYPE_IDR) {
+        freeFrame(assembling);
+        assembling = NULL;
+        pthread_mutex_unlock(&frameLock);
+        return DR_NEED_IDR;
+    }
     if (!assembling || assembling->unit.frameNumber != number) {
         freeFrame(assembling);
         assembling = calloc(1, sizeof(*assembling));
@@ -82,6 +91,11 @@ static int submitFragment(void *context, const uint8_t *bytes, size_t size, int3
         assembling->unit.colorspace = colorSpace;
     }
     if (assembling->entryCount == maxEntries || size > maxFrameBytes - (size_t)assembling->unit.fullLength) {
+        oversizeDropCount++;
+        if (oversizeDropCount <= 3 || (oversizeDropCount % 30) == 0) {
+            NSLog(@"PiuLink video fragment dropped (frame %d, size=%zu, entries=%zu, drops=%u); requesting IDR",
+                  number, size, assembling->entryCount, oversizeDropCount);
+        }
         goto needKeyframe;
     }
     char *copy = malloc(size);
@@ -94,12 +108,6 @@ static int submitFragment(void *context, const uint8_t *bytes, size_t size, int3
     assembling->unit.fullLength += (int)size;
 
     if (type == BUFFER_TYPE_PICDATA) {
-        if (needsKeyframe && kind != FRAME_TYPE_IDR) {
-            freeFrame(assembling);
-            assembling = NULL;
-            pthread_mutex_unlock(&frameLock);
-            return DR_NEED_IDR;
-        }
         if (frameCount == maxFrames) {
             if (kind != FRAME_TYPE_IDR) {
                 freeFrame(assembling);
@@ -133,6 +141,7 @@ static int submitFragment(void *context, const uint8_t *bytes, size_t size, int3
         frames[frameCount++] = assembling;
         assembling = NULL;
         needsKeyframe = false;
+        oversizeDropCount = 0;
     }
     pthread_mutex_unlock(&frameLock);
     return DR_OK;
@@ -144,89 +153,167 @@ needKeyframe:
 }
 
 static void stageStarting(void *context, int32_t stage) {
-    if (!callbackIsActive(context) || !connectionCallbacks.stageStarting) return;
-    @autoreleasepool { connectionCallbacks.stageStarting(stage); }
+    pthread_mutex_lock(&callbackLock);
+    void (*fn)(int) = callbackIsActive(context) ? connectionCallbacks.stageStarting : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return;
+    @autoreleasepool { fn(stage); }
 }
 
 static void stageComplete(void *context, int32_t stage) {
-    if (!callbackIsActive(context) || !connectionCallbacks.stageComplete) return;
-    @autoreleasepool { connectionCallbacks.stageComplete(stage); }
+    pthread_mutex_lock(&callbackLock);
+    void (*fn)(int) = callbackIsActive(context) ? connectionCallbacks.stageComplete : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return;
+    @autoreleasepool { fn(stage); }
 }
 
 static void stageFailed(void *context, int32_t stage, int32_t error) {
-    if (!callbackIsActive(context) || !connectionCallbacks.stageFailed) return;
-    @autoreleasepool { connectionCallbacks.stageFailed(stage, error); }
+    pthread_mutex_lock(&callbackLock);
+    void (*fn)(int, int) = callbackIsActive(context) ? connectionCallbacks.stageFailed : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return;
+    @autoreleasepool { fn(stage, error); }
 }
 
 static void connectionStarted(void *context) {
-    if (!callbackIsActive(context)) return;
+    pthread_mutex_lock(&callbackLock);
+    bool active = callbackIsActive(context);
+    void (*fn)(void) = active ? connectionCallbacks.connectionStarted : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!active) return;
     @autoreleasepool {
         NSLog(@"PiuLink shared Rust client stream started");
-        if (connectionCallbacks.connectionStarted) {
-            connectionCallbacks.connectionStarted();
+        if (fn) {
+            fn();
         }
     }
 }
 
 static void connectionTerminated(void *context, int32_t error) {
-    if (!callbackIsActive(context) || !connectionCallbacks.connectionTerminated) return;
-    @autoreleasepool { connectionCallbacks.connectionTerminated(error); }
+    pthread_mutex_lock(&callbackLock);
+    void (*fn)(int) = callbackIsActive(context) ? connectionCallbacks.connectionTerminated : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return;
+    @autoreleasepool { fn(error); }
 }
 
 static void connectionStatus(void *context, int32_t status) {
-    if (!callbackIsActive(context) || !connectionCallbacks.connectionStatusUpdate) return;
-    @autoreleasepool { connectionCallbacks.connectionStatusUpdate(status); }
+    pthread_mutex_lock(&callbackLock);
+    void (*fn)(int) = callbackIsActive(context) ? connectionCallbacks.connectionStatusUpdate : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return;
+    @autoreleasepool { fn(status); }
 }
 
 static void rumble(void *context, uint16_t id, uint16_t low, uint16_t high) {
-    if (!callbackIsActive(context) || !connectionCallbacks.rumble) return;
-    @autoreleasepool { connectionCallbacks.rumble(id, low, high); }
+    pthread_mutex_lock(&callbackLock);
+    void (*fn)(unsigned short, unsigned short, unsigned short) = callbackIsActive(context) ? connectionCallbacks.rumble : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return;
+    @autoreleasepool { fn(id, low, high); }
 }
 
 static void rumbleTriggers(void *context, uint16_t id, uint16_t left, uint16_t right) {
-    if (!callbackIsActive(context) || !connectionCallbacks.rumbleTriggers) return;
-    @autoreleasepool { connectionCallbacks.rumbleTriggers(id, left, right); }
+    pthread_mutex_lock(&callbackLock);
+    void (*fn)(uint16_t, uint16_t, uint16_t) = callbackIsActive(context) ? connectionCallbacks.rumbleTriggers : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return;
+    @autoreleasepool { fn(id, left, right); }
 }
 
 static void setMotionEventState(void *context, uint16_t controller, uint8_t motionType, uint16_t rate) {
-    if (!callbackIsActive(context) || !connectionCallbacks.setMotionEventState) return;
-    @autoreleasepool { connectionCallbacks.setMotionEventState(controller, motionType, rate); }
+    pthread_mutex_lock(&callbackLock);
+    void (*fn)(uint16_t, uint8_t, uint16_t) = callbackIsActive(context) ? connectionCallbacks.setMotionEventState : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return;
+    @autoreleasepool { fn(controller, motionType, rate); }
 }
 
 static void setControllerLed(void *context, uint16_t controller, uint8_t red, uint8_t green, uint8_t blue) {
-    if (!callbackIsActive(context) || !connectionCallbacks.setControllerLED) return;
-    @autoreleasepool { connectionCallbacks.setControllerLED(controller, red, green, blue); }
+    pthread_mutex_lock(&callbackLock);
+    void (*fn)(uint16_t, uint8_t, uint8_t, uint8_t) = callbackIsActive(context) ? connectionCallbacks.setControllerLED : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return;
+    @autoreleasepool { fn(controller, red, green, blue); }
 }
 
 static int32_t videoSetup(void *context, int32_t format, int32_t width, int32_t height, int32_t fps) {
-    if (!callbackIsActive(context) || !videoCallbacks.setup) return -1;
-    @autoreleasepool { return videoCallbacks.setup(format, width, height, fps, NULL, 0); }
+    pthread_mutex_lock(&callbackLock);
+    int (*fn)(int, int, int, int, void *, int) = callbackIsActive(context) ? videoCallbacks.setup : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return -1;
+    @autoreleasepool { return fn(format, width, height, fps, NULL, 0); }
 }
 
 static void videoStart(void *context) {
-    if (!callbackIsActive(context) || !videoCallbacks.start) return;
-    @autoreleasepool { videoCallbacks.start(); }
+    pthread_mutex_lock(&callbackLock);
+    void (*fn)(void) = callbackIsActive(context) ? videoCallbacks.start : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return;
+    @autoreleasepool { fn(); }
 }
 
 static void videoStop(void *context) {
-    if (!callbackIsActive(context) || !videoCallbacks.stop) return;
-    @autoreleasepool { videoCallbacks.stop(); }
+    pthread_mutex_lock(&callbackLock);
+    void (*fn)(void) = callbackIsActive(context) ? videoCallbacks.stop : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return;
+    @autoreleasepool { fn(); }
 }
 
 static int32_t audioInit(void *context, int32_t audio, int32_t rate, int32_t samples) {
-    if (!callbackIsActive(context) || !initializePcm) return -1;
+    pthread_mutex_lock(&callbackLock);
+    int (*fn)(int, int) = callbackIsActive(context) ? initializePcm : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return -1;
     if (audio != AUDIO_CONFIGURATION_STEREO) return -1;
-    @autoreleasepool { return initializePcm(rate, samples); }
+    @autoreleasepool { return fn(rate, samples); }
 }
 
 static void audioPlay(void *context, const int16_t *bytes, size_t count) {
-    if (!callbackIsActive(context) || !submitPcm) return;
-    submitPcm(bytes, count);
+    pthread_mutex_lock(&callbackLock);
+    void (*fn)(const int16_t *, size_t) = callbackIsActive(context) ? submitPcm : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return;
+    fn(bytes, count);
 }
 
 static void audioCleanup(void *context) {
-    if (!callbackIsActive(context) || !releasePcm) return;
-    @autoreleasepool { releasePcm(); }
+    pthread_mutex_lock(&callbackLock);
+    void (*fn)(void) = callbackIsActive(context) ? releasePcm : NULL;
+    pthread_mutex_unlock(&callbackLock);
+    if (!fn) return;
+    @autoreleasepool { fn(); }
+}
+
+static bool isLoopbackHostAddress(const char *rawAddress) {
+    if (!rawAddress || !rawAddress[0]) return false;
+    if (strcasecmp(rawAddress, "localhost") == 0) return true;
+    char hostBuf[128];
+    size_t len = strlen(rawAddress);
+    if (len >= sizeof(hostBuf)) return false;
+    if (rawAddress[0] == '[' && len >= 2 && rawAddress[len - 1] == ']') {
+        memcpy(hostBuf, rawAddress + 1, len - 2);
+        hostBuf[len - 2] = '\0';
+    } else {
+        memcpy(hostBuf, rawAddress, len + 1);
+    }
+    struct in_addr v4;
+    if (inet_pton(AF_INET, hostBuf, &v4) == 1) {
+        return (ntohl(v4.s_addr) >> 24) == 127;
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, hostBuf, &v6) == 1) {
+        static const uint8_t kLoopback6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+        if (memcmp(v6.s6_addr, kLoopback6, 16) == 0) return true;
+        // IPv4-mapped IPv6 ::ffff:127.0.0.0/8
+        static const uint8_t kV4MappedPrefix[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+        if (memcmp(v6.s6_addr, kV4MappedPrefix, 12) == 0 && v6.s6_addr[12] == 127) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool PLRustSessionActive(void) { return atomic_load(&usingRust); }
@@ -238,15 +325,18 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
     resetFrames();
     hasDiscardedFrame = false;
     hasFirstFrame = false;
+    oversizeDropCount = 0;
     frameRate = (unsigned)MAX(1, config->fps);
     colorSpace = (uint8_t)config->colorSpace;
     pthread_mutex_unlock(&frameLock);
 
+    pthread_mutex_lock(&callbackLock);
     connectionCallbacks = *listener;
     videoCallbacks = *video;
     initializePcm = initPcm;
     submitPcm = playPcm;
     releasePcm = cleanupPcm;
+    pthread_mutex_unlock(&callbackLock);
 
     PlClientCallbacks callbacks = {
         .context = (void *)(atomic_fetch_add(&callbackGeneration, 1) + 1),
@@ -270,11 +360,7 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
     };
     const uint8_t *iv = (const uint8_t *)config->remoteInputAesIv;
     int resolvedPacketSize = config->packetSize;
-    if (server->address &&
-        (strncmp(server->address, "127.", 4) == 0 ||
-         strcmp(server->address, "::1") == 0 ||
-         strcmp(server->address, "[::1]") == 0 ||
-         strcasecmp(server->address, "localhost") == 0)) {
+    if (isLoopbackHostAddress(server->address)) {
         if (resolvedPacketSize <= 0 || resolvedPacketSize > 1024) {
             resolvedPacketSize = 1024;
         }
@@ -352,6 +438,13 @@ void PLStopRustSession(void) {
     atomic_fetch_add(&callbackGeneration, 1);
     atomic_store(&usingRust, false);
     pl_client_engine_stop();
+    pthread_mutex_lock(&callbackLock);
+    memset(&connectionCallbacks, 0, sizeof(connectionCallbacks));
+    memset(&videoCallbacks, 0, sizeof(videoCallbacks));
+    initializePcm = NULL;
+    submitPcm = NULL;
+    releasePcm = NULL;
+    pthread_mutex_unlock(&callbackLock);
     pthread_mutex_lock(&frameLock);
     resetFrames();
     pthread_mutex_unlock(&frameLock);

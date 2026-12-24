@@ -268,6 +268,16 @@ impl FileSession {
         cancelled: &AtomicBool,
         saved: impl Fn(PathBuf) + Send + Sync + 'static,
     ) -> Result<FileReceiver, String> {
+        self.start_receiver_with_events(inbox, cancelled, saved, |_| {})
+    }
+
+    pub(crate) fn start_receiver_with_events(
+        self,
+        inbox: &Path,
+        cancelled: &AtomicBool,
+        saved: impl Fn(PathBuf) + Send + Sync + 'static,
+        on_error: impl Fn(String) + Send + Sync + 'static,
+    ) -> Result<FileReceiver, String> {
         if self.tunnel.is_some_and(|tunnel| !tunnel.can_receive) {
             return Err(
                 "当前 P2P 通道支持向主机发送文件。要接收文件，请更新主机或使用局域网地址。".into(),
@@ -288,15 +298,18 @@ impl FileSession {
         let token = self.bind_receiver(companion_port, port, cancelled)?;
         check_cancelled(cancelled)?;
         let stopping = Arc::new(AtomicBool::new(false));
+        let slot_gate = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
         let worker = ReceiverWorker {
             tls,
             stopping: Arc::clone(&stopping),
+            slot_gate: Arc::clone(&slot_gate),
             inbox,
             session: self,
             companion_port,
             port,
             token: Mutex::new(token),
             saved,
+            on_error,
         };
         let listener = thread::Builder::new()
             .name("piulink-file-listener".into())
@@ -305,6 +318,7 @@ impl FileSession {
         Ok(FileReceiver {
             port,
             stopping,
+            slot_gate,
             listener: Some(listener),
         })
     }
@@ -725,9 +739,6 @@ pub(crate) fn download_remote_file_on(
             }
         }
     }
-    if is_chunked {
-        return Err("远端使用了暂不支持的分块传输编码（Transfer-Encoding: chunked）。".into());
-    }
     let fallback_name = Path::new(remote_path)
         .file_name()
         .and_then(|n| n.to_str())
@@ -736,46 +747,62 @@ pub(crate) fn download_remote_file_on(
     let safe_name = sanitize_download_filename(raw_name);
     let (mut out_file, dest_path) = create_unique_file(dest_dir, &safe_name)?;
 
-    let total = content_length.unwrap_or(0);
+    let total = if is_chunked { 0 } else { content_length.unwrap_or(0) };
     progress(0, total);
     let mut received = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
     let copy_result: Result<(), String> = (|| {
-        loop {
-            check_cancelled(cancelled)?;
-            reader
-                .get_mut()
-                .sock
-                .set_deadline(Instant::now() + TRANSFER_IDLE);
-            let to_read = if let Some(expected) = content_length {
-                let remaining = expected.saturating_sub(received);
-                if remaining == 0 {
+        if is_chunked {
+            copy_chunked_body(
+                &mut reader,
+                |r| {
+                    check_cancelled(cancelled)?;
+                    r.get_mut()
+                        .sock
+                        .set_deadline(Instant::now() + TRANSFER_IDLE);
+                    Ok(())
+                },
+                &mut out_file,
+                &mut received,
+                &mut progress,
+            )?;
+        } else {
+            loop {
+                check_cancelled(cancelled)?;
+                reader
+                    .get_mut()
+                    .sock
+                    .set_deadline(Instant::now() + TRANSFER_IDLE);
+                let to_read = if let Some(expected) = content_length {
+                    let remaining = expected.saturating_sub(received);
+                    if remaining == 0 {
+                        break;
+                    }
+                    (remaining as usize).min(buf.len())
+                } else {
+                    buf.len()
+                };
+                let n = reader
+                    .read(&mut buf[..to_read])
+                    .map_err(|error| format!("下载文件数据时连接中断（{error}）。"))?;
+                if n == 0 {
+                    if let Some(expected) = content_length {
+                        if received < expected {
+                            return Err("远端提前断开，文件未下载完整。".into());
+                        }
+                    }
                     break;
                 }
-                (remaining as usize).min(buf.len())
-            } else {
-                buf.len()
-            };
-            let n = reader
-                .read(&mut buf[..to_read])
-                .map_err(|error| format!("下载文件数据时连接中断（{error}）。"))?;
-            if n == 0 {
-                if let Some(expected) = content_length {
-                    if received < expected {
-                        return Err("远端提前断开，文件未下载完整。".into());
-                    }
+                let next_received = received.saturating_add(n as u64);
+                if content_length.is_none() && next_received > MAX_UNKNOWN_LENGTH_DOWNLOAD_BYTES {
+                    return Err("未提供文件大小且下载内容超过最大允许上限。".into());
                 }
-                break;
+                out_file
+                    .write_all(&buf[..n])
+                    .map_err(|error| format!("写入本地文件失败（{error}）。"))?;
+                received = next_received;
+                progress(received, total);
             }
-            let next_received = received.saturating_add(n as u64);
-            if content_length.is_none() && next_received > MAX_UNKNOWN_LENGTH_DOWNLOAD_BYTES {
-                return Err("未提供文件大小且下载内容超过最大允许上限。".into());
-            }
-            out_file
-                .write_all(&buf[..n])
-                .map_err(|error| format!("写入本地文件失败（{error}）。"))?;
-            received = next_received;
-            progress(received, total);
         }
         out_file
             .flush()
@@ -785,13 +812,103 @@ pub(crate) fn download_remote_file_on(
 
     if let Err(err) = copy_result {
         drop(out_file);
-        let _ = fs::remove_file(&dest_path);
+        if let Err(rm_err) = fs::remove_file(&dest_path) {
+            if rm_err.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "{err}（清理残留未完成文件失败：{}，请手动删除：{rm_err}）",
+                    dest_path.display()
+                ));
+            }
+        }
         return Err(err);
     }
     Ok(dest_path)
 }
 
-fn percent_decode_header(input: &str) -> String {
+fn read_crlf_line<R: std::io::BufRead>(reader: &mut R, max_len: usize) -> Result<String, String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = reader
+            .read(&mut byte)
+            .map_err(|error| format!("下载分块传输头失败（{error}）。"))?;
+        if n == 0 {
+            return Err("远端分块传输连接提前断开。".into());
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if line.len() >= max_len {
+            return Err("远端分块传输头过长。".into());
+        }
+        line.push(byte[0]);
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    String::from_utf8(line).map_err(|_| "远端分块传输编码格式无效。".to_owned())
+}
+
+pub(super) fn copy_chunked_body<R: std::io::BufRead>(
+    reader: &mut R,
+    mut before_read: impl FnMut(&mut R) -> Result<(), String>,
+    out_file: &mut fs::File,
+    received: &mut u64,
+    progress: &mut impl FnMut(u64, u64),
+) -> Result<(), String> {
+    use std::io::Write;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        before_read(reader)?;
+        let size_line = read_crlf_line(reader, 4096)?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() {
+            return Err("远端分块大小格式无效。".into());
+        }
+        let chunk_size = u64::from_str_radix(hex_part, 16)
+            .map_err(|_| "远端分块大小解析失败。".to_owned())?;
+        if chunk_size == 0 {
+            loop {
+                before_read(reader)?;
+                let trailer = read_crlf_line(reader, 4096)?;
+                if trailer.is_empty() {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let mut remaining = chunk_size;
+        while remaining > 0 {
+            before_read(reader)?;
+            let want = (remaining as usize).min(buf.len());
+            let n = reader
+                .read(&mut buf[..want])
+                .map_err(|error| format!("下载分块数据时连接中断（{error}）。"))?;
+            if n == 0 {
+                return Err("远端分块数据未传输完整即断开连接。".into());
+            }
+            let next_received = received.saturating_add(n as u64);
+            if next_received > MAX_UNKNOWN_LENGTH_DOWNLOAD_BYTES {
+                return Err("分块下载内容超过最大允许上限。".into());
+            }
+            out_file
+                .write_all(&buf[..n])
+                .map_err(|error| format!("写入本地文件失败（{error}）。"))?;
+            *received = next_received;
+            remaining -= n as u64;
+            progress(*received, 0);
+        }
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|error| format!("读取分块结尾分隔符失败（{error}）。"))?;
+        if crlf != *b"\r\n" {
+            return Err("远端分块结尾分隔符无效。".into());
+        }
+    }
+}
+
+pub(super) fn percent_decode_header(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -808,7 +925,8 @@ fn percent_decode_header(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+    let decoded = String::from_utf8(out).unwrap_or_else(|_| input.to_owned());
+    decoded.chars().filter(|c| !c.is_control()).collect()
 }
 
 const MAX_UNKNOWN_LENGTH_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;

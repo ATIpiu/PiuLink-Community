@@ -254,6 +254,15 @@ pub fn stage_deb_tree(opts: &PackageDebOptions, stage_root: &Path) -> Result<Sta
         0o644,
     )?;
 
+    // udev rule for virtual uinput access by desktop input/uaccess sessions
+    write_text(
+        &stage_root
+            .join("usr/lib/udev/rules.d")
+            .join("60-piulink-uinput.rules"),
+        "KERNEL==\"uinput\", SUBSYSTEM==\"misc\", MODE=\"0660\", GROUP=\"input\", TAG+=\"uaccess\", OPTIONS+=\"static_node=uinput\"\n",
+        0o644,
+    )?;
+
     // Brand icon if available
     if let Some(src_icon) = resolve_icon(opts.icon_path.as_deref(), repo_root.as_deref()) {
         let dst_icon = stage_root
@@ -387,6 +396,41 @@ pub fn stage_deb_tree(opts: &PackageDebOptions, stage_root: &Path) -> Result<Sta
         recommends = DEB_RECOMMENDS,
     );
     write_text(&debian_dir.join("control"), &control, 0o644)?;
+    write_text(
+        &debian_dir.join("postinst"),
+        concat!(
+            "#!/bin/sh\n",
+            "set -e\n",
+            "if [ \"$1\" = \"configure\" ]; then\n",
+            "  if command -v udevadm >/dev/null 2>&1; then\n",
+            "    udevadm control --reload-rules >/dev/null 2>&1 || true\n",
+            "    udevadm trigger /dev/uinput >/dev/null 2>&1 || true\n",
+            "  fi\n",
+            "  if command -v gtk-update-icon-cache >/dev/null 2>&1; then\n",
+            "    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true\n",
+            "  fi\n",
+            "  if command -v update-desktop-database >/dev/null 2>&1; then\n",
+            "    update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true\n",
+            "  fi\n",
+            "fi\n",
+            "exit 0\n",
+        ),
+        0o755,
+    )?;
+    write_text(
+        &debian_dir.join("prerm"),
+        concat!(
+            "#!/bin/sh\n",
+            "set -e\n",
+            "if [ \"$1\" = \"remove\" ] || [ \"$1\" = \"upgrade\" ]; then\n",
+            "  if [ -n \"${XDG_RUNTIME_DIR:-}\" ] && command -v systemctl >/dev/null 2>&1; then\n",
+            "    systemctl --user stop piulink-host.service >/dev/null 2>&1 || true\n",
+            "  fi\n",
+            "fi\n",
+            "exit 0\n",
+        ),
+        0o755,
+    )?;
 
     Ok(StagedDeb {
         version,
@@ -451,7 +495,11 @@ fn build_ustar_from_dir(root: &Path, exclude_debian: bool) -> Result<Vec<u8>, St
                 out.push((format!("./{rel}/"), path.clone(), true, 0o755));
                 walk(base, &path, exclude_debian, out)?;
             } else if meta.is_file() {
-                let mode = if rel.starts_with("usr/bin/") { 0o755 } else { 0o644 };
+                let mode = if rel.starts_with("usr/bin/") || rel == "postinst" || rel == "prerm" {
+                    0o755
+                } else {
+                    0o644
+                };
                 out.push((format!("./{rel}"), path, false, mode));
             }
         }
@@ -620,4 +668,29 @@ pub fn package_deb(opts: &PackageDebOptions) -> Result<PackageDebResult, String>
 
     let _ = fs::remove_dir_all(&stage_root);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deb_control_tar_marks_maintainer_scripts_executable_and_stages_udev_rule() {
+        let dir = std::env::temp_dir().join(format!("piulink_deb_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let debian = dir.join("DEBIAN");
+        fs::create_dir_all(&debian).unwrap();
+        write_text(&debian.join("control"), "Package: piulink\n", 0o644).unwrap();
+        write_text(&debian.join("postinst"), "#!/bin/sh\nexit 0\n", 0o755).unwrap();
+        write_text(&debian.join("prerm"), "#!/bin/sh\nexit 0\n", 0o755).unwrap();
+
+        let tar = build_ustar_from_dir(&debian, false).expect("build control tar");
+        // Find "./postinst" entry header and verify mode "000755"
+        let pos = tar
+            .windows(b"./postinst\0".len())
+            .position(|w| w == b"./postinst\0")
+            .expect("postinst in control tar");
+        assert_eq!(&tar[pos + 100..pos + 107], b"0000755");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

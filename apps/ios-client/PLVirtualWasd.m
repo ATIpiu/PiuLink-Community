@@ -4,6 +4,10 @@
 static NSString *const kPLWasdVisibleKey = @"piulink.virtualWasd.visible";
 static NSString *const kPLWasdCenterXKey = @"piulink.virtualWasd.centerX";
 static NSString *const kPLWasdCenterYKey = @"piulink.virtualWasd.centerY";
+static NSString *const kPLWasdLandscapeCenterXKey = @"piulink.virtualWasd.landscape.centerX";
+static NSString *const kPLWasdLandscapeCenterYKey = @"piulink.virtualWasd.landscape.centerY";
+static NSString *const kPLWasdPortraitCenterXKey = @"piulink.virtualWasd.portrait.centerX";
+static NSString *const kPLWasdPortraitCenterYKey = @"piulink.virtualWasd.portrait.centerY";
 static NSString *const kPLWasdScaleKey   = @"piulink.virtualWasd.scale";
 static NSString *const kPLWasdOpacityKey = @"piulink.virtualWasd.opacity";
 
@@ -51,16 +55,34 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
     return cfg;
 }
 
++ (NSString *)centerXKeyForLandscape:(BOOL)landscape {
+    return landscape ? kPLWasdLandscapeCenterXKey : kPLWasdPortraitCenterXKey;
+}
+
++ (NSString *)centerYKeyForLandscape:(BOOL)landscape {
+    return landscape ? kPLWasdLandscapeCenterYKey : kPLWasdPortraitCenterYKey;
+}
+
 + (instancetype)loadConfig {
+    return [self loadConfigForLandscape:YES];
+}
+
++ (instancetype)loadConfigForLandscape:(BOOL)landscape {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     PLVirtualWasdConfig *cfg = [self defaultConfig];
     if ([defaults objectForKey:kPLWasdVisibleKey] != nil) {
         cfg.visible = [defaults boolForKey:kPLWasdVisibleKey];
     }
-    if ([defaults objectForKey:kPLWasdCenterXKey] != nil) {
+    NSString *cxKey = [self centerXKeyForLandscape:landscape];
+    NSString *cyKey = [self centerYKeyForLandscape:landscape];
+    if ([defaults objectForKey:cxKey] != nil) {
+        cfg.centerX = PLWasdClamp([defaults doubleForKey:cxKey], 0.05, 0.95);
+    } else if ([defaults objectForKey:kPLWasdCenterXKey] != nil) {
         cfg.centerX = PLWasdClamp([defaults doubleForKey:kPLWasdCenterXKey], 0.05, 0.95);
     }
-    if ([defaults objectForKey:kPLWasdCenterYKey] != nil) {
+    if ([defaults objectForKey:cyKey] != nil) {
+        cfg.centerY = PLWasdClamp([defaults doubleForKey:cyKey], 0.08, 0.92);
+    } else if ([defaults objectForKey:kPLWasdCenterYKey] != nil) {
         cfg.centerY = PLWasdClamp([defaults doubleForKey:kPLWasdCenterYKey], 0.08, 0.92);
     }
     if ([defaults objectForKey:kPLWasdScaleKey] != nil) {
@@ -73,10 +95,19 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
 }
 
 - (void)save {
+    BOOL landscape = YES;
+    UIScreen *screen = UIScreen.mainScreen;
+    if (screen) {
+        landscape = screen.bounds.size.width >= screen.bounds.size.height;
+    }
+    [self saveForLandscape:landscape];
+}
+
+- (void)saveForLandscape:(BOOL)landscape {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     [defaults setBool:self.visible forKey:kPLWasdVisibleKey];
-    [defaults setDouble:PLWasdClamp(self.centerX, 0.05, 0.95) forKey:kPLWasdCenterXKey];
-    [defaults setDouble:PLWasdClamp(self.centerY, 0.08, 0.92) forKey:kPLWasdCenterYKey];
+    [defaults setDouble:PLWasdClamp(self.centerX, 0.05, 0.95) forKey:[PLVirtualWasdConfig centerXKeyForLandscape:landscape]];
+    [defaults setDouble:PLWasdClamp(self.centerY, 0.08, 0.92) forKey:[PLVirtualWasdConfig centerYKeyForLandscape:landscape]];
     [defaults setDouble:PLWasdClamp(self.scale, kPLWasdMinScale, kPLWasdMaxScale) forKey:kPLWasdScaleKey];
     [defaults setDouble:PLWasdClamp(self.opacity, kPLWasdMinOpacity, kPLWasdMaxOpacity) forKey:kPLWasdOpacityKey];
 }
@@ -93,6 +124,7 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
 
 @interface PLVirtualWasdView ()
 @property (nonatomic, strong, readwrite) PLVirtualWasdConfig *config;
+@property (nonatomic, assign) BOOL currentLandscape;
 @property (nonatomic, strong) UIView *padContainer;
 @property (nonatomic, strong) UIView *outerRing;
 @property (nonatomic, strong) UIView *innerKnob;
@@ -121,7 +153,8 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
         self.backgroundColor = UIColor.clearColor;
         self.multipleTouchEnabled = YES;
         self.exclusiveTouch = NO;
-        _config = [PLVirtualWasdConfig loadConfig];
+        _currentLandscape = frame.size.width >= frame.size.height;
+        _config = [PLVirtualWasdConfig loadConfigForLandscape:_currentLandscape];
         [self buildPadViews];
         [self buildEditToolbar];
         [self applyConfig];
@@ -372,6 +405,16 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
+    CGSize sz = self.bounds.size;
+    if (sz.width >= 1.0 && sz.height >= 1.0) {
+        BOOL landscape = sz.width >= sz.height;
+        if (landscape != _currentLandscape) {
+            _currentLandscape = landscape;
+            PLVirtualWasdConfig *reloaded = [PLVirtualWasdConfig loadConfigForLandscape:landscape];
+            self.config.centerX = reloaded.centerX;
+            self.config.centerY = reloaded.centerY;
+        }
+    }
     [self updatePadCenterFromConfig];
 }
 
@@ -387,7 +430,7 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
         self.config.visible = YES;
         self.hidden = NO;
     } else {
-        [self.config save];
+        [self.config saveForLandscape:_currentLandscape];
         if (!self.config.visible) {
             self.hidden = YES;
         }
@@ -415,6 +458,7 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
 
 - (void)resetTapped {
     [self.config resetToDefaults];
+    [self.config saveForLandscape:_currentLandscape];
     [self applyConfig];
 }
 
@@ -512,7 +556,7 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
     if (!self.activeTouch || ![touches containsObject:self.activeTouch]) return;
     self.activeTouch = nil;
     if (self.editing) {
-        [self.config save];
+        [self.config saveForLandscape:_currentLandscape];
     } else {
         [self resetKnobAndReleaseKeys];
     }
@@ -522,7 +566,7 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
     if (!self.activeTouch || ![touches containsObject:self.activeTouch]) return;
     self.activeTouch = nil;
     if (self.editing) {
-        [self.config save];
+        [self.config saveForLandscape:_currentLandscape];
     } else {
         [self resetKnobAndReleaseKeys];
     }

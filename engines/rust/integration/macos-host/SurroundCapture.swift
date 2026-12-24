@@ -313,8 +313,8 @@ enum SurroundCapture {
 
     static func layout(size: inout UInt32, get: (inout UInt32, UnsafeMutableRawPointer) -> OSStatus,
                        expand: Bool = true) -> [AudioChannelLabel]? {
-        let offset = MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions)!
-        guard Int(size) >= offset, size <= 4096 else { return nil }
+        guard let offset = MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions),
+              Int(size) >= offset, size <= 4096 else { return nil }
         let capacity = Int(size)
         let storage = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: MemoryLayout<AudioChannelLayout>.alignment)
         defer { storage.deallocate() }

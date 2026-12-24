@@ -12,8 +12,20 @@ use base64::Engine;
 use piulink_client_core::generate_client_identity;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
+};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use x509_parser::parse_x509_certificate;
+
+const CERT_CLOCK_SKEW_SECS: i64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerCertPin {
+    CertDerSha256([u8; 32]),
+    CertOrSpkiSha256([u8; 32]),
+}
 
 #[derive(Clone)]
 pub struct AndroidIdentity {
@@ -48,9 +60,9 @@ impl AndroidIdentity {
         let (cert_der, key_der) =
             decode_cert_and_key(&generated.cert_pem, &generated.pkcs8_der)?;
 
-        // Write key first, then cert (atomic order matching AndroidCryptoProvider)
-        write_atomic(&key_path, &key_der)?;
-        write_atomic(&cert_path, &cert_der)?;
+        // Write key first with restrictive permissions, then cert (atomic order matching AndroidCryptoProvider)
+        write_atomic_mode(&key_path, &key_der, true)?;
+        write_atomic_mode(&cert_path, &cert_der, false)?;
 
         Ok(Self::from_der(cert_der, key_der, unique_id))
     }
@@ -71,17 +83,20 @@ impl AndroidIdentity {
         &self,
         expected_server_cert_der: Option<&[u8]>,
     ) -> Result<Arc<ClientConfig>> {
-        let expected_sha256 = match expected_server_cert_der {
-            Some(der) if der.is_empty() => {
-                bail!("expected server certificate DER is empty");
-            }
-            Some(der) => Some(sha256_bytes(der)),
-            None => None,
+        let Some(der) = expected_server_cert_der else {
+            bail!("pinned server certificate is required for mTLS");
         };
+        if der.is_empty() {
+            bail!("expected server certificate DER is empty");
+        }
+        self.build_tls_config_with_pin(ServerCertPin::CertDerSha256(sha256_bytes(der)))
+    }
+
+    pub fn build_tls_config_with_pin(&self, pin: ServerCertPin) -> Result<Arc<ClientConfig>> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cert_chain = vec![CertificateDer::from(self.cert_der.clone())];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()));
-        let verifier = Arc::new(PinnedOrSelfSignedVerifier { expected_sha256 });
+        let verifier = Arc::new(PinnedOrSelfSignedVerifier { pin });
 
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -175,15 +190,38 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    write_atomic_mode(path, data, false)
+}
+
+fn write_atomic_mode(path: &Path, data: &[u8], secret: bool) -> Result<()> {
+    use std::io::Write as _;
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data).with_context(|| format!("write temp {}", tmp.display()))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        if secret {
+            opts.mode(0o600);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = secret;
+    let mut file = opts
+        .open(&tmp)
+        .with_context(|| format!("open temp {}", tmp.display()))?;
+    file.write_all(data)
+        .with_context(|| format!("write temp {}", tmp.display()))?;
+    file.sync_all()
+        .with_context(|| format!("sync temp {}", tmp.display()))?;
+    drop(file);
     fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
     Ok(())
 }
 
 #[derive(Debug)]
 struct PinnedOrSelfSignedVerifier {
-    expected_sha256: Option<[u8; 32]>,
+    pin: ServerCertPin,
 }
 
 impl ServerCertVerifier for PinnedOrSelfSignedVerifier {
@@ -193,15 +231,33 @@ impl ServerCertVerifier for PinnedOrSelfSignedVerifier {
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, TlsError> {
-        if let Some(expected) = self.expected_sha256 {
-            let actual = sha256_bytes(end_entity.as_ref());
-            if actual != expected {
-                return Err(TlsError::General(
-                    "server certificate fingerprint mismatch".into(),
-                ));
+        let Ok((_, parsed)) = parse_x509_certificate(end_entity.as_ref()) else {
+            return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding));
+        };
+        let now_secs = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+        let not_before = parsed.validity().not_before.timestamp();
+        let not_after = parsed.validity().not_after.timestamp();
+        if now_secs < not_before.saturating_sub(CERT_CLOCK_SKEW_SECS) {
+            return Err(TlsError::InvalidCertificate(CertificateError::NotValidYet));
+        }
+        if now_secs > not_after.saturating_add(CERT_CLOCK_SKEW_SECS) {
+            return Err(TlsError::InvalidCertificate(CertificateError::Expired));
+        }
+
+        let cert_sha = sha256_bytes(end_entity.as_ref());
+        let matches = match self.pin {
+            ServerCertPin::CertDerSha256(expected) => bool::from(cert_sha.ct_eq(&expected)),
+            ServerCertPin::CertOrSpkiSha256(expected) => {
+                let spki_sha = sha256_bytes(parsed.public_key().raw);
+                bool::from(cert_sha.ct_eq(&expected) | spki_sha.ct_eq(&expected))
             }
+        };
+        if !matches {
+            return Err(TlsError::General(
+                "server certificate fingerprint mismatch".into(),
+            ));
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -230,5 +286,73 @@ impl ServerCertVerifier for PinnedOrSelfSignedVerifier {
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_identity() -> AndroidIdentity {
+        let generated = generate_client_identity(None, None).expect("generate test cert");
+        let (cert_der, key_der) =
+            decode_cert_and_key(&generated.cert_pem, &generated.pkcs8_der).expect("decode");
+        AndroidIdentity::from_der(cert_der, key_der, "0123456789abcdef".into())
+    }
+
+    #[test]
+    fn build_tls_config_rejects_unpinned_none_or_empty() {
+        let id = test_identity();
+        assert!(id.build_tls_config(None).is_err());
+        assert!(id.build_tls_config(Some(&[])).is_err());
+    }
+
+    #[test]
+    fn verifier_enforces_pin_spki_and_validity() {
+        let id = test_identity();
+        let cert_der = CertificateDer::from(id.cert_der.clone());
+        let (_, parsed) = parse_x509_certificate(&id.cert_der).unwrap();
+        let cert_pin = sha256_bytes(&id.cert_der);
+        let spki_pin = sha256_bytes(parsed.public_key().raw);
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(now_secs));
+        let server_name = ServerName::try_from("piulink.local".to_string()).unwrap();
+
+        let verifier_cert = PinnedOrSelfSignedVerifier {
+            pin: ServerCertPin::CertDerSha256(cert_pin),
+        };
+        assert!(verifier_cert
+            .verify_server_cert(&cert_der, &[], &server_name, &[], now)
+            .is_ok());
+
+        let verifier_spki = PinnedOrSelfSignedVerifier {
+            pin: ServerCertPin::CertOrSpkiSha256(spki_pin),
+        };
+        assert!(verifier_spki
+            .verify_server_cert(&cert_der, &[], &server_name, &[], now)
+            .is_ok());
+
+        let bad_pin = PinnedOrSelfSignedVerifier {
+            pin: ServerCertPin::CertDerSha256([0xAA; 32]),
+        };
+        assert!(bad_pin
+            .verify_server_cert(&cert_der, &[], &server_name, &[], now)
+            .is_err());
+
+        let far_future = UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+            u64::try_from(parsed.validity().not_after.timestamp()).unwrap_or(now_secs) + 10_000,
+        ));
+        assert!(verifier_cert
+            .verify_server_cert(&cert_der, &[], &server_name, &[], far_future)
+            .is_err());
+
+        let far_past = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1));
+        assert!(verifier_cert
+            .verify_server_cert(&cert_der, &[], &server_name, &[], far_past)
+            .is_err());
     }
 }

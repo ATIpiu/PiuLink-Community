@@ -74,6 +74,11 @@ impl Encoder {
         let mut error = 0;
         let (streams, coupled) = layout.streams();
         let identity = [0u8, 1, 2, 3, 4, 5, 6, 7];
+        ensure!(
+            layout.channels() <= identity.len(),
+            "unsupported Opus channel count {}",
+            layout.channels()
+        );
         let state = unsafe {
             create(
                 48_000,

@@ -1,6 +1,5 @@
 use super::context::CompanionContext;
 use super::http::handle_http_request;
-use super::inventory::build_inventory;
 use super::tls_access::handle_device_access_tls;
 use super::types::*;
 use crate::tls_identity::compute_cert_sha256_upper;
@@ -11,7 +10,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct DisplayCompanionServer {
     addr: SocketAddr,
@@ -199,6 +198,31 @@ impl TerminalHttpStream for StreamOwned<ServerConnection, PrefixedStream> {
     }
 }
 
+fn complete_tls_handshake_with_deadline<S: Read + Write>(
+    tls_stream: &mut StreamOwned<ServerConnection, S>,
+    set_timeouts: impl Fn(&mut S, Duration) -> std::io::Result<()>,
+    total_timeout: Duration,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + total_timeout;
+    while tls_stream.conn.is_handshaking() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "companion TLS handshake timed out",
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "companion TLS handshake timed out",
+            ));
+        }
+        set_timeouts(&mut tls_stream.sock, remaining)?;
+        tls_stream.conn.complete_io(&mut tls_stream.sock)?;
+    }
+    Ok(())
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     peer_ip: IpAddr,
@@ -216,14 +240,19 @@ fn handle_connection(
             let Some(tls_config) = tls_config else {
                 return Ok(());
             };
-            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
             let conn = ServerConnection::new(tls_config)
                 .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
             let mut tls_stream = StreamOwned::new(conn, stream);
-            while tls_stream.conn.is_handshaking() {
-                tls_stream.conn.complete_io(&mut tls_stream.sock)?;
-            }
+            complete_tls_handshake_with_deadline(
+                &mut tls_stream,
+                |sock, rem| {
+                    sock.set_read_timeout(Some(rem))?;
+                    sock.set_write_timeout(Some(rem))
+                },
+                Duration::from_secs(10),
+            )?;
+            tls_stream.sock.set_read_timeout(Some(Duration::from_secs(10)))?;
+            tls_stream.sock.set_write_timeout(Some(Duration::from_secs(10)))?;
             let _ = handle_device_access_tls(&mut tls_stream, peer_ip, ctx);
         }
         2 => {
@@ -236,20 +265,22 @@ fn handle_connection(
             }
         }
         3 => {
-            let (_, live_fp) = ctx.live_tls_and_fingerprint();
-            let inventory = build_inventory(&live_fp, &[]);
-            let payload = serde_json::to_vec(&inventory).unwrap_or_default();
-            stream.write_all(&(payload.len() as u32).to_be_bytes())?;
-            stream.write_all(&payload)?;
-            stream.flush()?;
+            if !canonical_peer_ip(peer_ip).is_loopback() {
+                return Ok(());
+            }
+            let payload = super::inventory::build_inventory_with_context(ctx, None);
+            if let Ok(json) = serde_json::to_vec(&payload) {
+                let len_bytes = (json.len() as u32).to_be_bytes();
+                stream.write_all(&len_bytes)?;
+                stream.write_all(&json)?;
+                stream.flush()?;
+            }
         }
         0x16 => {
             let (tls_config, _) = ctx.live_tls_and_fingerprint();
             let Some(tls_config) = tls_config else {
                 return Ok(());
             };
-            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
             let conn = ServerConnection::new(tls_config)
                 .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
             let prefixed = PrefixedStream {
@@ -257,9 +288,22 @@ fn handle_connection(
                 inner: stream,
             };
             let mut tls_stream = StreamOwned::new(conn, prefixed);
-            while tls_stream.conn.is_handshaking() {
-                tls_stream.conn.complete_io(&mut tls_stream.sock)?;
-            }
+            complete_tls_handshake_with_deadline(
+                &mut tls_stream,
+                |sock, rem| {
+                    sock.inner.set_read_timeout(Some(rem))?;
+                    sock.inner.set_write_timeout(Some(rem))
+                },
+                Duration::from_secs(10),
+            )?;
+            tls_stream
+                .sock
+                .inner
+                .set_read_timeout(Some(Duration::from_secs(10)))?;
+            tls_stream
+                .sock
+                .inner
+                .set_write_timeout(Some(Duration::from_secs(10)))?;
             let peer_fp = tls_stream
                 .conn
                 .peer_certificates()

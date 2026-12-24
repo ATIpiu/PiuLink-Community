@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -123,6 +124,7 @@ struct ManagedChild {
     stderr_tail: Arc<Mutex<Vec<String>>>,
     telemetry: Arc<Mutex<Option<serde_json::Value>>>,
     ipc_socket_path: Option<PathBuf>,
+    ipc_accept_cancel: Arc<AtomicBool>,
     #[cfg(unix)]
     ipc_stream: Arc<Mutex<Option<std::os::unix::net::UnixStream>>>,
 }
@@ -138,7 +140,17 @@ pub struct DroppedFilesIpcEvent {
     pub drop_ny: f32,
 }
 
+/// Runtime display switch request emitted by `piulink-linux-player` over the session Unix IPC socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectDisplayIpcEvent {
+    pub session_id: String,
+    pub host_uuid: Option<String>,
+    pub endpoint: String,
+    pub display_index: i32,
+}
+
 pub type DropEventHandler = Arc<dyn Fn(DroppedFilesIpcEvent) + Send + Sync>;
+pub type DisplaySelectHandler = Arc<dyn Fn(SelectDisplayIpcEvent) + Send + Sync>;
 
 /// Parses a `sendDroppedFiles` JSON message emitted by `piulink-linux-player`.
 pub fn parse_dropped_files_ipc(val: &serde_json::Value) -> Option<(Vec<String>, f32, f32)> {
@@ -168,10 +180,57 @@ pub fn parse_dropped_files_ipc(val: &serde_json::Value) -> Option<(Vec<String>, 
     Some((paths, drop_nx, drop_ny))
 }
 
+/// Parses a `selectDisplay` JSON message emitted by `piulink-linux-player`.
+pub fn parse_select_display_ipc(val: &serde_json::Value) -> Option<i32> {
+    let payload = val.get("selectDisplay")?;
+    payload
+        .get("displayIndex")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+}
+
 #[derive(Default)]
 pub struct PlayerManager {
     sessions: Mutex<HashMap<String, ManagedChild>>,
     drop_handler: Mutex<Option<DropEventHandler>>,
+    display_select_handler: Mutex<Option<DisplaySelectHandler>>,
+}
+
+#[cfg(unix)]
+fn resolve_private_ipc_socket_dir() -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("XDG_STATE_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("state"))
+        })
+        .unwrap_or_else(|| {
+            let uid = unsafe { libc::geteuid() };
+            std::env::temp_dir().join(format!("piulink-runtime-{uid}"))
+        });
+    let dir = base.join("piulink");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    dir
+}
+
+fn remove_ipc_socket_file(path: &std::path::Path) {
+    if let Err(err) = std::fs::remove_file(path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            crate::append_client_log(&format!(
+                "warn: failed to remove player IPC socket {}: {err}",
+                path.display()
+            ));
+        }
+    }
 }
 
 /// Locates `piulink-linux-player` in env override, sibling dir, `~/.local/bin`, `/usr/bin`, or `PATH`.
@@ -225,6 +284,12 @@ impl PlayerManager {
         }
     }
 
+    pub fn set_display_select_handler(&self, handler: DisplaySelectHandler) {
+        if let Ok(mut guard) = self.display_select_handler.lock() {
+            *guard = Some(handler);
+        }
+    }
+
     /// Spawns a new `piulink-linux-player --stdin-config` window and passes `config` over stdin.
     pub fn launch(&self, config: &PlayerLaunchConfig) -> Result<ActiveStreamSession> {
         self.launch_for_host(config, None)
@@ -263,28 +328,46 @@ impl PlayerManager {
 
         let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let telemetry_slot: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let ipc_accept_cancel = Arc::new(AtomicBool::new(false));
         #[cfg(unix)]
         let (ipc_socket_path, ipc_stream) = {
+            use std::os::unix::fs::PermissionsExt;
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
             let seq = IPC_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
-            let sock_path = PathBuf::from(format!(
-                "/tmp/piulink-player-{}-{ts}-{seq}.sock",
+            let sock_dir = resolve_private_ipc_socket_dir();
+            let sock_path = sock_dir.join(format!(
+                "piulink-player-{}-{ts}-{seq}.sock",
                 std::process::id()
             ));
-            let _ = std::fs::remove_file(&sock_path);
+            remove_ipc_socket_file(&sock_path);
             let stream_slot: Arc<Mutex<Option<std::os::unix::net::UnixStream>>> =
                 Arc::new(Mutex::new(None));
             match std::os::unix::net::UnixListener::bind(&sock_path) {
                 Ok(listener) => {
+                    if let Err(err) =
+                        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+                    {
+                        crate::append_client_log(&format!(
+                            "warn: chmod 0600 failed for IPC socket {}: {err}",
+                            sock_path.display()
+                        ));
+                    }
+                    let _ = listener.set_nonblocking(true);
                     cmd.arg("--ipc-socket").arg(&sock_path);
                     let slot_ref = Arc::clone(&stream_slot);
                     let tel_ref = Arc::clone(&telemetry_slot);
                     let err_ref = Arc::clone(&stderr_tail);
+                    let cancel_ref = Arc::clone(&ipc_accept_cancel);
                     let drop_cb = self
                         .drop_handler
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    let display_cb = self
+                        .display_select_handler
                         .lock()
                         .ok()
                         .and_then(|g| g.clone());
@@ -292,55 +375,92 @@ impl PlayerManager {
                     let drop_host_uuid = host_uuid.clone();
                     let drop_endpoint = config.endpoint.clone();
                     std::thread::spawn(move || {
-                        if let Ok((stream, _)) = listener.accept() {
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                            if let Ok(reader_stream) = stream.try_clone() {
-                                std::thread::spawn(move || {
-                                    let reader = BufReader::new(reader_stream);
-                                    for line in reader.lines().map_while(Result::ok) {
-                                        let trimmed = line.trim();
-                                        if trimmed.is_empty() {
+                        let accept_deadline =
+                            std::time::Instant::now() + Duration::from_secs(15);
+                        let accepted_stream = loop {
+                            if cancel_ref.load(Ordering::Acquire)
+                                || std::time::Instant::now() >= accept_deadline
+                            {
+                                return;
+                            }
+                            match listener.accept() {
+                                Ok((stream, _)) => break Some(stream),
+                                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                    std::thread::sleep(Duration::from_millis(25));
+                                }
+                                Err(err) => {
+                                    crate::append_client_log(&format!(
+                                        "player-ipc[{sid_ipc}] accept failed: {err}"
+                                    ));
+                                    break None;
+                                }
+                            }
+                        };
+                        drop(listener);
+                        let Some(stream) = accepted_stream else {
+                            return;
+                        };
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        if let Ok(reader_stream) = stream.try_clone() {
+                            std::thread::spawn(move || {
+                                let reader = BufReader::new(reader_stream);
+                                for line in reader.lines().map_while(Result::ok) {
+                                    let trimmed = line.trim();
+                                    if trimmed.is_empty() {
+                                        continue;
+                                    }
+                                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                                        if let Some((paths, drop_nx, drop_ny)) =
+                                            parse_dropped_files_ipc(&val)
+                                        {
+                                            if let Some(ref handler) = drop_cb {
+                                                let h = Arc::clone(handler);
+                                                let ev = DroppedFilesIpcEvent {
+                                                    session_id: sid_ipc.clone(),
+                                                    host_uuid: drop_host_uuid.clone(),
+                                                    endpoint: drop_endpoint.clone(),
+                                                    paths,
+                                                    drop_nx,
+                                                    drop_ny,
+                                                };
+                                                std::thread::spawn(move || h(ev));
+                                            }
                                             continue;
                                         }
-                                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                                            if let Some((paths, drop_nx, drop_ny)) =
-                                                parse_dropped_files_ipc(&val)
-                                            {
-                                                if let Some(ref handler) = drop_cb {
-                                                    let h = Arc::clone(handler);
-                                                    let ev = DroppedFilesIpcEvent {
-                                                        session_id: sid_ipc.clone(),
-                                                        host_uuid: drop_host_uuid.clone(),
-                                                        endpoint: drop_endpoint.clone(),
-                                                        paths,
-                                                        drop_nx,
-                                                        drop_ny,
-                                                    };
-                                                    std::thread::spawn(move || h(ev));
-                                                }
-                                                continue;
+                                        if let Some(display_index) = parse_select_display_ipc(&val) {
+                                            if let Some(ref handler) = display_cb {
+                                                let h = Arc::clone(handler);
+                                                let ev = SelectDisplayIpcEvent {
+                                                    session_id: sid_ipc.clone(),
+                                                    host_uuid: drop_host_uuid.clone(),
+                                                    endpoint: drop_endpoint.clone(),
+                                                    display_index,
+                                                };
+                                                std::thread::spawn(move || h(ev));
                                             }
-                                            if let Some(err_msg) = val.get("error").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                                let sanitized: String = err_msg.chars().take(240).collect();
-                                                crate::append_client_log(&format!(
-                                                    "player-ipc[{sid_ipc}] error={sanitized}"
-                                                ));
-                                                let mut buf = err_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                                if buf.len() >= STDERR_TAIL_CAP {
-                                                    buf.remove(0);
-                                                }
-                                                buf.push(sanitized);
+                                            continue;
+                                        }
+                                        if let Some(err_msg) = val.get("error").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                            let sanitized: String = err_msg.chars().take(240).collect();
+                                            crate::append_client_log(&format!(
+                                                "player-ipc[{sid_ipc}] error={sanitized}"
+                                            ));
+                                            let mut buf = err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                            if buf.len() >= STDERR_TAIL_CAP {
+                                                buf.remove(0);
                                             }
-                                            if let Ok(mut guard) = tel_ref.lock() {
-                                                *guard = Some(val);
-                                            }
+                                            buf.push(sanitized);
+                                        }
+                                        if let Ok(mut guard) = tel_ref.lock() {
+                                            *guard = Some(val);
                                         }
                                     }
-                                });
-                            }
-                            if let Ok(mut guard) = slot_ref.lock() {
-                                *guard = Some(stream);
-                            }
+                                }
+                            });
+                        }
+                        if let Ok(mut guard) = slot_ref.lock() {
+                            *guard = Some(stream);
                         }
                     });
                     (Some(sock_path), stream_slot)
@@ -423,6 +543,7 @@ impl PlayerManager {
                 stderr_tail,
                 telemetry: telemetry_slot,
                 ipc_socket_path,
+                ipc_accept_cancel,
                 #[cfg(unix)]
                 ipc_stream,
             },
@@ -521,6 +642,7 @@ impl PlayerManager {
     }
 
     fn stop_entry_gracefully(mut entry: ManagedChild) {
+        entry.ipc_accept_cancel.store(true, Ordering::Release);
         // Send IPC stop first so the player tears down the remote stream and cleans up cleanly.
         #[cfg(unix)]
         if let Ok(mut guard) = entry.ipc_stream.lock() {
@@ -530,11 +652,20 @@ impl PlayerManager {
                 let _ = stream.flush();
             }
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        #[cfg(unix)]
+        {
+            let pid = entry.child.id() as libc::pid_t;
+            if pid > 0 {
+                unsafe {
+                    let _ = libc::kill(pid, libc::SIGTERM);
+                }
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
         while std::time::Instant::now() < deadline {
             if let Ok(Some(_)) = entry.child.try_wait() {
                 if let Some(path) = entry.ipc_socket_path.take() {
-                    let _ = std::fs::remove_file(path);
+                    remove_ipc_socket_file(&path);
                 }
                 return;
             }
@@ -543,7 +674,7 @@ impl PlayerManager {
         let _ = entry.child.kill();
         let _ = entry.child.wait();
         if let Some(path) = entry.ipc_socket_path.take() {
-            let _ = std::fs::remove_file(path);
+            remove_ipc_socket_file(&path);
         }
     }
 

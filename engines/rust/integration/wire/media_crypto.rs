@@ -1,14 +1,15 @@
 use aes_gcm::{
-    aead::{generic_array::ArrayLength, AeadInPlace, KeyInit},
+    aead::{AeadInPlace, KeyInit},
     aes::{
         self,
         cipher::{
             block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, InnerIvInit,
         },
     },
-    Aes128Gcm, AesGcm, Nonce, Tag,
+    Aes128Gcm, Nonce, Tag,
 };
-use std::{cell::RefCell, ptr, slice};
+use std::{cell::RefCell, panic::{catch_unwind, AssertUnwindSafe}, ptr, slice};
+use zeroize::Zeroize;
 
 struct CachedControlCipher {
     key: [u8; 16],
@@ -17,9 +18,7 @@ struct CachedControlCipher {
 
 impl Drop for CachedControlCipher {
     fn drop(&mut self) {
-        for byte in &mut self.key {
-            unsafe { ptr::write_volatile(byte, 0) };
-        }
+        self.key.zeroize();
     }
 }
 
@@ -31,21 +30,21 @@ struct CachedOpusCiphers {
 
 impl Drop for CachedOpusCiphers {
     fn drop(&mut self) {
-        for byte in &mut self.key {
-            unsafe { ptr::write_volatile(byte, 0) };
-        }
+        self.key.zeroize();
     }
 }
 
 thread_local! {
     static CONTROL_GCM_CACHE: RefCell<Option<CachedControlCipher>> = const { RefCell::new(None) };
     static OPUS_CBC_CACHE: RefCell<Option<CachedOpusCiphers>> = const { RefCell::new(None) };
+    static OPUS_AEAD_CACHE: RefCell<Option<CachedControlCipher>> = const { RefCell::new(None) };
 }
 
 #[allow(dead_code)]
 pub(crate) fn clear_thread_caches() {
     CONTROL_GCM_CACHE.with(|slot| *slot.borrow_mut() = None);
     OPUS_CBC_CACHE.with(|slot| *slot.borrow_mut() = None);
+    OPUS_AEAD_CACHE.with(|slot| *slot.borrow_mut() = None);
 }
 
 fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
@@ -100,28 +99,6 @@ fn crypt_control_modern(
     })
 }
 
-fn crypt_control<N: ArrayLength<u8>>(
-    key: &[u8],
-    nonce: &Nonce<N>,
-    body: &mut [u8],
-    tag: &mut [u8],
-    encrypt: bool,
-) -> bool {
-    let Ok(aes) = AesGcm::<aes::Aes128, N>::new_from_slice(key) else {
-        return false;
-    };
-    if encrypt {
-        let Ok(result) = aes.encrypt_in_place_detached(nonce, b"", body) else {
-            return false;
-        };
-        tag.copy_from_slice(&result);
-        true
-    } else {
-        aes.decrypt_in_place_detached(nonce, b"", body, Tag::from_slice(tag))
-            .is_ok()
-    }
-}
-
 pub fn control_packet(
     key: &[u8],
     modern: bool,
@@ -130,7 +107,7 @@ pub fn control_packet(
     seq: u32,
     wire: &mut [u8],
 ) -> bool {
-    if !(28..=65539).contains(&wire.len()) {
+    if !modern || !(28..=65539).contains(&wire.len()) {
         return false;
     }
     let length = (wire.len() - 4) as u16;
@@ -141,24 +118,21 @@ pub fn control_packet(
         if hdr[..2] != 1u16.to_le_bytes() || hdr[2..4] != length.to_le_bytes() {
             return false;
         }
-        u32::from_le_bytes(hdr[4..8].try_into().unwrap())
+        let Ok(seq_bytes) = hdr[4..8].try_into() else {
+            return false;
+        };
+        u32::from_le_bytes(seq_bytes)
     };
     let valid_payload =
         |body: &[u8]| u16::from_le_bytes([body[2], body[3]]) as usize == body.len() - 4;
     if encrypt && !valid_payload(body) {
         return false;
     }
-    let sealed = if modern {
-        let mut nonce = [0; 12];
-        nonce[..4].copy_from_slice(&seq.to_le_bytes());
-        nonce[10] = if host { b'H' } else { b'C' };
-        nonce[11] = b'C';
-        crypt_control_modern(key, (&nonce).into(), body, &mut hdr[8..], encrypt)
-    } else {
-        let mut nonce = [0; 16];
-        nonce[0] = seq as u8;
-        crypt_control(key, (&nonce).into(), body, &mut hdr[8..], encrypt)
-    };
+    let mut nonce = [0; 12];
+    nonce[..4].copy_from_slice(&seq.to_le_bytes());
+    nonce[10] = if host { b'H' } else { b'C' };
+    nonce[11] = b'C';
+    let sealed = crypt_control_modern(key, (&nonce).into(), body, &mut hdr[8..], encrypt);
     if !sealed {
         return false;
     }
@@ -183,13 +157,16 @@ pub unsafe extern "C" fn pl_control_record(
     if key.is_null() || len != 16 || record.is_null() || size > 65539 {
         return false;
     }
-    control(
-        slice::from_raw_parts(key, len),
-        host,
-        encrypt,
-        seq,
-        slice::from_raw_parts_mut(record, size),
-    )
+    catch_unwind(AssertUnwindSafe(|| {
+        control(
+            slice::from_raw_parts(key, len),
+            host,
+            encrypt,
+            seq,
+            slice::from_raw_parts_mut(record, size),
+        )
+    }))
+    .unwrap_or(false)
 }
 
 #[no_mangle]
@@ -221,51 +198,183 @@ pub unsafe extern "C" fn pl_opus_crypt(
     if cap < needed || (!encrypt && length % 16 != 0) {
         return -1;
     }
-    let key = &*key.cast::<[u8; 16]>();
-    let iv = &*iv.cast::<[u8; 16]>();
-    let disjoint = (input as usize).abs_diff(output as usize) >= needed;
+    catch_unwind(AssertUnwindSafe(|| {
+        let key = &*key.cast::<[u8; 16]>();
+        let iv = &*iv.cast::<[u8; 16]>();
+        let disjoint = (input as usize).abs_diff(output as usize) >= needed;
 
-    OPUS_CBC_CACHE.with(|slot| {
-        let mut borrow = slot.borrow_mut();
-        let needs_init = match borrow.as_ref() {
-            Some(cached) => !ct_eq_16(&cached.key, key),
-            None => true,
+        OPUS_CBC_CACHE.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let needs_init = match borrow.as_ref() {
+                Some(cached) => !ct_eq_16(&cached.key, key),
+                None => true,
+            };
+            if needs_init {
+                use aes_gcm::aes::cipher::KeyInit as _;
+                *borrow = Some(CachedOpusCiphers {
+                    key: *key,
+                    enc: aes::Aes128Enc::new(key.into()),
+                    dec: aes::Aes128Dec::new(key.into()),
+                });
+            }
+            let cached = borrow.as_ref().unwrap();
+            if disjoint {
+                let src = slice::from_raw_parts(input, length);
+                let dst = slice::from_raw_parts_mut(output, needed);
+                if encrypt {
+                    cbc::Encryptor::<aes::Aes128Enc>::inner_iv_init(cached.enc.clone(), iv.into())
+                        .encrypt_padded_b2b_mut::<Pkcs7>(src, dst)
+                        .map_or(-1, |x| x.len() as i32)
+                } else {
+                    cbc::Decryptor::<aes::Aes128Dec>::inner_iv_init(cached.dec.clone(), iv.into())
+                        .decrypt_padded_b2b_mut::<Pkcs7>(src, dst)
+                        .map_or(-1, |x| x.len() as i32)
+                }
+            } else {
+                ptr::copy(input, output, length);
+                let buf = slice::from_raw_parts_mut(output, needed);
+                if encrypt {
+                    cbc::Encryptor::<aes::Aes128Enc>::inner_iv_init(cached.enc.clone(), iv.into())
+                        .encrypt_padded_mut::<Pkcs7>(buf, length)
+                        .map_or(-1, |x| x.len() as i32)
+                } else {
+                    cbc::Decryptor::<aes::Aes128Dec>::inner_iv_init(cached.dec.clone(), iv.into())
+                        .decrypt_padded_mut::<Pkcs7>(buf)
+                        .map_or(-1, |x| x.len() as i32)
+                }
+            }
+        })
+    }))
+    .unwrap_or(-1)
+}
+
+/// Authenticated Opus audio packet cipher (AES-128-GCM, 12-byte nonce, 16-byte trailing tag).
+/// Additive AEAD capability alongside legacy GameStream CBC `pl_opus_crypt`.
+#[no_mangle]
+pub unsafe extern "C" fn pl_opus_crypt_aead(
+    key: *const u8,
+    keylen: usize,
+    nonce: *const u8,
+    noncelen: usize,
+    aad: *const u8,
+    aadlen: usize,
+    encrypt: bool,
+    input: *const u8,
+    length: usize,
+    output: *mut u8,
+    cap: usize,
+) -> i32 {
+    const TAG_LEN: usize = 16;
+    if key.is_null()
+        || keylen != 16
+        || nonce.is_null()
+        || noncelen != 12
+        || (aadlen > 0 && aad.is_null())
+        || aadlen > 1024
+        || input.is_null()
+        || output.is_null()
+        || length == 0
+        || length > 65535
+    {
+        return -1;
+    }
+    let out_len = if encrypt {
+        let Some(n) = length.checked_add(TAG_LEN) else {
+            return -1;
         };
-        if needs_init {
-            use aes_gcm::aes::cipher::KeyInit as _;
-            *borrow = Some(CachedOpusCiphers {
-                key: *key,
-                enc: aes::Aes128Enc::new(key.into()),
-                dec: aes::Aes128Dec::new(key.into()),
-            });
+        n
+    } else {
+        if length <= TAG_LEN {
+            return -1;
         }
-        let cached = borrow.as_ref().unwrap();
-        if disjoint {
-            let src = slice::from_raw_parts(input, length);
-            let dst = slice::from_raw_parts_mut(output, needed);
-            if encrypt {
-                cbc::Encryptor::<aes::Aes128Enc>::inner_iv_init(cached.enc.clone(), iv.into())
-                    .encrypt_padded_b2b_mut::<Pkcs7>(src, dst)
-                    .map_or(-1, |x| x.len() as i32)
-            } else {
-                cbc::Decryptor::<aes::Aes128Dec>::inner_iv_init(cached.dec.clone(), iv.into())
-                    .decrypt_padded_b2b_mut::<Pkcs7>(src, dst)
-                    .map_or(-1, |x| x.len() as i32)
-            }
+        length - TAG_LEN
+    };
+    if cap < out_len {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let key_arr = &*key.cast::<[u8; 16]>();
+        let nonce_arr = &*nonce.cast::<[u8; 12]>();
+        let aad_bytes = if aadlen == 0 {
+            &[]
         } else {
-            ptr::copy(input, output, length);
-            let buf = slice::from_raw_parts_mut(output, needed);
-            if encrypt {
-                cbc::Encryptor::<aes::Aes128Enc>::inner_iv_init(cached.enc.clone(), iv.into())
-                    .encrypt_padded_mut::<Pkcs7>(buf, length)
-                    .map_or(-1, |x| x.len() as i32)
-            } else {
-                cbc::Decryptor::<aes::Aes128Dec>::inner_iv_init(cached.dec.clone(), iv.into())
-                    .decrypt_padded_mut::<Pkcs7>(buf)
-                    .map_or(-1, |x| x.len() as i32)
+            slice::from_raw_parts(aad, aadlen)
+        };
+        OPUS_AEAD_CACHE.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let needs_init = match borrow.as_ref() {
+                Some(cached) => !ct_eq_16(&cached.key, key_arr),
+                None => true,
+            };
+            if needs_init {
+                let Ok(cipher) = Aes128Gcm::new_from_slice(key_arr) else {
+                    return -1;
+                };
+                *borrow = Some(CachedControlCipher {
+                    key: *key_arr,
+                    cipher,
+                });
             }
-        }
-    })
+            let aes = &borrow.as_ref().unwrap().cipher;
+            let disjoint = (input as usize).abs_diff(output as usize) >= length.max(out_len);
+            if disjoint {
+                let src = slice::from_raw_parts(input, length);
+                let dst = slice::from_raw_parts_mut(output, out_len);
+                if encrypt {
+                    dst[..length].copy_from_slice(src);
+                    let (ct, tag_out) = dst.split_at_mut(length);
+                    let Ok(tag) = aes.encrypt_in_place_detached(nonce_arr.into(), aad_bytes, ct) else {
+                        return -1;
+                    };
+                    tag_out.copy_from_slice(&tag);
+                    out_len as i32
+                } else {
+                    let (ct, tag_in) = src.split_at(out_len);
+                    dst.copy_from_slice(ct);
+                    if aes
+                        .decrypt_in_place_detached(
+                            nonce_arr.into(),
+                            aad_bytes,
+                            dst,
+                            Tag::from_slice(tag_in),
+                        )
+                        .is_err()
+                    {
+                        dst.zeroize();
+                        return -1;
+                    }
+                    out_len as i32
+                }
+            } else if encrypt {
+                ptr::copy(input, output, length);
+                let dst = slice::from_raw_parts_mut(output, out_len);
+                let (ct, tag_out) = dst.split_at_mut(length);
+                let Ok(tag) = aes.encrypt_in_place_detached(nonce_arr.into(), aad_bytes, ct) else {
+                    return -1;
+                };
+                tag_out.copy_from_slice(&tag);
+                out_len as i32
+            } else {
+                let mut tag_buf = [0u8; TAG_LEN];
+                ptr::copy_nonoverlapping(input.add(out_len), tag_buf.as_mut_ptr(), TAG_LEN);
+                ptr::copy(input, output, out_len);
+                let dst = slice::from_raw_parts_mut(output, out_len);
+                let res = aes.decrypt_in_place_detached(
+                    nonce_arr.into(),
+                    aad_bytes,
+                    dst,
+                    Tag::from_slice(&tag_buf),
+                );
+                tag_buf.zeroize();
+                if res.is_err() {
+                    dst.zeroize();
+                    return -1;
+                }
+                out_len as i32
+            }
+        })
+    }))
+    .unwrap_or(-1)
 }
 
 #[cfg(test)]
@@ -374,5 +483,181 @@ mod tests {
             },
             -1
         );
+    }
+
+    #[test]
+    fn legacy_control_mode_is_rejected() {
+        let mut wire = vec![0; 24];
+        wire.extend_from_slice(&[0, 2, 2, 0, 4, 0]);
+        assert!(!control_packet(&[0x65; 16], false, false, true, 0, &mut wire));
+        assert!(!control_packet(&[0x65; 16], false, true, false, 0, &mut wire));
+    }
+
+    #[test]
+    fn opus_aead_roundtrip_and_tamper_rejection() {
+        let key = [0x22; 16];
+        let nonce = [0x33; 12];
+        let aad = b"rtp-hdr";
+        let plain = b"opus frame bytes";
+        let mut sealed = [0u8; 64];
+        let sealed_len = unsafe {
+            pl_opus_crypt_aead(
+                key.as_ptr(),
+                16,
+                nonce.as_ptr(),
+                12,
+                aad.as_ptr(),
+                aad.len(),
+                true,
+                plain.as_ptr(),
+                plain.len(),
+                sealed.as_mut_ptr(),
+                sealed.len(),
+            )
+        };
+        assert_eq!(sealed_len as usize, plain.len() + 16);
+
+        let mut out = [0u8; 64];
+        let dec_len = unsafe {
+            pl_opus_crypt_aead(
+                key.as_ptr(),
+                16,
+                nonce.as_ptr(),
+                12,
+                aad.as_ptr(),
+                aad.len(),
+                false,
+                sealed.as_ptr(),
+                sealed_len as usize,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert_eq!(dec_len as usize, plain.len());
+        assert_eq!(&out[..plain.len()], plain);
+
+        // Tamper tag -> fails and zeroes output.
+        sealed[plain.len()] ^= 1;
+        assert_eq!(
+            unsafe {
+                pl_opus_crypt_aead(
+                    key.as_ptr(),
+                    16,
+                    nonce.as_ptr(),
+                    12,
+                    aad.as_ptr(),
+                    aad.len(),
+                    false,
+                    sealed.as_ptr(),
+                    sealed_len as usize,
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            -1
+        );
+        assert!(out[..plain.len()].iter().all(|&b| b == 0));
+
+        // Null pointer checks.
+        assert_eq!(
+            unsafe {
+                pl_opus_crypt_aead(
+                    ptr::null(),
+                    16,
+                    nonce.as_ptr(),
+                    12,
+                    ptr::null(),
+                    0,
+                    true,
+                    plain.as_ptr(),
+                    plain.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            },
+            -1
+        );
+    }
+
+    #[test]
+    fn opus_aead_in_place_and_overlapping_buffers_work_without_aliasing() {
+        let key = [0x2a; 16];
+        let nonce = [0x11; 12];
+        let aad = b"opus-aead-inplace";
+        let plain = b"audio frame payload for in-place encryption";
+
+        // Exact in-place (input == output) encrypt and decrypt.
+        let mut buf = vec![0u8; plain.len() + 16];
+        buf[..plain.len()].copy_from_slice(plain);
+        let sealed_len = unsafe {
+            pl_opus_crypt_aead(
+                key.as_ptr(),
+                16,
+                nonce.as_ptr(),
+                12,
+                aad.as_ptr(),
+                aad.len(),
+                true,
+                buf.as_ptr(),
+                plain.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert_eq!(sealed_len as usize, plain.len() + 16);
+        let open_len = unsafe {
+            pl_opus_crypt_aead(
+                key.as_ptr(),
+                16,
+                nonce.as_ptr(),
+                12,
+                aad.as_ptr(),
+                aad.len(),
+                false,
+                buf.as_ptr(),
+                sealed_len as usize,
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert_eq!(open_len as usize, plain.len());
+        assert_eq!(&buf[..plain.len()], plain);
+
+        // Partial overlap (output shifted forward by 4 bytes).
+        let mut ov = vec![0u8; plain.len() + 24];
+        ov[..plain.len()].copy_from_slice(plain);
+        let ov_sealed = unsafe {
+            pl_opus_crypt_aead(
+                key.as_ptr(),
+                16,
+                nonce.as_ptr(),
+                12,
+                aad.as_ptr(),
+                aad.len(),
+                true,
+                ov.as_ptr(),
+                plain.len(),
+                ov.as_mut_ptr().add(4),
+                ov.len() - 4,
+            )
+        };
+        assert_eq!(ov_sealed as usize, plain.len() + 16);
+        let ov_open = unsafe {
+            pl_opus_crypt_aead(
+                key.as_ptr(),
+                16,
+                nonce.as_ptr(),
+                12,
+                aad.as_ptr(),
+                aad.len(),
+                false,
+                ov.as_ptr().add(4),
+                ov_sealed as usize,
+                ov.as_mut_ptr(),
+                ov.len(),
+            )
+        };
+        assert_eq!(ov_open as usize, plain.len());
+        assert_eq!(&ov[..plain.len()], plain);
     }
 }

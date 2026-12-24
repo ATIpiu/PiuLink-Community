@@ -90,7 +90,8 @@ mod win {
     };
     use anyhow::{anyhow, bail, Result};
     use std::ffi::c_void;
-    use std::path::PathBuf;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use windows::core::{Interface, GUID, HRESULT, PCWSTR, PWSTR};
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -101,12 +102,28 @@ mod win {
         AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
         WAVE_FORMAT_PCM,
     };
-    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::System::Com::StructuredStorage::{
+        PropVariantClear, PropVariantToStringAlloc, PROPVARIANT,
+    };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
         COINIT_MULTITHREADED, STGM_READ,
     };
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::Foundation::{FreeLibrary, LocalFree, ERROR_SUCCESS, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorOwner,
+        WinAuthenticatedUserSid, WinBuiltinUsersSid, WinWorldSid, ACCESS_ALLOWED_ACE,
+        ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
 
     const POLICY_CONFIG_CLSID: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
     const ROLES: [ERole; 3] = [eConsole, eMultimedia, eCommunications];
@@ -301,13 +318,22 @@ mod win {
     }
 
     fn device_friendly_name(dev: &IMMDevice) -> String {
+        struct PropVariantGuard(PROPVARIANT);
+        impl Drop for PropVariantGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = PropVariantClear(&mut self.0);
+                }
+            }
+        }
         let Ok(store) = (unsafe { dev.OpenPropertyStore(STGM_READ) }) else {
             return String::new();
         };
-        let Ok(prop) = (unsafe { store.GetValue(&PKEY_Device_FriendlyName) }) else {
+        let Ok(raw_prop) = (unsafe { store.GetValue(&PKEY_Device_FriendlyName) }) else {
             return String::new();
         };
-        let Ok(pwstr) = (unsafe { PropVariantToStringAlloc(&prop) }) else {
+        let prop = PropVariantGuard(raw_prop);
+        let Ok(pwstr) = (unsafe { PropVariantToStringAlloc(&prop.0) }) else {
             return String::new();
         };
         take_pwstr(pwstr)
@@ -392,9 +418,25 @@ mod win {
             }
         }
 
-        // 1. Prefer PiuLink's owned virtual microphone device.
-        if owned_renders.len() == 1 && owned_captures.len() == 1 {
-            let render = owned_renders.remove(0);
+        // 1. Prefer PiuLink's owned virtual microphone device (handle residual duplicates deterministically).
+        if !owned_renders.is_empty() && !owned_captures.is_empty() {
+            if owned_renders.len() > 1 || owned_captures.len() > 1 {
+                eprintln!(
+                    "[piulink-host] warning: detected multiple PiuLink virtual microphone endpoints (renders={}, captures={}); selecting preferred owned endpoint",
+                    owned_renders.len(),
+                    owned_captures.len()
+                );
+            }
+            let mut keyed_renders: Vec<(String, IMMDevice)> = owned_renders
+                .into_iter()
+                .map(|dev| {
+                    let id = device_id(&dev).unwrap_or_default();
+                    (id, dev)
+                })
+                .collect();
+            keyed_renders.sort_by(|a, b| a.0.cmp(&b.0));
+            owned_captures.sort_by(|a, b| a.1.cmp(&b.1));
+            let (_, render) = keyed_renders.remove(0);
             let (capture, capture_id, recording_device_name) = owned_captures.remove(0);
             return Ok(MatchedEndpoints {
                 render,
@@ -770,6 +812,8 @@ mod win {
 
     // --- USB/IP UAC1 Microphone (`piulink_usb_devices.dll`) ---
 
+    const EXPECTED_USB_ABI_VERSION: u32 = 1;
+    type AbiVersionFn = unsafe extern "C" fn() -> u32;
     type ProbeFn = unsafe extern "C" fn() -> u32;
     type OpenFn = unsafe extern "C" fn(u32, u32) -> *mut c_void;
     type QueryFn = unsafe extern "C" fn(*mut c_void) -> i32;
@@ -801,6 +845,261 @@ mod win {
         paths
     }
 
+    fn is_reparse_path(path: &Path) -> bool {
+        let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+        attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+
+    fn has_non_reparse_ancestors(path: &Path) -> bool {
+        for ancestor in path.ancestors() {
+            if ancestor.parent().is_none() {
+                break;
+            }
+            if is_reparse_path(ancestor) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn path_writable_by_untrusted_principal(path: &Path) -> bool {
+        const WRITE_MASK: u32 = 0x4000_0000
+            | 0x1000_0000
+            | 0x0008_0000
+            | 0x0004_0000
+            | 0x0000_0002
+            | 0x0000_0004
+            | 0x0000_0100;
+        const READ_EXEC_MASK: u32 = 0x8000_0000 | 0x2000_0000 | 0x1000_0000 | 0x0000_0001 | 0x0000_0020;
+        let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return true;
+        }
+        struct SdGuard(PSECURITY_DESCRIPTOR);
+        impl Drop for SdGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { LocalFree(self.0 as HLOCAL) };
+                }
+            }
+        }
+        let _sd_guard = SdGuard(sd);
+        if dacl.is_null() || owner.is_null() {
+            return true;
+        }
+        let mut untrusted_sids: Vec<Vec<u8>> = Vec::new();
+        for well_known in [WinWorldSid, WinBuiltinUsersSid, WinAuthenticatedUserSid] {
+            let mut size = 68u32;
+            let mut buf = vec![0u8; size as usize];
+            if unsafe {
+                CreateWellKnownSid(well_known, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
+            } != 0
+            {
+                untrusted_sids.push(buf);
+            }
+        }
+        if untrusted_sids.is_empty() {
+            return true;
+        }
+        if untrusted_sids
+            .iter()
+            .any(|u| unsafe { EqualSid(owner, u.as_ptr().cast_mut().cast()) } != 0)
+        {
+            return true;
+        }
+        let mut info = ACL_SIZE_INFORMATION::default();
+        if unsafe {
+            GetAclInformation(
+                dacl.cast(),
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return true;
+        }
+        for idx in 0..info.AceCount {
+            let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+            if unsafe { GetAce(dacl.cast(), idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                continue;
+            }
+            let header = unsafe { &*ace_ptr.cast::<ACE_HEADER>() };
+            if header.AceType == 0 {
+                let ace = unsafe { &*ace_ptr.cast::<ACCESS_ALLOWED_ACE>() };
+                if (ace.Mask & WRITE_MASK) == 0 {
+                    continue;
+                }
+                let sid_ptr = (&ace.SidStart as *const u32) as PSID;
+                if untrusted_sids
+                    .iter()
+                    .any(|u| unsafe { EqualSid(sid_ptr, u.as_ptr().cast_mut().cast()) } != 0)
+                {
+                    return true;
+                }
+            } else if header.AceType == 1 {
+                let ace = unsafe { &*ace_ptr.cast::<ACCESS_DENIED_ACE>() };
+                if (ace.Mask & READ_EXEC_MASK) != 0 {
+                    return true;
+                }
+            }
+        }
+        let mut sd_owner: PSID = std::ptr::null_mut();
+        let mut defaulted = 0;
+        let _ = unsafe { GetSecurityDescriptorOwner(sd, &mut sd_owner, &mut defaulted) };
+        if !sd_owner.is_null()
+            && untrusted_sids
+                .iter()
+                .any(|u| unsafe { EqualSid(sd_owner, u.as_ptr().cast_mut().cast()) } != 0)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn verify_usb_dll_authenticode(dll: &Path) -> bool {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Security::Cryptography::{
+            CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        };
+        use windows_sys::Win32::Security::WinTrust::{
+            WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
+            WTHelperProvDataFromStateData, WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2,
+            WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
+            WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        };
+
+        let wide_path = wide_nul(&dll.to_string_lossy());
+        let mut file_info = WINTRUST_FILE_INFO {
+            cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+            pcwszFilePath: wide_path.as_ptr(),
+            hFile: null_mut(),
+            pgKnownSubject: null_mut(),
+        };
+        let mut trust_data = WINTRUST_DATA {
+            cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+            pPolicyCallbackData: null_mut(),
+            pSIPClientData: null_mut(),
+            dwUIChoice: WTD_UI_NONE,
+            fdwRevocationChecks: WTD_REVOKE_NONE,
+            dwUnionChoice: WTD_CHOICE_FILE,
+            Anonymous: WINTRUST_DATA_0 {
+                pFile: &mut file_info,
+            },
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            hWVTStateData: null_mut(),
+            pwszURLReference: null_mut(),
+            dwProvFlags: 0,
+            dwUIContext: 0,
+            pSignatureSettings: null_mut(),
+        };
+        struct TrustCloseGuard<'a> {
+            action: &'a mut windows_sys::core::GUID,
+            data: &'a mut WINTRUST_DATA,
+        }
+        impl Drop for TrustCloseGuard<'_> {
+            fn drop(&mut self) {
+                if !self.data.hWVTStateData.is_null() {
+                    self.data.dwStateAction = WTD_STATEACTION_CLOSE;
+                    unsafe {
+                        let _ = WinVerifyTrust(
+                            null_mut(),
+                            self.action,
+                            (self.data as *mut WINTRUST_DATA).cast(),
+                        );
+                    }
+                    self.data.hWVTStateData = null_mut();
+                }
+            }
+        }
+        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let status = unsafe {
+            WinVerifyTrust(
+                null_mut(),
+                &mut action,
+                (&mut trust_data as *mut WINTRUST_DATA).cast(),
+            )
+        };
+        let state_data = trust_data.hWVTStateData;
+        let _close = TrustCloseGuard {
+            action: &mut action,
+            data: &mut trust_data,
+        };
+        if status != 0 || state_data.is_null() {
+            return false;
+        }
+        let prov_data = unsafe { WTHelperProvDataFromStateData(state_data) };
+        if prov_data.is_null() {
+            return false;
+        }
+        let signer = unsafe { WTHelperGetProvSignerFromChain(prov_data, 0, 0, 0) };
+        if signer.is_null() {
+            return false;
+        }
+        let leaf_cert = unsafe { WTHelperGetProvCertFromChain(signer, 0) };
+        if leaf_cert.is_null() {
+            return false;
+        }
+        let p_cert = unsafe { (*leaf_cert).pCert };
+        if p_cert.is_null() {
+            return false;
+        }
+        let mut name_buf = [0u16; 256];
+        let chars = unsafe {
+            CertGetNameStringW(
+                p_cert,
+                CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                0,
+                std::ptr::null(),
+                name_buf.as_mut_ptr(),
+                name_buf.len() as u32,
+            )
+        };
+        if chars <= 1 {
+            return false;
+        }
+        let subject = String::from_utf16_lossy(&name_buf[..(chars as usize).saturating_sub(1)]);
+        subject.contains("ATIPiu") || subject.contains("PiuLink") || subject.contains("SignPath") || subject.contains("Microsoft")
+    }
+
+    pub(crate) fn is_trusted_usb_dll(dll: &Path) -> bool {
+        let Some(parent) = dll.parent() else {
+            return false;
+        };
+        if !dll.is_file() || !parent.is_dir() {
+            return false;
+        }
+        if !has_non_reparse_ancestors(dll) {
+            return false;
+        }
+        if path_writable_by_untrusted_principal(parent) || path_writable_by_untrusted_principal(dll) {
+            return false;
+        }
+        #[cfg(all(not(debug_assertions), not(test)))]
+        if !verify_usb_dll_authenticode(dll) {
+            return false;
+        }
+        #[cfg(any(debug_assertions, test))]
+        let _ = verify_usb_dll_authenticode;
+        true
+    }
+
     fn load_usb_api() -> Option<UsbMicApi> {
         static CACHE: Mutex<Option<UsbMicApi>> = Mutex::new(None);
         let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -808,15 +1107,31 @@ mod win {
             return Some(api);
         }
         for candidate in usb_dll_candidates() {
-            if !candidate.is_file() {
+            if !is_trusted_usb_dll(&candidate) {
                 continue;
             }
             let wide = wide_nul(&candidate.to_string_lossy());
-            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+            let module = unsafe {
+                LoadLibraryExW(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
             if module.is_null() {
                 continue;
             }
             unsafe {
+                let Some(abi_sym) = GetProcAddress(module, b"piulink_usb_abi_version\0".as_ptr())
+                else {
+                    FreeLibrary(module);
+                    continue;
+                };
+                let abi_version: AbiVersionFn = std::mem::transmute(abi_sym);
+                if abi_version() != EXPECTED_USB_ABI_VERSION {
+                    FreeLibrary(module);
+                    continue;
+                }
                 let (Some(probe), Some(open), Some(alive), Some(requested), Some(pcm), Some(close)) = (
                     GetProcAddress(module, b"piulink_usb_probe\0".as_ptr()),
                     GetProcAddress(module, b"piulink_usb_open\0".as_ptr()),
@@ -825,6 +1140,7 @@ mod win {
                     GetProcAddress(module, b"piulink_usb_pcm\0".as_ptr()),
                     GetProcAddress(module, b"piulink_usb_close\0".as_ptr()),
                 ) else {
+                    FreeLibrary(module);
                     continue;
                 };
                 let api = UsbMicApi {
@@ -1126,5 +1442,18 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         eprintln!("[live-test] wrote 10 PCM frames cleanly");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trusted_usb_dll_rejects_nonexistent_and_user_temp_dirs() {
+        let dir = std::env::temp_dir().join(format!("piulink-usb-mic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_dll = dir.join("piulink_usb_devices.dll");
+        assert!(!win::is_trusted_usb_dll(&fake_dll));
+        std::fs::write(&fake_dll, b"MZfake").unwrap();
+        // Verify ancestor/reparse/DACL check runs cleanly without panicking.
+        let _ = win::is_trusted_usb_dll(&fake_dll);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

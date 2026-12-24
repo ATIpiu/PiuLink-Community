@@ -48,12 +48,27 @@ unsafe impl Sync for LibX11Test {}
 fn libx11_test() -> Option<&'static LibX11Test> {
     static LIB: OnceLock<Option<LibX11Test>> = OnceLock::new();
     LIB.get_or_init(|| unsafe {
-        let x11 = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
-        if x11.is_null() {
+        struct DlGuard(*mut c_void);
+        impl DlGuard {
+            fn disarm(&mut self) -> *mut c_void {
+                let p = self.0;
+                self.0 = std::ptr::null_mut();
+                p
+            }
+        }
+        impl Drop for DlGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    let _ = dlclose(self.0);
+                }
+            }
+        }
+        let mut x11_guard = DlGuard(dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY | RTLD_LOCAL));
+        if x11_guard.0.is_null() {
             return None;
         }
-        let xtst = dlopen(c"libXtst.so.6".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
-        if xtst.is_null() {
+        let mut xtst_guard = DlGuard(dlopen(c"libXtst.so.6".as_ptr(), RTLD_LAZY | RTLD_LOCAL));
+        if xtst_guard.0.is_null() {
             return None;
         }
         macro_rules! sym {
@@ -65,20 +80,23 @@ fn libx11_test() -> Option<&'static LibX11Test> {
                 transmute(p)
             }};
         }
-        Some(LibX11Test {
-            XOpenDisplay: sym!(x11, c"XOpenDisplay"),
-            XCloseDisplay: sym!(x11, c"XCloseDisplay"),
-            XDefaultScreen: sym!(x11, c"XDefaultScreen"),
-            XDisplayWidth: sym!(x11, c"XDisplayWidth"),
-            XDisplayHeight: sym!(x11, c"XDisplayHeight"),
-            XStringToKeysym: sym!(x11, c"XStringToKeysym"),
-            XKeysymToKeycode: sym!(x11, c"XKeysymToKeycode"),
-            XFlush: sym!(x11, c"XFlush"),
-            XTestFakeRelativeMotionEvent: sym!(xtst, c"XTestFakeRelativeMotionEvent"),
-            XTestFakeMotionEvent: sym!(xtst, c"XTestFakeMotionEvent"),
-            XTestFakeButtonEvent: sym!(xtst, c"XTestFakeButtonEvent"),
-            XTestFakeKeyEvent: sym!(xtst, c"XTestFakeKeyEvent"),
-        })
+        let loaded = LibX11Test {
+            XOpenDisplay: sym!(x11_guard.0, c"XOpenDisplay"),
+            XCloseDisplay: sym!(x11_guard.0, c"XCloseDisplay"),
+            XDefaultScreen: sym!(x11_guard.0, c"XDefaultScreen"),
+            XDisplayWidth: sym!(x11_guard.0, c"XDisplayWidth"),
+            XDisplayHeight: sym!(x11_guard.0, c"XDisplayHeight"),
+            XStringToKeysym: sym!(x11_guard.0, c"XStringToKeysym"),
+            XKeysymToKeycode: sym!(x11_guard.0, c"XKeysymToKeycode"),
+            XFlush: sym!(x11_guard.0, c"XFlush"),
+            XTestFakeRelativeMotionEvent: sym!(xtst_guard.0, c"XTestFakeRelativeMotionEvent"),
+            XTestFakeMotionEvent: sym!(xtst_guard.0, c"XTestFakeMotionEvent"),
+            XTestFakeButtonEvent: sym!(xtst_guard.0, c"XTestFakeButtonEvent"),
+            XTestFakeKeyEvent: sym!(xtst_guard.0, c"XTestFakeKeyEvent"),
+        };
+        let _ = x11_guard.disarm();
+        let _ = xtst_guard.disarm();
+        Some(loaded)
     })
     .as_ref()
 }
@@ -191,8 +209,9 @@ impl InputSink for DirectXTestInput {
         if clicks == 0 {
             return;
         }
-        let xbtn: c_uint = if clicks > 0 { 4 } else { 5 };
-        for _ in 0..clicks.unsigned_abs() {
+        let clamped = clicks.clamp(-64, 64);
+        let xbtn: c_uint = if clamped > 0 { 4 } else { 5 };
+        for _ in 0..clamped.unsigned_abs() {
             unsafe {
                 (self.lib.XTestFakeButtonEvent)(self.display, xbtn, 1, 0);
                 (self.lib.XTestFakeButtonEvent)(self.display, xbtn, 0, 0);
@@ -265,9 +284,19 @@ impl LinuxXdotoolInput {
         }
     }
 
+    fn xdotool_bin() -> PathBuf {
+        for candidate in ["/usr/bin/xdotool", "/usr/local/bin/xdotool"] {
+            let p = Path::new(candidate);
+            if p.is_file() {
+                return p.to_path_buf();
+            }
+        }
+        find_in_path("xdotool").unwrap_or_else(|| PathBuf::from("/usr/bin/xdotool"))
+    }
+
     fn desktop_size(&mut self) -> Option<[u32; 2]> {
         if self.desktop.is_none() {
-            let out = Command::new("xdotool")
+            let out = Command::new(Self::xdotool_bin())
                 .env("DISPLAY", &self.display)
                 .arg("getdisplaygeometry")
                 .output()
@@ -292,7 +321,7 @@ impl LinuxXdotoolInput {
         {
             return;
         }
-        match Command::new("xdotool")
+        match Command::new(Self::xdotool_bin())
             .env("DISPLAY", &self.display)
             .arg("-")
             .stdin(Stdio::piped())
@@ -335,12 +364,21 @@ impl LinuxXdotoolInput {
             }
             self.spawn_failures = self.spawn_failures.saturating_add(1);
             self.retry_at = Some(std::time::Instant::now() + self.respawn_backoff());
-            let _ = Command::new("xdotool")
+            match Command::new(Self::xdotool_bin())
                 .env("DISPLAY", &self.display)
                 .args(fallback_args)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .status()
+            {
+                Ok(st) if !st.success() => {
+                    eprintln!("[piulink-linux] xdotool fallback exited with {st}");
+                }
+                Err(err) => {
+                    eprintln!("[piulink-linux] xdotool fallback failed: {err}");
+                }
+                Ok(_) => {}
+            }
         }
     }
 }
@@ -516,43 +554,88 @@ fn can_open_x11_display(display_name: &str) -> bool {
     true
 }
 
+fn find_vaapi_render_device() -> Option<String> {
+    if let Ok(explicit) = env::var("PIULINK_VAAPI_DEVICE") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).exists() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+        let mut nodes: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("renderD")
+                    .then(|| e.path().to_string_lossy().into_owned())
+            })
+            .collect();
+        nodes.sort();
+        if let Some(first) = nodes.into_iter().next() {
+            return Some(first);
+        }
+    }
+    Path::new("/dev/dri/renderD128")
+        .exists()
+        .then(|| "/dev/dri/renderD128".to_string())
+}
+
 fn detect_ffmpeg_hw_encoder(ffmpeg: &Path, codec: VideoCodec) -> String {
-    use std::sync::OnceLock;
-    static DETECTED: OnceLock<(String, String)> = OnceLock::new();
-    let (h264, hevc) = DETECTED.get_or_init(|| {
-        let mut h264 = "libx264".to_string();
-        let mut hevc = "libx265".to_string();
-        let output = match Command::new(ffmpeg)
-            .args(["-hide_banner", "-encoders"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
-            _ => return (h264, hevc),
-        };
-        let has_nvidia = Path::new("/dev/nvidia0").exists();
-        let has_vaapi = Path::new("/dev/dri/renderD128").exists();
-        if has_nvidia && output.contains(" h264_nvenc ") {
-            h264 = "h264_nvenc".into();
-        } else if has_vaapi && output.contains(" h264_vaapi ") {
-            h264 = "h264_vaapi".into();
-        } else if has_vaapi && output.contains(" h264_qsv ") {
-            h264 = "h264_qsv".into();
+    use std::sync::Mutex;
+    static DETECTED: Mutex<Option<(String, String, Option<String>)>> = Mutex::new(None);
+    let current_vaapi = find_vaapi_render_device();
+    if let Ok(guard) = DETECTED.lock() {
+        if let Some((h264, hevc, cached_vaapi)) = guard.as_ref() {
+            if *cached_vaapi == current_vaapi {
+                return match codec {
+                    VideoCodec::H264 => h264.clone(),
+                    VideoCodec::Hevc => hevc.clone(),
+                };
+            }
         }
-        if has_nvidia && output.contains(" hevc_nvenc ") {
-            hevc = "hevc_nvenc".into();
-        } else if has_vaapi && output.contains(" hevc_vaapi ") {
-            hevc = "hevc_vaapi".into();
-        } else if has_vaapi && output.contains(" hevc_qsv ") {
-            hevc = "hevc_qsv".into();
+    }
+    let mut h264 = "libx264".to_string();
+    let mut hevc = "libx265".to_string();
+    let output = match Command::new(ffmpeg)
+        .args(["-hide_banner", "-encoders"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => {
+            return match codec {
+                VideoCodec::H264 => h264,
+                VideoCodec::Hevc => hevc,
+            };
         }
-        eprintln!("[piulink-linux] auto-selected ffmpeg encoders: h264={h264}, hevc={hevc}");
-        (h264, hevc)
-    });
+    };
+    let has_nvidia = Path::new("/dev/nvidia0").exists();
+    let has_vaapi = current_vaapi.is_some();
+    if has_nvidia && output.contains(" h264_nvenc ") {
+        h264 = "h264_nvenc".into();
+    } else if has_vaapi && output.contains(" h264_vaapi ") {
+        h264 = "h264_vaapi".into();
+    } else if has_vaapi && output.contains(" h264_qsv ") {
+        h264 = "h264_qsv".into();
+    }
+    if has_nvidia && output.contains(" hevc_nvenc ") {
+        hevc = "hevc_nvenc".into();
+    } else if has_vaapi && output.contains(" hevc_vaapi ") {
+        hevc = "hevc_vaapi".into();
+    } else if has_vaapi && output.contains(" hevc_qsv ") {
+        hevc = "hevc_qsv".into();
+    }
+    eprintln!(
+        "[piulink-linux] auto-selected ffmpeg encoders: h264={h264}, hevc={hevc}, vaapi={:?}",
+        current_vaapi
+    );
+    if let Ok(mut guard) = DETECTED.lock() {
+        *guard = Some((h264.clone(), hevc.clone(), current_vaapi));
+    }
     match codec {
-        VideoCodec::H264 => h264.clone(),
-        VideoCodec::Hevc => hevc.clone(),
+        VideoCodec::H264 => h264,
+        VideoCodec::Hevc => hevc,
     }
 }
 
@@ -743,13 +826,17 @@ impl HostPlatformBackend for LinuxHostBackend {
         let display = env::var("DISPLAY").unwrap_or_else(|_| ":0.0".into());
         let preferred_enc = env::var("PIULINK_ENCODER").unwrap_or_default();
         let capture_source = env::var("PIULINK_CAPTURE_SOURCE").unwrap_or_default();
+        let use_pipewire = capture_source.eq_ignore_ascii_case("pipewire");
         let use_testsrc = capture_source.eq_ignore_ascii_case("testsrc")
-            || (!capture_source.eq_ignore_ascii_case("x11grab")
+            || (!use_pipewire
+                && !capture_source.eq_ignore_ascii_case("x11grab")
                 && env::var("DISPLAY").is_err()
                 && !can_open_x11_display(&display));
         let draw_mouse_bool = matches!(env::var("PIULINK_DRAW_MOUSE").as_deref(), Ok("1"));
 
-        if explicit_ffmpeg.is_none() && find_in_path("ffmpeg").is_none() {
+        if (use_pipewire || (explicit_ffmpeg.is_none() && find_in_path("ffmpeg").is_none()))
+            && find_in_path("gst-launch-1.0").is_some()
+        {
             if let Some(gst) = find_in_path("gst-launch-1.0") {
                 let args = build_gstreamer_args(req, use_testsrc, draw_mouse_bool, &preferred_enc);
                 let mut cmd = Command::new(&gst);
@@ -796,9 +883,7 @@ impl HostPlatformBackend for LinuxHostBackend {
         cmd.args(["-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay"]);
 
         if encoder.ends_with("_vaapi") {
-            let vaapi_dev = env::var("PIULINK_VAAPI_DEVICE")
-                .unwrap_or_else(|_| "/dev/dri/renderD128".into());
-            if Path::new(&vaapi_dev).exists() {
+            if let Some(vaapi_dev) = find_vaapi_render_device() {
                 cmd.args(["-vaapi_device", &vaapi_dev]);
             }
         }
@@ -812,6 +897,40 @@ impl HostPlatformBackend for LinuxHostBackend {
                 &format!("testsrc2=size={}x{}:rate={fps}", req.width, req.height),
             ]);
         } else {
+            let mut input_spec = display.clone();
+            if let Some(disp_id) = req.display_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(out) = Command::new("xrandr")
+                    .env("DISPLAY", &display)
+                    .arg("--query")
+                    .output()
+                {
+                    if out.status.success() {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        for line in text.lines() {
+                            if let Some(rest) = line.strip_prefix(disp_id).filter(|r| r.starts_with(" connected")) {
+                                for tok in rest.split_whitespace() {
+                                    if let Some((wh, off)) = tok.split_once('+') {
+                                        if let (Some((w, h)), Some((ox, oy))) =
+                                            (wh.split_once('x'), off.split_once('+'))
+                                        {
+                                            if w.parse::<u32>().is_ok()
+                                                && h.parse::<u32>().is_ok()
+                                                && ox.parse::<i32>().is_ok()
+                                                && oy.parse::<i32>().is_ok()
+                                            {
+                                                cmd.args(["-video_size", &format!("{w}x{h}")]);
+                                                input_spec = format!("{display}+{ox},{oy}");
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             cmd.args([
                 "-f",
                 "x11grab",
@@ -820,7 +939,7 @@ impl HostPlatformBackend for LinuxHostBackend {
                 "-framerate",
                 &fps.to_string(),
                 "-i",
-                &display,
+                &input_spec,
             ]);
         }
 

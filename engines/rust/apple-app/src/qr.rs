@@ -509,7 +509,7 @@ pub fn encode_qr_svg_path(text: &str) -> Result<(u32, String), String> {
         }
     }
 
-    let matrix = best_matrix.expect("at least one mask evaluated");
+    let matrix = best_matrix.ok_or_else(|| "QR encoding produced no mask matrix".to_owned())?;
     let mut path = String::with_capacity(n * n * 10);
     for y in 0..n {
         for x in 0..n {

@@ -26,8 +26,10 @@ impl PacerQueue {
             .any(|&count| count != 0);
         let window = (fps / 2).max(1) as usize;
         while self.history.len() >= window {
-            let depth = self.history.pop_front().unwrap();
-            self.history_depth_counts[depth] -= 1;
+            let Some(depth) = self.history.pop_front() else {
+                break;
+            };
+            self.history_depth_counts[depth] = self.history_depth_counts[depth].saturating_sub(1);
         }
         let depth = self.frames.len();
         self.history.push_back(depth);

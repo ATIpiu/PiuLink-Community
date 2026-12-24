@@ -894,9 +894,28 @@ pub fn build_macos_matte_html() -> Result<String, &'static str> {
     if icons.len() < 40 || !icons.contains_key("Mark") {
         return Err("failed to extract canonical Matte Glass icons");
     }
+    if MATTE_WORKSPACE_HTML.matches("/* PIULINK_CANONICAL_THEME */").count() != 1 {
+        return Err("missing canonical theme anchor in MatteWorkspace.html");
+    }
+    if MATTE_WORKSPACE_HTML.matches("/* PIULINK_CANONICAL_ICONS */").count() != 1 {
+        return Err("missing canonical icons anchor in MatteWorkspace.html");
+    }
     let icons_json = serde_json::to_string(&icons).map_err(|_| "failed to serialize icons")?;
     let html = MATTE_WORKSPACE_HTML
-        .replace("/* PIULINK_CANONICAL_THEME */", &theme)
-        .replace("/* PIULINK_CANONICAL_ICONS */", &icons_json);
+        .replacen("/* PIULINK_CANONICAL_THEME */", &theme, 1)
+        .replacen("/* PIULINK_CANONICAL_ICONS */", &icons_json, 1);
     inject_rendezvous_servers_ui(html)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_macos_matte_html_replaces_all_anchors() {
+        let html = build_macos_matte_html().expect("macos matte html");
+        assert!(!html.contains("/* PIULINK_CANONICAL_THEME */"));
+        assert!(!html.contains("/* PIULINK_CANONICAL_ICONS */"));
+        assert!(html.contains("p-rendezvous-input") || html.contains("p-rendezvous-servers-input"));
+    }
 }

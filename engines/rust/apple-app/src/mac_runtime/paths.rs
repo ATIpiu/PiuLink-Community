@@ -93,9 +93,34 @@ impl HelperPaths {
 }
 
 pub(super) fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+    if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        return PathBuf::from(home);
+    }
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        let pw = unsafe { libc::getpwuid(uid) };
+        if !pw.is_null() {
+            let dir_ptr = unsafe { (*pw).pw_dir };
+            if !dir_ptr.is_null() {
+                let cstr = unsafe { std::ffi::CStr::from_ptr(dir_ptr) };
+                if !cstr.to_bytes().is_empty() {
+                    use std::os::unix::ffi::OsStrExt;
+                    return PathBuf::from(std::ffi::OsStr::from_bytes(cstr.to_bytes()));
+                }
+            }
+        }
+        // Never fall back to world-writable `/tmp` directly; create a per-UID `0o700` dir.
+        let fallback = std::env::temp_dir().join(format!("piulink-home-{uid}"));
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&fallback);
+        let _ = fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700));
+        return fallback;
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("piulink-home")
+    }
 }
 
 pub fn app_support_dir() -> PathBuf {

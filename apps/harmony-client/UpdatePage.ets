@@ -1,5 +1,5 @@
 import { bundleManager, common, ConfigurationConstant } from '@kit.AbilityKit';
-import { fileIo as fs, picker } from '@kit.CoreFileKit';
+import { fileIo as fs, picker, statvfs } from '@kit.CoreFileKit';
 import { checkRelease, HapRelease, HapResult, prepareRelease, mib } from '../service/ReleaseUpdate';
 
 @Component
@@ -82,20 +82,49 @@ struct UpdatePage {
       }
       const paths = await new picker.DocumentViewPicker(this.ctx()).save({ newFileNames: [release.name] });
       if (!paths.length) return;
-      const src = fs.openSync(result.path, fs.OpenMode.READ_ONLY);
+      const targetUri = paths[0];
       try {
-        const target = fs.openSync(paths[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+        const freeBytes = await statvfs.getFreeSize(this.ctx().filesDir);
+        if (freeBytes >= 0 && freeBytes < srcStat.size + 1024 * 1024) {
+          this.status = '保存失败：设备剩余存储空间不足（需要至少 ' + mib(srcStat.size) + ' MiB）。';
+          return;
+        }
+      } catch (_spaceErr) {
+        // ignore if statvfs is unavailable
+      }
+      const src = fs.openSync(result.path, fs.OpenMode.READ_ONLY);
+      let copySucceeded = false;
+      try {
+        const target = fs.openSync(targetUri, fs.OpenMode.READ_WRITE);
         try {
           await fs.copyFile(src.fd, target.fd);
+          const dstStat = fs.statSync(target.fd);
+          if (dstStat.size < srcStat.size) {
+            throw new Error('目标文件写入不完整');
+          }
+          if (dstStat.size > srcStat.size) {
+            fs.truncateSync(target.fd, srcStat.size);
+          }
           try { fs.fsyncSync(target.fd); } catch (_syncErr) {}
+          copySucceeded = true;
+        } catch (copyErr) {
+          if (!copySucceeded) {
+            try { fs.truncateSync(target.fd, 0); } catch (_truncErr) {}
+          }
+          throw copyErr as Error;
         } finally {
           fs.closeSync(target);
         }
+      } catch (openErr) {
+        if (!copySucceeded) {
+          try { fs.unlinkSync(targetUri); } catch (_unlinkErr) {}
+        }
+        throw openErr as Error;
       } finally {
         fs.closeSync(src);
       }
       this.status = 'HAP 已保存。请使用原签名工具覆盖安装以保留配对。';
-    } catch (e) { this.status = '保存未完成：' + ((e as Error).message || '未知错误') + '，可再次选择保存位置。'; }
+    } catch (e) { this.status = '保存未完成（已清理不完整目标）：' + ((e as Error).message || '未知错误') + '，可再次选择保存位置。'; }
     finally { this.busy = false; }
   }
 

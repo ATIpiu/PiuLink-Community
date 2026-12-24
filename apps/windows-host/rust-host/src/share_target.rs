@@ -83,7 +83,13 @@ fn run() -> Result<()> {
         "--file" => {
             let files: Vec<&String> = args.iter().skip(1).filter(|a| *a != "--stage-only").collect();
             if files.is_empty() {
-                bail!("--file requires at least one path");
+                bail!("--file requires at least one path (usage: PiuLink.ShareTarget.exe --file <path...>)");
+            }
+            for f in &files {
+                let p = std::path::Path::new(f.as_str());
+                if !p.exists() {
+                    bail!("Shared file does not exist or is inaccessible: {f}");
+                }
             }
             if let Some(host) = host_executable_beside() {
                 let mut cmd = Command::new(host);
@@ -91,9 +97,14 @@ fn run() -> Result<()> {
                 for f in &files {
                     cmd.arg(f);
                 }
-                let status = cmd.status()?;
+                let status = cmd.status().map_err(|e| {
+                    anyhow::anyhow!("Failed to launch PiuLink.Host.exe for file sharing: {e}")
+                })?;
                 if !status.success() {
-                    bail!("PiuLink.Host.exe failed to accept shared files");
+                    bail!(
+                        "PiuLink.Host.exe rejected shared files (exit code: {:?})",
+                        status.code()
+                    );
                 }
             } else {
                 for f in files {

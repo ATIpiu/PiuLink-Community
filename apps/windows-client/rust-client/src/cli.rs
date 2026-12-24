@@ -575,6 +575,9 @@ fn terminal_answer(
                 } else {
                     "cancel"
                 }
+            } else if prompt.status == "Waiting" {
+                // Waiting for Host authorization decision — do not cancel prematurely.
+                return;
             } else if prompt.status == "PasswordRequired"
                 && !one_time_requested.swap(true, Ordering::AcqRel)
             {

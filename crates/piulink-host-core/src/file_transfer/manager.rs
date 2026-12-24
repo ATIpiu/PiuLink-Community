@@ -68,6 +68,8 @@ pub struct FileTransferConfig {
     pub max_file_size_mb: u64,
     #[serde(default)]
     pub peers: Vec<FileTransferPeer>,
+    #[serde(default)]
+    pub shared_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +130,7 @@ impl FileTransferManager {
             token_rotated_at: now_rfc3339(),
             max_file_size_mb: 4096,
             peers: Vec::new(),
+            shared_dirs: Vec::new(),
         };
         self.save(&cfg)?;
         Ok(cfg)

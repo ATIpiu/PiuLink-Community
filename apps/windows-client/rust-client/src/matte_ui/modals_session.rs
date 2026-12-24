@@ -919,14 +919,23 @@ pub(super) fn start_download_remote_file(
         let res = (|| -> Result<PathBuf, String> {
             let inbox = files::inbox()?;
             let (host, port, _route) = resolve_companion_host(&target, &cancel)?;
-            let mut last_sent_pct = -1i32;
+            let mut last_sent_pct = -2i32;
             download_remote_file_on(&host, port, &remote_path, &inbox, &cancel, |done, total| {
                 let effective_total = if total > 0 { total } else { file_size };
-                let pct = if effective_total == 0 {
-                    100.0
-                } else {
-                    ((done as f64 / effective_total as f64) * 100.0).clamp(0.0, 100.0)
-                };
+                if effective_total == 0 {
+                    last_progress = -1.0;
+                    if last_sent_pct != -1 {
+                        last_sent_pct = -1;
+                        let _ = tx.send(UiEvent::FileProgress {
+                            id,
+                            progress: -1.0,
+                            detail: format!("正在下载 · {}（大小未知）", format_file_size(done)),
+                            status: TransferStatus::Sending,
+                        });
+                    }
+                    return;
+                }
+                let pct = ((done as f64 / effective_total as f64) * 100.0).clamp(0.0, 100.0);
                 last_progress = pct;
                 let rounded = pct.round() as i32;
                 if rounded != last_sent_pct {
@@ -1215,15 +1224,25 @@ pub(super) fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element 
                 div { class: "p-transfer-list",
                     for item in transfers {
                         {
-                            let pct = item.progress.round() as i32;
-                            let bar_style = format!("width: {:.0}%;", item.progress);
+                            let indeterminate = item.progress < 0.0;
+                            let pct = item.progress.max(0.0).round() as i32;
+                            let bar_style = if indeterminate {
+                                "width: 35%; opacity: 0.65;".to_string()
+                            } else {
+                                format!("width: {:.0}%;", item.progress.clamp(0.0, 100.0))
+                            };
+                            let progress_label = if indeterminate {
+                                item.detail.clone()
+                            } else {
+                                format!("{} · {}%", item.detail, pct)
+                            };
                             let cancel_flag = Arc::clone(&item.cancel);
                             rsx! {
                                 div { class: "p-queue-item",
                                     Icon { kind: IconKind::File, size: 17 }
                                     div { class: "p-queue-body",
                                         strong { "{item.name}" }
-                                        small { "{item.detail} · {pct}%" }
+                                        small { "{progress_label}" }
                                         div { class: "p-mini-progress",
                                             span { style: "{bar_style}" }
                                         }

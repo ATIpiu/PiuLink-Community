@@ -12,7 +12,7 @@ use windows::{
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
                 ID3D11Resource, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDecoder,
                 ID3D11VideoDecoderOutputView, ID3D11VideoDevice, D3D11_BIND_DECODER,
-                D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG,
+                D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEX2D_VDOV,
                 D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
                 D3D11_VDOV_DIMENSION_TEXTURE2D, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM,
@@ -142,6 +142,27 @@ pub(crate) fn create_hevc_444_video_device(
     ID3D11VideoContext,
 )> {
     unsafe {
+        if let Ok((device, context)) =
+            crate::d3d_video::hardware_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT)
+        {
+            if let (Ok(vdev), Ok(vctx)) = (
+                device.cast::<ID3D11VideoDevice>(),
+                context.cast::<ID3D11VideoContext>(),
+            ) {
+                if check_decoder_profile_and_config(
+                    &vdev,
+                    PROFILE_HEVC_VLD_MAIN_444,
+                    DXGI_FORMAT_AYUV,
+                    width,
+                    height,
+                )
+                .is_ok()
+                {
+                    return Ok((device, context, vdev, vctx));
+                }
+            }
+        }
+
         if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
             let mut index = 0u32;
             while let Ok(adapter1) = factory.EnumAdapters1(index) {
@@ -171,17 +192,10 @@ pub(crate) fn create_hevc_444_video_device(
             }
         }
 
-        let (device, context) = crate::d3d_video::hardware_device(D3D11_CREATE_DEVICE_FLAG(0))?;
-        let vdev = device.cast::<ID3D11VideoDevice>()?;
-        let vctx = context.cast::<ID3D11VideoContext>()?;
-        check_decoder_profile_and_config(
-            &vdev,
-            PROFILE_HEVC_VLD_MAIN_444,
-            DXGI_FORMAT_AYUV,
-            width,
-            height,
-        )?;
-        Ok((device, context, vdev, vctx))
+        Err(Error::new(
+            MF_E_UNSUPPORTED_D3D_TYPE,
+            "No graphics adapter supports HEVC Main 4:4:4 AYUV D3D11VA decoding",
+        ))
     }
 }
 

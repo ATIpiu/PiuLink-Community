@@ -1,6 +1,7 @@
 """Apply security checks to the pinned Moonlight clients before media integration."""
 import argparse
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -13,9 +14,17 @@ NATIVE = {
 
 
 def replace(text, old, new):
-    if text.count(old) != 1:
-        raise ValueError(f"Unsupported upstream revision at {old[:70]!r}")
-    return text.replace(old, new)
+    if text.count(old) == 1:
+        return text.replace(old, new)
+    # Fallback: whitespace-tolerant line-anchored regex match so minor formatting drift does not break builds.
+    tokens = [re.escape(line.strip()) for line in old.splitlines() if line.strip()]
+    if tokens:
+        pattern = re.compile(r"[ \t]*" + r"[ \t]*\r?\n[ \t]*".join(tokens))
+        matches = list(pattern.finditer(text))
+        if len(matches) == 1:
+            m = matches[0]
+            return text[:m.start()] + new + text[m.end():]
+    raise ValueError(f"Unsupported upstream revision at {old[:70]!r}")
 
 
 def harden_native(src, platform):

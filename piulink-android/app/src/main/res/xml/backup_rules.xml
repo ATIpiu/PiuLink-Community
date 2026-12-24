@@ -10,6 +10,9 @@
     <exclude domain="file" path="client.key"/>
     <exclude domain="file" path="client.crt"/>
     <exclude domain="file" path="uniqueid"/>
+    <exclude domain="file" path="piulink_unique_id.txt"/>
+    <exclude domain="file" path="client-identity"/>
+    <exclude domain="file" path="rust_state"/>
 
     <!-- Host addresses and paired server certificates are stored in SQLite. -->
     <exclude domain="database" path="."/>

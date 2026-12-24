@@ -514,6 +514,7 @@ public final class DirectInviteTunnel {
             lastServerClock.set(anchor);
             return anchor;
         } catch (Exception ignored) {
+            LimeLog.warning("DirectInviteTunnel.parseServerClock ignored " + ignored.getClass().getSimpleName());
             return null;
         }
     }

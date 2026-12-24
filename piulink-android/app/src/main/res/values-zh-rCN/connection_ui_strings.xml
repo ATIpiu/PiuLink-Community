@@ -1,6 +1,6 @@
 <resources>
     <string name="connect_input_empty">请粘贴邀请链接，或输入电脑的 IP 地址或主机名。</string>
-    <string name="connect_input_invalid">请检查邀请链接是否完整，或输入有效的电脑地址。端口范围为 1–65535。</string>
+    <string name="connect_input_invalid">请检查邀请链接是否完整，或输入有效的电脑地址（host:port 端口 1–65535，带端口 IPv6 请用 [IPv6]:port）。</string>
     <string name="connect_input_title">邀请链接或电脑地址</string>
     <string name="connect_input_hint">邀请链接、IP 或主机名</string>
     <string name="connect_input_help">在电脑端 PiuLink 的「接收连接」中展示邀请二维码或复制邀请链接。同一 Wi-Fi 下，也可以直接点选自动发现的电脑或输入本机 IP。</string>

@@ -65,7 +65,10 @@ impl Drop for HostConnectionGuard {
 impl Host {
     pub(crate) fn video_selection(&self) -> Result<Option<encoder_policy::Selection>> {
         let current = self.sessions.active_encoder();
-        let mut advertised = self.advertised_encoder.lock().unwrap();
+        let mut advertised = self
+            .advertised_encoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(encoder) = current {
             *advertised = Some(encoder);
         } else {
@@ -246,7 +249,7 @@ impl Host {
                 eprintln!("Host /pair rejected with 403 ({peer:?})");
                 (403, "<paired>0</paired>".into())
             }
-            "/unpair" => (200, String::new()),
+            "/unpair" if authenticated => (200, String::new()),
             "/applist" if authenticated => {
                 let mut body = String::new();
                 let hdr = u8::from(self.video_support()?.hevc >= 3);
@@ -270,7 +273,9 @@ impl Host {
                 stream.flush()?;
                 return Ok(());
             }
-            "/applist" | "/appasset" | "/launch" | "/resume" | "/cancel" if !authenticated => {
+            "/applist" | "/appasset" | "/launch" | "/resume" | "/cancel" | "/unpair"
+                if !authenticated =>
+            {
                 eprintln!("Host {path} rejected with 403: unauthenticated client ({peer:?})");
                 status_message = Some("Client certificate is not authenticated".to_string());
                 (403, "<error>unauthenticated</error>".into())
@@ -399,7 +404,7 @@ impl Host {
                                     .join("PiuLink")
                                     .join("RustHost")
                                     .join("last-launch-error.log");
-                                let _ = std::fs::write(&log_path, format!("{path} 400: {detail}\n"));
+                                write_launch_error_log(&log_path, &format!("{path} 400: {detail}\n"));
                             }
                         }
                         status_message = Some(detail);
@@ -531,7 +536,11 @@ impl Host {
     }
 
     fn begin_discovery_shutdown(&self) -> Option<mdns::Publisher> {
-        let publisher = self.discovery.lock().unwrap().take();
+        let publisher = self
+            .discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(publisher) = &publisher {
             publisher.request_stop();
         }
@@ -543,4 +552,49 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+fn is_reparse_metadata(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn write_launch_error_log(path: &std::path::Path, entry: &str) {
+    const MAX_LOG_BYTES: u64 = 64 * 1024;
+    const MAX_ENTRY_BYTES: usize = 4096;
+    if let Some(parent) = path.parent() {
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() || is_reparse_metadata(&meta) {
+                return;
+            }
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || is_reparse_metadata(&meta) {
+            return;
+        }
+        if meta.len() >= MAX_LOG_BYTES {
+            let rotated = path.with_extension("log.old");
+            let _ = std::fs::rename(path, rotated);
+        }
+    }
+    let truncated = if entry.len() > MAX_ENTRY_BYTES {
+        let mut end = MAX_ENTRY_BYTES;
+        while !entry.is_char_boundary(end) {
+            end -= 1;
+        }
+        &entry[..end]
+    } else {
+        entry
+    };
+    let _ = std::fs::write(path, truncated);
 }

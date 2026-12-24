@@ -64,6 +64,8 @@ extern "C" {
     fn CFBooleanGetTypeID() -> usize;
     fn CFBooleanGetValue(object: CfRef) -> u8;
     fn CFStringGetTypeID() -> usize;
+    fn CFStringGetLength(the_string: CfRef) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
     fn CFStringCreateWithCString(allocator: CfRef, bytes: *const c_char, encoding: u32) -> CfRef;
     fn CFStringGetCString(object: CfRef, bytes: *mut c_char, size: isize, encoding: u32) -> u8;
 }
@@ -91,7 +93,16 @@ impl Object {
         if unsafe { CFGetTypeID(self.as_ref()) != CFStringGetTypeID() } {
             return None;
         }
-        let mut buffer = [0; 64];
+        let utf16_len = unsafe { CFStringGetLength(self.as_ref()) };
+        if utf16_len < 0 {
+            return None;
+        }
+        let max_bytes = unsafe { CFStringGetMaximumSizeForEncoding(utf16_len, UTF8_STRING) };
+        if max_bytes < 0 {
+            return None;
+        }
+        let cap = (max_bytes as usize).saturating_add(1).clamp(64, 65_536);
+        let mut buffer = vec![0 as c_char; cap];
         let copied = unsafe {
             CFStringGetCString(
                 self.as_ref(),
@@ -245,8 +256,14 @@ impl Probe {
         }
         for attr in [c"AXManualAccessibility", c"AXEnhancedUserInterface"] {
             if let Some(name) = Object::name(attr) {
-                unsafe {
-                    let _ = AXUIElementSetAttributeValue(app.as_ref(), name.as_ref(), kCFBooleanTrue);
+                let status = unsafe {
+                    AXUIElementSetAttributeValue(app.as_ref(), name.as_ref(), kCFBooleanTrue)
+                };
+                if status != 0 {
+                    eprintln!(
+                        "PiuLink textFocus: AXUIElementSetAttributeValue({:?}) returned AXError {status}",
+                        attr
+                    );
                 }
             }
         }

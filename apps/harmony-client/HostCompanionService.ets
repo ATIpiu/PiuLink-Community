@@ -8,18 +8,24 @@
 import socket from '@ohos.net.socket';
 import { buffer } from '@kit.ArkTS';
 import { deviceInfo } from '@kit.BasicServicesKit';
-import { fileIo } from '@kit.CoreFileKit';
+import { fileIo, statvfs } from '@kit.CoreFileKit';
 import { HttpClient, HttpClientConfig, HttpResponse } from '../utils/HttpClient';
 import { CryptoUtil } from '../utils/CryptoUtil';
 import { formatAddressForUrl } from '../utils/NetHelper';
 import { PreferencesUtil } from '../utils/PreferencesUtil';
 import { StringUtil } from '../utils/StringUtil';
 import { Logger } from '../common/Logger';
-import { connectTcp } from './DeviceAccess';
+import { connectTcp, extractRemoteCertificateDer, verifyDerCertificateValidity } from './DeviceAccess';
 import { MoonBridge } from './streaming/MoonBridge';
 
 const TAG = 'HostCompanionService';
 export const DEFAULT_COMPANION_PORT = 48011;
+const MAX_PEM_READ_BYTES = 64 * 1024;
+const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024;
+const MAX_HEADER_BYTES = 16384;
+const INITIAL_HEADER_BUF_BYTES = 8192;
+const MAX_ERROR_BODY_BYTES = 16384;
+const STALE_STAGE_MAX_AGE_MS = 3600 * 1000;
 
 export interface CompanionDisplayInfo {
   captureIndex: number;
@@ -583,6 +589,97 @@ export class HostCompanionService {
     }
   }
 
+  static sanitizeTransferFileName(rawName: string, fallback: string = 'upload.bin'): string {
+    const cleaned = (rawName || '')
+      .replace(/[\u0000-\u001f\u007f]/g, '')
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .trim();
+    if (!cleaned || cleaned === '.' || cleaned === '..') {
+      return fallback;
+    }
+    return cleaned;
+  }
+
+  static resolveUniquePath(dir: string, safeName: string): string {
+    const cleanName = HostCompanionService.sanitizeTransferFileName(safeName, 'download.bin');
+    const dotIdx = cleanName.lastIndexOf('.');
+    const base = dotIdx > 0 ? cleanName.substring(0, dotIdx) : cleanName;
+    const ext = dotIdx > 0 ? cleanName.substring(dotIdx) : '';
+    let candidate = `${dir}/${cleanName}`;
+    for (let idx = 1; idx < 1000; idx++) {
+      let exists = false;
+      try {
+        exists = fileIo.accessSync(candidate);
+      } catch (_e) {
+        exists = false;
+      }
+      if (!exists) {
+        return candidate;
+      }
+      candidate = `${dir}/${base} (${idx})${ext}`;
+    }
+    return `${dir}/${base}_${Date.now()}${ext}`;
+  }
+
+  static cleanupStaleUploadStaging(cacheDir?: string, maxAgeMs: number = STALE_STAGE_MAX_AGE_MS): void {
+    const filesDir = PreferencesUtil.getFilesDir();
+    const dirs: string[] = [];
+    if (cacheDir) dirs.push(`${cacheDir}/piulink_upload_tmp`);
+    if (filesDir && `${filesDir}/piulink_upload_tmp` !== `${cacheDir}/piulink_upload_tmp`) {
+      dirs.push(`${filesDir}/piulink_upload_tmp`);
+    }
+    const nowMs = Date.now();
+    for (const dir of dirs) {
+      try {
+        if (!fileIo.accessSync(dir)) continue;
+        const entries = fileIo.listFileSync(dir);
+        for (const name of entries) {
+          const full = `${dir}/${name}`;
+          try {
+            const st = fileIo.statSync(full);
+            const mtimeMs = (st.mtime || 0) * 1000;
+            if (maxAgeMs <= 0 || mtimeMs <= 0 || (nowMs - mtimeMs) >= maxAgeMs) {
+              fileIo.unlinkSync(full);
+            }
+          } catch (_entryErr) {
+            // ignore single-entry cleanup error
+          }
+        }
+      } catch (_dirErr) {
+        // ignore missing staging dir
+      }
+    }
+  }
+
+  private static readSmallBytes(path: string, maxBytes: number = MAX_PEM_READ_BYTES): Uint8Array {
+    const st = fileIo.statSync(path);
+    if (st.size <= 0 || st.size > maxBytes) {
+      throw new Error(`凭据文件大小异常 (${st.size} 字节)`);
+    }
+    const out = new Uint8Array(st.size);
+    const chunkBuf = new ArrayBuffer(Math.min(16384, st.size));
+    const chunkView = new Uint8Array(chunkBuf);
+    const f = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+    try {
+      let totalRead = 0;
+      while (totalRead < st.size) {
+        const remaining = st.size - totalRead;
+        const readLen = fileIo.readSync(f.fd, chunkBuf, {
+          offset: totalRead,
+          length: Math.min(chunkBuf.byteLength, remaining)
+        });
+        if (readLen <= 0) {
+          throw new Error(`读取凭据文件不完整 (${totalRead}/${st.size})`);
+        }
+        out.set(chunkView.subarray(0, readLen), totalRead);
+        totalRead += readLen;
+      }
+    } finally {
+      fileIo.closeSync(f);
+    }
+    return out;
+  }
+
   static async downloadTransferFile(
     host: string,
     companionPort: number,
@@ -613,24 +710,52 @@ export class HostCompanionService {
     let tcp: socket.TCPSocket | undefined = undefined;
     let tls: socket.TLSSocket | undefined = undefined;
     let outFile: fileIo.File | undefined = undefined;
+    const tmpPath = `${destPath}.${Date.now()}_${Math.floor(Math.random() * 100000)}.part`;
 
     try {
       tcp = await connectTcp(host, port);
       tls = socket.constructTLSSocketInstance(tcp);
 
       let headerParsed = false;
-      let headerBuf = new Uint8Array(0);
+      let headerBuf = new Uint8Array(INITIAL_HEADER_BUF_BYTES);
+      let headerLen = 0;
       let statusCode = 0;
       let expectedLength = -1;
       let fileName = '';
       let bytesWritten = 0;
       let streamError: string = '';
       let finished = false;
+      let isErrorBody = false;
+      const errorChunks: Uint8Array[] = [];
+      let errorBodyBytes = 0;
       let resolveDone: (() => void) | undefined = undefined;
 
       const donePromise = new Promise<void>((resolve) => {
         resolveDone = resolve;
       });
+
+      const parseErrorMessage = (): string => {
+        let errDetail = `HTTP ${statusCode}`;
+        if (errorBodyBytes <= 0) {
+          return errDetail;
+        }
+        try {
+          const combined = new Uint8Array(errorBodyBytes);
+          let off = 0;
+          for (const chunk of errorChunks) {
+            combined.set(chunk, off);
+            off += chunk.length;
+          }
+          const errText = StringUtil.uint8ArrayToString(combined);
+          const errJson = JSON.parse(errText) as TransferPairResponse;
+          if (errJson?.error) {
+            errDetail = errJson.error;
+          }
+        } catch (_e) {
+          // ignore non-JSON error body
+        }
+        return errDetail;
+      };
 
       const finish = (errMsg?: string): void => {
         if (errMsg && !streamError) {
@@ -642,8 +767,8 @@ export class HostCompanionService {
         }
       };
 
-      const findHeaderEnd = (buf: Uint8Array): number => {
-        for (let i = 0; i <= buf.length - 4; i++) {
+      const findHeaderEnd = (buf: Uint8Array, len: number): number => {
+        for (let i = 0; i <= len - 4; i++) {
           if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) {
             return i;
           }
@@ -651,15 +776,40 @@ export class HostCompanionService {
         return -1;
       };
 
+      const appendErrorChunk = (data: Uint8Array): void => {
+        if (data.length === 0) return;
+        const limit = expectedLength >= 0 ? Math.min(expectedLength, MAX_ERROR_BODY_BYTES) : MAX_ERROR_BODY_BYTES;
+        const room = limit - errorBodyBytes;
+        if (room > 0) {
+          const piece = data.length > room ? data.slice(0, room) : data.slice(0);
+          errorChunks.push(piece);
+          errorBodyBytes += piece.length;
+        }
+        if (errorBodyBytes >= limit) {
+          finish(parseErrorMessage());
+        }
+      };
+
       const writeChunk = (data: Uint8Array): void => {
         if (data.length === 0 || !outFile) {
           return;
         }
-        const slice = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
-          ? data.buffer
-          : data.slice(0).buffer;
+        let effective = data;
+        if (expectedLength >= 0) {
+          const remaining = expectedLength - bytesWritten;
+          if (remaining <= 0) {
+            finish();
+            return;
+          }
+          if (effective.length > remaining) {
+            effective = effective.subarray(0, remaining);
+          }
+        }
+        const slice = effective.byteOffset === 0 && effective.byteLength === effective.buffer.byteLength
+          ? effective.buffer
+          : effective.slice(0).buffer;
         fileIo.writeSync(outFile.fd, slice);
-        bytesWritten += data.length;
+        bytesWritten += effective.length;
         onProgress?.(bytesWritten, expectedLength);
         if (expectedLength >= 0 && bytesWritten >= expectedLength) {
           finish();
@@ -673,22 +823,27 @@ export class HostCompanionService {
         try {
           const incoming = new Uint8Array(info.message);
           if (!headerParsed) {
-            const combined = new Uint8Array(headerBuf.length + incoming.length);
-            combined.set(headerBuf, 0);
-            combined.set(incoming, headerBuf.length);
-            headerBuf = combined;
+            if (headerLen + incoming.length > MAX_HEADER_BYTES) {
+              finish('响应头过大');
+              return;
+            }
+            if (headerLen + incoming.length > headerBuf.length) {
+              const grown = new Uint8Array(MAX_HEADER_BYTES);
+              grown.set(headerBuf.subarray(0, headerLen), 0);
+              headerBuf = grown;
+            }
+            headerBuf.set(incoming, headerLen);
+            headerLen += incoming.length;
 
-            const sepIdx = findHeaderEnd(headerBuf);
+            const sepIdx = findHeaderEnd(headerBuf, headerLen);
             if (sepIdx < 0) {
-              if (headerBuf.length > 16384) {
-                finish('响应头过大');
-              }
               return;
             }
 
-            const headerText = StringUtil.uint8ArrayToString(headerBuf.slice(0, sepIdx));
-            const remainder = headerBuf.slice(sepIdx + 4);
+            const headerText = StringUtil.uint8ArrayToString(headerBuf.subarray(0, sepIdx));
+            const remainder = headerBuf.slice(sepIdx + 4, headerLen);
             headerBuf = new Uint8Array(0);
+            headerLen = 0;
             headerParsed = true;
 
             const lines = headerText.split('\r\n');
@@ -708,28 +863,23 @@ export class HostCompanionService {
               } else if (k === 'transfer-encoding') {
                 transferEncoding = v.toLowerCase();
               } else if (k === 'x-file-name') {
+                let decoded = v;
                 try {
-                  fileName = decodeURIComponent(v);
+                  decoded = decodeURIComponent(v);
                 } catch (_e) {
-                  fileName = v;
+                  decoded = v;
                 }
+                fileName = HostCompanionService.sanitizeTransferFileName(decoded, 'download.bin');
               }
             }
 
             if (statusCode !== 200) {
-              let errDetail = `HTTP ${statusCode}`;
-              if (remainder.length > 0) {
-                try {
-                  const errText = StringUtil.uint8ArrayToString(remainder);
-                  const errJson = JSON.parse(errText) as TransferPairResponse;
-                  if (errJson?.error) {
-                    errDetail = errJson.error;
-                  }
-                } catch (_e) {
-                  // ignore
-                }
+              isErrorBody = true;
+              if (expectedLength === 0) {
+                finish(parseErrorMessage());
+              } else if (remainder.length > 0) {
+                appendErrorChunk(remainder);
               }
-              finish(errDetail);
               return;
             }
 
@@ -737,9 +887,13 @@ export class HostCompanionService {
               finish('不支持分块传输编码 (Transfer-Encoding: chunked)');
               return;
             }
+            if (expectedLength < 0) {
+              finish('响应缺少 Content-Length，无法校验下载完整性');
+              return;
+            }
 
             outFile = fileIo.openSync(
-              `${destPath}.part`,
+              tmpPath,
               fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC
             );
             if (expectedLength === 0) {
@@ -750,6 +904,8 @@ export class HostCompanionService {
             if (remainder.length > 0) {
               writeChunk(remainder);
             }
+          } else if (isErrorBody) {
+            appendErrorChunk(incoming);
           } else {
             writeChunk(incoming);
           }
@@ -762,7 +918,11 @@ export class HostCompanionService {
         if (!finished) {
           if (!headerParsed) {
             finish('连接在收到响应头前关闭');
-          } else if (expectedLength >= 0 && bytesWritten < expectedLength) {
+          } else if (isErrorBody) {
+            finish(parseErrorMessage());
+          } else if (expectedLength < 0) {
+            finish('连接关闭且响应缺少 Content-Length，无法确认下载完整');
+          } else if (bytesWritten < expectedLength) {
             finish(`下载未完成 (${bytesWritten}/${expectedLength})`);
           } else {
             finish();
@@ -784,14 +944,11 @@ export class HostCompanionService {
         timeout: 8000
       });
 
-      if (pinnedCert) {
-        const remote = await tls.getRemoteCertificate();
-        const der = remote.encodingFormat === 1
-          ? CryptoUtil.pemToDer(StringUtil.uint8ArrayToString(remote.data))
-          : remote.data;
-        if (CryptoUtil.base64Encode(der) !== pinnedCert) {
-          throw new Error('主机证书与配对记录不符');
-        }
+      const remote = await tls.getRemoteCertificate();
+      const der = extractRemoteCertificateDer(remote);
+      verifyDerCertificateValidity(der);
+      if (CryptoUtil.base64Encode(der) !== pinnedCert) {
+        throw new Error('主机证书与配对记录不符');
       }
 
       const payload: TransferPathPayload = { path: remotePath };
@@ -812,14 +969,14 @@ export class HostCompanionService {
 
       await donePromise;
 
-      const tmpPath = `${destPath}.part`;
       if (outFile) {
         try {
+          try { fileIo.fsyncSync(outFile.fd); } catch (_syncErr) {}
           fileIo.closeSync(outFile);
         } catch (_e) {
           // ignore
         }
-        outFile = null;
+        outFile = undefined;
       }
 
       if (streamError) {
@@ -831,14 +988,29 @@ export class HostCompanionService {
         return { ok: false, error: streamError };
       }
 
-      fileIo.renameSync(tmpPath, destPath);
+      const slashIdx = destPath.lastIndexOf('/');
+      const destDir = slashIdx > 0 ? destPath.substring(0, slashIdx) : '.';
+      const baseName = slashIdx >= 0 ? destPath.substring(slashIdx + 1) : destPath;
+      const finalDestPath = HostCompanionService.resolveUniquePath(destDir, baseName);
+      fileIo.renameSync(tmpPath, finalDestPath);
+      const fallbackName = HostCompanionService.sanitizeTransferFileName(
+        remotePath.split(/[\\/]/).pop() || 'download.bin',
+        'download.bin'
+      );
       return {
         ok: true,
-        fileName: fileName || remotePath.split(/[\\/]/).pop() || 'download.bin',
-        destPath: destPath,
+        fileName: fileName || fallbackName,
+        destPath: finalDestPath,
         bytesWritten: bytesWritten
       };
     } catch (err) {
+      try {
+        if (fileIo.accessSync(tmpPath)) {
+          fileIo.unlinkSync(tmpPath);
+        }
+      } catch (_cleanupErr) {
+        // ignore
+      }
       return {
         ok: false,
         error: (err as Error).message || '下载失败'
@@ -902,66 +1074,69 @@ export class HostCompanionService {
       return { ok: false, error: '缺少客户端证书或私钥，无法建立上传连接' };
     }
 
-    const safeFileName = (fileName || 'upload.bin').replace(/[\\/:*?"<>|]/g, '_').trim() || 'upload.bin';
+    const safeFileName = HostCompanionService.sanitizeTransferFileName(fileName, 'upload.bin');
     const stageBaseDir = `${cacheDir || filesDir}/piulink_upload_tmp`;
+    HostCompanionService.cleanupStaleUploadStaging(cacheDir);
     let stagedPath = '';
     let inFile: fileIo.File | undefined = undefined;
     let outFile: fileIo.File | undefined = undefined;
 
     try {
-      const readAllBytes = (path: string): Uint8Array => {
-        const st = fileIo.statSync(path);
-        const buf = new ArrayBuffer(st.size);
-        const f = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
-        try {
-          fileIo.readSync(f.fd, buf);
-        } finally {
-          fileIo.closeSync(f);
-        }
-        return new Uint8Array(buf);
-      };
-
-      const clientCertPem = readAllBytes(certPath);
-      const clientKeyPem = readAllBytes(keyPath);
+      const clientCertPem = HostCompanionService.readSmallBytes(certPath);
+      const clientKeyPem = HostCompanionService.readSmallBytes(keyPath);
       const rawHostCert = buffer.from(pinnedCert, 'base64');
       const hostCertDer = new Uint8Array(rawHostCert.buffer, rawHostCert.byteOffset, rawHostCert.length);
-
-      try {
-        fileIo.mkdirSync(stageBaseDir, true);
-      } catch (_mkdirErr) {
-        // already exists
-      }
-      stagedPath = `${stageBaseDir}/${Date.now()}_${Math.floor(Math.random() * 100000)}_${safeFileName}`;
 
       inFile = fileIo.openSync(fileUri, fileIo.OpenMode.READ_ONLY);
       const stat = fileIo.statSync(inFile.fd);
       const totalSize = stat.size;
-      if (totalSize < 0) {
-        return { ok: false, error: '无法读取有效的本地文件大小' };
+      if (totalSize < 0 || totalSize > MAX_UPLOAD_BYTES) {
+        return { ok: false, error: '请选择不超过 2 GiB 的单个文件' };
       }
 
-      outFile = fileIo.openSync(
-        stagedPath,
-        fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC
-      );
-      if (totalSize > 0) {
-        const copyBuf = new ArrayBuffer(65536);
-        let copied = 0;
-        while (copied < totalSize) {
-          const readLen = fileIo.readSync(inFile.fd, copyBuf);
-          if (readLen <= 0) {
-            break;
+      let uploadFilePath = '';
+      const trimmedUri = fileUri.trim();
+      const uriBase = trimmedUri.split(/[\\/]/).pop() || '';
+      if (!trimmedUri.includes('://') && uriBase === safeFileName) {
+        try {
+          if (fileIo.accessSync(trimmedUri)) {
+            uploadFilePath = trimmedUri;
           }
-          const slice = readLen === copyBuf.byteLength ? copyBuf : copyBuf.slice(0, readLen);
-          fileIo.writeSync(outFile.fd, slice);
-          copied += readLen;
-        }
-        if (copied < totalSize) {
-          return { ok: false, error: `读取本地文件未完成 (${copied}/${totalSize})` };
+        } catch (_directErr) {
+          uploadFilePath = '';
         }
       }
-      fileIo.closeSync(outFile);
-      outFile = undefined;
+
+      if (!uploadFilePath) {
+        try {
+          fileIo.mkdirSync(stageBaseDir, true);
+        } catch (_mkdirErr) {
+          // already exists
+        }
+        try {
+          const freeBytes = await statvfs.getFreeSize(stageBaseDir);
+          if (freeBytes >= 0 && totalSize > 0 && freeBytes < totalSize + 1024 * 1024) {
+            return { ok: false, error: '设备可用存储空间不足，无法暂存待上传文件' };
+          }
+        } catch (_spaceErr) {
+          // ignore if statvfs is unavailable on this path
+        }
+        stagedPath = `${stageBaseDir}/${Date.now()}_${Math.floor(Math.random() * 100000)}_${safeFileName}`;
+        outFile = fileIo.openSync(
+          stagedPath,
+          fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC
+        );
+        if (totalSize > 0) {
+          await fileIo.copyFile(inFile.fd, outFile.fd);
+          const stagedStat = fileIo.statSync(outFile.fd);
+          if (stagedStat.size !== totalSize) {
+            return { ok: false, error: `暂存本地文件未完成 (${stagedStat.size}/${totalSize})` };
+          }
+        }
+        fileIo.closeSync(outFile);
+        outFile = undefined;
+        uploadFilePath = stagedPath;
+      }
       fileIo.closeSync(inFile);
       inFile = undefined;
 
@@ -975,11 +1150,14 @@ export class HostCompanionService {
         clientCertPem,
         clientKeyPem,
         deviceName,
-        stagedPath,
+        uploadFilePath,
         taskId > 0 ? taskId : 0,
         onProgress
       );
 
+      if (!nativeRes || typeof nativeRes.code !== 'number') {
+        return { ok: false, error: '底层文件传输返回值格式无效' };
+      }
       if (nativeRes.code === 0) {
         return {
           ok: true,
@@ -1021,8 +1199,8 @@ export class HostCompanionService {
       if (stagedPath) {
         try {
           fileIo.unlinkSync(stagedPath);
-        } catch (_e) {
-          // ignore
+        } catch (unlinkErr) {
+          Logger.warn(TAG, `Failed to remove staged upload file: ${(unlinkErr as Error).message || String(unlinkErr)}`);
         }
       }
     }

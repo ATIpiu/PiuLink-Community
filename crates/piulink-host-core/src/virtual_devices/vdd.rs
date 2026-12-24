@@ -237,15 +237,20 @@ pub(super) fn find_driver_store_vdd_inf_in(repo_dir: &Path, want_arm64: bool) ->
 }
 
 #[cfg(windows)]
-fn resolve_pnputil_path() -> PathBuf {
-    let system32 = std::env::var("SystemRoot")
-        .map(|r| PathBuf::from(r).join("System32").join("pnputil.exe"))
-        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\pnputil.exe"));
-    if system32.is_file() {
-        system32
-    } else {
-        PathBuf::from("pnputil.exe")
+pub(super) fn resolve_pnputil_path() -> PathBuf {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len > 0 && (len as usize) < buf.len() {
+        let sys_dir = String::from_utf16_lossy(&buf[..len as usize]);
+        return PathBuf::from(sys_dir).join("pnputil.exe");
     }
+    std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("pnputil.exe")
 }
 
 #[cfg(windows)]
@@ -317,7 +322,7 @@ pub(super) fn build_1167_recovery_ps_script(
          if (Test-Path $enumPath) {{\n\
              foreach ($k in Get-ChildItem -Path $enumPath -ErrorAction SilentlyContinue) {{\n\
                  $hw = (Get-ItemProperty -Path $k.PSPath -Name HardwareID -ErrorAction SilentlyContinue).HardwareID\n\
-                 if (($hw -join ' ') -match 'MttVDD') {{\n\
+                 if (($hw | Where-Object {{ $_ -match '^ROOT\\\\MttVDD$' }}) -and $k.PSChildName -match '^[A-Za-z0-9_.-]+$') {{\n\
                      $targetId = 'ROOT\\DISPLAY\\' + $k.PSChildName\n\
                      break\n\
                  }}\n\
@@ -524,12 +529,16 @@ pub(crate) fn run_elevated_executable(
     hide_window: bool,
 ) -> Result<u32> {
     use std::ptr::null;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+    };
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
+
+    const ELEVATED_EXEC_TIMEOUT_MS: u32 = 180_000;
 
     let verb_w = wide("runas");
     let exe_w = wide(&exe.to_string_lossy());
@@ -564,7 +573,24 @@ pub(crate) fn run_elevated_executable(
         return Ok(0);
     }
     unsafe {
-        WaitForSingleObject(sei.hProcess, INFINITE);
+        let wait_rc = WaitForSingleObject(sei.hProcess, ELEVATED_EXEC_TIMEOUT_MS);
+        if wait_rc == WAIT_TIMEOUT {
+            let _ = TerminateProcess(sei.hProcess, 1);
+            CloseHandle(sei.hProcess);
+            bail!(
+                "Elevated execution timed out after {} ms for '{}'.",
+                ELEVATED_EXEC_TIMEOUT_MS,
+                exe.display()
+            );
+        }
+        if wait_rc != WAIT_OBJECT_0 {
+            let err = std::io::Error::last_os_error();
+            CloseHandle(sei.hProcess);
+            bail!(
+                "WaitForSingleObject failed (status={wait_rc}) for '{}': {err}",
+                exe.display()
+            );
+        }
         let mut exit_code: u32 = 1;
         let got = GetExitCodeProcess(sei.hProcess, &mut exit_code);
         CloseHandle(sei.hProcess);
@@ -702,20 +728,266 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
     }
 }
 
+const VDD_PINNED_VERSION: &str = "25.7.23";
+const VDD_25_7_23_X64_DLL_SHA256: &str =
+    "C9CA837F57A98FBD43BC416A7F535A95843626E7759EAF85CF0CD7CE334DBB05";
+const VDD_25_7_23_X64_INF_SHA256: &str =
+    "550D211FE481E74DFE3F9D724ED78BE48B3A9113405965D683D9373E8D672F5D";
+const VDD_25_7_23_X64_CAT_SHA256: &str =
+    "08A0093FC9B2E32B287A6F8A77CA4DE0A31830D29FC33D2B13A918DC859468F6";
+const VDD_25_7_23_ARM64_DLL_SHA256: &str =
+    "9BD5429A71F2103309B291C18D97DAA5E2D8E1A35794F375AE718F1F1EB27C4F";
+const VDD_25_7_23_ARM64_INF_SHA256: &str =
+    "A8B8D1C939EE49BB44B4CC3EF9A820B9943B1DBFA456D5B6880B6F106B51011B";
+const VDD_25_7_23_ARM64_CAT_SHA256: &str =
+    "9E62DD01DE5D80773819E6C92C76DACB175B4632E0D551026975DA5F815B5A97";
+
+pub(super) fn is_allowed_vdd_download_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    )
+}
+
+fn sha256_file_upper(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = fs::read(path)?;
+    let digest = Sha256::digest(&bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02X}"));
+    }
+    Ok(out)
+}
+
+pub(super) fn verify_vdd_package_hashes(inf_path: &Path, want_arm64: bool) -> Result<()> {
+    let Some(inf_dir) = inf_path.parent() else {
+        bail!("MttVDD.inf 路径无效");
+    };
+    let (expected_inf, expected_dll, expected_cat) = if want_arm64 {
+        (
+            VDD_25_7_23_ARM64_INF_SHA256,
+            VDD_25_7_23_ARM64_DLL_SHA256,
+            VDD_25_7_23_ARM64_CAT_SHA256,
+        )
+    } else {
+        (
+            VDD_25_7_23_X64_INF_SHA256,
+            VDD_25_7_23_X64_DLL_SHA256,
+            VDD_25_7_23_X64_CAT_SHA256,
+        )
+    };
+    let checks = [
+        ("MttVDD.inf", inf_path.to_path_buf(), expected_inf),
+        ("MttVDD.dll", inf_dir.join("MttVDD.dll"), expected_dll),
+        ("mttvdd.cat", inf_dir.join("mttvdd.cat"), expected_cat),
+    ];
+    for (label, path, expected) in checks {
+        if !path.is_file() {
+            bail!("虚拟屏驱动包缺少校验文件: {label}");
+        }
+        let actual = sha256_file_upper(&path)?;
+        if actual != expected {
+            bail!(
+                "虚拟屏驱动文件 {label} SHA-256 校验失败: expected {expected}, got {actual}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn has_non_reparse_ancestors(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    };
+
+    for ancestor in path.ancestors() {
+        if ancestor.parent().is_none() {
+            break;
+        }
+        let w: Vec<u16> = ancestor.as_os_str().encode_wide().chain(Some(0)).collect();
+        let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+        if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+pub(super) fn verify_microsoft_signed_executable(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Security::Cryptography::{
+        CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+    };
+    use windows_sys::Win32::Security::WinTrust::{
+        WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
+        WTHelperProvDataFromStateData, WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2,
+        WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
+        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    };
+
+    if !path.is_file() || !has_non_reparse_ancestors(path) {
+        return false;
+    }
+    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: wide_path.as_ptr(),
+        hFile: null_mut(),
+        pgKnownSubject: null_mut(),
+    };
+    let mut trust_data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        pPolicyCallbackData: null_mut(),
+        pSIPClientData: null_mut(),
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 {
+            pFile: &mut file_info,
+        },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        hWVTStateData: null_mut(),
+        pwszURLReference: null_mut(),
+        dwProvFlags: 0,
+        dwUIContext: 0,
+        pSignatureSettings: null_mut(),
+    };
+    struct CloseGuard<'a> {
+        action: &'a mut windows_sys::core::GUID,
+        data: &'a mut WINTRUST_DATA,
+    }
+    impl Drop for CloseGuard<'_> {
+        fn drop(&mut self) {
+            if !self.data.hWVTStateData.is_null() {
+                self.data.dwStateAction = WTD_STATEACTION_CLOSE;
+                unsafe {
+                    let _ = WinVerifyTrust(
+                        null_mut(),
+                        self.action,
+                        (self.data as *mut WINTRUST_DATA).cast(),
+                    );
+                }
+                self.data.hWVTStateData = null_mut();
+            }
+        }
+    }
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let status = unsafe {
+        WinVerifyTrust(
+            null_mut(),
+            &mut action,
+            (&mut trust_data as *mut WINTRUST_DATA).cast(),
+        )
+    };
+    let state_data = trust_data.hWVTStateData;
+    let _close = CloseGuard {
+        action: &mut action,
+        data: &mut trust_data,
+    };
+    if status != 0 || state_data.is_null() {
+        return false;
+    }
+    let prov_data = unsafe { WTHelperProvDataFromStateData(state_data) };
+    if prov_data.is_null() {
+        return false;
+    }
+    let signer = unsafe { WTHelperGetProvSignerFromChain(prov_data, 0, 0, 0) };
+    if signer.is_null() {
+        return false;
+    }
+    let leaf_cert = unsafe { WTHelperGetProvCertFromChain(signer, 0) };
+    if leaf_cert.is_null() {
+        return false;
+    }
+    let p_cert = unsafe { (*leaf_cert).pCert };
+    if p_cert.is_null() {
+        return false;
+    }
+    let mut name_buf = [0u16; 256];
+    let chars = unsafe {
+        CertGetNameStringW(
+            p_cert,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            std::ptr::null(),
+            name_buf.as_mut_ptr(),
+            name_buf.len() as u32,
+        )
+    };
+    if chars <= 1 {
+        return false;
+    }
+    let subject = String::from_utf16_lossy(&name_buf[..(chars as usize).saturating_sub(1)]);
+    subject.contains("Microsoft")
+}
+
+#[cfg(windows)]
+pub(super) fn verify_trusted_vdd_cache_assets(
+    ps: &Path,
+    inf_path: &Path,
+    want_arm64: bool,
+) -> Result<()> {
+    if !has_non_reparse_ancestors(inf_path) {
+        bail!(
+            "拒绝加载含重解析点/符号链接的缓存驱动路径: {}",
+            inf_path.display()
+        );
+    }
+    verify_vdd_package_hashes(inf_path, want_arm64)?;
+    verify_vdd_authenticode_signatures(ps, inf_path)
+}
+
+#[cfg(windows)]
+fn verify_vdd_authenticode_signatures(ps: &Path, inf_path: &Path) -> Result<()> {
+    let Some(inf_dir) = inf_path.parent() else {
+        bail!("MttVDD.inf 路径无效");
+    };
+    let dll_lit = inf_dir.join("MttVDD.dll").to_string_lossy().replace('\'', "''");
+    let cat_lit = inf_dir.join("mttvdd.cat").to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         foreach ($f in @('{dll_lit}', '{cat_lit}')) {{ \
+           $sig = Get-AuthenticodeSignature -FilePath $f; \
+           if ($sig.Status -ne 'Valid') {{ throw \"Authenticode invalid for $f ($($sig.Status))\" }}; \
+           if ($sig.SignerCertificate.Subject -notmatch 'SignPath Foundation|Microsoft') {{ throw \"Untrusted signer for $f ($($sig.SignerCertificate.Subject))\" }} \
+         }}"
+    );
+    let out = hidden_command(ps)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("虚拟屏驱动 Authenticode 签名验证失败: {stderr}");
+    }
+    Ok(())
+}
+
 pub(super) fn vdd_release_download_urls(want_arm64: bool) -> Vec<String> {
     let arch_asset = if want_arm64 {
         "VirtualDisplayDriver-ARM64.Driver.Only.zip"
     } else {
         "VirtualDisplayDriver-x64.Driver.Only.zip"
     };
-    let official = format!(
-        "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest/download/{arch_asset}"
-    );
-    vec![
-        official.clone(),
-        format!("https://gh-proxy.com/{official}"),
-        format!("https://ghfast.top/{official}"),
-    ]
+    vec![format!(
+        "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/{VDD_PINNED_VERSION}/{arch_asset}"
+    )]
 }
 
 pub(super) fn find_vdd_assets_in_dir(
@@ -809,6 +1081,10 @@ fn download_latest_vdd_release() -> Result<(PathBuf, Option<PathBuf>)> {
 
     let mut errors = Vec::new();
     for url in vdd_release_download_urls(want_arm64) {
+        if !is_allowed_vdd_download_url(&url) {
+            errors.push(format!("{url}: 非官方允许域名"));
+            continue;
+        }
         let _ = fs::remove_file(&zip_path);
         let _ = fs::remove_dir_all(&ext_dir);
         let url_lit = url.replace('\'', "''");
@@ -816,7 +1092,19 @@ fn download_latest_vdd_release() -> Result<(PathBuf, Option<PathBuf>)> {
             "$ErrorActionPreference = 'Stop'; \
              [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; \
              Invoke-WebRequest -Uri '{url_lit}' -OutFile '{zip_lit}' -UseBasicParsing -TimeoutSec 30; \
-             Expand-Archive -Path '{zip_lit}' -DestinationPath '{ext_lit}' -Force"
+             Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+             [System.IO.Directory]::CreateDirectory('{ext_lit}') | Out-Null; \
+             $destFull = [IO.Path]::GetFullPath('{ext_lit}').TrimEnd('\\') + '\\'; \
+             $zip = [System.IO.Compression.ZipFile]::OpenRead('{zip_lit}'); \
+             try {{ \
+               foreach ($entry in $zip.Entries) {{ \
+                 if ([string]::IsNullOrEmpty($entry.Name)) {{ continue }}; \
+                 $target = [IO.Path]::GetFullPath([IO.Path]::Combine($destFull, $entry.FullName)); \
+                 if (-not $target.StartsWith($destFull, [StringComparison]::OrdinalIgnoreCase)) {{ throw \"ZipSlip rejected: $($entry.FullName)\" }}; \
+                 [System.IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target)) | Out-Null; \
+                 [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true); \
+               }} \
+             }} finally {{ $zip.Dispose() }}"
         );
         let out = hidden_command(&ps)
             .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
@@ -825,6 +1113,14 @@ fn download_latest_vdd_release() -> Result<(PathBuf, Option<PathBuf>)> {
             Ok(output) if output.status.success() => {
                 let (inf, _, settings) = find_vdd_assets_in_dir(&ext_dir, want_arm64);
                 if let Some(inf_path) = inf {
+                    if let Err(err) = verify_vdd_package_hashes(&inf_path, want_arm64)
+                        .and_then(|()| verify_vdd_authenticode_signatures(&ps, &inf_path))
+                    {
+                        let _ = fs::remove_file(&zip_path);
+                        let _ = fs::remove_dir_all(&ext_dir);
+                        errors.push(format!("{url}: {err}"));
+                        continue;
+                    }
                     return Ok((inf_path, settings));
                 }
                 errors.push(format!("{url}: 压缩包内未找到 MttVDD.inf"));
@@ -878,17 +1174,39 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
         }
 
         // 2. Check local WinGet package cache, previous download cache, and Windows DriverStore.
+        let ps = PathBuf::from(
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
+        )
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let want_arm64 = cfg!(target_arch = "aarch64");
         let (mut inf_path, mut devcon_path, mut settings_path) = find_winget_vdd_assets();
+        if let Some(ref candidate_inf) = inf_path {
+            if let Err(err) = verify_trusted_vdd_cache_assets(&ps, candidate_inf, want_arm64) {
+                eprintln!("[vdd] ignoring unverified WinGet VDD package: {err}");
+                inf_path = None;
+                devcon_path = None;
+                settings_path = None;
+            }
+        }
         if inf_path.is_none() {
+            let ext_dir = vdd_download_cache_dir().join("ext");
             let (cached_inf, cached_devcon, cached_settings) =
-                find_vdd_assets_in_dir(&vdd_download_cache_dir().join("ext"), cfg!(target_arch = "aarch64"));
-            if cached_inf.is_some() {
-                inf_path = cached_inf;
-                if devcon_path.is_none() {
-                    devcon_path = cached_devcon;
-                }
-                if settings_path.is_none() {
-                    settings_path = cached_settings;
+                find_vdd_assets_in_dir(&ext_dir, want_arm64);
+            if let Some(candidate_inf) = cached_inf {
+                match verify_trusted_vdd_cache_assets(&ps, &candidate_inf, want_arm64) {
+                    Ok(()) => {
+                        inf_path = Some(candidate_inf);
+                        if devcon_path.is_none() {
+                            devcon_path = cached_devcon;
+                        }
+                        if settings_path.is_none() {
+                            settings_path = cached_settings;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[vdd] purging unverified cached VDD directory: {err}");
+                        let _ = fs::remove_dir_all(&ext_dir);
+                    }
                 }
             }
         }
@@ -931,10 +1249,15 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
                 }
             }
             let found = find_winget_vdd_assets();
-            inf_path = found.0;
-            devcon_path = found.1;
-            settings_path = found.2;
+            if let Some(candidate_inf) = found.0 {
+                if verify_trusted_vdd_cache_assets(&ps, &candidate_inf, want_arm64).is_ok() {
+                    inf_path = Some(candidate_inf);
+                    devcon_path = found.1;
+                    settings_path = found.2;
+                }
+            }
         }
+        devcon_path = devcon_path.filter(|d| verify_microsoft_signed_executable(d));
 
         // 4. Fallback: directly download official/mirror VDD driver archive.
         let mut dl_diag = String::new();

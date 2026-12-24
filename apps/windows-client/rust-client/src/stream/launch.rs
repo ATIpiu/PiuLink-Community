@@ -15,7 +15,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     cancelled,
-    display::{check_status, Lease, Mode},
+    display::{check_response, Lease, Mode},
     wait, PromptBridge,
 };
 
@@ -130,11 +130,15 @@ pub(super) fn negotiate<'a>(
                 settings.video_codec, settings.enable_hdr, settings.extras.enable_yuv444
             ),
         );
+        bridge.notify_toast("H.264 编码不支持 HDR 与 YUV 4:4:4，已自动关闭；如需开启请切换为 HEVC 或 AV1。");
     }
     let hdr = if effective_hdr {
-        "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0"
+        let display_data = query_dxgi_hdr_display_data();
+        format!(
+            "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData={display_data}"
+        )
     } else {
-        ""
+        String::new()
     };
     let audio_mode = u8::from(settings.play_audio_on_host);
     let surround = (mask << 16) | u32::from(channels);
@@ -462,7 +466,7 @@ fn end_other_app(host: &PairedHost, cancel: &AtomicBool) -> Result<(), String> {
     let accepted = if pending {
         node(root, "cancel") == Some("0") && node(root, "cancelpending") == Some("1")
     } else {
-        check_status(response.status)?;
+        check_response(&response)?;
         root.attribute("status_code")
             .is_none_or(|code| code == "200")
             && node(root, "cancel") == Some("1")
@@ -487,6 +491,92 @@ fn end_other_app(host: &PairedHost, cancel: &AtomicBool) -> Result<(), String> {
 fn is_h264_codec(codec: &str) -> bool {
     let normalized = codec.trim().to_ascii_lowercase();
     matches!(normalized.as_str(), "h.264" | "h264" | "avc")
+}
+
+fn format_hdr_display_data(
+    red: [f32; 2],
+    green: [f32; 2],
+    blue: [f32; 2],
+    white: [f32; 2],
+    max_nits: f32,
+    min_nits: f32,
+    max_fall_nits: f32,
+) -> String {
+    let scale_xy = |v: f32| -> u16 { (v * 50_000.0).round().clamp(0.0, 65_535.0) as u16 };
+    let max_lum = max_nits.round().clamp(0.0, 65_535.0) as u16;
+    let min_lum = (min_nits * 10_000.0).round().clamp(0.0, 65_535.0) as u16;
+    let max_fall = max_fall_nits.round().clamp(0.0, 65_535.0) as u16;
+    format!(
+        "{}x{}x{}x{}x{}x{}x{}x{}x{}x{}x{}",
+        scale_xy(red[0]),
+        scale_xy(red[1]),
+        scale_xy(green[0]),
+        scale_xy(green[1]),
+        scale_xy(blue[0]),
+        scale_xy(blue[1]),
+        scale_xy(white[0]),
+        scale_xy(white[1]),
+        max_lum,
+        min_lum,
+        max_fall,
+    )
+}
+
+#[cfg(windows)]
+fn query_dxgi_hdr_display_data() -> String {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::{
+        Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, CreateDXGIFactory1, IDXGIFactory1,
+        IDXGIOutput6,
+    };
+
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return "0x0x0x0x0x0x0x0x0x0x0".to_string();
+    };
+    let mut best_hdr: Option<String> = None;
+    let mut best_primary: Option<String> = None;
+    let mut adapter_idx = 0u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+        adapter_idx += 1;
+        let mut out_idx = 0u32;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(out_idx) } {
+            out_idx += 1;
+            let Ok(output6) = output.cast::<IDXGIOutput6>() else {
+                continue;
+            };
+            let Ok(desc) = (unsafe { output6.GetDesc1() }) else {
+                continue;
+            };
+            if desc.MaxLuminance <= 0.0 {
+                continue;
+            }
+            let formatted = format_hdr_display_data(
+                desc.RedPrimary,
+                desc.GreenPrimary,
+                desc.BluePrimary,
+                desc.WhitePoint,
+                desc.MaxLuminance,
+                desc.MinLuminance,
+                desc.MaxFullFrameLuminance,
+            );
+            if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                return formatted;
+            }
+            if desc.DesktopCoordinates.left == 0 && desc.DesktopCoordinates.top == 0 {
+                best_primary.get_or_insert(formatted);
+            } else {
+                best_hdr.get_or_insert(formatted);
+            }
+        }
+    }
+    best_primary
+        .or(best_hdr)
+        .unwrap_or_else(|| "0x0x0x0x0x0x0x0x0x0x0".to_string())
+}
+
+#[cfg(not(windows))]
+fn query_dxgi_hdr_display_data() -> String {
+    "0x0x0x0x0x0x0x0x0x0x0".to_string()
 }
 
 fn effective_hdr_and_yuv444(
@@ -592,7 +682,7 @@ fn successful_xml(response: &HttpResponse) -> Result<Document<'_>, String> {
             crate::settings::record_event_detail("connect.host", &msg);
             return Err(msg);
         }
-        return check_status(response.status).map(|()| unreachable!());
+        return check_response(&response).map(|()| unreachable!());
     }
     let doc = read_xml(&response.body)?;
     if doc
@@ -797,5 +887,19 @@ mod tests {
             effective_hdr_and_yuv444("auto", true, true),
             (true, true, false)
         );
+    }
+
+    #[test]
+    fn formats_dxgi_hdr_display_data_correctly() {
+        let s = format_hdr_display_data(
+            [0.68, 0.32],
+            [0.265, 0.69],
+            [0.15, 0.06],
+            [0.3127, 0.3290],
+            1000.0,
+            0.0005,
+            600.0,
+        );
+        assert_eq!(s, "34000x16000x13250x34500x7500x3000x15635x16450x1000x5x600");
     }
 }

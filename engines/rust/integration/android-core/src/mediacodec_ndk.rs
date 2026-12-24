@@ -108,7 +108,7 @@ mod imp {
     use super::*;
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
     use std::ptr;
-    use std::sync::OnceLock;
+    use std::sync::{Condvar, Mutex, OnceLock};
 
     const MEDIA_OK: i32 = 0;
     const AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
@@ -144,6 +144,7 @@ mod imp {
     type FnDequeueOutput =
         unsafe extern "C" fn(*mut AMediaCodec, *mut AMediaCodecBufferInfo, i64) -> isize;
     type FnReleaseOutput = unsafe extern "C" fn(*mut AMediaCodec, usize, bool) -> i32;
+    type FnSetOutputSurface = unsafe extern "C" fn(*mut AMediaCodec, *mut ANativeWindow) -> i32;
     type FnFormatNew = unsafe extern "C" fn() -> *mut AMediaFormat;
     type FnFormatDelete = unsafe extern "C" fn(*mut AMediaFormat) -> i32;
     type FnFormatSetString = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_char);
@@ -165,6 +166,7 @@ mod imp {
         queue_input_buffer: FnQueueInput,
         dequeue_output_buffer: FnDequeueOutput,
         release_output_buffer: FnReleaseOutput,
+        set_output_surface: Option<FnSetOutputSurface>,
         format_new: FnFormatNew,
         format_delete: FnFormatDelete,
         format_set_string: FnFormatSetString,
@@ -266,6 +268,14 @@ mod imp {
                             b"AMediaCodec_releaseOutputBuffer\0",
                             &mut media_loaded,
                         )?,
+                        set_output_surface: {
+                            let mut opt_loaded = 0usize;
+                            load_sym(
+                                media_handle,
+                                b"AMediaCodec_setOutputSurface\0",
+                                &mut opt_loaded,
+                            )
+                        },
                         format_new: load_sym(
                             media_handle,
                             b"AMediaFormat_new\0",
@@ -430,15 +440,21 @@ mod imp {
         }
     }
 
-    pub struct NdkVideoDecoder {
-        api: &'static MediaNdkApi,
+    struct NdkCodecInner {
         codec: *mut AMediaCodec,
-        _window: Option<NativeWindowHandle>,
+        window: Option<NativeWindowHandle>,
         started: bool,
     }
 
-    unsafe impl Send for NdkVideoDecoder {}
-    unsafe impl Sync for NdkVideoDecoder {}
+    // Ownership of `AMediaCodec*` and `ANativeWindow*` moves exclusively inside `Mutex<NdkCodecInner>`,
+    // so all NDK codec calls are strictly serialized on one thread at a time (no concurrent access).
+    unsafe impl Send for NdkCodecInner {}
+
+    pub struct NdkVideoDecoder {
+        api: &'static MediaNdkApi,
+        inner: Mutex<NdkCodecInner>,
+        wake: Condvar,
+    }
 
     impl NdkVideoDecoder {
         pub fn new(
@@ -504,27 +520,46 @@ mod imp {
 
                 Ok(Self {
                     api,
-                    codec,
-                    _window: window,
-                    started: false,
+                    inner: Mutex::new(NdkCodecInner {
+                        codec,
+                        window,
+                        started: false,
+                    }),
+                    wake: Condvar::new(),
                 })
             }
         }
 
         pub fn start(&mut self) -> Result<(), String> {
-            let rc = unsafe { (self.api.start)(self.codec) };
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let rc = unsafe { (self.api.start)(guard.codec) };
             if rc != MEDIA_OK {
                 return Err(format!("AMediaCodec_start failed: {rc}"));
             }
-            self.started = true;
+            guard.started = true;
             Ok(())
         }
 
         pub fn flush(&mut self) -> Result<(), String> {
-            let rc = unsafe { (self.api.flush)(self.codec) };
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let rc = unsafe { (self.api.flush)(guard.codec) };
             if rc != MEDIA_OK {
                 return Err(format!("AMediaCodec_flush failed: {rc}"));
             }
+            Ok(())
+        }
+
+        pub fn set_output_surface(&self, window: NativeWindowHandle) -> Result<(), String> {
+            let Some(set_fn) = self.api.set_output_surface else {
+                return Err("AMediaCodec_setOutputSurface symbol unavailable".into());
+            };
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let rc = unsafe { set_fn(guard.codec, window.as_ptr()) };
+            if rc != MEDIA_OK {
+                return Err(format!("AMediaCodec_setOutputSurface failed: {rc}"));
+            }
+            guard.window = Some(window);
+            self.wake.notify_all();
             Ok(())
         }
 
@@ -535,63 +570,94 @@ mod imp {
             flags: u32,
             timeout_us: i64,
         ) -> Result<bool, String> {
-            unsafe {
-                let idx = (self.api.dequeue_input_buffer)(self.codec, timeout_us);
-                if idx < 0 {
+            let deadline = Instant::now() + Duration::from_micros(timeout_us.max(0) as u64);
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                unsafe {
+                    // Always poll non-blocking under the mutex so output drain is never starved.
+                    let idx = (self.api.dequeue_input_buffer)(guard.codec, 0);
+                    if idx >= 0 {
+                        let mut cap = 0usize;
+                        let buf =
+                            (self.api.get_input_buffer)(guard.codec, idx as usize, &mut cap);
+                        if buf.is_null() || data.len() > cap {
+                            let _ = (self.api.queue_input_buffer)(
+                                guard.codec,
+                                idx as usize,
+                                0,
+                                0,
+                                pts_us,
+                                0,
+                            );
+                            return Err(format!(
+                                "input buffer too small: need {}, cap {}",
+                                data.len(),
+                                cap
+                            ));
+                        }
+                        ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
+                        let rc = (self.api.queue_input_buffer)(
+                            guard.codec,
+                            idx as usize,
+                            0,
+                            data.len(),
+                            pts_us,
+                            flags,
+                        );
+                        if rc != MEDIA_OK {
+                            return Err(format!("AMediaCodec_queueInputBuffer failed: {rc}"));
+                        }
+                        self.wake.notify_all();
+                        return Ok(true);
+                    }
+                }
+                let now = Instant::now();
+                if now >= deadline {
                     return Ok(false);
                 }
-                let mut cap = 0usize;
-                let buf = (self.api.get_input_buffer)(self.codec, idx as usize, &mut cap);
-                if buf.is_null() || data.len() > cap {
-                    let _ = (self.api.queue_input_buffer)(
-                        self.codec,
-                        idx as usize,
-                        0,
-                        0,
-                        pts_us,
-                        0,
-                    );
-                    return Err(format!(
-                        "input buffer too small: need {}, cap {}",
-                        data.len(),
-                        cap
-                    ));
-                }
-                ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
-                let rc = (self.api.queue_input_buffer)(
-                    self.codec,
-                    idx as usize,
-                    0,
-                    data.len(),
-                    pts_us,
-                    flags,
-                );
-                if rc != MEDIA_OK {
-                    return Err(format!("AMediaCodec_queueInputBuffer failed: {rc}"));
-                }
-                Ok(true)
+                let wait = deadline.saturating_duration_since(now).min(Duration::from_millis(1));
+                let (next_guard, _) = self
+                    .wake
+                    .wait_timeout(guard, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
             }
         }
 
         pub fn drain_output(&self, render: bool, timeout_us: i64) -> usize {
             let mut count = 0usize;
             let mut info = AMediaCodecBufferInfo::default();
-            let mut wait = timeout_us;
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut waited = false;
             loop {
-                let idx = unsafe { (self.api.dequeue_output_buffer)(self.codec, &mut info, wait) };
-                wait = 0; // Only wait on the first poll; drain any additional ready frames immediately.
+                let idx =
+                    unsafe { (self.api.dequeue_output_buffer)(guard.codec, &mut info, 0) };
                 if idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED
                     || idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED
                 {
                     continue;
                 }
-                if idx < 0 {
-                    break;
+                if idx >= 0 {
+                    unsafe {
+                        let _ = (self.api.release_output_buffer)(guard.codec, idx as usize, render);
+                    }
+                    count += 1;
+                    continue;
                 }
-                unsafe {
-                    let _ = (self.api.release_output_buffer)(self.codec, idx as usize, render);
+                if count == 0 && !waited && timeout_us > 0 {
+                    waited = true;
+                    let wait = Duration::from_micros((timeout_us as u64).min(4_000));
+                    let (next_guard, _) = self
+                        .wake
+                        .wait_timeout(guard, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                    continue;
                 }
-                count += 1;
+                break;
+            }
+            if count > 0 {
+                self.wake.notify_all();
             }
             count
         }
@@ -599,15 +665,17 @@ mod imp {
 
     impl Drop for NdkVideoDecoder {
         fn drop(&mut self) {
-            if !self.codec.is_null() {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.codec.is_null() {
                 unsafe {
-                    if self.started {
-                        let _ = (self.api.stop)(self.codec);
+                    if guard.started {
+                        let _ = (self.api.stop)(guard.codec);
                     }
-                    let _ = (self.api.delete)(self.codec);
+                    let _ = (self.api.delete)(guard.codec);
                 }
-                self.codec = ptr::null_mut();
+                guard.codec = ptr::null_mut();
             }
+            guard.window = None;
         }
     }
 }

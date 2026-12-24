@@ -14,19 +14,23 @@ impl MacRuntime {
     }
 
     pub fn save_device_access(&self, enabled: bool, password: Option<&str>, state: &mut AppleAppState) -> Result<(), String> {
-        let payload = serde_json::to_string(&json!({ "enabled": enabled, "password": password }))
-            .map_err(|e| e.to_string())?;
+        let payload = zeroize::Zeroizing::new(
+            serde_json::to_string(&json!({ "enabled": enabled, "password": password }))
+                .map_err(|_| "序列化设备访问设置失败。".to_owned())?,
+        );
         let json_str = self.send_ipc("Device access reply ", |id| {
-            format!("device-access-set {id} {payload}")
+            format!("device-access-set {id} {}", payload.as_str())
         })?;
         self.apply_access_reply(&json_str, state)
     }
 
     pub fn verify_password(&self, password: &str) -> Result<(), String> {
-        let payload = serde_json::to_string(&json!({ "password": password }))
-            .map_err(|e| e.to_string())?;
+        let payload = zeroize::Zeroizing::new(
+            serde_json::to_string(&json!({ "password": password }))
+                .map_err(|_| "序列化密码验证请求失败。".to_owned())?,
+        );
         let json_str = self.send_ipc("Device access reply ", |id| {
-            format!("device-access-verify-password {id} {payload}")
+            format!("device-access-verify-password {id} {}", payload.as_str())
         })?;
         let reply: PasswordVerifyReplyJson =
             serde_json::from_str(&json_str).map_err(|e| format!("解析密码验证响应失败：{e}"))?;

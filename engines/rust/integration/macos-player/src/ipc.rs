@@ -89,6 +89,7 @@ mod unix_ipc {
     pub struct IpcBridge {
         stream: UnixStream,
         pending: Vec<u8>,
+        closed: bool,
     }
 
     impl IpcBridge {
@@ -98,29 +99,70 @@ mod unix_ipc {
             Ok(Self {
                 stream,
                 pending: Vec::new(),
+                closed: false,
             })
         }
 
+        pub fn is_closed(&self) -> bool {
+            self.closed
+        }
+
         pub fn send_telemetry(&mut self, msg: &TelemetryMessage) {
+            if self.closed {
+                return;
+            }
             if let Ok(mut line) = serde_json::to_vec(msg) {
                 line.push(b'\n');
-                let _ = self.stream.write_all(&line);
+                if let Err(err) = self.stream.write_all(&line) {
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::NotConnected
+                    ) {
+                        self.closed = true;
+                    }
+                }
             }
         }
 
         pub fn poll_commands(&mut self) -> Vec<IpcCommand> {
+            if self.closed {
+                return Vec::new();
+            }
+            const MAX_PENDING: usize = 65_536;
             let mut buf = [0u8; 2048];
+            let mut overflowed = false;
             loop {
                 match self.stream.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        self.closed = true;
+                        break;
+                    }
                     Ok(n) => {
-                        if self.pending.len() + n <= 65_536 {
+                        if self.pending.len() + n <= MAX_PENDING {
                             self.pending.extend_from_slice(&buf[..n]);
+                        } else {
+                            overflowed = true;
+                            // Resync on the next newline instead of wedging the 64KB buffer forever.
+                            self.pending.clear();
+                            if let Some(nl) = buf[..n].iter().rposition(|&b| b == b'\n') {
+                                let rest = &buf[nl + 1..n];
+                                if rest.len() <= MAX_PENDING {
+                                    self.pending.extend_from_slice(rest);
+                                }
+                            }
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
+                    Err(_) => {
+                        self.closed = true;
+                        break;
+                    }
                 }
+            }
+            if overflowed {
+                eprintln!("PiuLinkStream: IPC command line exceeded 64KB; resynchronized stream");
             }
             let mut out = Vec::new();
             while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {

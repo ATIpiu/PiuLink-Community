@@ -247,15 +247,33 @@ fn trace_playback_record(
         .join("ATIPiu Labs")
         .join("PiuLink Client")
         .join("logs")
-        .join("stream-trace.jsonl");
+        .join(format!("stream-trace-{}.jsonl", std::process::id()));
+    static TRACE_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
+    let report_trace_err = |op: &str, err: &dyn std::fmt::Display| {
+        if !TRACE_ERROR_REPORTED.swap(true, Ordering::AcqRel) {
+            eprintln!(
+                "[piulink-windows-player] WARN: stream trace {op} failed ({}): {err}",
+                path.display()
+            );
+        }
+    };
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            report_trace_err("create_dir_all", &err);
+            return;
+        }
     }
     if let Ok(meta) = std::fs::metadata(&path) {
         if meta.len() >= MAX_TRACE_BYTES {
             let rotated = path.with_extension("jsonl.1");
-            let _ = std::fs::remove_file(&rotated);
-            let _ = std::fs::rename(&path, &rotated);
+            if let Err(err) = std::fs::remove_file(&rotated) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    report_trace_err("remove rotated", &err);
+                }
+            }
+            if let Err(err) = std::fs::rename(&path, &rotated) {
+                report_trace_err("rotate", &err);
+            }
         }
     }
     let mut obj = serde_json::Map::new();
@@ -266,13 +284,18 @@ fn trace_playback_record(
         obj.extend(extra);
     }
     let line = serde_json::Value::Object(obj);
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
     {
-        use std::io::Write;
-        let _ = writeln!(file, "{line}");
+        Ok(mut file) => {
+            use std::io::Write;
+            if let Err(err) = writeln!(file, "{line}") {
+                report_trace_err("write", &err);
+            }
+        }
+        Err(err) => report_trace_err("open", &err),
     }
 }
 
@@ -299,6 +322,12 @@ pub trait PlaybackHooks {
     fn hdr_supported(&self) -> bool {
         false
     }
+
+    fn hdr_fallback_to_sdr(&self) -> bool {
+        false
+    }
+
+    fn notice(&mut self, _message: &str) {}
 
     fn gpu_frames_ready(&self) -> bool {
         false
@@ -332,23 +361,54 @@ pub trait PlaybackHooks {
     }
 }
 
+fn resolve_effective_hdr(
+    request: &SetupRequest<'_>,
+    hooks: &mut impl PlaybackHooks,
+) -> io::Result<bool> {
+    if request.hdr && !hooks.hdr_supported() {
+        if hooks.hdr_fallback_to_sdr() {
+            hooks.notice("当前显示器未开启 HDR，已自动平滑切换为 SDR 串流");
+            return Ok(false);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "The local display cannot present the requested HDR stream",
+        ));
+    }
+    Ok(request.hdr)
+}
+
 /// Run negotiated media on a worker thread. The supplied callbacks own presentation.
 pub fn play(
     request: &SetupRequest<'_>,
     stopped: &AtomicBool,
     hooks: &mut impl PlaybackHooks,
 ) -> io::Result<()> {
+    let effective_hdr = resolve_effective_hdr(request, hooks)?;
+    let effective_request = SetupRequest {
+        peer: request.peer,
+        session_url: request.session_url,
+        key: request.key,
+        key_id: request.key_id,
+        version: request.version,
+        width: request.width,
+        height: request.height,
+        fps: request.fps,
+        bitrate_kbps: request.bitrate_kbps,
+        channels: request.channels,
+        codec: request.codec,
+        hdr: effective_hdr,
+        yuv444: request.yuv444,
+        server_codec_modes: request.server_codec_modes,
+        local: request.local,
+        full_color_range: request.full_color_range,
+    };
+    let request = &effective_request;
     let profile = request.video_profile()?;
     if profile.packed_444().is_some() && !hooks.yuv444_supported() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "The local player cannot present YUV 4:4:4",
-        ));
-    }
-    if request.hdr && !hooks.hdr_supported() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "The local display cannot present the requested HDR stream",
         ));
     }
     let _timer_guard = TimerResolutionGuard::new(1);
@@ -417,47 +477,79 @@ pub fn play(
         let audio_channels = request.channels;
         let audio_payload = setup.audio_payload.as_str();
         scope.spawn(move || {
-            let run = || -> io::Result<()> {
-                let mut audio = audio;
-                let mut audio_output = Audio::open(audio_channels, audio_payload, audio_key)?;
-                let mut last_audio_ping = Instant::now();
-                let mut audio_data = [0u8; 4096];
-                while !worker_stopped.load(Ordering::Acquire)
-                    && !local_stop.load(Ordering::Acquire)
-                {
-                    if last_audio_ping.elapsed() >= MEDIA_PING {
-                        audio.ping()?;
-                        last_audio_ping = Instant::now();
+            let mut audio = audio;
+            let mut backoff_ms = 500u64;
+            let mut notified = false;
+            while !worker_stopped.load(Ordering::Acquire) && !local_stop.load(Ordering::Acquire) {
+                let run = (|| -> io::Result<()> {
+                    let mut audio_output = Audio::open(audio_channels, audio_payload, audio_key)?;
+                    let mut last_audio_ping = Instant::now();
+                    let mut audio_data = [0u8; 4096];
+                    if notified {
+                        notified = false;
+                        backoff_ms = 500;
+                        let _ = audio_tx.send(VideoEvent::Notice(
+                            "本地音频通道已恢复正常".to_string(),
+                        ));
                     }
-                    if let Some(first_size) = audio.receive(&mut audio_data)? {
-                        audio_output.push(
-                            &audio_data[..first_size],
-                            audio_muted_worker.load(Ordering::Relaxed),
-                        );
-                        for _ in 0..7 {
-                            if worker_stopped.load(Ordering::Acquire)
-                                || local_stop.load(Ordering::Acquire)
-                            {
-                                break;
-                            }
-                            match audio.receive(&mut audio_data)? {
-                                Some(size) => {
-                                    audio_output.push(
-                                        &audio_data[..size],
-                                        audio_muted_worker.load(Ordering::Relaxed),
-                                    );
-                                }
-                                None => break,
-                            }
+                    while !worker_stopped.load(Ordering::Acquire)
+                        && !local_stop.load(Ordering::Acquire)
+                    {
+                        if last_audio_ping.elapsed() >= MEDIA_PING {
+                            audio.ping()?;
+                            last_audio_ping = Instant::now();
                         }
-                    } else {
-                        audio.wait_readable(MEDIA_POLL);
+                        if let Some(first_size) = audio.receive(&mut audio_data)? {
+                            audio_output.push(
+                                &audio_data[..first_size],
+                                audio_muted_worker.load(Ordering::Relaxed),
+                            );
+                            for _ in 0..7 {
+                                if worker_stopped.load(Ordering::Acquire)
+                                    || local_stop.load(Ordering::Acquire)
+                                {
+                                    break;
+                                }
+                                match audio.receive(&mut audio_data)? {
+                                    Some(size) => {
+                                        audio_output.push(
+                                            &audio_data[..size],
+                                            audio_muted_worker.load(Ordering::Relaxed),
+                                        );
+                                    }
+                                    None => break,
+                                }
+                            }
+                        } else {
+                            audio.wait_readable(MEDIA_POLL);
+                        }
+                    }
+                    Ok(())
+                })();
+                match run {
+                    Ok(()) => break,
+                    Err(err) => {
+                        eprintln!(
+                            "[piulink-windows-player] audio stream worker error (continuing video): {err}"
+                        );
+                        if !notified {
+                            notified = true;
+                            let _ = audio_tx.send(VideoEvent::Notice(
+                                "本地音频通道异常，正在后台静默重连（视频与控制不受影响）"
+                                    .to_string(),
+                            ));
+                        }
+                        let wait = Duration::from_millis(backoff_ms);
+                        backoff_ms = (backoff_ms * 2).min(5000);
+                        let until = Instant::now() + wait;
+                        while Instant::now() < until
+                            && !worker_stopped.load(Ordering::Acquire)
+                            && !local_stop.load(Ordering::Acquire)
+                        {
+                            thread::sleep(Duration::from_millis(50));
+                        }
                     }
                 }
-                Ok(())
-            };
-            if let Err(err) = run() {
-                let _ = audio_tx.send(VideoEvent::Fatal(err));
             }
         });
 
@@ -501,6 +593,34 @@ pub fn play(
                         || local_stop.load(Ordering::Acquire)
                     {
                         break;
+                    }
+                    if decoder.shared_device_epoch_mismatch() {
+                        let now = Instant::now();
+                        let replacement = recover_mf_d3d11_decoder(
+                            true,
+                            &mut dxgi_recovery,
+                            now,
+                            || SessionDecoder::open(profile, request, true),
+                            || SessionDecoder::open(profile, request, false),
+                        )?;
+                        trace_stream_open(
+                            profile,
+                            request,
+                            replacement.backend_name(),
+                            "shared_device_epoch_rebuild",
+                        );
+                        decoder = replacement;
+                        consecutive_decode_errors = 0;
+                        wait_idr = !unit.keyframe;
+                        request_decoder_keyframe(
+                            &dec_needs_idr,
+                            &dec_video_tx,
+                            &mut last_dec_idr,
+                            now,
+                        );
+                        if wait_idr {
+                            continue;
+                        }
                     }
                     if unit.keyframe {
                         wait_idr = false;
@@ -821,6 +941,9 @@ pub fn play(
 
         let mut pending_video_event: Option<VideoEvent> = None;
         while !stopped.load(Ordering::Acquire) {
+            for notice in crate::audio::take_pending_notices() {
+                hooks.notice(&notice);
+            }
             hooks.service_presentation()?;
             gpu_zero_copy.store(hooks.gpu_frames_ready(), Ordering::Release);
             audio_muted.store(hooks.muted(), Ordering::Relaxed);
@@ -911,6 +1034,10 @@ pub fn play(
                         sample.rtt_ms = control.round_trip_time_ms();
                         hooks.bitrate_sample(sample);
                     }
+                    Ok(VideoEvent::Notice(msg)) => {
+                        handled_video_event = true;
+                        hooks.notice(&msg);
+                    }
                     Ok(VideoEvent::Fatal(err)) => return Err(err),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
@@ -994,6 +1121,7 @@ enum VideoEvent {
     Sample {
         sample: BitrateSample,
     },
+    Notice(String),
     Fatal(io::Error),
 }
 
@@ -1189,12 +1317,13 @@ impl SessionDecoder {
         let codec = profile.codec();
         let (width, height, fps) = (request.width, request.height, request.fps);
         if let Some(format) = profile.packed_444() {
-            let open = if prefer_gpu {
-                Decoder444::open
+            let mut decoder = if prefer_gpu {
+                Decoder444::open(codec, format, width, height, fps)
             } else {
-                Decoder444::open_software
-            };
-            open(codec, format, width, height, fps).map(Self::Yuv444)
+                Decoder444::open_software(codec, format, width, height, fps)
+            }?;
+            decoder.set_full_color_range(request.full_color_range);
+            Ok(Self::Yuv444(decoder))
         } else if profile.bit_depth() == 10 {
             let open = if prefer_gpu {
                 P010Decoder::open
@@ -1232,7 +1361,15 @@ impl SessionDecoder {
         match self {
             Self::Sdr(decoder) => decoder.set_zero_copy(enabled),
             Self::Hdr(decoder) => decoder.set_zero_copy(enabled),
-            Self::Yuv444(_) => {}
+            Self::Yuv444(decoder) => decoder.set_zero_copy(enabled),
+        }
+    }
+
+    fn shared_device_epoch_mismatch(&self) -> bool {
+        match self {
+            Self::Sdr(decoder) => decoder.shared_device_epoch_mismatch(),
+            Self::Hdr(decoder) => decoder.shared_device_epoch_mismatch(),
+            Self::Yuv444(decoder) => decoder.shared_device_epoch_mismatch(),
         }
     }
 
@@ -1726,6 +1863,49 @@ mod tests {
             error.to_string(),
             "The local display cannot present the requested HDR stream"
         );
+    }
+
+    #[test]
+    fn hdr_fallback_to_sdr_downgrades_request_and_notifies_when_opted_in() {
+        struct SdrFallbackHooks {
+            notices: Vec<String>,
+        }
+
+        impl PlaybackHooks for SdrFallbackHooks {
+            fn frame(&mut self, _: Nv12Frame) -> io::Result<()> {
+                Ok(())
+            }
+            fn hdr_fallback_to_sdr(&self) -> bool {
+                true
+            }
+            fn notice(&mut self, message: &str) {
+                self.notices.push(message.to_string());
+            }
+        }
+
+        let request = SetupRequest {
+            peer: "127.0.0.1:9".parse().unwrap(),
+            session_url: "rtspenc://127.0.0.1:9",
+            key: &[0; 16],
+            key_id: 0,
+            version: [7, 1, 450, -1],
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_kbps: 6500,
+            channels: 2,
+            codec: Codec::Hevc,
+            hdr: true,
+            yuv444: false,
+            server_codec_modes: Some(0x0200),
+            local: true,
+            full_color_range: false,
+        };
+        let mut hooks = SdrFallbackHooks {
+            notices: Vec::new(),
+        };
+        assert!(!resolve_effective_hdr(&request, &mut hooks).unwrap());
+        assert_eq!(hooks.notices.len(), 1);
     }
 
     #[test]
@@ -2292,6 +2472,7 @@ mod tests {
                 height: 32,
                 timestamp: Some(1),
                 bytes: vec![0; 64 * 32 * 4],
+                gpu_frame: None,
                 format: Packed444Format::Y410,
             }])
         };
@@ -2330,6 +2511,7 @@ mod tests {
                 height: 32,
                 timestamp: Some(2),
                 bytes: vec![0; 64 * 32 * 4],
+                gpu_frame: None,
                 format: Packed444Format::Y410,
             }])
         };

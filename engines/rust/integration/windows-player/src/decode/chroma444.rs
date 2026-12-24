@@ -3,6 +3,7 @@ mod bitstream;
 use super::{
     d3d11va_hevc::D3d11vaHevcDecoder, Codec, DecodedFrame, Decoder, PixelFormat, MAX_ACCESS_UNIT,
 };
+use crate::GpuFrame;
 use windows::{
     core::{Error, Result},
     Win32::{Foundation::E_INVALIDARG, Media::MediaFoundation::MF_E_UNSUPPORTED_FORMAT},
@@ -30,6 +31,7 @@ pub struct Packed444Frame {
     pub height: u32,
     pub timestamp: Option<i64>,
     pub bytes: Vec<u8>,
+    pub gpu_frame: Option<GpuFrame>,
     pub format: Packed444Format,
 }
 
@@ -134,6 +136,28 @@ impl Decoder444 {
         }
     }
 
+    pub(crate) fn shared_device_epoch_mismatch(&self) -> bool {
+        match &self.backend {
+            Decoder444Backend::MediaFoundation(decoder) => decoder.shared_device_epoch_mismatch(),
+            Decoder444Backend::NativeD3d11vaHevc(decoder) => {
+                decoder.shared_device_epoch_mismatch()
+            }
+        }
+    }
+
+    pub(crate) fn set_zero_copy(&mut self, enabled: bool) {
+        match &mut self.backend {
+            Decoder444Backend::MediaFoundation(decoder) => decoder.set_zero_copy(enabled),
+            Decoder444Backend::NativeD3d11vaHevc(decoder) => decoder.set_zero_copy(enabled),
+        }
+    }
+
+    pub(crate) fn set_full_color_range(&mut self, full: bool) {
+        if let Decoder444Backend::NativeD3d11vaHevc(decoder) = &mut self.backend {
+            decoder.set_full_color_range(full);
+        }
+    }
+
     pub fn backend_name(&self) -> &'static str {
         if self.uses_d3d11() {
             "d3d11va"
@@ -164,6 +188,7 @@ impl Decoder444 {
                 height: frame.height,
                 timestamp: frame.timestamp,
                 bytes: frame.bytes,
+                gpu_frame: frame.gpu_frame,
                 format: self.format,
             })
             .collect()

@@ -19,6 +19,7 @@ import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 
+import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.jni.AndroidSessionDisplayPolicy;
 import com.limelight.nvstream.jni.MoonBridge;
@@ -325,11 +326,26 @@ public final class SessionDisplayControls {
         int generation = ++inventoryGeneration;
         requests.execute(() -> {
             DisplayInventoryClient.Inventory inventory = null;
+            String errorMessage = null;
             try { inventory = DisplayInventoryClient.fetch(activity, host); }
-            catch (Exception ignored) { }
+            catch (Exception e) {
+                LimeLog.warning("SessionDisplayControls.loadTargets failed: "
+                        + e.getClass().getSimpleName() + ": " + e.getMessage());
+                errorMessage = e.getMessage() != null && !e.getMessage().trim().isEmpty()
+                        ? e.getMessage()
+                        : e.getClass().getSimpleName();
+            }
             final DisplayInventoryClient.Inventory result = inventory;
+            final String loadError = errorMessage;
             activity.runOnUiThread(() -> {
-                if (isOpen() && generation == inventoryGeneration) renderTargets(result);
+                if (isOpen() && generation == inventoryGeneration) {
+                    if (result == null && loadError != null && !activity.isFinishing() && !activity.isDestroyed()) {
+                        android.widget.Toast.makeText(activity,
+                                activity.getString(R.string.display_targets_load_failed, loadError),
+                                android.widget.Toast.LENGTH_SHORT).show();
+                    }
+                    renderTargets(result);
+                }
             });
         });
     }

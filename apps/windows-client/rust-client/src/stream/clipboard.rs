@@ -8,8 +8,10 @@ use piulink_file_transfer::virtual_drag::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, TrySendError},
         OnceLock,
     },
     time::{Duration, Instant},
@@ -175,33 +177,60 @@ pub(super) fn sync(
 ) {
     let mut cursor = Cursor::default();
     let mut active_virtual_clipboard: Option<VirtualFileClipboardSession> = None;
-    while !cancel.load(Ordering::Acquire) {
-        match poll(
-            &mut cursor,
-            &mut active_virtual_clipboard,
-            lease,
-            prompts,
-            cancel,
-            privacy_filter,
-            virtual_file_drag,
-        ) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(()) if cancel.load(Ordering::Acquire) => break,
-            Err(()) => {}
+    let (file_tx, file_rx) = mpsc::sync_channel::<Vec<PathBuf>>(4);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            while let Ok(paths) = file_rx.recv() {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Err(err) = crate::native_files::send_dropped_files_on(
+                    lease.host,
+                    lease.port,
+                    &paths,
+                    -1.0,
+                    -1.0,
+                    cancel,
+                    |_progress| {},
+                ) {
+                    eprintln!("[piulink-client] WARN: local CF_HDROP clipboard sync failed: {err}");
+                    prompts.notify_toast(&format!("剪贴板文件同步失败：{err}"));
+                }
+            }
+        });
+
+        while !cancel.load(Ordering::Acquire) {
+            match poll(
+                &mut cursor,
+                &mut active_virtual_clipboard,
+                lease,
+                prompts,
+                &file_tx,
+                cancel,
+                privacy_filter,
+                virtual_file_drag,
+            ) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(()) if cancel.load(Ordering::Acquire) => break,
+                Err(()) => {}
+            }
+            if wait(cancel, POLL).is_err() {
+                break;
+            }
         }
-        if wait(cancel, POLL).is_err() {
-            break;
-        }
-    }
+        drop(file_tx);
+    });
     drop(active_virtual_clipboard);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn poll(
     cursor: &mut Cursor,
     active_virtual_clipboard: &mut Option<VirtualFileClipboardSession>,
     lease: &Lease<'_>,
     prompts: &PromptBridge<'_>,
+    file_tx: &mpsc::SyncSender<Vec<PathBuf>>,
     cancel: &AtomicBool,
     privacy_filter: bool,
     virtual_file_drag: bool,
@@ -256,18 +285,12 @@ fn poll(
                 {
                     let paths = read_local_clipboard_hdrop_paths();
                     if !paths.is_empty() {
-                        if let Err(err) = crate::native_files::send_dropped_files_on(
-                            lease.host,
-                            lease.port,
-                            &paths,
-                            -1.0,
-                            -1.0,
-                            cancel,
-                            |_progress| {},
-                        ) {
-                            eprintln!(
-                                "[piulink-client] WARN: local CF_HDROP clipboard sync failed: {err}"
-                            );
+                        match file_tx.try_send(paths) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(_)) => {
+                                prompts.notify_toast("已有剪贴板文件正在后台同步，请稍后再试。");
+                            }
+                            Err(TrySendError::Disconnected(_)) => {}
                         }
                     }
                 }

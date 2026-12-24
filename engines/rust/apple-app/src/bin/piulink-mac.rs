@@ -31,13 +31,20 @@ fn run_self_test() -> Result<(), String> {
             r#"{"action":"host-save-port","port":48989}"#,
             r#"{"action":"wake"}"#,
         ] {
-            let c_in = CString::new(payload).unwrap();
+            let c_in = CString::new(payload).map_err(|e| format!("invalid payload: {e}"))?;
             let ptr = pl_apple_app_dispatch_mac_json(app, c_in.as_ptr());
             if ptr.is_null() {
                 pl_apple_app_destroy(app);
                 return Err(format!("null response for {payload}"));
             }
-            let out = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+            let out = CStr::from_ptr(ptr)
+                .to_str()
+                .map_err(|e| {
+                    pl_apple_app_free_string(ptr);
+                    pl_apple_app_destroy(app);
+                    format!("invalid UTF-8 response for {payload}: {e}")
+                })?
+                .to_owned();
             pl_apple_app_free_string(ptr);
             if !out.contains("\"ok\":") {
                 pl_apple_app_destroy(app);
@@ -45,7 +52,18 @@ fn run_self_test() -> Result<(), String> {
             }
         }
         let state_ptr = pl_apple_app_state_json(app);
-        let state_str = CStr::from_ptr(state_ptr).to_str().unwrap().to_owned();
+        if state_ptr.is_null() {
+            pl_apple_app_destroy(app);
+            return Err("pl_apple_app_state_json returned null".into());
+        }
+        let state_str = CStr::from_ptr(state_ptr)
+            .to_str()
+            .map_err(|e| {
+                pl_apple_app_free_string(state_ptr);
+                pl_apple_app_destroy(app);
+                format!("invalid UTF-8 state JSON: {e}")
+            })?
+            .to_owned();
         pl_apple_app_free_string(state_ptr);
         pl_apple_app_destroy(app);
         if !state_str.contains("[fd00::1]:48989") {
@@ -72,10 +90,26 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         std::env::set_var("PIULINK_MAC_REAL_HOST", "1");
-        let html = build_macos_matte_html().expect("failed to build macOS Matte Glass HTML");
-        let c_html = CString::new(html).expect("HTML contains interior NUL");
+        let html = match build_macos_matte_html() {
+            Ok(html) => html,
+            Err(err) => {
+                eprintln!("failed to build macOS Matte Glass HTML: {err}");
+                std::process::exit(1);
+            }
+        };
+        let c_html = match CString::new(html) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("HTML contains interior NUL: {err}");
+                std::process::exit(1);
+            }
+        };
         unsafe {
             let app = pl_apple_app_create(0);
+            if app.is_null() {
+                eprintln!("pl_apple_app_create returned null");
+                std::process::exit(1);
+            }
             let rc = pl_macos_run_window(c_html.as_ptr(), app.cast());
             pl_apple_app_destroy(app);
             std::process::exit(rc);

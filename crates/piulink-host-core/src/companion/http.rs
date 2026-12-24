@@ -107,20 +107,62 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
     }
 
     let mut headers: HashMap<String, String> = HashMap::new();
+    let mut content_length_count = 0usize;
+    let mut has_transfer_encoding = false;
     for _ in 0..MAX_HEADER_LINES {
         let line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)?;
         if line.is_empty() {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "transfer-encoding" {
+                has_transfer_encoding = true;
+            } else if key == "content-length" {
+                content_length_count += 1;
+            }
+            headers.insert(key, val);
         }
     }
 
-    let content_length_u64: u64 = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    if has_transfer_encoding {
+        return write_json_response(
+            reader.into_inner(),
+            400,
+            &serde_json::json!({"error": "transfer_encoding_unsupported"}),
+        );
+    }
+    if content_length_count > 1 {
+        return write_json_response(
+            reader.into_inner(),
+            400,
+            &serde_json::json!({"error": "duplicate_content_length"}),
+        );
+    }
+    let content_length_u64: u64 = match headers.get("content-length") {
+        None => 0,
+        Some(v) => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_content_length"}),
+                );
+            }
+            match trimmed.parse::<u64>() {
+                Ok(n) => n,
+                Err(_) => {
+                    return write_json_response(
+                        reader.into_inner(),
+                        400,
+                        &serde_json::json!({"error": "invalid_content_length"}),
+                    );
+                }
+            }
+        }
+    };
     let content_length: usize = content_length_u64.min(usize::MAX as u64) as usize;
     let (route_path, query) = match path.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -430,7 +472,23 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     if let (Some(w), Some(h)) = (req.width, req.height) {
                         let _ = crate::virtual_devices::ensure_vdd_custom_mode(w, h, req.refresh_rate);
                     }
-                    let _ = crate::stream_admin::virtual_display_enable(host_fp, &request_id, fp);
+                    if let Err(err) = crate::stream_admin::virtual_display_enable(host_fp, &request_id, fp) {
+                        if !has_available_mttvdd_target() {
+                            let _ = crate::stream_admin::abort_stream_prepared(
+                                host_fp,
+                                &request_id,
+                                fp,
+                            );
+                            return write_json_response(
+                                reader.into_inner(),
+                                503,
+                                &serde_json::json!({
+                                    "error": "virtual_display_enable_failed",
+                                    "detail": err.to_string(),
+                                }),
+                            );
+                        }
+                    }
                     if !has_available_mttvdd_target() {
                         // Cold MttVDD enable + PnP arrival on multi-monitor GPUs can take >3s.
                         for _ in 0..100 {
@@ -698,38 +756,7 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
                     // Run off the HTTP handler thread so slow SetDisplayConfig / VDD teardown
                     // never causes client lease-release timeouts or blocks the next display switch.
                     if !has_active_lease {
-                        let ctx_bg = ctx.clone();
-                        let _ = std::thread::Builder::new()
-                            .name("piulink-lease-repair".to_string())
-                            .spawn(move || {
-                                if ctx_bg.has_active_lease() {
-                                    return;
-                                }
-                                let confirmed_idle =
-                                    matches!(ctx_bg.get_stream_state(), Ok(s) if !s.is_busy());
-                                if !confirmed_idle {
-                                    return;
-                                }
-                                if let Some(_display_guard) = ctx_bg.try_lock_session_displays() {
-                                    if !ctx_bg.has_active_lease() {
-                                        *ctx_bg
-                                            .selected_display_id
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner()) = None;
-                                        *ctx_bg
-                                            .exclusive_display
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner()) = false;
-                                        *ctx_bg
-                                            .virtual_extension_active
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner()) = false;
-                                        if let Some(r) = ctx_bg.recovery.as_ref() {
-                                            let _ = r.repair_desktop();
-                                        }
-                                    }
-                                }
-                            });
+                        enqueue_lease_repair(ctx.clone());
                     }
                     true
                 }
@@ -840,14 +867,70 @@ const MAX_DIAG_LOG_TAIL_BYTES: u64 = 32 * 1024;
 const MAX_DIAG_LOG_EVENTS: usize = 64;
 const MAX_DIAG_LINE_CHARS: usize = 320;
 
+fn enqueue_lease_repair(ctx: CompanionContext) {
+    use std::sync::{Condvar, Mutex, OnceLock};
+    static REPAIR_QUEUE: OnceLock<(Mutex<Option<CompanionContext>>, Condvar)> = OnceLock::new();
+    let pair = REPAIR_QUEUE.get_or_init(|| {
+        let state = (Mutex::new(None::<CompanionContext>), Condvar::new());
+        let _ = std::thread::Builder::new()
+            .name("piulink-lease-repair".to_string())
+            .spawn(|| {
+                let (lock, cvar) = REPAIR_QUEUE.get().expect("initialized");
+                loop {
+                    let next_ctx = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_none() {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        guard.take()
+                    };
+                    let Some(ctx_bg) = next_ctx else { continue };
+                    if ctx_bg.has_active_lease() {
+                        continue;
+                    }
+                    let confirmed_idle =
+                        matches!(ctx_bg.get_stream_state(), Ok(s) if !s.is_busy());
+                    if !confirmed_idle {
+                        continue;
+                    }
+                    if let Some(_display_guard) = ctx_bg.try_lock_session_displays() {
+                        if !ctx_bg.has_active_lease() {
+                            *ctx_bg
+                                .selected_display_id
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = None;
+                            *ctx_bg
+                                .exclusive_display
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = false;
+                            *ctx_bg
+                                .virtual_extension_active
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = false;
+                            if let Some(r) = ctx_bg.recovery.as_ref() {
+                                let _ = r.repair_desktop();
+                            }
+                        }
+                    };
+                }
+            });
+        state
+    });
+    let mut guard = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(ctx);
+    pair.1.notify_one();
+}
+
 fn redact_diag_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len().min(MAX_DIAG_LINE_CHARS));
+    let mut char_count = 0usize;
     for ch in line.chars() {
         if ch.is_control() {
             continue;
         }
         out.push(ch);
-        if out.len() >= MAX_DIAG_LINE_CHARS {
+        char_count += 1;
+        if char_count >= MAX_DIAG_LINE_CHARS {
             break;
         }
     }

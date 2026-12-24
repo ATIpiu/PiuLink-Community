@@ -1116,10 +1116,12 @@ fn run_privileged_modprobe(args: &[&str]) -> Result<()> {
         }
     }
 
-    if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+    if (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some())
+        && has_active_polkit_agent()
+    {
         let mut pk_cmd = Command::new("pkexec");
         pk_cmd.arg("modprobe").args(args);
-        if let Some(out) = run_command_with_timeout(pk_cmd, Duration::from_secs(25)) {
+        if let Some(out) = run_command_with_timeout(pk_cmd, Duration::from_secs(12)) {
             if out.status.success() {
                 return Ok(());
             }
@@ -1462,6 +1464,39 @@ impl Drop for JournalLockGuard {
     }
 }
 
+fn has_active_polkit_agent() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+                let lower = comm.trim().to_ascii_lowercase();
+                if lower == "polkitd" {
+                    continue;
+                }
+                if lower.contains("polkit")
+                    || lower.contains("policykit")
+                    || lower == "gnome-shell"
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 fn is_pid_dead(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -1479,6 +1514,57 @@ fn is_pid_dead(pid: u32) -> bool {
         let _ = pid;
         false
     }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_stat_starttime(stat: &str) -> Option<u64> {
+    let rparen = stat.rfind(')')?;
+    let rest = stat.get(rparen + 1..)?;
+    rest.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+fn read_proc_starttime(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        parse_proc_stat_starttime(&stat)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn format_lock_owner_token(pid: u32, starttime: Option<u64>) -> String {
+    match starttime {
+        Some(st) if st > 0 => format!("{pid}:{st}"),
+        _ => pid.to_string(),
+    }
+}
+
+fn is_lock_holder_dead(contents: &str) -> bool {
+    let trimmed = contents.trim();
+    let (pid_part, start_part) = match trimmed.split_once(':') {
+        Some((p, s)) => (p, Some(s)),
+        None => (trimmed, None),
+    };
+    let Ok(pid) = pid_part.parse::<u32>() else {
+        return false;
+    };
+    if is_pid_dead(pid) {
+        return true;
+    }
+    if let Some(expected_start) = start_part.and_then(|s| s.parse::<u64>().ok()) {
+        if expected_start > 0 {
+            if let Some(actual_start) = read_proc_starttime(pid) {
+                if actual_start != expected_start {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 impl DisplayRestoreJournal {
@@ -1513,19 +1599,24 @@ impl DisplayRestoreJournal {
             {
                 Ok(mut file) => {
                     use std::io::Write as _;
-                    let _ = write!(file, "{}", std::process::id());
+                    let pid = std::process::id();
+                    let token = format_lock_owner_token(pid, read_proc_starttime(pid));
+                    let _ = write!(file, "{token}");
                     return Ok(JournalLockGuard { lock_path });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     let stale = match fs::read_to_string(&lock_path) {
-                        Ok(contents) => match contents.trim().parse::<u32>() {
-                            Ok(pid) => is_pid_dead(pid),
-                            Err(_) => fs::metadata(&lock_path)
-                                .and_then(|m| m.modified())
-                                .ok()
-                                .and_then(|t| t.elapsed().ok())
-                                .is_some_and(|age| age > Duration::from_secs(60)),
-                        },
+                        Ok(contents) => {
+                            if contents.trim().split(':').next().and_then(|p| p.parse::<u32>().ok()).is_some() {
+                                is_lock_holder_dead(&contents)
+                            } else {
+                                fs::metadata(&lock_path)
+                                    .and_then(|m| m.modified())
+                                    .ok()
+                                    .and_then(|t| t.elapsed().ok())
+                                    .is_some_and(|age| age > Duration::from_secs(60))
+                            }
+                        }
                         Err(_) => false,
                     };
                     if stale {
@@ -1740,9 +1831,9 @@ fn execute_display_command(plan: &DisplayCommandPlan) -> Result<()> {
     }
     let output = run_command_with_timeout(cmd, DISPLAY_SUBPROCESS_TIMEOUT).ok_or_else(|| {
         anyhow::anyhow!(
-            "failed to spawn or timed out running {} {}",
+            "failed to spawn or timed out running {} {:?}",
             plan.program,
-            args.join(" ")
+            args
         )
     })?;
     if !output.status.success() {
@@ -1989,5 +2080,12 @@ mod tests {
             .args
             .iter()
             .any(|a| a.contains("2560x1440@120.000")));
+    }
+
+    #[test]
+    fn proc_stat_starttime_parser_handles_comm_with_spaces_and_parens() {
+        let fake_stat = "4242 (my (odd) process) S 1 4242 4242 0 -1 4194304 100 0 0 0 12 3 0 0 20 0 1 0 9876543 1024 10";
+        assert_eq!(parse_proc_stat_starttime(fake_stat), Some(9876543));
+        assert_eq!(format_lock_owner_token(4242, Some(9876543)), "4242:9876543");
     }
 }

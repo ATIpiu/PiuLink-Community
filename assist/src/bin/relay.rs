@@ -1,7 +1,7 @@
 use axum::{
     Router,
     extract::{
-        State,
+        ConnectInfo, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     response::Response,
@@ -9,25 +9,111 @@ use axum::{
 };
 use piulink_assist::{Report, validate_single_line_command};
 use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
+    collections::{HashMap, VecDeque},
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::{sync::oneshot, time::timeout};
 
-const SESSION_TTL: Duration = Duration::from_secs(600);
-const MAX_COMMANDS_PER_SESSION: usize = 10;
+const DEFAULT_SESSION_TTL_SECS: u64 = 600;
+const DEFAULT_MAX_COMMANDS_PER_SESSION: usize = 10;
+const DEFAULT_MAX_SESSION_ROOMS: usize = 64;
 const SESSION_MAX_FRAME_BYTES: usize = 8192;
+const BRIDGE_RATE_WINDOW: Duration = Duration::from_secs(10);
+const BRIDGE_RATE_MAX_FRAMES: usize = 30;
+const FAILED_JOIN_CAP: usize = 4096;
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
+}
+
+fn session_ttl() -> Duration {
+    Duration::from_secs(env_usize("PIULINK_ASSIST_SESSION_TTL_SECS", DEFAULT_SESSION_TTL_SECS as usize) as u64)
+}
+
+fn max_commands_per_session() -> usize {
+    env_usize("PIULINK_ASSIST_MAX_COMMANDS", DEFAULT_MAX_COMMANDS_PER_SESSION)
+}
+
+fn max_session_rooms() -> usize {
+    env_usize("PIULINK_ASSIST_MAX_ROOMS", DEFAULT_MAX_SESSION_ROOMS)
+}
+
+#[derive(Default)]
+struct FailedJoinTracker {
+    entries: HashMap<IpAddr, (u32, Instant)>,
+}
+
+impl FailedJoinTracker {
+    fn record_failure(&mut self, ip: IpAddr, now: Instant) -> Duration {
+        if self.entries.len() >= FAILED_JOIN_CAP && !self.entries.contains_key(&ip) {
+            self.entries
+                .retain(|_, (_, ts)| now.saturating_duration_since(*ts) < Duration::from_secs(300));
+            if self.entries.len() >= FAILED_JOIN_CAP {
+                if let Some(oldest_ip) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(&k, _)| k)
+                {
+                    self.entries.remove(&oldest_ip);
+                }
+            }
+        }
+        let entry = self.entries.entry(ip).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now;
+        let delay_ms = u64::from(entry.0.min(16)) * 150;
+        Duration::from_millis(delay_ms)
+    }
+
+    fn clear(&mut self, ip: IpAddr) {
+        self.entries.remove(&ip);
+    }
+}
+
+struct FrameRateLimiter {
+    window: Duration,
+    max_frames: usize,
+    timestamps: VecDeque<Instant>,
+}
+
+impl FrameRateLimiter {
+    fn new(window: Duration, max_frames: usize) -> Self {
+        Self {
+            window,
+            max_frames,
+            timestamps: VecDeque::with_capacity(max_frames),
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        while let Some(&front) = self.timestamps.front() {
+            if now.saturating_duration_since(front) >= self.window {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.timestamps.len() >= self.max_frames {
+            return false;
+        }
+        self.timestamps.push_back(now);
+        true
+    }
+}
 
 #[derive(Clone)]
 struct AppState {
     rooms: Arc<Mutex<HashMap<String, oneshot::Sender<WebSocket>>>>,
     session_rooms: Arc<Mutex<HashMap<String, oneshot::Sender<WebSocket>>>>,
     assist_key: Arc<str>,
-    failed_joins: Arc<AtomicU64>,
+    failed_joins: Arc<Mutex<FailedJoinTracker>>,
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -41,10 +127,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-async fn backoff_failed_join(counter: &AtomicU64) {
-    let n = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-    let delay_ms = (n.min(16)) * 150;
-    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+async fn backoff_failed_join(tracker: &Mutex<FailedJoinTracker>, ip: IpAddr) {
+    let delay = tracker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_failure(ip, Instant::now());
+    tokio::time::sleep(delay).await;
 }
 
 async fn send(s: &mut WebSocket, t: &str) -> Option<()> {
@@ -96,12 +184,12 @@ async fn user(mut s: WebSocket, state: AppState) -> Option<()> {
     eprintln!("operator=owner report forwarded");
     send(&mut s, "sent").await
 }
-async fn join(mut s: WebSocket, state: AppState) -> Option<()> {
+async fn join(mut s: WebSocket, state: AppState, peer_ip: IpAddr) -> Option<()> {
     let auth = timeout(Duration::from_secs(5), read(&mut s)).await.ok()??;
     let (key, code) = auth.split_once(' ')?;
     if !constant_time_eq(key.as_bytes(), state.assist_key.as_bytes()) {
         eprintln!("auth rejected");
-        backoff_failed_join(&state.failed_joins).await;
+        backoff_failed_join(&state.failed_joins, peer_ip).await;
         return send(&mut s, "unauthorized").await;
     }
     let tx = state
@@ -113,11 +201,15 @@ async fn join(mut s: WebSocket, state: AppState) -> Option<()> {
         if let Err(back) = tx.send(s) {
             s = back
         } else {
-            state.failed_joins.store(0, Ordering::Relaxed);
+            state
+                .failed_joins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear(peer_ip);
             return Some(());
         }
     }
-    backoff_failed_join(&state.failed_joins).await;
+    backoff_failed_join(&state.failed_joins, peer_ip).await;
     send(&mut s, "invalid").await
 }
 fn validate_session_frame(raw: &str, from_user: bool, cmd_count: &mut usize) -> Result<bool, &'static str> {
@@ -142,7 +234,7 @@ fn validate_session_frame(raw: &str, from_user: bool, cmd_count: &mut usize) -> 
         match ty {
             "bot_message" => Ok(false),
             "command_proposal" => {
-                if *cmd_count >= MAX_COMMANDS_PER_SESSION {
+                if *cmd_count >= max_commands_per_session() {
                     return Err("command proposal limit reached");
                 }
                 let cmd = payload
@@ -171,11 +263,17 @@ fn validate_session_frame(raw: &str, from_user: bool, cmd_count: &mut usize) -> 
 
 async fn run_interactive_bridge(mut user_ws: WebSocket, mut op_ws: WebSocket) {
     let mut cmd_count = 0usize;
-    let _ = timeout(SESSION_TTL, async {
+    let mut user_limiter = FrameRateLimiter::new(BRIDGE_RATE_WINDOW, BRIDGE_RATE_MAX_FRAMES);
+    let mut op_limiter = FrameRateLimiter::new(BRIDGE_RATE_WINDOW, BRIDGE_RATE_MAX_FRAMES);
+    let _ = timeout(session_ttl(), async {
         loop {
             tokio::select! {
                 msg = user_ws.recv() => {
                     let Some(Ok(Message::Text(text))) = msg else { break; };
+                    if !user_limiter.allow(Instant::now()) {
+                        eprintln!("session user rate limit exceeded");
+                        break;
+                    }
                     match validate_session_frame(&text, true, &mut cmd_count) {
                         Ok(is_close) => {
                             if send(&mut op_ws, &text).await.is_none() || is_close {
@@ -190,6 +288,10 @@ async fn run_interactive_bridge(mut user_ws: WebSocket, mut op_ws: WebSocket) {
                 }
                 msg = op_ws.recv() => {
                     let Some(Ok(Message::Text(text))) = msg else { break; };
+                    if !op_limiter.allow(Instant::now()) {
+                        eprintln!("session operator rate limit exceeded");
+                        break;
+                    }
                     match validate_session_frame(&text, false, &mut cmd_count) {
                         Ok(is_close) => {
                             if send(&mut user_ws, &text).await.is_none() || is_close {
@@ -213,12 +315,12 @@ async fn session_user(mut s: WebSocket, state: AppState) -> Option<()> {
     let code = format!("{:08}", rand::random_range(0..100000000));
     {
         let mut m = state.session_rooms.lock().unwrap_or_else(|e| e.into_inner());
-        if m.len() >= 64 || m.contains_key(&code) {
+        if m.len() >= max_session_rooms() || m.contains_key(&code) {
             return None;
         }
         m.insert(code.clone(), tx);
     }
-    let result = timeout(SESSION_TTL, async {
+    let result = timeout(session_ttl(), async {
         send(&mut s, &code).await?;
         tokio::select! { r = rx => r.ok(), _ = s.recv() => None }
     })
@@ -238,12 +340,12 @@ async fn session_user(mut s: WebSocket, state: AppState) -> Option<()> {
     Some(())
 }
 
-async fn session_join(mut s: WebSocket, state: AppState) -> Option<()> {
+async fn session_join(mut s: WebSocket, state: AppState, peer_ip: IpAddr) -> Option<()> {
     let auth = timeout(Duration::from_secs(5), read(&mut s)).await.ok()??;
     let (key, code) = auth.split_once(' ')?;
     if !constant_time_eq(key.as_bytes(), state.assist_key.as_bytes()) {
         eprintln!("session auth rejected");
-        backoff_failed_join(&state.failed_joins).await;
+        backoff_failed_join(&state.failed_joins, peer_ip).await;
         return send(&mut s, "unauthorized").await;
     }
     let tx = state
@@ -255,15 +357,25 @@ async fn session_join(mut s: WebSocket, state: AppState) -> Option<()> {
         if let Err(back) = tx.send(s) {
             s = back;
         } else {
-            state.failed_joins.store(0, Ordering::Relaxed);
+            state
+                .failed_joins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear(peer_ip);
             return Some(());
         }
     }
-    backoff_failed_join(&state.failed_joins).await;
+    backoff_failed_join(&state.failed_joins, peer_ip).await;
     send(&mut s, "invalid").await
 }
 
-async fn upgrade(ws: WebSocketUpgrade, State(m): State<AppState>, uri: axum::http::Uri) -> Response {
+async fn upgrade(
+    ws: WebSocketUpgrade,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(m): State<AppState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let peer_ip = peer.ip();
     let is_session = uri.path().starts_with("/session/");
     let max_bytes = if is_session {
         SESSION_MAX_FRAME_BYTES
@@ -281,25 +393,48 @@ async fn upgrade(ws: WebSocketUpgrade, State(m): State<AppState>, uri: axum::htt
                     session_user(s, m).await;
                 }
                 "/session/join" => {
-                    session_join(s, m).await;
+                    session_join(s, m, peer_ip).await;
                 }
                 _ => {
-                    join(s, m).await;
+                    join(s, m, peer_ip).await;
                 }
             }
         })
 }
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let assist_key: Arc<str> = std::env::var("ASSIST_KEY")
         .expect("ASSIST_KEY must be set")
         .into();
     assert!(assist_key.len() >= 32, "ASSIST_KEY must be at least 32 bytes");
+    let bind_addr = std::env::var("PIULINK_ASSIST_BIND")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "127.0.0.1:5187".to_string());
     let state = AppState {
         rooms: Arc::new(Mutex::new(HashMap::new())),
         session_rooms: Arc::new(Mutex::new(HashMap::new())),
         assist_key,
-        failed_joins: Arc::new(AtomicU64::new(0)),
+        failed_joins: Arc::new(Mutex::new(FailedJoinTracker::default())),
     };
     let app = Router::new()
         .route("/user", get(upgrade))
@@ -308,12 +443,40 @@ async fn main() {
         .route("/session/join", get(upgrade))
         .route("/health", get(|| async { "ok" }))
         .with_state(state);
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await.unwrap();
     axum::serve(
-        tokio::net::TcpListener::bind("127.0.0.1:5187")
-            .await
-            .unwrap(),
-        app,
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await
     .unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_join_tracker_is_scoped_per_ip() {
+        let mut t = FailedJoinTracker::default();
+        let ip_a: IpAddr = "192.0.2.1".parse().unwrap();
+        let ip_b: IpAddr = "192.0.2.2".parse().unwrap();
+        let now = Instant::now();
+        assert_eq!(t.record_failure(ip_a, now), Duration::from_millis(150));
+        assert_eq!(t.record_failure(ip_a, now), Duration::from_millis(300));
+        assert_eq!(t.record_failure(ip_b, now), Duration::from_millis(150));
+        t.clear(ip_b);
+        assert_eq!(t.record_failure(ip_a, now), Duration::from_millis(450));
+    }
+
+    #[test]
+    fn frame_rate_limiter_enforces_window() {
+        let mut lim = FrameRateLimiter::new(Duration::from_secs(10), 2);
+        let t0 = Instant::now();
+        assert!(lim.allow(t0));
+        assert!(lim.allow(t0 + Duration::from_secs(1)));
+        assert!(!lim.allow(t0 + Duration::from_secs(2)));
+        assert!(lim.allow(t0 + Duration::from_secs(11)));
+    }
 }

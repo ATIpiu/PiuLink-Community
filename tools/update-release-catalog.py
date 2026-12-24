@@ -12,6 +12,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "ATIpiu/PiuLink-Community"
+DEFAULT_MIN_COMPATIBLE_PROTOCOL_VERSION = "0.7.0"
 VERSION = r"(?P<v>\d+\.\d+\.\d+)"
 FORMATS = {
     "win-suite": (
@@ -129,6 +130,7 @@ def main(
     local_dirs: list[Path] | None = None,
     signing_key: str | None = None,
     require_signature: bool = False,
+    min_protocol: str = DEFAULT_MIN_COMPATIBLE_PROTOCOL_VERSION,
 ):
     local_dirs = [d.resolve() for d in (local_dirs or [])]
     for tag in tags:
@@ -204,6 +206,8 @@ def main(
                     else:
                         print(f"Reusing verified local asset for {tag}: {file}")
                     record = json.loads(subprocess.check_output([builder, file, dist / "maps", version, tag]))
+                    if min_protocol and "minCompatibleProtocolVersion" not in record:
+                        record["minCompatibleProtocolVersion"] = min_protocol
                     channels[channel] = (
                         harmony_compatible_map(record, dist / "maps") if channel == "harmony-client" else record
                     )
@@ -276,5 +280,16 @@ if __name__ == "__main__":
         action="store_true",
         help="Fail if no Ed25519 signing key is available to sign updates/channels.json.",
     )
+    parser.add_argument(
+        "--min-protocol",
+        default=DEFAULT_MIN_COMPATIBLE_PROTOCOL_VERSION,
+        help="Optional minCompatibleProtocolVersion to emit in generated channel entries.",
+    )
     parsed = parser.parse_args()
-    main(parsed.tags, [Path(p) for p in parsed.local_dirs], parsed.signing_key, parsed.require_signature)
+    main(
+        parsed.tags,
+        [Path(p) for p in parsed.local_dirs],
+        parsed.signing_key,
+        parsed.require_signature,
+        parsed.min_protocol,
+    )

@@ -27,14 +27,75 @@ pub struct WebViewRuntimeInfo {
     pub display_session: String,
 }
 
+/// Extracts `scheme://host[:port]` origin from a loopback UI URL.
+pub fn extract_http_origin(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("http://{authority}"))
+}
+
+/// Validates that WebKit2GTK navigation stays locked to the local IPC UI origin.
+pub fn is_allowed_webview_uri(uri: &str, allowed_origin: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || allowed_origin.is_empty() {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix(allowed_origin) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn should_enable_dev_extras() -> bool {
+    cfg!(debug_assertions)
+        || matches!(
+            std::env::var("PIULINK_WEBVIEW_DEVTOOLS").as_deref(),
+            Ok("1") | Ok("true")
+        )
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn diagnose_gtk_init_failure() -> String {
+    let wayland = std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let x11 = std::env::var("DISPLAY").ok().filter(|v| !v.trim().is_empty());
+    let ssh = std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();
+
+    if wayland.is_none() && x11.is_none() {
+        if ssh {
+            return "gtk_init_check failed: running inside an SSH session with neither WAYLAND_DISPLAY nor DISPLAY set. Use `ssh -X`/`ssh -Y` or run `piulink-linux` CLI commands instead.".to_string();
+        }
+        return "gtk_init_check failed: neither WAYLAND_DISPLAY nor DISPLAY is set (headless/TTY session). Start a Wayland/X11 desktop session or use `piulink-linux` CLI.".to_string();
+    }
+    if x11.is_some() && std::env::var_os("XAUTHORITY").is_none() {
+        return format!(
+            "gtk_init_check failed for DISPLAY={} (XAUTHORITY is unset; check `xhost` or copy ~/.Xauthority).",
+            x11.unwrap_or_default()
+        );
+    }
+    format!(
+        "gtk_init_check failed (WAYLAND_DISPLAY={:?}, DISPLAY={:?}); ensure a Wayland/X11 compositor is reachable and GTK3/WebKit2GTK runtime packages are installed.",
+        wayland, x11
+    )
+}
+
 #[cfg(unix)]
 mod unix_impl {
     use super::*;
-    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
+
+    const G_PRIORITY_DEFAULT_IDLE: c_int = 200;
+    const WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION: c_int = 0;
+    const WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION: c_int = 1;
 
     type GtkInitCheckFn = unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char) -> c_int;
     type GtkWindowNewFn = unsafe extern "C" fn(c_int) -> *mut c_void;
@@ -55,9 +116,10 @@ mod unix_impl {
     ) -> u64;
 
     type GSourceFunc = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type GDestroyNotify = unsafe extern "C" fn(*mut c_void);
     type GTimeoutAddFn = unsafe extern "C" fn(u32, GSourceFunc, *mut c_void) -> u32;
     type GSourceRemoveFn = unsafe extern "C" fn(u32) -> c_int;
-    type GIdleAddFn = unsafe extern "C" fn(GSourceFunc, *mut c_void) -> u32;
+    type GIdleAddFullFn = unsafe extern "C" fn(c_int, GSourceFunc, *mut c_void, GDestroyNotify) -> u32;
 
     type GdkAtomInternFn = unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void;
     type GtkClipboardGetFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
@@ -68,6 +130,11 @@ mod unix_impl {
     type WebKitWebViewLoadUriFn = unsafe extern "C" fn(*mut c_void, *const c_char);
     type WebKitWebViewGetSettingsFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
     type WebKitSettingsSetDevExtrasFn = unsafe extern "C" fn(*mut c_void, c_int);
+    type WebKitPolicyDecisionUseFn = unsafe extern "C" fn(*mut c_void);
+    type WebKitPolicyDecisionIgnoreFn = unsafe extern "C" fn(*mut c_void);
+    type WebKitNavPolicyGetActionFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type WebKitNavActionGetRequestFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type WebKitUriRequestGetUriFn = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 
     struct DynLib(*mut c_void);
 
@@ -95,7 +162,7 @@ mod unix_impl {
     }
 
     static GTK_QUIT_FN: AtomicU64 = AtomicU64::new(0);
-    static G_IDLE_ADD_FN: AtomicU64 = AtomicU64::new(0);
+    static G_IDLE_ADD_FULL_FN: AtomicU64 = AtomicU64::new(0);
     static GDK_ATOM_INTERN_FN: AtomicU64 = AtomicU64::new(0);
     static GTK_CLIPBOARD_GET_FN: AtomicU64 = AtomicU64::new(0);
     static GTK_CLIPBOARD_SET_TEXT_FN: AtomicU64 = AtomicU64::new(0);
@@ -104,14 +171,27 @@ mod unix_impl {
     struct ClipboardTask {
         text: CString,
         len: c_int,
-        tx: std::sync::mpsc::Sender<Result<()>>,
+        tx: Mutex<Option<std::sync::mpsc::Sender<Result<()>>>>,
+    }
+
+    unsafe extern "C" fn on_clipboard_destroy(data: *mut c_void) {
+        if !data.is_null() {
+            let task = Box::from_raw(data as *mut ClipboardTask);
+            if let Ok(mut guard) = task.tx.lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(Err(anyhow::anyhow!(
+                        "GTK3 main loop exited before clipboard task ran"
+                    )));
+                }
+            };
+        }
     }
 
     unsafe extern "C" fn on_clipboard_idle(data: *mut c_void) -> c_int {
         if data.is_null() {
             return 0;
         }
-        let task = Box::from_raw(data as *mut ClipboardTask);
+        let task = &*(data as *const ClipboardTask);
         let atom_fn = GDK_ATOM_INTERN_FN.load(Ordering::Acquire);
         let get_fn = GTK_CLIPBOARD_GET_FN.load(Ordering::Acquire);
         let set_fn = GTK_CLIPBOARD_SET_TEXT_FN.load(Ordering::Acquire);
@@ -121,8 +201,7 @@ mod unix_impl {
             let gtk_clipboard_get: GtkClipboardGetFn = std::mem::transmute(get_fn as usize);
             let gtk_clipboard_set_text: GtkClipboardSetTextFn =
                 std::mem::transmute(set_fn as usize);
-            let sel = CString::new("CLIPBOARD").unwrap();
-            let atom = gdk_atom_intern(sel.as_ptr(), 0);
+            let atom = gdk_atom_intern(c"CLIPBOARD".as_ptr(), 0);
             let cb = gtk_clipboard_get(atom);
             if cb.is_null() {
                 Err(anyhow::anyhow!("gtk_clipboard_get returned NULL"))
@@ -138,31 +217,107 @@ mod unix_impl {
         } else {
             Err(anyhow::anyhow!("GTK3 clipboard symbols not initialized"))
         };
-        let _ = task.tx.send(res);
-        0 // G_SOURCE_REMOVE
+        if let Ok(mut guard) = task.tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(res);
+            }
+        }
+        0 // G_SOURCE_REMOVE; GDestroyNotify frees ClipboardTask
     }
 
     /// Writes `text` directly into the native Linux Wayland/X11 clipboard via the active
     /// GTK3 main loop (requires zero external `wl-copy`/`xclip`/`xsel` binaries).
     pub fn set_clipboard_text(text: &str) -> Result<()> {
-        let idle_raw = G_IDLE_ADD_FN.load(Ordering::Acquire);
+        let idle_raw = G_IDLE_ADD_FULL_FN.load(Ordering::Acquire);
         if idle_raw == 0 {
             bail!("GTK3 main loop is not active");
         }
+        if text.len() > crate::clipboard::MAX_CLIPBOARD_BYTES {
+            bail!(
+                "clipboard text exceeds {} byte limit",
+                crate::clipboard::MAX_CLIPBOARD_BYTES
+            );
+        }
         let c_text = CString::new(text)?;
-        let len = text.len() as c_int;
+        let len = c_int::try_from(c_text.as_bytes().len())
+            .map_err(|_| anyhow::anyhow!("clipboard text length overflow"))?;
         let (tx, rx) = std::sync::mpsc::channel();
         let boxed = Box::into_raw(Box::new(ClipboardTask {
             text: c_text,
             len,
-            tx,
+            tx: Mutex::new(Some(tx)),
         }));
         unsafe {
-            let g_idle_add: GIdleAddFn = std::mem::transmute(idle_raw as usize);
-            g_idle_add(on_clipboard_idle, boxed as *mut c_void);
+            let g_idle_add_full: GIdleAddFullFn = std::mem::transmute(idle_raw as usize);
+            let source_id = g_idle_add_full(
+                G_PRIORITY_DEFAULT_IDLE,
+                on_clipboard_idle,
+                boxed as *mut c_void,
+                on_clipboard_destroy,
+            );
+            if source_id == 0 {
+                on_clipboard_destroy(boxed as *mut c_void);
+                bail!("g_idle_add_full failed to schedule clipboard task");
+            }
         }
         rx.recv_timeout(std::time::Duration::from_secs(3))
             .map_err(|_| anyhow::anyhow!("timed out writing GTK3 clipboard"))?
+    }
+
+    struct PolicyGuardData {
+        allowed_origin: String,
+        decision_use: WebKitPolicyDecisionUseFn,
+        decision_ignore: WebKitPolicyDecisionIgnoreFn,
+        get_nav_action: WebKitNavPolicyGetActionFn,
+        get_request: WebKitNavActionGetRequestFn,
+        get_uri: WebKitUriRequestGetUriFn,
+    }
+
+    unsafe extern "C" fn on_policy_destroy(data: *mut c_void, _closure: *mut c_void) {
+        if !data.is_null() {
+            drop(Box::from_raw(data as *mut PolicyGuardData));
+        }
+    }
+
+    unsafe extern "C" fn on_decide_policy(
+        _webview: *mut c_void,
+        decision: *mut c_void,
+        decision_type: c_int,
+        user_data: *mut c_void,
+    ) -> c_int {
+        if decision.is_null() || user_data.is_null() {
+            return 0;
+        }
+        let guard = &*(user_data as *const PolicyGuardData);
+        if decision_type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION
+            && decision_type != WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION
+        {
+            return 0;
+        }
+        let action = (guard.get_nav_action)(decision);
+        if action.is_null() {
+            (guard.decision_ignore)(decision);
+            return 1;
+        }
+        let req = (guard.get_request)(action);
+        if req.is_null() {
+            (guard.decision_ignore)(decision);
+            return 1;
+        }
+        let uri_ptr = (guard.get_uri)(req);
+        let allowed = if uri_ptr.is_null() {
+            false
+        } else {
+            let uri = CStr::from_ptr(uri_ptr).to_string_lossy();
+            decision_type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION
+                && is_allowed_webview_uri(&uri, &guard.allowed_origin)
+        };
+        if allowed {
+            (guard.decision_use)(decision);
+        } else {
+            (guard.decision_ignore)(decision);
+        }
+        1
     }
 
     unsafe extern "C" fn on_window_destroy(_widget: *mut c_void, _data: *mut c_void) {
@@ -233,11 +388,13 @@ mod unix_impl {
         let (gobject, _) = DynLib::open(&["libgobject-2.0.so.0"])
             .ok_or_else(|| anyhow::anyhow!("failed to dlopen libgobject-2.0.so.0"))?;
         let (gtk, _) = DynLib::open(&["libgtk-3.so.0"])
-            .ok_or_else(|| anyhow::anyhow!("failed to dlopen libgtk-3.so.0"))?;
+            .ok_or_else(|| anyhow::anyhow!("failed to dlopen libgtk-3.so.0 (install libgtk-3-0)"))?;
         let gdk = DynLib::open(&["libgdk-3.so.0"]);
         let (webkit, _) = DynLib::open(&["libwebkit2gtk-4.1.so.0", "libwebkit2gtk-4.0.so.37"])
             .ok_or_else(|| {
-                anyhow::anyhow!("failed to dlopen libwebkit2gtk-4.1.so.0 (or 4.0)")
+                anyhow::anyhow!(
+                    "failed to dlopen libwebkit2gtk-4.1.so.0 (or 4.0) (install libwebkit2gtk-4.1-0)"
+                )
             })?;
 
         unsafe {
@@ -255,8 +412,8 @@ mod unix_impl {
                 gobject.sym("g_signal_connect_data")?;
             let g_timeout_add: GTimeoutAddFn = glib.sym("g_timeout_add")?;
             let g_source_remove: Option<GSourceRemoveFn> = glib.sym("g_source_remove").ok();
-            if let Ok(idle_fn) = glib.sym::<GIdleAddFn>("g_idle_add") {
-                G_IDLE_ADD_FN.store(idle_fn as usize as u64, Ordering::Release);
+            if let Ok(idle_fn) = glib.sym::<GIdleAddFullFn>("g_idle_add_full") {
+                G_IDLE_ADD_FULL_FN.store(idle_fn as usize as u64, Ordering::Release);
             }
             if let Some((ref gdk_lib, _)) = gdk {
                 if let Ok(f) = gdk_lib.sym::<GdkAtomInternFn>("gdk_atom_intern") {
@@ -284,7 +441,7 @@ mod unix_impl {
             let mut argc: c_int = 0;
             let mut argv: *mut *mut c_char = ptr::null_mut();
             if gtk_init_check(&mut argc, &mut argv) == 0 {
-                bail!("gtk_init_check failed (check WAYLAND_DISPLAY / DISPLAY / XAUTHORITY)");
+                bail!("{}", diagnose_gtk_init_failure());
             }
 
             GTK_QUIT_FN.store(gtk_main_quit as usize as u64, Ordering::Release);
@@ -297,10 +454,9 @@ mod unix_impl {
             gtk_window_set_title(window, c_title.as_ptr());
             gtk_window_set_default_size(window, opts.width, opts.height);
 
-            let destroy_sig = CString::new("destroy")?;
             g_signal_connect_data(
                 window,
-                destroy_sig.as_ptr(),
+                c"destroy".as_ptr(),
                 on_window_destroy as *const c_void,
                 ptr::null_mut(),
                 ptr::null(),
@@ -313,7 +469,44 @@ mod unix_impl {
             }
             let settings = webkit_web_view_get_settings(webview);
             if !settings.is_null() {
-                webkit_settings_set_dev_extras(settings, 1);
+                webkit_settings_set_dev_extras(settings, i32::from(should_enable_dev_extras()));
+            }
+
+            if let Some(origin) = extract_http_origin(&opts.url) {
+                if let (
+                    Ok(decision_use),
+                    Ok(decision_ignore),
+                    Ok(get_nav_action),
+                    Ok(get_request),
+                    Ok(get_uri),
+                ) = (
+                    webkit.sym::<WebKitPolicyDecisionUseFn>("webkit_policy_decision_use"),
+                    webkit.sym::<WebKitPolicyDecisionIgnoreFn>("webkit_policy_decision_ignore"),
+                    webkit.sym::<WebKitNavPolicyGetActionFn>(
+                        "webkit_navigation_policy_decision_get_navigation_action",
+                    ),
+                    webkit.sym::<WebKitNavActionGetRequestFn>(
+                        "webkit_navigation_action_get_request",
+                    ),
+                    webkit.sym::<WebKitUriRequestGetUriFn>("webkit_uri_request_get_uri"),
+                ) {
+                    let guard = Box::into_raw(Box::new(PolicyGuardData {
+                        allowed_origin: origin,
+                        decision_use,
+                        decision_ignore,
+                        get_nav_action,
+                        get_request,
+                        get_uri,
+                    }));
+                    g_signal_connect_data(
+                        webview,
+                        c"decide-policy".as_ptr(),
+                        on_decide_policy as *const c_void,
+                        guard as *mut c_void,
+                        on_policy_destroy as *const c_void,
+                        0,
+                    );
+                }
             }
 
             let c_url = CString::new(opts.url.as_str())?;
@@ -341,6 +534,7 @@ mod unix_impl {
             };
 
             gtk_main();
+            G_IDLE_ADD_FULL_FN.store(0, Ordering::Release);
 
             if let Some((ptr_watch, source_id)) = watch_state {
                 if source_id != 0 && !(*ptr_watch).removed.load(Ordering::Acquire) {
@@ -394,3 +588,22 @@ mod non_unix_impl {
 pub use unix_impl::{probe_runtime, run_native_window, set_clipboard_text};
 #[cfg(not(unix))]
 pub use non_unix_impl::{probe_runtime, run_native_window, set_clipboard_text};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webview_origin_lock_allows_only_local_ipc_origin() {
+        let origin = extract_http_origin("http://127.0.0.1:45678/?token=abc").unwrap();
+        assert_eq!(origin, "http://127.0.0.1:45678");
+        assert!(is_allowed_webview_uri("http://127.0.0.1:45678/", &origin));
+        assert!(is_allowed_webview_uri("http://127.0.0.1:45678/theme.css", &origin));
+        assert!(is_allowed_webview_uri("http://127.0.0.1:45678/?token=abc", &origin));
+        assert!(!is_allowed_webview_uri("http://127.0.0.1:45678.evil.com/", &origin));
+        assert!(!is_allowed_webview_uri("http://127.0.0.1:9999/", &origin));
+        assert!(!is_allowed_webview_uri("https://example.com/", &origin));
+        assert!(!is_allowed_webview_uri("file:///etc/passwd", &origin));
+        assert!(!is_allowed_webview_uri("javascript:alert(1)", &origin));
+    }
+}

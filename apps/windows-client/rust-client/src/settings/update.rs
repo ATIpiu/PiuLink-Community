@@ -14,7 +14,6 @@ use std::{
 };
 use ureq::{http::Uri, Agent, Body};
 
-const OFFICIAL_IP: &str = "https://47.93.41.226:8443/updates/";
 const OFFICIAL: &str = "https://piulink.atipiu.org:8443/updates/";
 const RAW: &str = "https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/";
 const RELEASE: &str = "https://github.com/ATIpiu/PiuLink-Community/releases/download/";
@@ -63,7 +62,7 @@ pub(super) fn check(
 ) -> Result<Option<Release>, String> {
     let installed = version(&installation.version).ok_or("整合版版本记录无效，请检查安装。")?;
     // Never fetch update metadata (`channels.json` / `.sig`) through third-party proxies.
-    fallback_chain(&[OFFICIAL, OFFICIAL_IP, RAW], |origin| {
+    fallback_chain(&[OFFICIAL, RAW], |origin| {
         let data = metadata(&format!("{origin}channels.json"), 256 << 10, cancelled)?;
         let sig = metadata(&format!("{origin}channels.json.sig"), 256, cancelled)?;
         piulink_tunnel::updates::verify_catalog_signature(&data, &sig)
@@ -86,6 +85,7 @@ pub(super) fn prepare(
         .join("Updates")
         .join("win-suite");
     fs::create_dir_all(&directory).map_err(io_error)?;
+    ensure_no_reparse_point(&directory)?;
     let target = directory.join(&release.name);
     if verify_file(&target, &release, cancelled)? {
         return Ok(Prepared {
@@ -95,7 +95,7 @@ pub(super) fn prepare(
             release,
         });
     }
-    let blocks = fallback_chain(&[OFFICIAL_IP, OFFICIAL, RAW], |origin| {
+    let blocks = fallback_chain(&[OFFICIAL, RAW], |origin| {
         let data = metadata(
             &format!("{origin}maps/{}.gz", release.map_sha256),
             2 << 20,
@@ -112,7 +112,8 @@ pub(super) fn prepare(
     if cancelled.load(Ordering::Acquire) {
         return Err("操作已取消。".into());
     }
-    fallback(&release.cdn_url(), &release.address(), |address| {
+    // Prefer official GitHub release origin first; only fall back to proxy CDN if enabled/needed.
+    fallback(&release.address(), &release.cdn_url(), |address| {
         assemble(
             &target,
             release.clone(),
@@ -142,8 +143,18 @@ fn seed_installer(
             return Some(prior);
         }
     }
-    fs::read_dir(directory)
-        .ok()?
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            eprintln!(
+                "[piulink-update] WARN: failed to scan prior installers in {}: {err}",
+                directory.display()
+            );
+            return None;
+        }
+    };
+    entries
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_file()))
         .filter(|entry| {
@@ -339,6 +350,22 @@ impl Drop for Temporary {
     }
 }
 
+fn ensure_no_reparse_point(dir: &Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    for ancestor in dir.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(ancestor) {
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err("更新目录路径包含符号链接或重解析点，已拒绝写入。".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn assemble(
     target: &Path,
     release: Release,
@@ -349,10 +376,15 @@ fn assemble(
     mut fetch: impl FnMut(&mut File, Range<u64>) -> Result<(u64, bool), String>,
 ) -> Result<Prepared, String> {
     ensure_active(cancelled)?;
+    if let Some(parent) = target.parent() {
+        ensure_no_reparse_point(parent)?;
+    }
     let temporary = Temporary(target.with_file_name(format!(".part-{}", uuid::Uuid::new_v4())));
     let mut output = OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
+        .share_mode(0)
         .open(&temporary.0)
         .map_err(io_error)?;
     let mut offset = 0;
@@ -379,22 +411,25 @@ fn assemble(
         downloaded += bytes;
     }
     output.sync_all().map_err(io_error)?;
-    drop(output);
-    if !verify_file(&temporary.0, &release, cancelled)? {
+    output.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    if !verify_contents(&mut output, &release, cancelled)? {
         return Err("安装包 SHA-256 校验未通过。".into());
     }
+    drop(output);
     ensure_active(cancelled)?;
     if let Err(error) = fs::rename(&temporary.0, target) {
         if !verify_file(target, &release, cancelled)? {
             return Err(io_error(error));
         }
     }
-    Ok(Prepared {
+    let prepared = Prepared {
         path: target.to_owned(),
         downloaded,
         reused: release.bytes.saturating_sub(downloaded),
         release,
-    })
+    };
+    let _locked = prepared.verified_handle(cancelled)?;
+    Ok(prepared)
 }
 
 fn verify_file(path: &Path, release: &Release, cancelled: &AtomicBool) -> Result<bool, String> {
@@ -509,9 +544,7 @@ fn allowed(uri: &Uri, origin: Origin) -> bool {
         return false;
     }
     match origin {
-        Origin::Official => {
-            authority == "piulink.atipiu.org:8443" || authority == "47.93.41.226:8443"
-        }
+        Origin::Official => authority == "piulink.atipiu.org:8443",
         Origin::Cdn => authority == "gh-proxy.org" || github(authority),
         Origin::Github => github(authority),
     }
@@ -530,7 +563,7 @@ fn request(
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> Result<ureq::http::Response<Body>, String> {
-    let origin = if address.starts_with(OFFICIAL_IP) || address.starts_with(OFFICIAL) {
+    let origin = if address.starts_with(OFFICIAL) {
         Origin::Official
     } else if address.starts_with(CDN) {
         Origin::Cdn
@@ -572,9 +605,16 @@ fn request(
             .and_then(|value| value.to_str().ok())
             .ok_or("更新服务器未返回重定向地址。")?;
         uri = if location.starts_with('/') && !location.starts_with("//") {
-            format!("https://{}{location}", uri.authority().unwrap()).parse()
+            let authority = uri
+                .authority()
+                .ok_or("更新服务器重定向缺少有效主机名。")?;
+            format!("https://{}{location}", authority).parse()
         } else {
-            location.parse()
+            let parsed: Uri = location.parse().map_err(|_| "更新服务器返回了无效地址。")?;
+            if parsed.scheme_str() != Some("https") {
+                return Err("更新服务器重定向必须使用 HTTPS 协议。".into());
+            }
+            Ok(parsed)
         }
         .map_err(|_| "更新服务器返回了无效地址。")?;
     }
@@ -582,7 +622,17 @@ fn request(
 }
 
 fn open_seed_source(seed: Option<&Path>) -> Option<File> {
-    seed.and_then(|path| File::open(path).ok())
+    let path = seed?;
+    match File::open(path) {
+        Ok(file) => Some(file),
+        Err(err) => {
+            eprintln!(
+                "[piulink-update] INFO: unable to open delta seed {} ({err}); falling back to full download",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 fn fallback_chain<T>(
@@ -703,6 +753,12 @@ mod tests {
             Origin::Github
         ));
         assert!(allowed(
+            &"https://piulink.atipiu.org:8443/updates/channels.json"
+                .parse()
+                .unwrap(),
+            Origin::Official
+        ));
+        assert!(!allowed(
             &"https://47.93.41.226:8443/updates/channels.json"
                 .parse()
                 .unwrap(),
@@ -862,19 +918,19 @@ mod tests {
 
     #[test]
     fn delta_map_fallback_tries_official_before_raw_without_third_party_proxy() {
-        let origins = [OFFICIAL_IP, OFFICIAL, RAW];
+        let origins = [OFFICIAL, RAW];
         let mut tried = Vec::new();
         let value = fallback_chain(&origins, |origin| {
             tried.push(origin.to_owned());
-            if origin == OFFICIAL_IP {
-                Ok("from-official-ip")
+            if origin == OFFICIAL {
+                Ok("from-official")
             } else {
                 Err("unexpected".into())
             }
         })
         .unwrap();
-        assert_eq!(value, "from-official-ip");
-        assert_eq!(tried, vec![OFFICIAL_IP.to_owned()]);
+        assert_eq!(value, "from-official");
+        assert_eq!(tried, vec![OFFICIAL.to_owned()]);
 
         tried.clear();
         let value = fallback_chain(&origins, |origin| {
@@ -887,10 +943,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value, "from-raw");
-        assert_eq!(
-            tried,
-            vec![OFFICIAL_IP.to_owned(), OFFICIAL.to_owned(), RAW.to_owned()]
-        );
+        assert_eq!(tried, vec![OFFICIAL.to_owned(), RAW.to_owned()]);
 
         tried.clear();
         let err = fallback_chain(&origins, |origin| {
@@ -898,7 +951,7 @@ mod tests {
             Err::<(), _>(format!("fail:{origin}"))
         })
         .unwrap_err();
-        assert!(err.contains(OFFICIAL_IP) && err.contains(OFFICIAL) && err.contains(RAW));
+        assert!(err.contains(OFFICIAL) && err.contains(RAW));
         assert!(err.contains("; "));
 
         tried.clear();
@@ -908,7 +961,7 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err, "操作已取消。");
-        assert_eq!(tried, vec![OFFICIAL_IP.to_owned()]);
+        assert_eq!(tried, vec![OFFICIAL.to_owned()]);
     }
 
     #[test]

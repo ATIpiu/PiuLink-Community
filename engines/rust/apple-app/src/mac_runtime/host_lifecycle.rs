@@ -181,13 +181,15 @@ impl MacRuntime {
             .ready;
         self.stop_host();
 
-        // Clear Gatekeeper quarantine attribute on /Applications/PiuLink.app if present
+        // Clear Gatekeeper quarantine attribute on the active PiuLink.app bundle if present
         // to avoid App Translocation mismatch when the user re-opens or re-authorizes.
         let mut notes: Vec<String> = Vec::new();
-        let std_app = Path::new("/Applications/PiuLink.app");
-        if std_app.exists() {
+        let active_bundle = super::paths::resolved_app_bundle_path_for_launch_agent();
+        let app_bundle = Path::new(&active_bundle);
+        if app_bundle.exists() {
             match Command::new("/usr/bin/xattr")
-                .args(["-dr", "com.apple.quarantine", "/Applications/PiuLink.app"])
+                .args(["-dr", "com.apple.quarantine"])
+                .arg(app_bundle)
                 .output()
             {
                 Ok(out) if !out.status.success() => {
@@ -636,18 +638,42 @@ impl MacRuntime {
                 let _ = Command::new("/bin/launchctl")
                     .args(["bootout", dom, &plist_path.to_string_lossy()])
                     .output();
-                let _ = Command::new("/bin/launchctl")
+                let out = Command::new("/bin/launchctl")
                     .args(["bootstrap", dom, &plist_path.to_string_lossy()])
-                    .output();
+                    .output()
+                    .map_err(|e| format!("调用 launchctl 注册自启服务失败：{e}"))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    let code = out.status.code().unwrap_or(-1);
+                    if code == 5 || stderr.contains("Input/output error") || stderr.contains("disabled") {
+                        return Err(format!(
+                            "系统拒绝启用开机自启（launchctl 退出码 {code}）。请在「系统设置 → 通用 → 登录项与扩展」中允许 PiuLink 后台运行后重试。"
+                        ));
+                    }
+                    return Err(if stderr.is_empty() {
+                        format!("启用开机自启失败（launchctl 退出码 {code}）。")
+                    } else {
+                        format!("启用开机自启失败：{stderr}")
+                    });
+                }
             }
         } else {
             if let Some(ref dom) = domain {
-                let _ = Command::new("/bin/launchctl")
+                let out = Command::new("/bin/launchctl")
                     .args(["bootout", dom, &plist_path.to_string_lossy()])
                     .output();
+                if let Ok(ref o) = out {
+                    if !o.status.success() {
+                        let stderr = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+                        if !stderr.is_empty() && !stderr.contains("No such process") && !stderr.contains("Could not find service") {
+                            eprintln!("[piulink-mac] launchctl bootout warning: {stderr}");
+                        }
+                    }
+                }
             }
             if plist_path.exists() {
-                let _ = fs::remove_file(&plist_path);
+                fs::remove_file(&plist_path)
+                    .map_err(|e| format!("移除开机自启配置失败：{e}"))?;
             }
         }
         Ok(())

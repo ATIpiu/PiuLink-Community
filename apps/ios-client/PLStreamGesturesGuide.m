@@ -85,6 +85,12 @@
     }
 }
 
+- (NSArray<UIKeyCommand *> *)keyCommands {
+    return @[
+        [UIKeyCommand keyCommandWithInput:UIKeyInputEscape modifierFlags:0 action:@selector(dismissSelf)],
+    ];
+}
+
 - (void)dismissSelf {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
@@ -178,8 +184,8 @@
                 @"symbol": @"keyboard",
                 @"badge": PLClientText(@"3 FINGERS / EDGE", @"三指与边缘"),
                 @"title": PLClientText(@"Three-Finger Tap Keyboard & Stream Menu", @"三指呼出键盘与左侧菜单"),
-                @"detail": PLClientText(@"Tap with three fingers to toggle the on-screen keyboard. Tap the left edge handle to open the stream menu, or use the bottom shortcut bar for hotkeys.",
-                                        @"三指轻点可快速唤出或收起系统键盘；点击屏幕左侧把手打开串流菜单，底部快捷栏可一键发送组合键。"),
+                @"detail": PLClientText(@"Tap with three fingers to toggle the on-screen keyboard. Tap the left edge handle — or swipe right from the left screen edge even when the handle is hidden — to open the stream menu.",
+                                        @"三指轻点可快速唤出或收起系统键盘；点击左侧悬浮球打开串流菜单，即使隐藏左侧悬浮球也可从屏幕左边缘向右滑动随时唤醒菜单。"),
             },
         ];
     } else {
@@ -202,8 +208,8 @@
                 @"symbol": @"keyboard",
                 @"badge": PLClientText(@"3 FINGERS / EDGE", @"三指与快捷栏"),
                 @"title": PLClientText(@"Three-Finger Keyboard & Shortcut Bar", @"三指键盘与底部快捷栏"),
-                @"detail": PLClientText(@"Tap with three fingers to toggle the keyboard. Adjust pointer speed in Input settings, and use the collapsible bottom bar or right dock for custom chords.",
-                                        @"三指轻点可随时切换键盘；在输入菜单中可调节指针速度，搭配底部快捷栏和右侧自定义按钮高效办公与游戏。"),
+                @"detail": PLClientText(@"Tap with three fingers to toggle the keyboard. Adjust pointer speed in Input settings, and swipe right from the left screen edge anytime to reopen the stream menu even if the left handle is hidden.",
+                                        @"三指轻点可随时切换键盘；在输入菜单中可调节指针速度，即使隐藏左侧悬浮球，也可从屏幕左边缘向右滑动随时唤出串流菜单。"),
             },
         ];
     }

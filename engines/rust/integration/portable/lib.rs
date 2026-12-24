@@ -19,6 +19,7 @@ pub use piulink_wire::{
     byte_buffer,
     client_control_route,
     client_frame_feedback,
+    client_rtsp_enet,
     client_sdp_offer,
     enet,
     frame,
@@ -49,7 +50,6 @@ mod client_video_reconstruct;
 mod client_video_transition;
 mod client_opus_sdp;
 mod client_pacer;
-mod client_rtsp_enet;
 mod client_rtsp_handshake;
 mod client_rtsp_record;
 mod client_rtsp_request;

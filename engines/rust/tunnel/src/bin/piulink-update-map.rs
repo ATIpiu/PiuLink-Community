@@ -185,6 +185,15 @@ fn run(installer: &str, map_dir: &str, version: &str, tag: &str) -> Result<(), S
         sha256,
         map_sha256,
         cdn_url: String::new(),
+        epoch: env::var("PIULINK_UPDATE_EPOCH")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0),
+        min_compatible_protocol_version: env::var("PIULINK_MIN_COMPATIBLE_PROTOCOL_VERSION")
+            .ok()
+            .filter(|v| updates::parse_version(v.trim()).is_some())
+            .map(|v| v.trim().to_owned())
+            .unwrap_or_default(),
     };
     let mut out = serde_json::to_vec(&release).map_err(|e| e.to_string())?;
     out.push(b'\n');

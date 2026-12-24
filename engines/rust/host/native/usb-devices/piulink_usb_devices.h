@@ -8,9 +8,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+#define PIULINK_USB_ABI_VERSION 1u
 /* Windows x64 C ABI. Callers serialize operations on each handle.
  * Probe bits and device kinds: 1=UAC1 microphone (slot 0), 2=DualSense HID (slots 0..15).
  * All integer predicates return 1 for success and 0 otherwise. */
+PIULINK_USB uint32_t piulink_usb_abi_version(void);
 PIULINK_USB uint32_t piulink_usb_probe(void);
 PIULINK_USB void *piulink_usb_open(uint32_t kind, uint32_t slot);
 PIULINK_USB int32_t piulink_usb_alive(void *device);

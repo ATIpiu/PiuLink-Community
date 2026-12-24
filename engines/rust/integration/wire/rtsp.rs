@@ -1,6 +1,8 @@
 use std::ffi::{c_char, c_void, CStr};
 use std::{ptr, slice};
 
+const PL_RTSP_LIMIT: i32 = 1024 * 1024;
+
 #[repr(C)]
 pub struct OptionItem {
     flags: u8,
@@ -236,7 +238,7 @@ pub unsafe extern "C" fn pl_rtsp_parse(
     alloc: Allocate,
     free: Free,
 ) -> i32 {
-    if input.is_null() || out.is_null() || len <= 0 {
+    if input.is_null() || out.is_null() || !(1..=PL_RTSP_LIMIT).contains(&len) {
         return -2;
     }
     let b = slice::from_raw_parts(input, len as usize);
@@ -321,14 +323,17 @@ pub unsafe extern "C" fn pl_rtsp_parse(
 
 #[no_mangle]
 pub unsafe extern "C" fn pl_rtsp_serialize(
-    msg: &Message,
-    len: &mut i32,
+    msg: *const Message,
+    len: *mut i32,
     alloc: Allocate,
 ) -> *mut u8 {
+    let (Some(msg), Some(len)) = (msg.as_ref(), len.as_mut()) else {
+        return ptr::null_mut();
+    };
     *len = 0;
     let mut bytes = Vec::new();
     let mut append = |s: &[u8]| -> Option<()> {
-        if s.len() > i32::MAX as usize - bytes.len() {
+        if s.len() > (PL_RTSP_LIMIT as usize).saturating_sub(bytes.len()) {
             return None;
         }
         bytes.try_reserve(s.len()).ok()?;
@@ -366,10 +371,13 @@ pub unsafe extern "C" fn pl_rtsp_serialize(
             opt = item.next;
         }
         append(b"\r\n")?;
-        if msg.payload_len < 0 {
+        if !(0..=PL_RTSP_LIMIT).contains(&msg.payload_len) {
             return None;
         }
-        if !msg.payload.is_null() {
+        if msg.payload_len > 0 {
+            if msg.payload.is_null() {
+                return None;
+            }
             append(slice::from_raw_parts(msg.payload, msg.payload_len as usize))?;
         }
         Some(())

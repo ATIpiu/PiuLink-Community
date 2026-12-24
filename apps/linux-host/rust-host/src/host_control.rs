@@ -439,22 +439,27 @@ pub fn ensure_default_apps_file(sunshine_dir: &Path) -> Result<PathBuf> {
 }
 
 pub fn render_systemd_user_unit(exec_bin: &Path) -> String {
+    let escaped = exec_bin
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     format!(
         "[Unit]\n\
          Description=PiuLink Host for Linux (Pure Rust Integrated Suite)\n\
+         PartOf=graphical-session.target\n\
          After=graphical-session.target pipewire-pulse.service\n\
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={} run\n\
+         ExecStart=\"{escaped}\" run\n\
          Restart=on-failure\n\
          RestartSec=3\n\
          TimeoutStopSec=15\n\
          UMask=0077\n\
          \n\
          [Install]\n\
-         WantedBy=default.target\n",
-        exec_bin.display()
+         WantedBy=default.target\n"
     )
 }
 
@@ -470,5 +475,12 @@ mod tests {
         cfg.set("port", "49456").expect("update port in place");
         assert_eq!(cfg.get("port"), Some("49456"));
         assert_eq!(cfg.render(), "port = 49456\n");
+    }
+
+    #[test]
+    fn render_systemd_user_unit_quotes_exec_start_with_spaces() {
+        let unit = render_systemd_user_unit(Path::new("/home/My User/.local/bin/piulink-linux-host"));
+        assert!(unit.contains("PartOf=graphical-session.target\n"));
+        assert!(unit.contains("ExecStart=\"/home/My User/.local/bin/piulink-linux-host\" run\n"));
     }
 }

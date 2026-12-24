@@ -163,6 +163,13 @@ pub(crate) fn console_screen_locked() -> bool {
 
 static WAKE_ASSERTION: Mutex<Option<u32>> = Mutex::new(None);
 
+pub(crate) fn release_wake_assertion() {
+    let mut slot = WAKE_ASSERTION.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(id) = slot.take() {
+        let _ = unsafe { IOPMAssertionRelease(id) };
+    }
+}
+
 pub(crate) fn wake_display() -> bool {
     let now = Instant::now();
     {

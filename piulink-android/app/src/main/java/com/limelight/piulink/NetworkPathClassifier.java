@@ -16,6 +16,8 @@ public final class NetworkPathClassifier {
         HOSTNAME_UNKNOWN
     }
 
+    private static volatile long lastErrorLogMs = 0L;
+
     private NetworkPathClassifier() { }
 
     public static Path classify(String host) {
@@ -58,8 +60,12 @@ public final class NetworkPathClassifier {
                 return tailscale ? "TAILSCALE_MANAGED" : "IPV6_DIRECT";
             }
         }
-        catch (Exception ignored) {
-            // Invalid numeric-looking input is reported as unknown.
+        catch (Exception e) {
+            long now = System.currentTimeMillis();
+            if (now - lastErrorLogMs > 60_000L) {
+                lastErrorLogMs = now;
+                com.limelight.LimeLog.warning("NetworkPathClassifier failed to parse address: " + e.getClass().getSimpleName());
+            }
         }
         return "HOSTNAME_UNKNOWN";
     }

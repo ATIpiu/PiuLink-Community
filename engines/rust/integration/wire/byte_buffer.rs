@@ -16,6 +16,9 @@ pub unsafe extern "C" fn BbInitializeWrappedBuffer(
     len: i32,
     order: i32,
 ) {
+    if out.is_null() {
+        return;
+    }
     let valid = !data.is_null() && offset >= 0 && len >= 0;
     ptr::write(
         out,
@@ -33,7 +36,10 @@ pub unsafe extern "C" fn BbInitializeWrappedBuffer(
 }
 
 #[no_mangle]
-pub extern "C" fn BbAdvanceBuffer(b: &mut Buffer, offset: i32) -> bool {
+pub unsafe extern "C" fn BbAdvanceBuffer(b: *mut Buffer, offset: i32) -> bool {
+    let Some(b) = b.as_mut() else {
+        return false;
+    };
     if let Some(pos) = b.position.checked_add_signed(offset) {
         if pos <= b.length {
             b.position = pos;
@@ -45,7 +51,7 @@ pub extern "C" fn BbAdvanceBuffer(b: &mut Buffer, offset: i32) -> bool {
 impl Buffer {
     fn take(&mut self, n: u32) -> Option<*mut u8> {
         let pos = self.position;
-        if self.data.is_null() || !BbAdvanceBuffer(self, n as i32) {
+        if self.data.is_null() || !unsafe { BbAdvanceBuffer(self, n as i32) } {
             return None;
         }
         Some(unsafe { self.data.add(pos as usize) })
@@ -53,12 +59,17 @@ impl Buffer {
 }
 
 #[no_mangle]
-pub extern "C" fn BbRewindBuffer(b: &mut Buffer) {
-    b.position = 0;
+pub unsafe extern "C" fn BbRewindBuffer(b: *mut Buffer) {
+    if let Some(b) = b.as_mut() {
+        b.position = 0;
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn BbGetBytes(b: &mut Buffer, out: *mut u8, len: i32) -> bool {
+pub unsafe extern "C" fn BbGetBytes(b: *mut Buffer, out: *mut u8, len: i32) -> bool {
+    let Some(b) = b.as_mut() else {
+        return false;
+    };
     if len == 0 { return true; }
     if len < 0 || out.is_null() { return false; }
     let Some(src) = b.take(len as u32) else {
@@ -70,7 +81,10 @@ pub unsafe extern "C" fn BbGetBytes(b: &mut Buffer, out: *mut u8, len: i32) -> b
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn BbPutBytes(b: &mut Buffer, src: *const u8, len: i32) -> bool {
+pub unsafe extern "C" fn BbPutBytes(b: *mut Buffer, src: *const u8, len: i32) -> bool {
+    let Some(b) = b.as_mut() else {
+        return false;
+    };
     if len == 0 { return true; }
     if len < 0 || src.is_null() { return false; }
     let Some(out) = b.take(len as u32) else { return false };
@@ -81,7 +95,10 @@ pub unsafe extern "C" fn BbPutBytes(b: &mut Buffer, src: *const u8, len: i32) ->
 macro_rules! access {
     ($get:ident,$put:ident,$t:ty) => {
         #[no_mangle]
-        pub unsafe extern "C" fn $get(b: &mut Buffer, out: *mut $t) -> bool {
+        pub unsafe extern "C" fn $get(b: *mut Buffer, out: *mut $t) -> bool {
+            let Some(b) = b.as_mut() else {
+                return false;
+            };
             if out.is_null() {
                 return false;
             }
@@ -103,7 +120,10 @@ macro_rules! access {
             true
         }
         #[no_mangle]
-        pub unsafe extern "C" fn $put(b: &mut Buffer, v: $t) -> bool {
+        pub unsafe extern "C" fn $put(b: *mut Buffer, v: $t) -> bool {
+            let Some(b) = b.as_mut() else {
+                return false;
+            };
             let Some(p) = b.take(mem::size_of::<$t>() as u32) else {
                 return false;
             };

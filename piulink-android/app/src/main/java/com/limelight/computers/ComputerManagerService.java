@@ -316,7 +316,10 @@ public class ComputerManagerService extends Service {
                                 populateExternalAddress(details);
                             }
                         }
-                    } catch (UnknownHostException ignored) {}
+                    } catch (UnknownHostException e) {
+                        LimeLog.info("ComputerManagerService skipped STUN probe for unresolved host "
+                                + details.activeAddress + ": " + e.getMessage());
+                    }
 
                     if (normalizedUuid != null && removedComputerUuids.contains(normalizedUuid)) {
                         releaseLocalDatabaseReference();
@@ -461,7 +464,7 @@ public class ComputerManagerService extends Service {
                         discoveryServiceConnection.wait(1000);
                     }
                 } catch (InterruptedException e) {
-                    e.printStackTrace();
+                    LimeLog.warning("waitForReady interrupted: " + e.getMessage());
 
                     // InterruptedException clears the thread's interrupt status. Since we can't
                     // handle that here, we will re-interrupt the thread to set the interrupt
@@ -476,7 +479,7 @@ public class ComputerManagerService extends Service {
                 try {
                     Thread.sleep(250);
                 } catch (InterruptedException e) {
-                    e.printStackTrace();
+                    LimeLog.warning("waitForPollingStopped interrupted: " + e.getMessage());
 
                     // InterruptedException clears the thread's interrupt status. Since we can't
                     // handle that here, we will re-interrupt the thread to set the interrupt
@@ -1100,8 +1103,7 @@ public class ComputerManagerService extends Service {
 
             @Override
             public void notifyDiscoveryFailure(Exception e) {
-                LimeLog.severe("mDNS discovery failed");
-                e.printStackTrace();
+                LimeLog.severe("mDNS discovery failed: " + e);
             }
         };
     }
@@ -1491,7 +1493,7 @@ public class ComputerManagerService extends Service {
             com.limelight.piulink.access.DeviceAccessFlow.noteCompanionPort(newDetails.uuid, address.address, newDetails.companionPort);
             return newDetails;
         } catch (XmlPullParserException e) {
-            e.printStackTrace();
+            LimeLog.warning("Host poll XML parse failed at " + address + ": " + e.getMessage());
             return null;
         } catch (IOException e) {
             if (unreachable != null && unreachable.length > 0 && isUnreachableFailure(e)) {
@@ -1893,7 +1895,8 @@ public class ComputerManagerService extends Service {
             if (connMgr != null) {
                 try {
                     connMgr.unregisterNetworkCallback(networkCallback);
-                } catch (IllegalArgumentException ignored) {
+                } catch (IllegalArgumentException e) {
+                    LimeLog.info("ComputerManagerService unregisterNetworkCallback ignored: " + e.getMessage());
                 }
             }
             networkCallback = null;
@@ -1901,7 +1904,11 @@ public class ComputerManagerService extends Service {
 
         if (discoveryBinder != null) {
             // Unbind from the discovery service
-            unbindService(discoveryServiceConnection);
+            try {
+                unbindService(discoveryServiceConnection);
+            } catch (IllegalArgumentException e) {
+                LimeLog.info("ComputerManagerService unbind discovery ignored: " + e.getMessage());
+            }
         }
 
         // FIXME: Should await termination here but we have timeout issues in HttpURLConnection
@@ -2072,7 +2079,7 @@ public class ComputerManagerService extends Service {
                                 ) {
                                     CacheHelper.writeStringToOutputStream(cacheOut, appList);
                                 } catch (IOException e) {
-                                    e.printStackTrace();
+                                    LimeLog.warning("App list cache write failed for " + computer.uuid + ": " + e.getMessage());
                                 }
 
                                 // Reset empty count if it wasn't empty this time
@@ -2098,7 +2105,7 @@ public class ComputerManagerService extends Service {
                             ComputerManagerListener activeListener = listener;
                             if (activeListener != null && Thread.currentThread() == thread)
                                 activeListener.notifyAppListUnavailable(computer);
-                            e.printStackTrace();
+                            LimeLog.warning("App list polling failed for " + computer.name + ": " + e);
                         } finally {
                             retryStatus = checkRunning && verifiedRunningApp == null;
                             if (runningApp != null) runningApp.cancel(true);

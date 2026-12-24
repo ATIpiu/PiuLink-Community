@@ -103,6 +103,9 @@ public final class StreamLayoutSettings {
                             else editor.remove(key);
                         }
                         editor.apply();
+                        if (index == 0) {
+                            StreamLayout.syncBarEnabled(prefs, StreamLayout.barEnabled(prefs));
+                        }
                         for (StreamLayout field : StreamLayout.values()) {
                             Preference item = group.findPreference(field.key());
                             if (item != null) item.setSummary(field.read(prefs) + " " + field.unit);

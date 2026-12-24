@@ -20,8 +20,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use windows::Win32::Foundation::{E_FAIL, HWND, POINT, POINTL, S_OK};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::Marshal::{
@@ -631,11 +631,15 @@ fn extract_virtual_files_to_staging(data_obj: &IDataObject) -> Vec<String> {
 fn spawn_async_virtual_extraction(
     data_obj: &IDataObject,
     hwnd: HWND,
+    alive: Arc<AtomicBool>,
     notify_msg: u32,
     tx: mpsc::Sender<DropSignal>,
     screen_x: i32,
     screen_y: i32,
 ) -> bool {
+    if !alive.load(Ordering::Acquire) {
+        return false;
+    }
     let Ok(async_cap) = data_obj.cast::<IDataObjectAsyncCapability>() else {
         return false;
     };
@@ -666,6 +670,15 @@ fn spawn_async_virtual_extraction(
             drop(stream);
             if let Ok(obj) = unmarshaled {
                 let paths = extract_virtual_files_to_staging(&obj);
+                if !alive.load(Ordering::Acquire) {
+                    if let Ok(cap) = obj.cast::<IDataObjectAsyncCapability>() {
+                        let _ = unsafe { cap.EndOperation(E_FAIL, None, DROPEFFECT_NONE.0) };
+                    }
+                    if com_ok {
+                        unsafe { CoUninitialize() };
+                    }
+                    return;
+                }
                 let (hr, effect) = if !paths.is_empty() {
                     let _ = tx.send(DropSignal::Dropped {
                         paths,
@@ -680,13 +693,20 @@ fn spawn_async_virtual_extraction(
                 if let Ok(cap) = obj.cast::<IDataObjectAsyncCapability>() {
                     let _ = unsafe { cap.EndOperation(hr, None, effect) };
                 }
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(raw_hwnd as *mut std::ffi::c_void)),
-                        notify_msg,
-                        Default::default(),
-                        Default::default(),
-                    );
+                if alive.load(Ordering::Acquire) {
+                    let target_hwnd = raw_hwnd as *mut std::ffi::c_void;
+                    if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(target_hwnd) }
+                        != 0
+                    {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(target_hwnd)),
+                                notify_msg,
+                                Default::default(),
+                                Default::default(),
+                            );
+                        }
+                    }
                 }
             }
             if com_ok {
@@ -706,10 +726,17 @@ fn spawn_async_virtual_extraction(
 #[implement(IDropTarget)]
 struct StreamWindowDropTarget {
     hwnd: HWND,
+    alive: Arc<AtomicBool>,
     notify_msg: u32,
     allow_virtual: bool,
     hover_file_count: Cell<usize>,
     tx: mpsc::Sender<DropSignal>,
+}
+
+impl Drop for StreamWindowDropTarget {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+    }
 }
 
 impl IDropTarget_Impl for StreamWindowDropTarget_Impl {
@@ -844,6 +871,7 @@ impl IDropTarget_Impl for StreamWindowDropTarget_Impl {
                 if spawn_async_virtual_extraction(
                     obj,
                     self.hwnd,
+                    Arc::clone(&self.alive),
                     self.notify_msg,
                     self.tx.clone(),
                     pt.x,
@@ -910,6 +938,7 @@ pub(super) fn register_drop_target(
     let (tx, rx) = mpsc::channel();
     let target: IDropTarget = StreamWindowDropTarget {
         hwnd: HWND(hwnd),
+        alive: Arc::new(AtomicBool::new(true)),
         notify_msg,
         allow_virtual,
         hover_file_count: Cell::new(0),

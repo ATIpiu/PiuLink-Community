@@ -25,6 +25,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+fn lock_registry(registry: &Mutex<Registry>) -> std::sync::MutexGuard<'_, Registry> {
+    registry.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct LaunchReservation<'a> {
     registry: &'a Mutex<Registry>,
     active: bool,
@@ -33,10 +37,11 @@ struct LaunchReservation<'a> {
 impl Drop for LaunchReservation<'_> {
     fn drop(&mut self) {
         if self.active {
-            let mut registry = self.registry.lock().unwrap();
+            let mut registry = lock_registry(self.registry);
             registry.launching = false;
             registry.launching_owner = None;
             registry.launching_revoked = false;
+            registry.launching_cancel.store(false, Ordering::Release);
         }
     }
 }
@@ -160,12 +165,12 @@ impl Sessions {
             registry: &self.registry,
             active: false,
         };
-        let mut registry = self.registry.lock().unwrap();
+        let mut registry = lock_registry(&self.registry);
         let retired = registry.prune_finished_active();
         if !retired.is_empty() {
             drop(registry);
             drop(retired);
-            registry = self.registry.lock().unwrap();
+            registry = lock_registry(&self.registry);
         }
         if registry.stopping || registry.launching {
             eprintln!(
@@ -174,9 +179,11 @@ impl Sessions {
             );
             return Ok(None);
         }
+        let preempt_cancel = Arc::new(AtomicBool::new(false));
         registry.launching = true;
         registry.launching_owner = Some(owner.to_vec());
         registry.launching_revoked = false;
+        registry.launching_cancel = preempt_cancel.clone();
         reservation.active = true;
         let mut retained = registry
             .application
@@ -231,6 +238,10 @@ impl Sessions {
                 while streams.iter().any(|done| !done.load(Ordering::Acquire))
                     || stop_retained.is_some_and(|app| !app.done.load(Ordering::Acquire))
                 {
+                    if preempt_cancel.load(Ordering::Acquire) {
+                        eprintln!("Session launch rejected (503): preemption wait cancelled");
+                        return Ok(None);
+                    }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         eprintln!("Session launch rejected (503): preemption wait timed out");
@@ -238,12 +249,12 @@ impl Sessions {
                     }
                     thread::sleep(remaining.min(Duration::from_millis(10)));
                 }
-                registry = self.registry.lock().unwrap();
+                registry = lock_registry(&self.registry);
                 let retired = registry.prune_finished_active();
                 if !retired.is_empty() {
                     drop(registry);
                     drop(retired);
-                    registry = self.registry.lock().unwrap();
+                    registry = lock_registry(&self.registry);
                 }
                 if registry.stopping || registry.launching_revoked || registry.active().next().is_some() {
                     eprintln!(
@@ -266,7 +277,13 @@ impl Sessions {
             match (launch, &retained) {
                 (Some(app), None) => (app.id, None),
                 (None, Some(app)) if app.owner == owner => (app.id, None),
-                (None, None) if preempted_app_id.is_some() => (preempted_app_id.unwrap(), None),
+                (None, None) if preempted_app_id.is_some() => {
+                    if let Some(id) = preempted_app_id {
+                        (id, None)
+                    } else {
+                        unreachable!()
+                    }
+                }
                 _ => {
                     eprintln!(
                         "Session launch rejected (503): state mismatch launch={} retained_present={} preempted={}",
@@ -388,7 +405,7 @@ impl Sessions {
         let worker_playing = playing.clone();
         let worker_stop = stop.clone();
         let worker_done = done.clone();
-        let mut registry = self.registry.lock().unwrap();
+        let mut registry = lock_registry(&self.registry);
         let revoked_during_launch = registry.launching_revoked;
         registry.launching = false;
         registry.launching_owner = None;

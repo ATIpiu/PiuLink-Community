@@ -41,8 +41,10 @@ pub fn response(query: &str) -> (u16, Value) {
     if matches!(
         path.components().next(),
         Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), Prefix::DeviceNS(_) | Prefix::Verbatim(_))
-                || (!path.has_root() && path.components().count() == 1)
+            if matches!(
+                prefix.kind(),
+                Prefix::DeviceNS(_) | Prefix::Verbatim(_) | Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _)
+            ) || (!path.has_root() && path.components().count() == 1)
     ) {
         return invalid();
     }
@@ -58,9 +60,16 @@ pub fn response(query: &str) -> (u16, Value) {
         return invalid();
     }
 
+    const MAX_BROWSE_ENTRIES: usize = 1_000;
+    const MAX_BROWSE_SCAN: usize = 10_000;
     let mut entries = Vec::new();
+    let mut truncated = false;
     if let Ok(items) = fs::read_dir(directory) {
-        for entry in items.flatten() {
+        for (scanned, entry) in items.flatten().enumerate() {
+            if scanned >= MAX_BROWSE_SCAN {
+                truncated = true;
+                break;
+            }
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
@@ -88,6 +97,10 @@ pub fn response(query: &str) -> (u16, Value) {
         }
     }
     entries.sort_by_cached_key(|(is_dir, name, _)| (!is_dir, name.to_ascii_lowercase()));
+    if entries.len() > MAX_BROWSE_ENTRIES {
+        entries.truncate(MAX_BROWSE_ENTRIES);
+        truncated = true;
+    }
     let entries: Vec<_> = entries
         .into_iter()
         .map(|(is_dir, name, path)| {
@@ -98,6 +111,7 @@ pub fn response(query: &str) -> (u16, Value) {
         200,
         json!({
             "path":display(directory),
+            "truncated": truncated,
             "parent":directory.parent().map_or_else(String::new, display),
             "entries":entries
         }),

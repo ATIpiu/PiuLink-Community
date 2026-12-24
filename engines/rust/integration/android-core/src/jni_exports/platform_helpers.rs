@@ -10,6 +10,42 @@ use zeroize::Zeroize;
 
 use super::jstr_opt;
 
+fn clear_if_exception(env: &JNIEnv<'_>) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+fn byte_array_or_null<'local>(env: &JNIEnv<'local>, bytes: &[u8]) -> JByteArray<'local> {
+    match env.byte_array_from_slice(bytes) {
+        Ok(arr) => arr,
+        Err(_) => {
+            clear_if_exception(env);
+            JObject::null().into()
+        }
+    }
+}
+
+fn direct_buffer_addr(env: &JNIEnv<'_>, buffer: &JByteBuffer<'_>, expected_len: usize) -> Option<*mut u8> {
+    let cap = match env.get_direct_buffer_capacity(buffer) {
+        Ok(c) => c,
+        Err(_) => {
+            clear_if_exception(env);
+            return None;
+        }
+    };
+    if cap != expected_len {
+        return None;
+    }
+    match env.get_direct_buffer_address(buffer) {
+        Ok(addr) => Some(addr),
+        Err(_) => {
+            clear_if_exception(env);
+            None
+        }
+    }
+}
+
 // === AndroidCryptoProvider JNI ===
 
 #[no_mangle]
@@ -105,10 +141,10 @@ pub extern "system" fn Java_com_limelight_nvstream_http_HostXml_nativeParse<'loc
         )
     };
     let out = if res.bytes.is_null() || res.len == 0 {
-        env.byte_array_from_slice(&[]).unwrap_or_default()
+        byte_array_or_null(&env, &[])
     } else {
         let slice = unsafe { std::slice::from_raw_parts(res.bytes, res.len) };
-        env.byte_array_from_slice(slice).unwrap_or_default()
+        byte_array_or_null(&env, slice)
     };
     unsafe {
         piulink_wire::android_host_xml::pl_android_free_host_xml(res);
@@ -200,10 +236,7 @@ pub extern "system" fn Java_com_limelight_binding_input_touch_RelativeTouchConte
     touch_slop: jint,
 ) -> jboolean {
     let expected = piulink_wire::android_trackpad::pl_android_trackpad_state_size() as usize;
-    if env.get_direct_buffer_capacity(&buffer).unwrap_or(0) != expected {
-        return JNI_FALSE;
-    }
-    let Ok(addr) = env.get_direct_buffer_address(&buffer) else {
+    let Some(addr) = direct_buffer_addr(&env, &buffer, expected) else {
         return JNI_FALSE;
     };
     let ok = unsafe {
@@ -234,10 +267,7 @@ pub extern "system" fn Java_com_limelight_binding_input_touch_RelativeTouchConte
     new_finger: jboolean,
 ) -> jboolean {
     let expected = piulink_wire::android_trackpad::pl_android_trackpad_state_size() as usize;
-    if env.get_direct_buffer_capacity(&buffer).unwrap_or(0) != expected {
-        return JNI_FALSE;
-    }
-    let Ok(addr) = env.get_direct_buffer_address(&buffer) else {
+    let Some(addr) = direct_buffer_addr(&env, &buffer, expected) else {
         return JNI_FALSE;
     };
     let ok = unsafe {

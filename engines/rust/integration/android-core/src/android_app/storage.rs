@@ -1,11 +1,15 @@
 //! Pure-Rust persistent storage for Android computers, preferences, remarks,
-//! connection history, and auto-unlock credentials.
+//! and connection history.
+//!
+//! Sensitive auto-unlock credentials are never stored in Rust plaintext JSON; they
+//! remain exclusively in Java `UnlockCredentialStore` (AndroidKeyStore AES-256-GCM).
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
@@ -164,7 +168,6 @@ pub struct HistoryEntry {
 pub struct PersistedState {
     pub computers: Vec<AndroidComputer>,
     pub prefs: BTreeMap<String, String>,
-    pub unlock_credentials: BTreeMap<String, String>,
     pub history: Vec<HistoryEntry>,
 }
 
@@ -178,24 +181,49 @@ impl AndroidStorage {
         let state_dir = data_dir.join("rust_state");
         let _ = fs::create_dir_all(&state_dir);
         let state_path = state_dir.join("android_state.json");
-        let mut state: PersistedState = fs::read_to_string(&state_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+        let raw_text = fs::read_to_string(&state_path).ok();
+        let had_legacy_secrets = raw_text
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| v.as_object().map(|o| o.contains_key("unlockCredentials")))
+            .unwrap_or(false);
+        let mut state: PersistedState = raw_text
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
         apply_default_prefs(&mut state.prefs);
-        Self { state_path, state }
+        let storage = Self { state_path, state };
+        if had_legacy_secrets {
+            // Scrub any legacy plaintext unlockCredentials left by older versions.
+            let _ = storage.save();
+        }
+        storage
     }
 
     pub fn save(&self) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(&self.state)?;
         let tmp = self.state_path.with_extension("json.tmp");
-        fs::write(&tmp, &bytes).with_context(|| format!("write {}", tmp.display()))?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .with_context(|| format!("open {}", tmp.display()))?;
+        file.write_all(&bytes)
+            .with_context(|| format!("write {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync {}", tmp.display()))?;
+        drop(file);
         fs::rename(&tmp, &self.state_path)
             .with_context(|| format!("rename to {}", self.state_path.display()))?;
         Ok(())
     }
 
-    pub fn upsert_computer(&mut self, mut pc: AndroidComputer) {
+    pub fn upsert_computer(&mut self, mut pc: AndroidComputer) -> Result<()> {
         if let Some(existing) = self
             .state
             .computers
@@ -236,20 +264,19 @@ impl AndroidStorage {
         } else {
             self.state.computers.push(pc);
         }
-        let _ = self.save();
+        self.save()
     }
 
-    pub fn remove_computer(&mut self, uuid: &str) -> bool {
+    pub fn remove_computer(&mut self, uuid: &str) -> Result<bool> {
         let before = self.state.computers.len();
         self.state
             .computers
             .retain(|c| !c.uuid.eq_ignore_ascii_case(uuid));
         let removed = self.state.computers.len() != before;
         if removed {
-            self.state.unlock_credentials.remove(uuid);
-            let _ = self.save();
+            self.save()?;
         }
-        removed
+        Ok(removed)
     }
 
     pub fn find_computer(&self, uuid: &str) -> Option<&AndroidComputer> {
@@ -266,49 +293,42 @@ impl AndroidStorage {
             .find(|c| c.uuid.eq_ignore_ascii_case(uuid))
     }
 
-    pub fn set_remark(&mut self, uuid: &str, remark: &str) {
+    pub fn set_remark(&mut self, uuid: &str, remark: &str) -> Result<()> {
         if let Some(pc) = self.find_computer_mut(uuid) {
             pc.remark = remark.trim().to_string();
-            let _ = self.save();
+            self.save()?;
         }
+        Ok(())
     }
 
-    pub fn set_pref(&mut self, key: &str, val: &str) {
+    pub fn set_pref(&mut self, key: &str, val: &str) -> Result<()> {
         self.state.prefs.insert(key.to_string(), val.to_string());
-        let _ = self.save();
+        self.save()
     }
 
     pub fn get_pref(&self, key: &str) -> Option<&str> {
         self.state.prefs.get(key).map(String::as_str)
     }
 
-    pub fn save_auto_unlock(&mut self, uuid: &str, credential: &str) {
-        self.state
-            .unlock_credentials
-            .insert(uuid.to_string(), credential.to_string());
-        let _ = self.save();
+    pub fn save_auto_unlock(&mut self, _uuid: &str, _credential: &str) -> Result<()> {
+        bail!("plaintext auto-unlock storage disabled; delegate to AndroidKeyStore UnlockCredentialStore")
     }
 
-    pub fn clear_auto_unlock(&mut self, uuid: &str) {
-        self.state.unlock_credentials.remove(uuid);
-        let _ = self.save();
+    pub fn clear_auto_unlock(&mut self, _uuid: &str) -> Result<()> {
+        Ok(())
     }
 
-    pub fn has_auto_unlock(&self, uuid: &str) -> bool {
-        self.state
-            .unlock_credentials
-            .get(uuid)
-            .map(|s| !s.is_empty())
-            .unwrap_or(false)
+    pub fn has_auto_unlock(&self, _uuid: &str) -> bool {
+        false
     }
 
-    pub fn push_history(&mut self, entry: HistoryEntry) {
+    pub fn push_history(&mut self, entry: HistoryEntry) -> Result<()> {
         self.state.history.retain(|h| {
             !(h.uuid.eq_ignore_ascii_case(&entry.uuid) && h.address == entry.address)
         });
         self.state.history.insert(0, entry);
         self.state.history.truncate(30);
-        let _ = self.save();
+        self.save()
     }
 
     pub fn computers_matte_json(&self) -> Vec<serde_json::Value> {
@@ -363,5 +383,33 @@ fn apply_default_prefs(prefs: &mut BTreeMap<String, String>) {
     ];
     for (k, v) in defaults {
         prefs.entry(k.to_string()).or_insert_with(|| v.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_never_persists_plaintext_unlock_credentials_and_scrubs_legacy() {
+        let dir = std::env::temp_dir().join(format!("piulink_storage_test_{}", uuid::Uuid::new_v4()));
+        let state_dir = dir.join("rust_state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let state_path = state_dir.join("android_state.json");
+        fs::write(
+            &state_path,
+            r#"{"computers":[],"prefs":{},"unlockCredentials":{"pc1":"super-secret-password"},"history":[]}"#,
+        )
+        .unwrap();
+
+        let mut storage = AndroidStorage::load(&dir);
+        assert!(storage.save_auto_unlock("pc1", "secret2").is_err());
+        assert!(!storage.has_auto_unlock("pc1"));
+        let on_disk = fs::read_to_string(&state_path).unwrap();
+        assert!(!on_disk.contains("unlockCredentials"));
+        assert!(!on_disk.contains("super-secret-password"));
+        assert!(!on_disk.contains("secret2"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

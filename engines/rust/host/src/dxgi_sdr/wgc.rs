@@ -86,6 +86,7 @@ pub struct Capture {
     deadline: Timer,
     size: SizeInt32,
     pending_encoder_resize: Option<(u32, u32)>,
+    last_recreate: Option<Instant>,
 }
 
 impl Capture {
@@ -196,6 +197,7 @@ impl Capture {
             deadline: Timer::open().context("creating WGC deadline timer")?,
             size,
             pending_encoder_resize: None,
+            last_recreate: None,
         };
         let wake_frame = capture.ready.clone();
         capture.arrived = Some(capture.pool.FrameArrived(&TypedEventHandler::<
@@ -255,12 +257,22 @@ impl Capture {
                 }
             }
             if let Some(frame) = latest {
+                const MIN_RECREATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
                 let content_size = frame.0.ContentSize()?;
-                if content_size.Width <= 0 || content_size.Height <= 0 {
+                if !(2..=16_384).contains(&content_size.Width)
+                    || !(2..=16_384).contains(&content_size.Height)
+                {
                     continue;
                 }
                 if content_size != self.size {
+                    if self
+                        .last_recreate
+                        .is_some_and(|at| at.elapsed() < MIN_RECREATE_INTERVAL)
+                    {
+                        continue;
+                    }
                     self.size = content_size;
+                    self.last_recreate = Some(Instant::now());
                     self.pool.Recreate(
                         &self.winrt_device,
                         self.pixel_format,

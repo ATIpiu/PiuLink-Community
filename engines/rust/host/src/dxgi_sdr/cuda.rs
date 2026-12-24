@@ -51,9 +51,20 @@ macro_rules! cuda_driver {
         }
         impl Driver {
             fn load() -> Result<Self> {
+                const MIN_CUDA_DRIVER_VERSION: i32 = 9000;
                 let library = Library(unsafe {
                     LoadLibraryExW(w!("nvcuda.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?
                 });
+                let version_sym = unsafe { GetProcAddress(library.0, windows::core::s!("cuDriverGetVersion")) }
+                    .context("missing cuDriverGetVersion")?;
+                let get_version: unsafe extern "system" fn(*mut i32) -> i32 =
+                    unsafe { std::mem::transmute(version_sym) };
+                let mut driver_version = 0i32;
+                check(unsafe { get_version(&mut driver_version) }, "cuDriverGetVersion")?;
+                ensure!(
+                    driver_version >= MIN_CUDA_DRIVER_VERSION,
+                    "CUDA driver version {driver_version} below minimum {MIN_CUDA_DRIVER_VERSION}"
+                );
                 Ok(Self {
                     $($field: unsafe {
                         let name = PCSTR::from_raw(concat!($symbol, "\0").as_ptr());

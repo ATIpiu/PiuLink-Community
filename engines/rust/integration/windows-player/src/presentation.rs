@@ -1,11 +1,14 @@
-use crate::d3d_video::{clear_shared_device_if, hardware_device, GpuFrame};
+use crate::d3d_video::{
+    check_and_clear_device_lost, clear_shared_device_if, hardware_device_with_lock,
+    set_preferred_monitor_for_window, GpuFrame,
+};
 use std::{
     ptr,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use windows::{
-    core::{s, Error, Interface, Result, PCSTR},
+    core::{s, Error, Interface, Result, HRESULT, PCSTR},
     Win32::{
         Foundation::{CloseHandle, E_INVALIDARG, E_UNEXPECTED, HANDLE, HWND},
         Graphics::{
@@ -18,6 +21,26 @@ use windows::{
         },
     },
 };
+
+const DEFAULT_FRAME_LATENCY_TIMEOUT_MS: u32 = 16;
+const DXGI_STATUS_OCCLUDED_HR: HRESULT = HRESULT(0x087A_0001u32 as i32);
+
+pub(crate) fn frame_latency_timeout_ms_for_fps(fps: u16) -> u32 {
+    if fps == 0 {
+        return DEFAULT_FRAME_LATENCY_TIMEOUT_MS;
+    }
+    let period_ms = 1000u32 / u32::from(fps);
+    period_ms.clamp(4, 34)
+}
+
+fn format_dxgi_present_result(hr: HRESULT, blit_duration: Duration) -> Result<PresentOutcome> {
+    if hr == DXGI_STATUS_OCCLUDED_HR {
+        Ok(PresentOutcome::Skipped)
+    } else {
+        hr.ok()?;
+        Ok(PresentOutcome::Presented(blit_duration))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PresentOutcome {
@@ -159,13 +182,16 @@ impl Hdr10Metadata {
 static ACTIVE_HDR10_METADATA: Mutex<Option<Hdr10Metadata>> = Mutex::new(None);
 
 pub fn set_active_hdr10_metadata(metadata: Option<Hdr10Metadata>) {
-    if let Ok(mut slot) = ACTIVE_HDR10_METADATA.lock() {
-        *slot = metadata;
-    }
+    let mut slot = ACTIVE_HDR10_METADATA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *slot = metadata;
 }
 
 fn active_hdr10_metadata() -> Option<Hdr10Metadata> {
-    ACTIVE_HDR10_METADATA.lock().ok().and_then(|slot| *slot)
+    *ACTIVE_HDR10_METADATA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 fn check_color_space_support_result(hdr: bool, result: Result<u32>) -> Result<()> {
@@ -192,6 +218,8 @@ fn set_color_space_result(hdr: bool, result: Result<()>) -> Result<()> {
 pub struct D3dPresenter {
     window: HWND,
     color: VideoColor,
+    hdr_tonemap_sdr: bool,
+    frame_latency_timeout_ms: u32,
     inner: Option<PresenterInner>,
     applied_hdr_metadata: Option<Hdr10Metadata>,
 }
@@ -208,7 +236,11 @@ impl Drop for PresenterInner {
     fn drop(&mut self) {
         if !self.frame_latency_waitable.is_invalid() && !self.frame_latency_waitable.0.is_null() {
             unsafe {
-                let _ = CloseHandle(self.frame_latency_waitable);
+                let closed = CloseHandle(self.frame_latency_waitable);
+                debug_assert!(
+                    closed.is_ok(),
+                    "CloseHandle on frame_latency_waitable failed: {closed:?}"
+                );
             }
         }
     }
@@ -233,16 +265,22 @@ impl D3dPresenter {
         if window.0.is_null() {
             return Err(Error::from(E_INVALIDARG));
         }
-        let inner = PresenterInner::new(window, size, color)?;
+        let inner = PresenterInner::new(window, size, color, false)?;
         let mut presenter = Self {
             window,
             color,
+            hdr_tonemap_sdr: false,
+            frame_latency_timeout_ms: DEFAULT_FRAME_LATENCY_TIMEOUT_MS,
             inner: Some(inner),
             applied_hdr_metadata: None,
         };
-        presenter.configure_color_space()?;
+        presenter.configure_color_space_strict()?;
         presenter.sync_hdr_metadata();
         Ok(presenter)
+    }
+
+    pub fn set_target_fps(&mut self, fps: u16) {
+        self.frame_latency_timeout_ms = frame_latency_timeout_ms_for_fps(fps);
     }
 
     /// Display packed two-plane NV12 for SDR or packed P010 for HDR10.
@@ -260,7 +298,12 @@ impl D3dPresenter {
         validate_size(target)?;
         if self.inner.is_none() {
             unsafe {
-                self.inner = Some(PresenterInner::new(self.window, target, self.color)?);
+                self.inner = Some(PresenterInner::new(
+                    self.window,
+                    target,
+                    self.color,
+                    self.hdr_tonemap_sdr,
+                )?);
             }
             self.applied_hdr_metadata = None;
             self.configure_color_space()?;
@@ -273,15 +316,16 @@ impl D3dPresenter {
                     clear_shared_device_if(&old.renderer.device);
                 }
                 unsafe {
-                    self.inner = Some(PresenterInner::new(self.window, target, self.color)?);
+                    self.inner = Some(PresenterInner::new(
+                        self.window,
+                        target,
+                        self.color,
+                        self.hdr_tonemap_sdr,
+                    )?);
                 }
                 self.applied_hdr_metadata = None;
                 self.configure_color_space()?;
                 self.sync_hdr_metadata();
-                // Retry presenting on the recreated presenter. If the current GPU frame still
-                // belongs to the lost device (DXGI_ERROR_UNSUPPORTED) or hits another transient
-                // device-lost error, return Ok(PresentOutcome::Skipped) so the render thread stays
-                // alive without falsely marking the frame as presented.
                 match self.present_gpu_inner(frame, target, vsync) {
                     Ok(outcome) => Ok(outcome),
                     Err(retry_err)
@@ -310,6 +354,7 @@ impl D3dPresenter {
                 .as_mut()
                 .ok_or_else(|| Error::from(E_UNEXPECTED))?;
             if frame.device_raw() != inner.renderer.device.as_raw() as usize {
+                check_and_clear_device_lost(&inner.renderer.device, DXGI_ERROR_UNSUPPORTED);
                 return Err(Error::from(DXGI_ERROR_UNSUPPORTED));
             }
             if !video_color_matches_gpu_format(inner.renderer.color, frame.format()) {
@@ -342,6 +387,7 @@ impl D3dPresenter {
         if needs_color_space {
             self.configure_color_space()?;
         }
+        let latency_timeout = self.frame_latency_timeout_ms;
         let inner = self
             .inner
             .as_mut()
@@ -352,7 +398,7 @@ impl D3dPresenter {
             {
                 let _ = windows_sys::Win32::System::Threading::WaitForSingleObjectEx(
                     inner.frame_latency_waitable.0,
-                    16,
+                    latency_timeout,
                     0,
                 );
             }
@@ -361,14 +407,14 @@ impl D3dPresenter {
             } else {
                 DXGI_PRESENT(0)
             };
-            measure_blit_excluding_present(
-                || {
-                    let back_buffer: ID3D11Texture2D = inner.chain.GetBuffer(0)?;
-                    inner.renderer.blit_gpu(frame, target, &back_buffer)
-                },
-                || inner.chain.Present(u32::from(vsync), present_flags).ok(),
-            )
-            .map(PresentOutcome::Presented)
+            let blit_started = Instant::now();
+            {
+                let back_buffer: ID3D11Texture2D = inner.chain.GetBuffer(0)?;
+                inner.renderer.blit_gpu(frame, target, &back_buffer)?;
+            }
+            let blit_duration = blit_started.elapsed();
+            let present_hr = inner.chain.Present(u32::from(vsync), present_flags);
+            format_dxgi_present_result(present_hr, blit_duration)
         }
     }
 
@@ -376,7 +422,8 @@ impl D3dPresenter {
     /// with the duration spent on texture upload and shader blit ONLY (excluding
     /// `IDXGISwapChain::Present` VSync wait) so `render_ms` telemetry reflects GPU
     /// blit cost rather than display refresh pacing, or `PresentOutcome::Skipped`
-    /// when presentation was skipped due to a transient swap-chain resize refusal.
+    /// when presentation was skipped due to a transient swap-chain resize refusal
+    /// or `DXGI_STATUS_OCCLUDED`.
     pub fn present_with_vsync(
         &mut self,
         data: &[u8],
@@ -387,7 +434,12 @@ impl D3dPresenter {
         validate_size(target)?;
         if self.inner.is_none() {
             unsafe {
-                self.inner = Some(PresenterInner::new(self.window, target, self.color)?);
+                self.inner = Some(PresenterInner::new(
+                    self.window,
+                    target,
+                    self.color,
+                    self.hdr_tonemap_sdr,
+                )?);
             }
             self.applied_hdr_metadata = None;
             self.configure_color_space()?;
@@ -400,8 +452,12 @@ impl D3dPresenter {
                     clear_shared_device_if(&old.renderer.device);
                 }
                 unsafe {
-                    // Drop the old swap chain before creating a replacement on the same HWND.
-                    self.inner = Some(PresenterInner::new(self.window, target, self.color)?);
+                    self.inner = Some(PresenterInner::new(
+                        self.window,
+                        target,
+                        self.color,
+                        self.hdr_tonemap_sdr,
+                    )?);
                 }
                 self.applied_hdr_metadata = None;
                 self.configure_color_space()?;
@@ -451,6 +507,7 @@ impl D3dPresenter {
         if needs_color_space {
             self.configure_color_space()?;
         }
+        let latency_timeout = self.frame_latency_timeout_ms;
         let inner = self
             .inner
             .as_mut()
@@ -461,7 +518,7 @@ impl D3dPresenter {
             {
                 let _ = windows_sys::Win32::System::Threading::WaitForSingleObjectEx(
                     inner.frame_latency_waitable.0,
-                    16,
+                    latency_timeout,
                     0,
                 );
             }
@@ -470,24 +527,27 @@ impl D3dPresenter {
             } else {
                 DXGI_PRESENT(0)
             };
-            measure_blit_excluding_present(
-                || {
-                    let back_buffer: ID3D11Texture2D = inner.chain.GetBuffer(0)?;
-                    inner.renderer.blit(data, source, target, &back_buffer)
-                },
-                || inner.chain.Present(u32::from(vsync), present_flags).ok(),
-            )
-            .map(PresentOutcome::Presented)
+            let blit_started = Instant::now();
+            {
+                let back_buffer: ID3D11Texture2D = inner.chain.GetBuffer(0)?;
+                inner.renderer.blit(data, source, target, &back_buffer)?;
+            }
+            let blit_duration = blit_started.elapsed();
+            let present_hr = inner.chain.Present(u32::from(vsync), present_flags);
+            format_dxgi_present_result(present_hr, blit_duration)
         }
     }
 
-    /// Recheck after the viewport changes monitors or Windows toggles HDR.
-    pub fn configure_color_space(&self) -> Result<()> {
+    fn configure_color_space_strict(&self) -> Result<()> {
         let Some(inner) = self.inner.as_ref() else {
             return Err(Error::from(E_UNEXPECTED));
         };
-        let hdr = inner.renderer.color.hdr();
-        let (_, _, _, space) = inner.renderer.color.format();
+        let hdr = inner.renderer.color.hdr() && !self.hdr_tonemap_sdr;
+        let space = if self.hdr_tonemap_sdr {
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        } else {
+            inner.renderer.color.format().3
+        };
         unsafe {
             check_color_space_support_result(hdr, inner.chain.CheckColorSpaceSupport(space))?;
             set_color_space_result(hdr, inner.chain.SetColorSpace1(space))?;
@@ -500,8 +560,85 @@ impl D3dPresenter {
         }
     }
 
-    fn sync_hdr_metadata(&mut self) {
+    /// Recheck after the viewport changes monitors or Windows toggles HDR.
+    /// When an HDR stream moves to an SDR display (or Windows HDR is turned off),
+    /// transparently downgrade to an SDR swap chain with ST.2084->BT.709 tone mapping.
+    pub fn configure_color_space(&mut self) -> Result<()> {
         if !self.color.hdr() {
+            return self.configure_color_space_strict();
+        }
+        let target = self
+            .inner
+            .as_ref()
+            .map(|i| i.size)
+            .ok_or_else(|| Error::from(E_UNEXPECTED))?;
+        if self.hdr_tonemap_sdr {
+            // Probe whether HDR became available again (e.g. moved back to an HDR monitor).
+            let mut probe_sdr_only = false;
+            if let Some(inner) = self.inner.as_ref() {
+                let hdr_space = self.color.format().3;
+                let can_hdr = unsafe {
+                    check_color_space_support_result(
+                        true,
+                        inner.chain.CheckColorSpaceSupport(hdr_space),
+                    )
+                    .is_ok()
+                };
+                if can_hdr {
+                    self.inner = None;
+                    unsafe {
+                        if let Ok(rebuilt) =
+                            PresenterInner::new(self.window, target, self.color, false)
+                        {
+                            self.inner = Some(rebuilt);
+                            self.hdr_tonemap_sdr = false;
+                            if self.configure_color_space_strict().is_ok() {
+                                self.applied_hdr_metadata = None;
+                                self.sync_hdr_metadata();
+                                return Ok(());
+                            }
+                        }
+                    }
+                    probe_sdr_only = true;
+                }
+            }
+            if probe_sdr_only || self.inner.is_none() {
+                self.inner = None;
+                self.hdr_tonemap_sdr = true;
+                unsafe {
+                    self.inner =
+                        Some(PresenterInner::new(self.window, target, self.color, true)?);
+                }
+            }
+            return self.configure_color_space_strict();
+        }
+
+        match self.configure_color_space_strict() {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.code(),
+                    DXGI_ERROR_UNSUPPORTED | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+                ) =>
+            {
+                eprintln!(
+                    "[piulink-windows-player] HDR color space unavailable on current monitor; enabling SDR tone-mapping swap chain"
+                );
+                self.inner = None;
+                self.hdr_tonemap_sdr = true;
+                unsafe {
+                    self.inner =
+                        Some(PresenterInner::new(self.window, target, self.color, true)?);
+                }
+                self.applied_hdr_metadata = None;
+                self.configure_color_space_strict()
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn sync_hdr_metadata(&mut self) {
+        if !self.color.hdr() || self.hdr_tonemap_sdr {
             return;
         }
         let Some(meta) = active_hdr10_metadata() else {
@@ -532,8 +669,14 @@ unsafe fn apply_swapchain_hdr10_metadata(chain: &IDXGISwapChain3, metadata: Hdr1
 }
 
 impl PresenterInner {
-    unsafe fn new(window: HWND, size: (u32, u32), color: VideoColor) -> Result<Self> {
-        let renderer = VideoProcessor::new(color)?;
+    unsafe fn new(
+        window: HWND,
+        size: (u32, u32),
+        color: VideoColor,
+        hdr_tonemap_sdr: bool,
+    ) -> Result<Self> {
+        set_preferred_monitor_for_window(window);
+        let renderer = VideoProcessor::new_with_tonemap(color, hdr_tonemap_sdr)?;
         if let Ok(dxgi_device1) = renderer.device.cast::<IDXGIDevice1>() {
             let _ = dxgi_device1.SetMaximumFrameLatency(1);
         }
@@ -551,7 +694,11 @@ impl PresenterInner {
             })
             .is_ok()
             && tearing_flag.as_bool();
-        let (_, _, format, _) = color.format();
+        let format = if hdr_tonemap_sdr {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        } else {
+            color.format().2
+        };
         let chain: IDXGISwapChain3 = factory
             .CreateSwapChainForHwnd(
                 &renderer.device,
@@ -673,6 +820,38 @@ float4 ps_y410(VsOut i) : SV_Target {
     float v = (p.b * 1023.0 - 512.0) / 896.0;
     return bt2020_to_rgb(y, u, v);
 }
+
+float4 ps_rgba(VsOut i) : SV_Target {
+    return float4(tex_y.Sample(linear_clamp, i.uv).rgb, 1.0);
+}
+
+float3 pq_to_linear(float3 pq) {
+    float3 p = pow(max(pq, 0.0), 1.0 / 78.840625);
+    float3 num = max(p - 0.8359375, 0.0);
+    float3 den = max(18.8515625 - 18.6875 * p, 1e-5);
+    return pow(num / den, 1.0 / 0.1593017578125) * 100.0;
+}
+
+float3 bt2020_linear_to_bt709_sdr(float3 rgb2020) {
+    float3 rgb709 = float3(
+        dot(rgb2020, float3(1.6605, -0.5876, -0.0728)),
+        dot(rgb2020, float3(-0.1246, 1.1329, -0.0083)),
+        dot(rgb2020, float3(-0.0182, -0.1006, 1.1187))
+    );
+    rgb709 = max(rgb709, 0.0);
+    float3 mapped = rgb709 / (1.0 + rgb709);
+    return saturate(pow(mapped, 1.0 / 2.2));
+}
+
+float4 ps_p010_tonemap_sdr(VsOut i) : SV_Target {
+    float3 pq = ps_p010(i).rgb;
+    return float4(bt2020_linear_to_bt709_sdr(pq_to_linear(pq)), 1.0);
+}
+
+float4 ps_y410_tonemap_sdr(VsOut i) : SV_Target {
+    float3 pq = ps_y410(i).rgb;
+    return float4(bt2020_linear_to_bt709_sdr(pq_to_linear(pq)), 1.0);
+}
 "#;
 
 unsafe fn compile_shader(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
@@ -714,18 +893,27 @@ struct GpuSrvEntry {
     format: DXGI_FORMAT,
     _texture: ID3D11Texture2D,
     y_srv: ID3D11ShaderResourceView,
-    uv_srv: ID3D11ShaderResourceView,
+    uv_srv: Option<ID3D11ShaderResourceView>,
 }
 
 fn video_color_matches_gpu_format(color: VideoColor, format: DXGI_FORMAT) -> bool {
+    if matches!(
+        color,
+        VideoColor::Bt709Limited444 | VideoColor::Bt709Full444
+    ) && format == DXGI_FORMAT_B8G8R8A8_UNORM
+    {
+        return true;
+    }
     !color.packed_444() && color.format().0 == format
 }
 
 struct VideoProcessor {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    context_lock: Option<Arc<Mutex<()>>>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
+    ps_rgba: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     color: VideoColor,
     inputs: Option<InputTextures>,
@@ -741,25 +929,38 @@ struct InputTextures {
 }
 
 impl VideoProcessor {
+    #[allow(dead_code)]
     unsafe fn new(color: VideoColor) -> Result<Self> {
-        let (device, context) = hardware_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT)?;
+        Self::new_with_tonemap(color, false)
+    }
+
+    unsafe fn new_with_tonemap(color: VideoColor, hdr_tonemap_sdr: bool) -> Result<Self> {
+        let (device, context, context_lock) =
+            hardware_device_with_lock(D3D11_CREATE_DEVICE_BGRA_SUPPORT)?;
         let vs_blob = compile_shader(s!("vs_main"), s!("vs_4_0"))?;
         let mut vs = None;
         device.CreateVertexShader(shader_bytes(&vs_blob), None, Some(&mut vs))?;
         let vs = vs.ok_or_else(|| Error::from(E_UNEXPECTED))?;
 
-        let ps_entry = match color {
-            VideoColor::Bt709Limited => s!("ps_nv12_limited"),
-            VideoColor::Bt709Full => s!("ps_nv12_full"),
-            VideoColor::Hdr10 => s!("ps_p010"),
-            VideoColor::Bt709Limited444 => s!("ps_ayuv_limited"),
-            VideoColor::Bt709Full444 => s!("ps_ayuv_full"),
-            VideoColor::Hdr10444 => s!("ps_y410"),
+        let ps_entry = match (color, hdr_tonemap_sdr) {
+            (VideoColor::Bt709Limited, _) => s!("ps_nv12_limited"),
+            (VideoColor::Bt709Full, _) => s!("ps_nv12_full"),
+            (VideoColor::Hdr10, false) => s!("ps_p010"),
+            (VideoColor::Hdr10, true) => s!("ps_p010_tonemap_sdr"),
+            (VideoColor::Bt709Limited444, _) => s!("ps_ayuv_limited"),
+            (VideoColor::Bt709Full444, _) => s!("ps_ayuv_full"),
+            (VideoColor::Hdr10444, false) => s!("ps_y410"),
+            (VideoColor::Hdr10444, true) => s!("ps_y410_tonemap_sdr"),
         };
         let ps_blob = compile_shader(ps_entry, s!("ps_4_0"))?;
         let mut ps = None;
         device.CreatePixelShader(shader_bytes(&ps_blob), None, Some(&mut ps))?;
         let ps = ps.ok_or_else(|| Error::from(E_UNEXPECTED))?;
+
+        let ps_rgba_blob = compile_shader(s!("ps_rgba"), s!("ps_4_0"))?;
+        let mut ps_rgba = None;
+        device.CreatePixelShader(shader_bytes(&ps_rgba_blob), None, Some(&mut ps_rgba))?;
+        let ps_rgba = ps_rgba.ok_or_else(|| Error::from(E_UNEXPECTED))?;
 
         let mut sampler = None;
         device.CreateSamplerState(
@@ -778,8 +979,10 @@ impl VideoProcessor {
         Ok(Self {
             device,
             context,
+            context_lock,
             vs,
             ps,
+            ps_rgba,
             sampler,
             color,
             inputs: None,
@@ -795,21 +998,27 @@ impl VideoProcessor {
     unsafe fn gpu_srvs_for(
         &mut self,
         frame: &GpuFrame,
-    ) -> Result<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)> {
+    ) -> Result<(
+        ID3D11ShaderResourceView,
+        Option<ID3D11ShaderResourceView>,
+        bool,
+    )> {
         if !video_color_matches_gpu_format(self.color, frame.format()) {
             return Err(Error::from(DXGI_ERROR_UNSUPPORTED));
         }
+        let is_rgba = frame.format() == DXGI_FORMAT_B8G8R8A8_UNORM;
         // Release cached SRVs and textures from previous resolutions/formats immediately.
         self.gpu_srvs.retain(|e| {
             e.width == frame.width && e.height == frame.height && e.format == frame.format()
         });
         let raw = frame.texture().as_raw() as usize;
         if let Some(entry) = self.gpu_srvs.iter().find(|e| e.texture_raw == raw) {
-            return Ok((entry.y_srv.clone(), entry.uv_srv.clone()));
+            return Ok((entry.y_srv.clone(), entry.uv_srv.clone(), is_rgba));
         }
         let (y_fmt, uv_fmt) = match frame.format() {
-            DXGI_FORMAT_NV12 => (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM),
-            DXGI_FORMAT_P010 => (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM),
+            DXGI_FORMAT_NV12 => (DXGI_FORMAT_R8_UNORM, Some(DXGI_FORMAT_R8G8_UNORM)),
+            DXGI_FORMAT_P010 => (DXGI_FORMAT_R16_UNORM, Some(DXGI_FORMAT_R16G16_UNORM)),
+            DXGI_FORMAT_B8G8R8A8_UNORM => (DXGI_FORMAT_B8G8R8A8_UNORM, None),
             _ => return Err(Error::from(DXGI_ERROR_UNSUPPORTED)),
         };
         let mut y_srv = None;
@@ -828,22 +1037,27 @@ impl VideoProcessor {
             Some(&mut y_srv),
         )?;
         let y_srv = y_srv.ok_or_else(|| Error::from(E_UNEXPECTED))?;
-        let mut uv_srv = None;
-        self.device.CreateShaderResourceView(
-            frame.texture(),
-            Some(&D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: uv_fmt,
-                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 1,
-                    },
-                },
-            }),
-            Some(&mut uv_srv),
-        )?;
-        let uv_srv = uv_srv.ok_or_else(|| Error::from(E_UNEXPECTED))?;
+        let uv_srv = match uv_fmt {
+            Some(uv_fmt) => {
+                let mut uv_srv = None;
+                self.device.CreateShaderResourceView(
+                    frame.texture(),
+                    Some(&D3D11_SHADER_RESOURCE_VIEW_DESC {
+                        Format: uv_fmt,
+                        ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: 1,
+                            },
+                        },
+                    }),
+                    Some(&mut uv_srv),
+                )?;
+                Some(uv_srv.ok_or_else(|| Error::from(E_UNEXPECTED))?)
+            }
+            None => None,
+        };
         if self.gpu_srvs.len() >= 8 {
             self.gpu_srvs.remove(0);
         }
@@ -856,7 +1070,7 @@ impl VideoProcessor {
             y_srv: y_srv.clone(),
             uv_srv: uv_srv.clone(),
         });
-        Ok((y_srv, uv_srv))
+        Ok((y_srv, uv_srv, is_rgba))
     }
 
     unsafe fn blit_gpu(
@@ -865,8 +1079,13 @@ impl VideoProcessor {
         target: (u32, u32),
         destination: &ID3D11Texture2D,
     ) -> Result<()> {
-        let (y_srv, uv_srv) = self.gpu_srvs_for(frame)?;
-        self.draw_planes(y_srv, Some(uv_srv), target, destination)
+        let (y_srv, uv_srv, is_rgba) = self.gpu_srvs_for(frame)?;
+        let ps = if is_rgba {
+            self.ps_rgba.clone()
+        } else {
+            self.ps.clone()
+        };
+        self.draw_planes(y_srv, uv_srv, target, destination, &ps)
     }
 
     unsafe fn draw_planes(
@@ -875,6 +1094,7 @@ impl VideoProcessor {
         uv_srv: Option<ID3D11ShaderResourceView>,
         target: (u32, u32),
         destination: &ID3D11Texture2D,
+        ps: &ID3D11PixelShader,
     ) -> Result<()> {
         let key = destination.as_raw() as usize;
         let rtv = match &self.cached_rtv {
@@ -898,12 +1118,16 @@ impl VideoProcessor {
             MaxDepth: 1.0,
         };
         let srvs = [Some(y_srv), uv_srv];
+        let _ctx_guard = self
+            .context_lock
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         self.context.OMSetRenderTargets(Some(&[Some(rtv)]), None);
         self.context.RSSetViewports(Some(&[viewport]));
         self.context
             .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         self.context.VSSetShader(&self.vs, None);
-        self.context.PSSetShader(&self.ps, None);
+        self.context.PSSetShader(ps, None);
         self.context
             .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
         self.context.PSSetShaderResources(0, Some(&srvs));
@@ -944,22 +1168,30 @@ impl VideoProcessor {
             .ok_or_else(|| Error::from(E_UNEXPECTED))?;
 
         let y_bytes = (stride * source.1) as usize;
-        upload_dynamic_plane(&self.context, &active.y, &data[..y_bytes], stride, source.1)?;
-        if let Some((uv_tex, _)) = &active.uv {
-            upload_dynamic_plane(
-                &self.context,
-                uv_tex,
-                &data[y_bytes..],
-                stride,
-                source.1 / 2,
-            )?;
+        {
+            let _ctx_guard = self
+                .context_lock
+                .as_ref()
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            upload_dynamic_plane(&self.context, &active.y, &data[..y_bytes], stride, source.1)?;
+            if let Some((uv_tex, _)) = &active.uv {
+                upload_dynamic_plane(
+                    &self.context,
+                    uv_tex,
+                    &data[y_bytes..],
+                    stride,
+                    source.1 / 2,
+                )?;
+            }
         }
 
+        let ps = self.ps.clone();
         self.draw_planes(
             active.y_srv.clone(),
             active.uv.as_ref().map(|(_, srv)| srv.clone()),
             target,
             destination,
+            &ps,
         )
     }
 
@@ -1361,5 +1593,34 @@ mod tests {
             VideoColor::Hdr10444,
             DXGI_FORMAT_Y410
         ));
+        assert!(video_color_matches_gpu_format(
+            VideoColor::Bt709Limited444,
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        ));
+    }
+
+    #[test]
+    fn frame_latency_timeout_and_occluded_status_are_handled_cleanly() {
+        assert_eq!(frame_latency_timeout_ms_for_fps(240), 4);
+        assert_eq!(frame_latency_timeout_ms_for_fps(144), 6);
+        assert_eq!(frame_latency_timeout_ms_for_fps(60), 16);
+        assert_eq!(frame_latency_timeout_ms_for_fps(30), 33);
+        assert_eq!(
+            format_dxgi_present_result(DXGI_STATUS_OCCLUDED_HR, Duration::from_millis(1)).unwrap(),
+            PresentOutcome::Skipped
+        );
+        assert_eq!(
+            format_dxgi_present_result(HRESULT(0), Duration::from_millis(2)).unwrap(),
+            PresentOutcome::Presented(Duration::from_millis(2))
+        );
+    }
+
+    #[test]
+    fn hdr_sdr_tonemap_shaders_compile_cleanly() {
+        unsafe {
+            assert!(compile_shader(s!("ps_p010_tonemap_sdr"), s!("ps_4_0")).is_ok());
+            assert!(compile_shader(s!("ps_y410_tonemap_sdr"), s!("ps_4_0")).is_ok());
+            assert!(compile_shader(s!("ps_rgba"), s!("ps_4_0")).is_ok());
+        }
     }
 }

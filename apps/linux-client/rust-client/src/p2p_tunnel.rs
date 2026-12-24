@@ -15,7 +15,10 @@ use rsa::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::mpsc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
@@ -369,20 +372,29 @@ pub fn resolve_presence_concurrent(
     configured_servers: &[String],
 ) -> Result<(String, ResolvedPresence)> {
     let candidates = build_candidate_servers(&invite.service_base, configured_servers);
-    let total = candidates.len();
     let (tx, rx) = mpsc::channel::<Result<(String, ResolvedPresence)>>();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut spawned = 0usize;
+    let mut spawn_errors = Vec::new();
 
     for server in candidates {
         let tx = tx.clone();
+        let cancel = Arc::clone(&cancelled);
         let room = invite.room.clone();
         let expected_host_id = invite.host_id.clone();
-        let _ = thread::Builder::new()
+        match thread::Builder::new()
             .name("piulink-v1-resolve".to_string())
             .spawn(move || {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 let res = (|| -> Result<(String, ResolvedPresence)> {
                     let (mut presence, _): (ResolvedPresence, _) =
                         post_rendezvous_at(&server, &room, "v1", "resolve", None)
                             .map_err(|e| anyhow!(e.message))?;
+                    if cancel.load(Ordering::Acquire) {
+                        bail!("cancelled after peer won");
+                    }
                     if !presence.host_id.eq_ignore_ascii_case(&expected_host_id) {
                         bail!("rendezvous v1/resolve hostId mismatch from {server}");
                     }
@@ -396,15 +408,23 @@ pub fn resolve_presence_concurrent(
                     }
                     Ok((server.clone(), presence))
                 })();
-                let _ = tx.send(res);
-            });
+                if !cancel.load(Ordering::Acquire) {
+                    let _ = tx.send(res);
+                }
+            }) {
+            Ok(_) => spawned += 1,
+            Err(err) => spawn_errors.push(format!("failed to spawn resolve probe: {err}")),
+        }
     }
     drop(tx);
 
-    let mut errors = Vec::new();
-    for _ in 0..total {
+    let mut errors = spawn_errors;
+    for _ in 0..spawned {
         match rx.recv() {
-            Ok(Ok(winner)) => return Ok(winner),
+            Ok(Ok(winner)) => {
+                cancelled.store(true, Ordering::Release);
+                return Ok(winner);
+            }
             Ok(Err(err)) => errors.push(err.to_string()),
             Err(_) => break,
         }
@@ -418,34 +438,48 @@ pub fn resolve_presence_concurrent(
 
 /// Races read-only `POST v2/identity` concurrently across `candidates`, returning the first
 /// responding server and its isolated HTTP `Date` clock anchor immediately so slow/dead
-/// serversneither block negotiation nor overwrite the winning server's clock anchor.
+/// servers neither block negotiation nor overwrite the winning server's clock anchor.
 fn race_identity(
     candidates: &[String],
     room: &str,
 ) -> Result<(String, PeerInfo, Option<(i64, Instant)>)> {
-    let total = candidates.len();
     let (tx, rx) =
         mpsc::channel::<Result<(String, PeerInfo, Option<(i64, Instant)>)>>();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut spawned = 0usize;
+    let mut spawn_errors = Vec::new();
 
     for server in candidates {
         let tx = tx.clone();
+        let cancel = Arc::clone(&cancelled);
         let server = server.clone();
         let room = room.to_string();
-        let _ = thread::Builder::new()
+        match thread::Builder::new()
             .name("piulink-v2-identity".to_string())
             .spawn(move || {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 let res = post_rendezvous_at::<PeerInfo>(&server, &room, "v2", "identity", None)
                     .map(|(peer, clock)| (server, peer, clock))
                     .map_err(|e| anyhow!(e.message));
-                let _ = tx.send(res);
-            });
+                if !cancel.load(Ordering::Acquire) {
+                    let _ = tx.send(res);
+                }
+            }) {
+            Ok(_) => spawned += 1,
+            Err(err) => spawn_errors.push(format!("failed to spawn identity probe: {err}")),
+        }
     }
     drop(tx);
 
-    let mut errors = Vec::new();
-    for _ in 0..total {
+    let mut errors = spawn_errors;
+    for _ in 0..spawned {
         match rx.recv() {
-            Ok(Ok(winner)) => return Ok(winner),
+            Ok(Ok(winner)) => {
+                cancelled.store(true, Ordering::Release);
+                return Ok(winner);
+            }
             Ok(Err(err)) => errors.push(err.to_string()),
             Err(_) => break,
         }

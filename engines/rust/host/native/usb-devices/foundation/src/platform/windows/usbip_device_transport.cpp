@@ -163,6 +163,9 @@ namespace platf {
             return ret_submit(seq, value.stall ? kEpipe : 0, value.data);
           });
         }
+        if (static_cast<std::size_t>(kHeaderBytes) + urb.transfer_buffer_length > wire.size()) {
+          return fail_protocol("submit out bounds", 0, &wire);
+        }
         auto value = model->interrupt(urb.endpoint, false, std::span(wire).subspan(kHeaderBytes, urb.transfer_buffer_length));
         auto ack = ret_submit(urb.sequence, value.stall ? kEpipe : 0, {});
         if (!value.stall && ack.size() >= 28) for (int i=0; i<4; ++i) ack[24+i] = (urb.transfer_buffer_length >> (24-8*i)) & 255;

@@ -62,14 +62,26 @@ int pl_mobile_send_file(const char* host,
 namespace {
 
 std::mutex g_tunnelMutex;
-std::unordered_map<int32_t, void*> g_tunnels;
+std::unordered_map<int32_t, std::shared_ptr<void>> g_tunnels;
 int32_t g_nextHandle = 1;
 
 std::mutex g_uploadMutex;
 std::unordered_map<int32_t, std::shared_ptr<std::atomic<bool>>> g_uploadCancelFlags;
 
-int32_t InsertSession(void* session) {
+std::shared_ptr<void> WrapSession(void* session) {
     if (session == nullptr) {
+        return nullptr;
+    }
+    return std::shared_ptr<void>(session, [](void* p) {
+        if (p != nullptr) {
+            pl_tunnel_stop(p);
+        }
+    });
+}
+
+int32_t InsertSession(void* session) {
+    auto wrapped = WrapSession(session);
+    if (!wrapped) {
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_tunnelMutex);
@@ -83,8 +95,28 @@ int32_t InsertSession(void* session) {
             g_nextHandle = 1;
         }
     }
-    g_tunnels.emplace(handle, session);
+    g_tunnels.emplace(handle, std::move(wrapped));
     return handle;
+}
+
+std::shared_ptr<void> LookupSession(int32_t handle) {
+    std::lock_guard<std::mutex> lock(g_tunnelMutex);
+    auto it = g_tunnels.find(handle);
+    if (it == g_tunnels.end()) {
+        return nullptr;
+    }
+    return it->second;
+}
+
+std::shared_ptr<void> TakeSession(int32_t handle) {
+    std::lock_guard<std::mutex> lock(g_tunnelMutex);
+    auto it = g_tunnels.find(handle);
+    if (it == g_tunnels.end()) {
+        return nullptr;
+    }
+    auto session = std::move(it->second);
+    g_tunnels.erase(it);
+    return session;
 }
 
 bool ExtractUtf8String(napi_env env, napi_value value, std::string& out) {
@@ -127,11 +159,15 @@ bool ExtractBytes(napi_env env, napi_value value, std::vector<uint8_t>& out) {
         void* data = nullptr;
         napi_value ab = nullptr;
         size_t offset = 0;
-        if (napi_get_typedarray_info(env, value, &taType, &len, &data, &ab, &offset) == napi_ok &&
-            data != nullptr && len > 0) {
-            const auto* bytes = static_cast<const uint8_t*>(data);
-            out.assign(bytes, bytes + len);
-            return true;
+        if (napi_get_typedarray_info(env, value, &taType, &len, &data, &ab, &offset) == napi_ok) {
+            if (len == 0) {
+                return true;
+            }
+            if (data != nullptr) {
+                const auto* bytes = static_cast<const uint8_t*>(data);
+                out.assign(bytes, bytes + len);
+                return true;
+            }
         }
         return false;
     }
@@ -139,11 +175,15 @@ bool ExtractBytes(napi_env env, napi_value value, std::vector<uint8_t>& out) {
     if (napi_is_arraybuffer(env, value, &isArrayBuffer) == napi_ok && isArrayBuffer) {
         void* data = nullptr;
         size_t len = 0;
-        if (napi_get_arraybuffer_info(env, value, &data, &len) == napi_ok &&
-            data != nullptr && len > 0) {
-            const auto* bytes = static_cast<const uint8_t*>(data);
-            out.assign(bytes, bytes + len);
-            return true;
+        if (napi_get_arraybuffer_info(env, value, &data, &len) == napi_ok) {
+            if (len == 0) {
+                return true;
+            }
+            if (data != nullptr) {
+                const auto* bytes = static_cast<const uint8_t*>(data);
+                out.assign(bytes, bytes + len);
+                return true;
+            }
         }
         return false;
     }
@@ -169,12 +209,113 @@ napi_value MakeString(napi_env env, const char* s) {
     return res;
 }
 
+napi_value MakeError(napi_env env, const std::string& message) {
+    napi_value msg = MakeString(env, message.empty() ? "Tunnel native operation failed" : message.c_str());
+    napi_value err = nullptr;
+    if (napi_create_error(env, nullptr, msg, &err) != napi_ok || err == nullptr) {
+        return msg;
+    }
+    return err;
+}
+
+void ResolveDeferredChecked(napi_env env, napi_deferred deferred, napi_value value, const char* op) {
+    napi_status st = napi_resolve_deferred(env, deferred, value);
+    if (st != napi_ok) {
+        LOGE("%{public}s: napi_resolve_deferred failed status=%{public}d", op, static_cast<int>(st));
+    }
+}
+
+void RejectDeferredChecked(napi_env env, napi_deferred deferred, const std::string& message, const char* op) {
+    napi_status st = napi_reject_deferred(env, deferred, MakeError(env, message));
+    if (st != napi_ok) {
+        LOGE("%{public}s: napi_reject_deferred failed status=%{public}d", op, static_cast<int>(st));
+    }
+}
+
 napi_value MakeSendFileResult(napi_env env, int32_t code, const std::string& error) {
     napi_value obj = nullptr;
     napi_create_object(env, &obj);
     napi_set_named_property(env, obj, "code", MakeInt32(env, code));
     napi_set_named_property(env, obj, "error", MakeString(env, error.c_str()));
     return obj;
+}
+
+struct StartJsonAsyncContext {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string configJson;
+    void* session = nullptr;
+    std::string errorMsg;
+};
+
+void StartJsonExecute(napi_env /*env*/, void* data) {
+    auto* ctx = static_cast<StartJsonAsyncContext*>(data);
+    char* errOut = nullptr;
+    ctx->session = pl_tunnel_start_json(ctx->configJson.c_str(), &errOut);
+    if (errOut != nullptr) {
+        ctx->errorMsg.assign(errOut);
+        pl_tunnel_free_string(errOut);
+    }
+}
+
+void StartJsonComplete(napi_env env, napi_status status, void* data) {
+    auto* ctx = static_cast<StartJsonAsyncContext*>(data);
+    if (!ctx->errorMsg.empty()) {
+        LOGE("pl_tunnel_start_json failed (len=%{public}zu): %{private}s",
+             ctx->errorMsg.size(), ctx->errorMsg.c_str());
+    }
+    if (status == napi_ok && ctx->session != nullptr) {
+        int32_t handle = InsertSession(ctx->session);
+        ctx->session = nullptr;
+        if (handle > 0) {
+            LOGI("tunnelStartJson started async handle=%{public}d", handle);
+            ResolveDeferredChecked(env, ctx->deferred, MakeInt32(env, handle), "StartJsonComplete");
+        } else {
+            RejectDeferredChecked(env, ctx->deferred, "Failed to register tunnel session", "StartJsonComplete");
+        }
+    } else {
+        if (ctx->session != nullptr) {
+            pl_tunnel_stop(ctx->session);
+            ctx->session = nullptr;
+        }
+        std::string err = !ctx->errorMsg.empty()
+            ? ctx->errorMsg
+            : (status == napi_cancelled ? "tunnelStartJson cancelled" : "Failed to start P2P tunnel");
+        RejectDeferredChecked(env, ctx->deferred, err, "StartJsonComplete");
+    }
+    if (ctx->work != nullptr) {
+        napi_delete_async_work(env, ctx->work);
+    }
+    delete ctx;
+}
+
+struct StopTunnelAsyncContext {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    int32_t handle = -1;
+    std::shared_ptr<void> session;
+};
+
+void StopTunnelExecute(napi_env /*env*/, void* data) {
+    auto* ctx = static_cast<StopTunnelAsyncContext*>(data);
+    ctx->session.reset();
+}
+
+void StopTunnelComplete(napi_env env, napi_status status, void* data) {
+    auto* ctx = static_cast<StopTunnelAsyncContext*>(data);
+    ctx->session.reset();
+    if (status == napi_ok) {
+        LOGI("tunnelStop stopped async handle=%{public}d", ctx->handle);
+        napi_value undef = nullptr;
+        napi_get_undefined(env, &undef);
+        ResolveDeferredChecked(env, ctx->deferred, undef, "StopTunnelComplete");
+    } else {
+        RejectDeferredChecked(env, ctx->deferred, "tunnelStop cancelled or failed", "StopTunnelComplete");
+    }
+    if (ctx->work != nullptr) {
+        napi_delete_async_work(env, ctx->work);
+    }
+    delete ctx;
 }
 
 struct StartInviteAsyncContext {
@@ -208,30 +349,39 @@ void StartInviteExecute(napi_env /*env*/, void* data) {
 
 void StartInviteComplete(napi_env env, napi_status status, void* data) {
     auto* ctx = static_cast<StartInviteAsyncContext*>(data);
-    int32_t handle = -1;
     if (!ctx->errorMsg.empty()) {
         LOGE("pl_tunnel_start_invite failed (len=%{public}zu): %{private}s",
              ctx->errorMsg.size(), ctx->errorMsg.c_str());
     }
     if (status == napi_ok && ctx->session != nullptr) {
-        handle = InsertSession(ctx->session);
+        int32_t handle = InsertSession(ctx->session);
         ctx->session = nullptr;
-        LOGI("tunnelStartInvite started async handle=%{public}d", handle);
-    } else if (ctx->session != nullptr) {
-        pl_tunnel_stop(ctx->session);
-        ctx->session = nullptr;
+        if (handle > 0) {
+            LOGI("tunnelStartInvite started async handle=%{public}d", handle);
+            ResolveDeferredChecked(env, ctx->deferred, MakeInt32(env, handle), "StartInviteComplete");
+        } else {
+            RejectDeferredChecked(env, ctx->deferred, "Failed to register invite tunnel session", "StartInviteComplete");
+        }
+    } else {
+        if (ctx->session != nullptr) {
+            pl_tunnel_stop(ctx->session);
+            ctx->session = nullptr;
+        }
+        std::string err = !ctx->errorMsg.empty()
+            ? ctx->errorMsg
+            : (status == napi_cancelled ? "tunnelStartInvite cancelled" : "Failed to start invite tunnel");
+        RejectDeferredChecked(env, ctx->deferred, err, "StartInviteComplete");
     }
-
-    napi_resolve_deferred(env, ctx->deferred, MakeInt32(env, handle));
     if (ctx->work != nullptr) {
         napi_delete_async_work(env, ctx->work);
     }
     delete ctx;
 }
 
-struct ProgressEvent {
-    uint64_t sent;
-    uint64_t total;
+struct ProgressState {
+    std::atomic<uint64_t> sent{0};
+    std::atomic<uint64_t> total{0};
+    std::atomic<bool> pending{false};
 };
 
 struct SendFileAsyncContext {
@@ -248,19 +398,25 @@ struct SendFileAsyncContext {
     std::string filePath;
     int32_t taskId = 0;
     std::shared_ptr<std::atomic<bool>> cancelFlag;
+    std::shared_ptr<ProgressState> progressState;
     std::atomic<uint64_t> lastReportedBytes{0};
     int32_t rc = -1;
     std::string errorMsg;
 };
 
 void SendFileProgressCallJs(napi_env env, napi_value jsCallback, void* /*context*/, void* data) {
-    auto* ev = static_cast<ProgressEvent*>(data);
-    if (ev == nullptr) {
+    auto* holder = static_cast<std::shared_ptr<ProgressState>*>(data);
+    if (holder == nullptr) {
         return;
     }
-    uint64_t sent = ev->sent;
-    uint64_t total = ev->total;
-    delete ev;
+    std::shared_ptr<ProgressState> state = *holder;
+    delete holder;
+    if (!state) {
+        return;
+    }
+    state->pending.store(false, std::memory_order_release);
+    uint64_t sent = state->sent.load(std::memory_order_acquire);
+    uint64_t total = state->total.load(std::memory_order_acquire);
     if (env == nullptr || jsCallback == nullptr) {
         return;
     }
@@ -270,7 +426,15 @@ void SendFileProgressCallJs(napi_env env, napi_value jsCallback, void* /*context
     napi_value undef = nullptr;
     napi_get_undefined(env, &undef);
     napi_value result = nullptr;
-    napi_call_function(env, undef, jsCallback, 2, argv, &result);
+    napi_status callStatus = napi_call_function(env, undef, jsCallback, 2, argv, &result);
+    bool hasException = false;
+    if (napi_is_exception_pending(env, &hasException) == napi_ok && hasException) {
+        napi_value exc = nullptr;
+        napi_get_and_clear_last_exception(env, &exc);
+        LOGE("SendFileProgressCallJs: cleared pending JS exception");
+    } else if (callStatus != napi_ok) {
+        LOGE("SendFileProgressCallJs: napi_call_function failed status=%{public}d", static_cast<int>(callStatus));
+    }
 }
 
 int SendFileActiveCb(void* opaque) {
@@ -283,7 +447,7 @@ int SendFileActiveCb(void* opaque) {
 
 void SendFileProgressCb(void* opaque, uint64_t sent, uint64_t total) {
     auto* ctx = static_cast<SendFileAsyncContext*>(opaque);
-    if (ctx == nullptr || ctx->progressTsfn == nullptr) {
+    if (ctx == nullptr || ctx->progressTsfn == nullptr || !ctx->progressState) {
         return;
     }
     constexpr uint64_t kMinStep = 65536;
@@ -292,9 +456,15 @@ void SendFileProgressCb(void* opaque, uint64_t sent, uint64_t total) {
         return;
     }
     ctx->lastReportedBytes.store(sent, std::memory_order_relaxed);
-    auto* ev = new ProgressEvent{ sent, total };
-    if (napi_call_threadsafe_function(ctx->progressTsfn, ev, napi_tsfn_nonblocking) != napi_ok) {
-        delete ev;
+    ctx->progressState->sent.store(sent, std::memory_order_release);
+    ctx->progressState->total.store(total, std::memory_order_release);
+    if (ctx->progressState->pending.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    auto* holder = new std::shared_ptr<ProgressState>(ctx->progressState);
+    if (napi_call_threadsafe_function(ctx->progressTsfn, holder, napi_tsfn_nonblocking) != napi_ok) {
+        ctx->progressState->pending.store(false, std::memory_order_release);
+        delete holder;
     }
 }
 
@@ -336,17 +506,22 @@ void SendFileComplete(napi_env env, napi_status status, void* data) {
         napi_release_threadsafe_function(ctx->progressTsfn, napi_tsfn_release);
         ctx->progressTsfn = nullptr;
     }
-    int32_t code = (status == napi_ok) ? ctx->rc : -1;
-    std::string err = (status == napi_ok)
-        ? ctx->errorMsg
-        : (ctx->errorMsg.empty() ? "File transfer cancelled." : ctx->errorMsg);
-    if (code != 0 && !err.empty()) {
-        LOGE("pl_mobile_send_file failed (code=%{public}d, len=%{public}zu): %{private}s",
-             code, err.size(), err.c_str());
-    } else if (code == 0) {
-        LOGI("pl_mobile_send_file succeeded");
+    if (status != napi_ok) {
+        std::string err = ctx->errorMsg.empty() ? "File transfer cancelled." : ctx->errorMsg;
+        LOGE("pl_mobile_send_file async cancelled/failed (status=%{public}d, len=%{public}zu): %{private}s",
+             static_cast<int>(status), err.size(), err.c_str());
+        RejectDeferredChecked(env, ctx->deferred, err, "SendFileComplete");
+    } else {
+        int32_t code = ctx->rc;
+        const std::string& err = ctx->errorMsg;
+        if (code != 0 && !err.empty()) {
+            LOGE("pl_mobile_send_file failed (code=%{public}d, len=%{public}zu): %{private}s",
+                 code, err.size(), err.c_str());
+        } else if (code == 0) {
+            LOGI("pl_mobile_send_file succeeded");
+        }
+        ResolveDeferredChecked(env, ctx->deferred, MakeSendFileResult(env, code, err), "SendFileComplete");
     }
-    napi_resolve_deferred(env, ctx->deferred, MakeSendFileResult(env, code, err));
     if (ctx->work != nullptr) {
         napi_delete_async_work(env, ctx->work);
     }
@@ -358,43 +533,54 @@ void SendFileComplete(napi_env env, napi_status status, void* data) {
 extern "C" {
 
 napi_value TunnelNapi_StartJson(napi_env env, napi_callback_info info) {
+    napi_deferred deferred = nullptr;
+    napi_value promise = nullptr;
+    if (napi_create_promise(env, &deferred, &promise) != napi_ok) {
+        napi_throw_error(env, nullptr, "Failed to create Promise for tunnelStartJson");
+        return nullptr;
+    }
+
     size_t argc = 1;
     napi_value args[1] = { nullptr };
     if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 1) {
-        return MakeInt32(env, -1);
+        RejectDeferredChecked(env, deferred, "Invalid arguments for tunnelStartJson", "TunnelNapi_StartJson");
+        return promise;
     }
 
-    std::string configJson;
-    if (!ExtractUtf8String(env, args[0], configJson)) {
-        return MakeInt32(env, -1);
+    auto* ctx = new StartJsonAsyncContext();
+    ctx->deferred = deferred;
+    if (!ExtractUtf8String(env, args[0], ctx->configJson)) {
+        delete ctx;
+        RejectDeferredChecked(env, deferred, "Invalid config JSON string for tunnelStartJson", "TunnelNapi_StartJson");
+        return promise;
     }
 
-    char* errOut = nullptr;
-    void* session = pl_tunnel_start_json(configJson.c_str(), &errOut);
-    if (errOut != nullptr) {
-        LOGE("pl_tunnel_start_json failed (len=%{public}zu): %{private}s", std::strlen(errOut), errOut);
-        pl_tunnel_free_string(errOut);
-    }
-    if (session == nullptr) {
-        return MakeInt32(env, -1);
+    napi_value workName = MakeString(env, "PiuLinkTunnelStartJson");
+    if (napi_create_async_work(env, nullptr, workName, StartJsonExecute, StartJsonComplete, ctx, &ctx->work) != napi_ok ||
+        napi_queue_async_work(env, ctx->work) != napi_ok) {
+        if (ctx->work != nullptr) {
+            napi_delete_async_work(env, ctx->work);
+        }
+        delete ctx;
+        RejectDeferredChecked(env, deferred, "Failed to schedule tunnelStartJson work", "TunnelNapi_StartJson");
+        return promise;
     }
 
-    int32_t handle = InsertSession(session);
-    LOGI("tunnelStartJson started handle=%{public}d", handle);
-    return MakeInt32(env, handle);
+    return promise;
 }
 
 napi_value TunnelNapi_StartInvite(napi_env env, napi_callback_info info) {
     napi_deferred deferred = nullptr;
     napi_value promise = nullptr;
     if (napi_create_promise(env, &deferred, &promise) != napi_ok) {
-        return MakeInt32(env, -1);
+        napi_throw_error(env, nullptr, "Failed to create Promise for tunnelStartInvite");
+        return nullptr;
     }
 
     size_t argc = 4;
     napi_value args[4] = { nullptr, nullptr, nullptr, nullptr };
     if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 1) {
-        napi_resolve_deferred(env, deferred, MakeInt32(env, -1));
+        RejectDeferredChecked(env, deferred, "Invalid arguments for tunnelStartInvite", "TunnelNapi_StartInvite");
         return promise;
     }
 
@@ -402,7 +588,7 @@ napi_value TunnelNapi_StartInvite(napi_env env, napi_callback_info info) {
     ctx->deferred = deferred;
     if (!ExtractUtf8String(env, args[0], ctx->inviteUrl)) {
         delete ctx;
-        napi_resolve_deferred(env, deferred, MakeInt32(env, -1));
+        RejectDeferredChecked(env, deferred, "Invalid invite URL for tunnelStartInvite", "TunnelNapi_StartInvite");
         return promise;
     }
 
@@ -413,12 +599,12 @@ napi_value TunnelNapi_StartInvite(napi_env env, napi_callback_info info) {
         napi_valuetype t1 = napi_undefined;
         napi_typeof(env, args[1], &t1);
         if (t1 != napi_number && t1 != napi_undefined && t1 != napi_null) {
-            ExtractBytes(env, args[1], ctx->certPem);
-            if (argc >= 3) {
-                ExtractBytes(env, args[2], ctx->keyPem);
-            }
-            if (argc >= 4) {
-                ExtractBytes(env, args[3], ctx->pinnedDer);
+            if (!ExtractBytes(env, args[1], ctx->certPem) ||
+                (argc >= 3 && !ExtractBytes(env, args[2], ctx->keyPem)) ||
+                (argc >= 4 && !ExtractBytes(env, args[3], ctx->pinnedDer))) {
+                delete ctx;
+                RejectDeferredChecked(env, deferred, "Invalid identity buffers for tunnelStartInvite", "TunnelNapi_StartInvite");
+                return promise;
             }
         }
     }
@@ -430,7 +616,7 @@ napi_value TunnelNapi_StartInvite(napi_env env, napi_callback_info info) {
             napi_delete_async_work(env, ctx->work);
         }
         delete ctx;
-        napi_resolve_deferred(env, deferred, MakeInt32(env, -1));
+        RejectDeferredChecked(env, deferred, "Failed to schedule tunnelStartInvite work", "TunnelNapi_StartInvite");
         return promise;
     }
 
@@ -446,12 +632,11 @@ napi_value TunnelNapi_Alive(napi_env env, napi_callback_info info) {
         return MakeBool(env, false);
     }
 
-    std::lock_guard<std::mutex> lock(g_tunnelMutex);
-    auto it = g_tunnels.find(handle);
-    if (it == g_tunnels.end() || it->second == nullptr) {
+    std::shared_ptr<void> session = LookupSession(handle);
+    if (!session) {
         return MakeBool(env, false);
     }
-    return MakeBool(env, pl_tunnel_alive(it->second) != 0);
+    return MakeBool(env, pl_tunnel_alive(session.get()) != 0);
 }
 
 napi_value TunnelNapi_PeerAddress(napi_env env, napi_callback_info info) {
@@ -464,15 +649,12 @@ napi_value TunnelNapi_PeerAddress(napi_env env, napi_callback_info info) {
     }
 
     std::string addr;
-    {
-        std::lock_guard<std::mutex> lock(g_tunnelMutex);
-        auto it = g_tunnels.find(handle);
-        if (it != g_tunnels.end() && it->second != nullptr) {
-            char* raw = pl_tunnel_peer_address(it->second);
-            if (raw != nullptr) {
-                addr.assign(raw);
-                pl_tunnel_free_string(raw);
-            }
+    std::shared_ptr<void> session = LookupSession(handle);
+    if (session) {
+        char* raw = pl_tunnel_peer_address(session.get());
+        if (raw != nullptr) {
+            addr.assign(raw);
+            pl_tunnel_free_string(raw);
         }
     }
     return MakeString(env, addr.c_str());
@@ -488,15 +670,12 @@ napi_value TunnelNapi_StatsJson(napi_env env, napi_callback_info info) {
     }
 
     std::string stats = "{}";
-    {
-        std::lock_guard<std::mutex> lock(g_tunnelMutex);
-        auto it = g_tunnels.find(handle);
-        if (it != g_tunnels.end() && it->second != nullptr) {
-            char* raw = pl_tunnel_stats_json(it->second);
-            if (raw != nullptr) {
-                stats.assign(raw);
-                pl_tunnel_free_string(raw);
-            }
+    std::shared_ptr<void> session = LookupSession(handle);
+    if (session) {
+        char* raw = pl_tunnel_stats_json(session.get());
+        if (raw != nullptr) {
+            stats.assign(raw);
+            pl_tunnel_free_string(raw);
         }
     }
     return MakeString(env, stats.c_str());
@@ -511,56 +690,78 @@ napi_value TunnelNapi_FileTransferPort(napi_env env, napi_callback_info info) {
         return MakeInt32(env, 0);
     }
 
-    std::lock_guard<std::mutex> lock(g_tunnelMutex);
-    auto it = g_tunnels.find(handle);
-    if (it == g_tunnels.end() || it->second == nullptr) {
+    std::shared_ptr<void> session = LookupSession(handle);
+    if (!session) {
         return MakeInt32(env, 0);
     }
-    return MakeInt32(env, pl_tunnel_file_transfer_port(it->second));
+    return MakeInt32(env, pl_tunnel_file_transfer_port(session.get()));
 }
 
 napi_value TunnelNapi_Stop(napi_env env, napi_callback_info info) {
+    napi_deferred deferred = nullptr;
+    napi_value promise = nullptr;
+    if (napi_create_promise(env, &deferred, &promise) != napi_ok) {
+        napi_throw_error(env, nullptr, "Failed to create Promise for tunnelStop");
+        return nullptr;
+    }
+
     size_t argc = 1;
     napi_value args[1] = { nullptr };
     int32_t handle = -1;
-    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) == napi_ok &&
-        argc >= 1 && napi_get_value_int32(env, args[0], &handle) == napi_ok) {
-        void* session = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(g_tunnelMutex);
-            auto it = g_tunnels.find(handle);
-            if (it != g_tunnels.end()) {
-                session = it->second;
-                g_tunnels.erase(it);
-            }
-        }
-        if (session != nullptr) {
-            pl_tunnel_stop(session);
-            LOGI("tunnelStop stopped handle=%{public}d", handle);
-        }
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok ||
+        argc < 1 || napi_get_value_int32(env, args[0], &handle) != napi_ok) {
+        napi_value undef = nullptr;
+        napi_get_undefined(env, &undef);
+        ResolveDeferredChecked(env, deferred, undef, "TunnelNapi_Stop");
+        return promise;
     }
 
-    napi_value undef = nullptr;
-    napi_get_undefined(env, &undef);
-    return undef;
+    std::shared_ptr<void> session = TakeSession(handle);
+    if (!session) {
+        napi_value undef = nullptr;
+        napi_get_undefined(env, &undef);
+        ResolveDeferredChecked(env, deferred, undef, "TunnelNapi_Stop");
+        return promise;
+    }
+
+    auto* ctx = new StopTunnelAsyncContext();
+    ctx->deferred = deferred;
+    ctx->handle = handle;
+    ctx->session = std::move(session);
+
+    napi_value workName = MakeString(env, "PiuLinkTunnelStop");
+    if (napi_create_async_work(env, nullptr, workName, StopTunnelExecute, StopTunnelComplete, ctx, &ctx->work) != napi_ok ||
+        napi_queue_async_work(env, ctx->work) != napi_ok) {
+        if (ctx->work != nullptr) {
+            napi_delete_async_work(env, ctx->work);
+        }
+        ctx->session.reset();
+        delete ctx;
+        RejectDeferredChecked(env, deferred, "Failed to schedule tunnelStop work", "TunnelNapi_Stop");
+        return promise;
+    }
+
+    return promise;
 }
 
 napi_value TunnelNapi_SendFile(napi_env env, napi_callback_info info) {
     napi_deferred deferred = nullptr;
     napi_value promise = nullptr;
     if (napi_create_promise(env, &deferred, &promise) != napi_ok) {
-        return MakeSendFileResult(env, -1, "Failed to create Promise");
+        napi_throw_error(env, nullptr, "Failed to create Promise for mobileSendFile");
+        return nullptr;
     }
 
     size_t argc = 10;
     napi_value args[10] = { nullptr };
     if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 8) {
-        napi_resolve_deferred(env, deferred, MakeSendFileResult(env, -1, "Invalid arguments for mobileSendFile"));
+        RejectDeferredChecked(env, deferred, "Invalid arguments for mobileSendFile", "TunnelNapi_SendFile");
         return promise;
     }
 
     auto* ctx = new SendFileAsyncContext();
     ctx->deferred = deferred;
+    ctx->progressState = std::make_shared<ProgressState>();
 
     int32_t companionPort = 0;
     int32_t tunnelFilePort = 0;
@@ -575,7 +776,7 @@ napi_value TunnelNapi_SendFile(napi_env env, napi_callback_info info) {
         companionPort < 0 || companionPort > 65535 ||
         tunnelFilePort < 0 || tunnelFilePort > 65535) {
         delete ctx;
-        napi_resolve_deferred(env, deferred, MakeSendFileResult(env, -1, "Invalid parameters for mobileSendFile"));
+        RejectDeferredChecked(env, deferred, "Invalid parameters for mobileSendFile", "TunnelNapi_SendFile");
         return promise;
     }
 
@@ -604,7 +805,7 @@ napi_value TunnelNapi_SendFile(napi_env env, napi_callback_info info) {
                     args[9],
                     nullptr,
                     tsfnName,
-                    0,
+                    32,
                     1,
                     nullptr,
                     nullptr,
@@ -633,7 +834,7 @@ napi_value TunnelNapi_SendFile(napi_env env, napi_callback_info info) {
             napi_delete_async_work(env, ctx->work);
         }
         delete ctx;
-        napi_resolve_deferred(env, deferred, MakeSendFileResult(env, -1, "Failed to schedule mobileSendFile work"));
+        RejectDeferredChecked(env, deferred, "Failed to schedule mobileSendFile work", "TunnelNapi_SendFile");
         return promise;
     }
 

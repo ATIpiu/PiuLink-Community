@@ -245,6 +245,12 @@ impl Decoder {
         self.gpu.is_some()
     }
 
+    pub(crate) fn shared_device_epoch_mismatch(&self) -> bool {
+        self.gpu
+            .as_ref()
+            .is_some_and(D3dVideo::shared_device_epoch_mismatch)
+    }
+
     pub fn set_zero_copy(&mut self, enabled: bool) {
         self.zero_copy = enabled;
     }
@@ -493,19 +499,29 @@ impl Decoder {
         if let Some(gpu) = &mut self.gpu {
             if let Ok(surface) = sample.GetBufferByIndex(0)?.cast::<IMFDXGIBuffer>() {
                 if self.zero_copy && !self.pixel.packed444() {
-                    if let Ok(gpu_frame) = gpu.copy_gpu_frame(&surface, area) {
-                        #[cfg(test)]
-                        {
-                            self.hardware_frame = true;
+                    match gpu.copy_gpu_frame(&surface, area) {
+                        Ok(gpu_frame) => {
+                            #[cfg(test)]
+                            {
+                                self.hardware_frame = true;
+                            }
+                            return Ok(DecodedFrame {
+                                width: area.width,
+                                height: area.height,
+                                timestamp: sample.GetSampleTime().ok(),
+                                bytes: Vec::new(),
+                                gpu_frame: Some(gpu_frame),
+                                _pixel: PhantomData,
+                            });
                         }
-                        return Ok(DecodedFrame {
-                            width: area.width,
-                            height: area.height,
-                            timestamp: sample.GetSampleTime().ok(),
-                            bytes: Vec::new(),
-                            gpu_frame: Some(gpu_frame),
-                            _pixel: PhantomData,
-                        });
+                        Err(err) if crate::d3d_video::is_gpu_pool_busy_error(err.code()) => {
+                            // Pool saturated during a high-refresh burst: fall back to CPU readback
+                            // for this frame instead of reporting hardware decode unsupported.
+                        }
+                        Err(err) if crate::d3d_video::is_device_lost_error(err.code()) => {
+                            return Err(err);
+                        }
+                        Err(_) => {}
                     }
                 }
                 let bytes = gpu.read_frame(&surface, area)?;
@@ -594,6 +610,10 @@ impl P010Decoder {
 
     pub fn uses_d3d11(&self) -> bool {
         self.0.uses_d3d11()
+    }
+
+    pub(crate) fn shared_device_epoch_mismatch(&self) -> bool {
+        self.0.shared_device_epoch_mismatch()
     }
 
     pub fn set_zero_copy(&mut self, enabled: bool) {

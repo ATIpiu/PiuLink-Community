@@ -416,7 +416,16 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                         "deny" | "reject" => Some(ApprovalDecision::Deny),
                         _ => None,
                     };
-                    if id.is_empty() || parsed_dec.is_none() {
+                    if let Some(dec) = parsed_dec.filter(|_| !id.is_empty()) {
+                        let resolved = approvals.decide(id, dec);
+                        let resp = serde_json::json!({
+                            "ok": true,
+                            "resolved": resolved,
+                            "id": id,
+                            "decision": raw_dec
+                        });
+                        write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
+                    } else {
                         let resp = serde_json::json!({
                             "error": "invalid_approval_decision",
                             "allowed": ["allowOnce", "deny"]
@@ -427,15 +436,6 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                             "Bad Request",
                             &serde_json::to_vec(&resp).unwrap(),
                         )?;
-                    } else {
-                        let resolved = approvals.decide(id, parsed_dec.unwrap());
-                        let resp = serde_json::json!({
-                            "ok": true,
-                            "resolved": resolved,
-                            "id": id,
-                            "decision": raw_dec
-                        });
-                        write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
                     }
                 }
                 Err(_) => {
@@ -783,7 +783,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                     &serde_json::to_vec(&resp).unwrap(),
                 )?;
             } else if DIAG_UPLOAD_INFLIGHT
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                     (cur < DIAG_UPLOAD_MAX_INFLIGHT).then_some(cur + 1)
                 })
                 .is_err()
@@ -889,38 +889,8 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                                     if trimmed.is_empty() {
                                         continue;
                                     }
-                                    let mut cleaned: String = trimmed
-                                        .chars()
-                                        .filter(|c| !c.is_control())
-                                        .take(320)
-                                        .collect();
-                                    for key in [
-                                        "bearer ",
-                                        "\"token\":\"",
-                                        "\"secret\":\"",
-                                        "\"password\":\"",
-                                        "\"invite\":\"",
-                                        "token=",
-                                        "secret=",
-                                        "password=",
-                                        "invite=",
-                                    ] {
-                                        let lower = cleaned.to_ascii_lowercase();
-                                        if let Some(pos) = lower.find(key) {
-                                            let val_start = pos + key.len();
-                                            let quoted = key.ends_with('"');
-                                            let rest = &cleaned[val_start..];
-                                            let val_len = if quoted {
-                                                rest.find('"').unwrap_or(rest.len())
-                                            } else {
-                                                rest.find(|c: char| {
-                                                    c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"')
-                                                })
-                                                .unwrap_or(rest.len())
-                                            };
-                                            cleaned.replace_range(val_start..val_start + val_len, "<redacted>");
-                                        }
-                                    }
+                                    let cleaned = redact_diagnostic_line(trimmed);
+                                    let cleaned: String = cleaned.chars().take(320).collect();
                                     let lower = cleaned.to_ascii_lowercase();
                                     let level = if lower.contains("error") || lower.contains("panic") {
                                         "error"
@@ -946,40 +916,23 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                                 "events": events,
                             })
                             .to_string();
-                            match std::process::Command::new("curl")
-                                .args([
-                                    "-sS",
-                                    "--max-time",
-                                    "10",
-                                    "-X",
-                                    "POST",
-                                    "-H",
-                                    "Content-Type: application/json",
-                                    "--data-binary",
-                                    "@-",
-                                    "https://47.93.41.226:8443/piulink/v1/diagnostics",
-                                ])
-                                .stdin(std::process::Stdio::piped())
-                                .spawn()
+                            let agent = ureq::Agent::config_builder()
+                                .timeout_global(Some(std::time::Duration::from_secs(10)))
+                                .max_redirects(0)
+                                .http_status_as_error(false)
+                                .build()
+                                .new_agent();
+                            match agent
+                                .post("https://atipiu.org:8443/piulink/v1/diagnostics")
+                                .header("Content-Type", "application/json")
+                                .send(payload.as_bytes())
                             {
-                                Ok(mut child) => {
-                                    if let Some(mut stdin) = child.stdin.take() {
-                                        use std::io::Write as _;
-                                        let _ = stdin.write_all(payload.as_bytes());
-                                    }
-                                    match child.wait() {
-                                        Ok(status) if status.success() => {}
-                                        Ok(status) => {
-                                            eprintln!(
-                                                "[piulink-linux-host] joint diagnostics upload failed for correlation={corr_bg}: curl exited with {status}"
-                                            );
-                                        }
-                                        Err(err) => {
-                                            eprintln!(
-                                                "[piulink-linux-host] joint diagnostics upload failed for correlation={corr_bg}: {err}"
-                                            );
-                                        }
-                                    }
+                                Ok(resp) if (200..300).contains(&resp.status().as_u16()) => {}
+                                Ok(resp) => {
+                                    eprintln!(
+                                        "[piulink-linux-host] joint diagnostics upload failed for correlation={corr_bg}: HTTP {}",
+                                        resp.status().as_u16()
+                                    );
                                 }
                                 Err(err) => {
                                     eprintln!(
@@ -1635,4 +1588,92 @@ fn pair_transfer_peer(
         }
     }
     token
+}
+
+fn redact_diagnostic_line(line: &str) -> String {
+    let mut cleaned: String = line
+        .chars()
+        .map(|c| {
+            if c.is_control() && c != '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    const REDACTED: &str = "<redacted>";
+    for key in [
+        "bearer ",
+        "\"token\":\"",
+        "\"token\": \"",
+        "\"secret\":\"",
+        "\"secret\": \"",
+        "\"password\":\"",
+        "\"password\": \"",
+        "\"invite\":\"",
+        "\"invite\": \"",
+        "\"accesspermit\":\"",
+        "\"accesspermit\": \"",
+        "\"launchpermit\":\"",
+        "\"launchpermit\": \"",
+        "\"private_key\":\"",
+        "\"private_key\": \"",
+        "\"rikey\":\"",
+        "\"rikey\": \"",
+        "token=",
+        "secret=",
+        "password=",
+        "invite=",
+        "rikey=",
+        "accesspermit=",
+        "launchpermit=",
+        "auth=",
+        "-----begin ",
+    ] {
+        let mut cursor = 0usize;
+        while cursor < cleaned.len() {
+            let lower = cleaned.to_ascii_lowercase();
+            let Some(rel) = lower[cursor..].find(key) else {
+                break;
+            };
+            let pos = cursor + rel;
+            let val_start = pos + key.len();
+            if val_start >= cleaned.len() {
+                break;
+            }
+            let quoted = key.ends_with('"');
+            let rest = &cleaned[val_start..];
+            let val_len = if quoted {
+                rest.find('"').unwrap_or(rest.len())
+            } else if key == "-----begin " {
+                rest.len()
+            } else {
+                rest.find(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"'))
+                    .unwrap_or(rest.len())
+            };
+            cleaned.replace_range(val_start..val_start + val_len, REDACTED);
+            cursor = val_start + REDACTED.len();
+        }
+    }
+    cleaned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_diagnostic_line;
+
+    #[test]
+    fn redacts_multiple_occurrences_and_spaced_json_secrets() {
+        let line = "Bearer abc123 token=xyz&rikey=deadbeef \"secret\": \"s1\" \"token\":\"s2\" accessPermit=p1 -----BEGIN PRIVATE KEY----- MIIEv";
+        let out = redact_diagnostic_line(line);
+        assert!(!out.contains("abc123"));
+        assert!(!out.contains("xyz"));
+        assert!(!out.contains("deadbeef"));
+        assert!(!out.contains("s1"));
+        assert!(!out.contains("s2"));
+        assert!(!out.contains("p1"));
+        assert!(!out.contains("MIIEv"));
+        assert!(out.contains("<redacted>"));
+    }
 }

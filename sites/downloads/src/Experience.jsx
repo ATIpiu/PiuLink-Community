@@ -369,6 +369,12 @@ function PackageRow({ item, platform }) {
         <div className="package-meta">
           <span>v{item.version}</span><span>{item.arch}</span><span>{size}</span>
         </div>
+        {file.sha256 && (
+          <p className="package-checksum">
+            <code>shasum -a 256 {file.url.split("/").pop()}</code>
+            <span>SHA-256: <code>{file.sha256}</code></span>
+          </p>
+        )}
         {alternate && (
           <label className="package-variant">
             <span>文件</span>

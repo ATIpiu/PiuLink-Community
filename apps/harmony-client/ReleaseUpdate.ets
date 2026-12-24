@@ -54,10 +54,15 @@ async function verifyCatalogSignature(catalogBytes: Uint8Array, sigBytes: Uint8A
   const ok = await verifier.verify({ data: message }, { data: hexToBytes(sigText) });
   if (!ok) throw new Error('更新目录签名校验失败');
 }
+function isPlainObject(value: Object | null | undefined): boolean {
+  return value !== null && value !== undefined && typeof value === 'object' && !Array.isArray(value);
+}
+
 export interface HapRelease { version: string; name: string; tag: string; bytes: number; sha256: string; mapSha256: string; cdnUrl?: string }
 interface Block { n: number; h: string }
 interface Span { start: number; end: number }
 export interface HapResult { path: string; downloaded: number; reused: number }
+interface StreamRangeResult { fullReplaced: boolean; bytesWritten: number; fullTmpPath: string }
 
 function isAllowedHttpsUrl(target: string): boolean {
   const match = /^https:\/\/([^\/?#@\\:]+)(?::\d{1,5})?(?:[\/?#]|$)/i.exec(target);
@@ -153,11 +158,16 @@ export async function fetchAnnouncements(lang: string = 'zh-CN'): Promise<Announ
     try {
       const res = await get(url, 16 * 1024, '', 5000, 5000);
       if (res.responseCode < 200 || res.responseCode >= 300) continue;
-      const root = JSON.parse(decode(res.result as ArrayBuffer)) as Record<string, Object>;
+      const parsedRoot = JSON.parse(decode(res.result as ArrayBuffer)) as Object;
+      if (!isPlainObject(parsedRoot)) continue;
+      const root = parsedRoot as Record<string, Object>;
       if (root['version'] !== 1 || !Array.isArray(root['items'])) continue;
       const items: AnnouncementItem[] = [];
       for (const raw of (root['items'] as Array<Record<string, Object>>).slice(0, 3)) {
-        const locales = raw['locales'] as Record<string, Record<string, Object>> | undefined;
+        if (!isPlainObject(raw)) continue;
+        const locales = isPlainObject(raw['locales'] as Object)
+          ? (raw['locales'] as Record<string, Record<string, Object>>)
+          : undefined;
         let chosenTitle = String(raw['title'] || '').trim();
         let chosenBody = String(raw['body'] || '').trim();
         if (locales && typeof locales === 'object') {
@@ -220,10 +230,12 @@ async function checkCatalog(origin: string, installed: string): Promise<HapRelea
   const catalogBuf = res.result as ArrayBuffer;
   const sigBuf = sigRes.result as ArrayBuffer;
   await verifyCatalogSignature(new Uint8Array(catalogBuf), new Uint8Array(sigBuf));
-  const catalog = JSON.parse(decode(catalogBuf)) as Record<string, HapRelease>;
+  const parsedCatalog = JSON.parse(decode(catalogBuf)) as Object;
+  if (!isPlainObject(parsedCatalog)) throw new Error('鸿蒙更新目录格式无效');
+  const catalog = parsedCatalog as Record<string, HapRelease>;
   const r = catalog['harmony-client'];
   const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
-  if (!r || !version.test(r.version) || !version.test(installed) ||
+  if (!isPlainObject(r as Object) || !version.test(r.version) || !version.test(installed) ||
       r.name !== 'PiuLink-HarmonyOS-' + r.version + '-unsigned.hap' ||
       (r.tag !== 'harmony-' + r.version && r.tag !== 'v' + r.version) ||
       !hashPattern.test(r.sha256) || !hashPattern.test(r.mapSha256) ||
@@ -282,10 +294,14 @@ async function readBlocks(origin: string, r: HapRelease): Promise<Block[]> {
     const result = await zip.getZStream();
     const length = result.totalOut;
     if (length === undefined || length < 1 || length > output.byteLength) throw new Error('分块索引长度有误');
-    const data = JSON.parse(decode(output.slice(0, length))) as Block[];
+    const parsedBlocks = JSON.parse(decode(output.slice(0, length))) as Object;
+    if (!Array.isArray(parsedBlocks)) throw new Error('分块索引格式无效');
+    const data = parsedBlocks as Block[];
     let size = 0;
     for (const b of data) {
-      if (!Number.isInteger(b.n) || b.n < 1 || b.n > maxBlock || !hashPattern.test(b.h)) throw new Error('分块数据有误');
+      if (!isPlainObject(b as Object) || !Number.isInteger(b.n) || b.n < 1 || b.n > maxBlock || !hashPattern.test(b.h)) {
+        throw new Error('分块数据有误');
+      }
       size += b.n;
     }
     if (size !== r.bytes) throw new Error('索引与包大小不符');
@@ -382,12 +398,177 @@ async function copyReusableBlocks(map: Block[], totalBytes: number, oldPath: str
   }
 }
 
+async function streamRangeOrFull(
+  url: string,
+  start: number,
+  end: number,
+  totalBytes: number,
+  outputFd: number,
+  tmp: string,
+  progress: (text: string) => void,
+  alreadyDownloaded: number,
+  totalNeeded: number
+): Promise<StreamRangeResult> {
+  const expectedSpanLen = end - start;
+  const expectedRangeHeader = 'bytes ' + start + '-' + (end - 1) + '/' + totalBytes;
+  let currentUrl = url;
+  const fullTmp = tmp + '.full';
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (!isAllowedHttpsUrl(currentUrl)) {
+      throw new Error('更新源跳转至不允许的地址');
+    }
+    const client = http.createHttp();
+    let location = '';
+    let contentEncoding = '';
+    let contentRange = '';
+    let contentLength = -1;
+    let writeMode: 'none' | 'range' | 'full' = 'none';
+    let streamErr: Error | undefined = undefined;
+    let chunkWritten = 0;
+    let rangeOffset = start;
+    let fullFile: fs.File | undefined = undefined;
+
+    client.on('headersReceive', (hdr: Object) => {
+      location = header(hdr, 'location');
+      contentEncoding = header(hdr, 'content-encoding').trim().toLowerCase();
+      contentRange = header(hdr, 'content-range').trim();
+      const clRaw = header(hdr, 'content-length').trim();
+      const clParsed = clRaw ? Number(clRaw) : -1;
+      contentLength = Number.isInteger(clParsed) && clParsed >= 0 ? clParsed : -1;
+
+      if (contentEncoding && contentEncoding !== 'identity') {
+        streamErr = new Error('更新源返回了意外的内容编码 (' + contentEncoding + ')，请重试');
+        return;
+      }
+      if (location) {
+        writeMode = 'none';
+        return;
+      }
+      if (contentRange === expectedRangeHeader) {
+        writeMode = 'range';
+        return;
+      }
+      if (contentRange) {
+        streamErr = new Error('更新源返回的下载范围不符，请重试');
+        return;
+      }
+      if (contentLength > totalBytes) {
+        streamErr = new Error('更新源返回的包大小超出预期，请重试');
+        return;
+      }
+      if (contentLength === totalBytes || contentLength < 0) {
+        writeMode = 'full';
+      }
+    });
+
+    client.on('dataReceive', (chunk: ArrayBuffer) => {
+      if (streamErr || writeMode === 'none' || chunk.byteLength === 0) {
+        return;
+      }
+      try {
+        if (writeMode === 'range') {
+          if (chunkWritten + chunk.byteLength > expectedSpanLen) {
+            streamErr = new Error('更新源返回的分片大小超出预期，请重试');
+            return;
+          }
+          fs.lseek(outputFd, rangeOffset);
+          write(outputFd, chunk);
+          rangeOffset += chunk.byteLength;
+          chunkWritten += chunk.byteLength;
+          progress('正在下载 ' + mib(alreadyDownloaded + chunkWritten) + ' / ' + mib(totalNeeded) + ' MiB');
+        } else if (writeMode === 'full') {
+          if (chunkWritten + chunk.byteLength > totalBytes) {
+            streamErr = new Error('更新源返回的完整包大小超出预期，请重试');
+            return;
+          }
+          if (!fullFile) {
+            fullFile = fs.openSync(fullTmp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+          }
+          write(fullFile.fd, chunk);
+          chunkWritten += chunk.byteLength;
+          progress('正在下载 ' + mib(chunkWritten) + ' / ' + mib(totalBytes) + ' MiB');
+        }
+      } catch (err) {
+        streamErr = err as Error;
+      }
+    });
+
+    let statusCode = 0;
+    let keepFullTmp = false;
+    try {
+      try {
+        statusCode = await client.requestInStream(currentUrl, {
+          header: {
+            'Accept-Encoding': 'identity',
+            'Range': 'bytes=' + start + '-' + (end - 1)
+          },
+          usingCache: false,
+          maxRedirects: 0,
+          connectTimeout: 20000,
+          readTimeout: 60000
+        });
+      } finally {
+        try { client.off('headersReceive'); } catch { /* ignore */ }
+        try { client.off('dataReceive'); } catch { /* ignore */ }
+        client.destroy();
+      }
+
+      if (statusCode === 301 || statusCode === 302 || statusCode === 303 ||
+          statusCode === 307 || statusCode === 308) {
+        if (hop >= maxRedirects) throw new Error('更新源重定向次数过多');
+        const nextUrl = resolveRedirectUrl(currentUrl, location);
+        if (!isAllowedHttpsUrl(nextUrl)) {
+          throw new Error('更新源重定向地址不受信任');
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+
+      if (streamErr) {
+        throw streamErr;
+      }
+
+      if (statusCode === 200) {
+        const targetFile = fullFile;
+        fullFile = undefined;
+        if (targetFile) {
+          try { fs.fsyncSync(targetFile.fd); } catch { /* ignore */ }
+          closeQuietly(targetFile);
+        }
+        if (writeMode !== 'full' || chunkWritten !== totalBytes) {
+          throw new Error('更新源返回的完整包大小不符，请重试');
+        }
+        keepFullTmp = true;
+        return { fullReplaced: true, bytesWritten: chunkWritten, fullTmpPath: fullTmp };
+      }
+
+      if (statusCode === 206) {
+        if (writeMode !== 'range' || chunkWritten !== expectedSpanLen) {
+          throw new Error('更新源返回的下载范围不符，请重试');
+        }
+        return { fullReplaced: false, bytesWritten: chunkWritten, fullTmpPath: '' };
+      }
+
+      throw new Error('更新源返回异常状态码 (HTTP ' + statusCode + ')');
+    } finally {
+      closeQuietly(fullFile);
+      fullFile = undefined;
+      if (!keepFullTmp && canAccess(fullTmp)) {
+        try { fs.unlinkSync(fullTmp); } catch { /* ignore */ }
+      }
+    }
+  }
+  throw new Error('更新源重定向次数过多');
+}
+
 async function reconstruct(r: HapRelease, dir: string, baseCandidates: string[], tmp: string,
   progress: (text: string) => void, source: string): Promise<HapResult> {
   const map = await blocks(r);
-  const output = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+  let output: fs.File | undefined = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
   let network = 0;
   let replacedByFull = false;
+  let fullTmpToPromote = '';
   try {
     let missing: Span[] | undefined;
     let triedBase = false;
@@ -399,6 +580,7 @@ async function reconstruct(r: HapRelease, dir: string, baseCandidates: string[],
         break;
       } catch {
         // Local cached or installed base HAP is unreadable/corrupt; try next candidate or fall back to full download.
+        fs.truncateSync(output.fd, 0);
         fs.lseek(output.fd, 0);
       }
     }
@@ -412,30 +594,24 @@ async function reconstruct(r: HapRelease, dir: string, baseCandidates: string[],
       for (let start = span.start; start < span.end; ) {
         const end = Math.min(start + 4 * 1024 * 1024, span.end);
         progress('正在下载 ' + mib(network) + ' / ' + mib(needed) + ' MiB');
-        const resp = await get(url, Math.min(maxHapBytes, r.bytes), 'bytes=' + start + '-' + (end - 1));
-        const bytes = resp.result as ArrayBuffer;
-        const encoding = header(resp.header, 'content-encoding').trim().toLowerCase();
-        if (encoding && encoding !== 'identity') {
-          throw new Error('更新源返回了意外的内容编码 (' + encoding + ')，请重试');
-        }
-        if (resp.responseCode === 200 && bytes.byteLength === r.bytes) {
-          fs.lseek(output.fd, 0);
-          write(output.fd, bytes);
-          network = bytes.byteLength;
+        const step = await streamRangeOrFull(url, start, end, r.bytes, output.fd, tmp, progress, network, needed);
+        if (step.fullReplaced) {
+          network = step.bytesWritten;
           replacedByFull = true;
+          fullTmpToPromote = step.fullTmpPath;
           break;
         }
-        if (resp.responseCode !== 206 || header(resp.header, 'content-range') !== 'bytes ' + start + '-' + (end - 1) + '/' + r.bytes ||
-            bytes.byteLength !== end - start) throw new Error('更新源返回的下载范围不符，请重试');
-        fs.lseek(output.fd, start);
-        write(output.fd, bytes);
-        network += bytes.byteLength;
+        network += step.bytesWritten;
         start = end;
       }
       if (replacedByFull) break;
     }
   } finally {
     closeQuietly(output);
+    output = undefined;
+  }
+  if (fullTmpToPromote) {
+    fs.renameSync(fullTmpToPromote, tmp);
   }
   if ((await fileHash.hash(tmp, 'sha256')).toLowerCase() !== r.sha256) throw new Error('最终 HAP 校验失败，请重试');
   const path = dir + '/' + r.name;

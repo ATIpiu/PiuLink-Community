@@ -606,7 +606,11 @@ pub fn stream(
                     }
                 }
             }
-            let capture = capture.as_mut().unwrap();
+            let Some(capture) = capture.as_mut() else {
+                eprintln!("Desktop capture missing after rebuild; skipping tick");
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
             match changes.try_recv() {
                 Ok(Change::Rate { request, reply }) => {
                     if capture_generation == display_generation {

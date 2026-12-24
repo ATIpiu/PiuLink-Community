@@ -145,6 +145,41 @@ fn bind_media_socket(address: SocketAddr) -> io::Result<UdpSocket> {
     Ok(socket.into())
 }
 
+fn wait_udp_readable(socket: &UdpSocket, timeout: Duration) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, WSAPOLLFD};
+        let mut pfd = WSAPOLLFD {
+            fd: socket.as_raw_socket() as usize,
+            events: POLLRDNORM as i16,
+            revents: 0,
+        };
+        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        unsafe {
+            let _ = WSAPoll(&mut pfd, 1, ms);
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::fd::AsRawFd;
+        let mut pfd = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        unsafe {
+            let _ = libc::poll(&mut pfd, 1, ms);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = socket;
+        thread::sleep(timeout.min(Duration::from_millis(2)));
+    }
+}
+
 impl Channel {
     fn bind(address: SocketAddr, nonblocking: bool) -> io::Result<Self> {
         let socket = Arc::new(bind_media_socket(address)?);
@@ -166,13 +201,13 @@ impl Channel {
                         match socket.recv_from(&mut packet) {
                             Ok((length, from)) => {
                                 if let Some(cookie) = modern_cookie(&packet[..length]) {
-                                    if let Some(route) = routes.lock().unwrap().get_mut(&cookie) {
+                                    if let Some(route) = routes.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&cookie) {
                                         route.receive(from);
                                     }
                                 }
                             }
                             Err(error) if nonblocking && error.kind() == ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(2));
+                                wait_udp_readable(&socket, Duration::from_millis(50));
                             }
                             Err(error) => match classify_udp_recv_error(&error) {
                                 UdpRecvErrorClass::Transient => {}
@@ -186,7 +221,7 @@ impl Channel {
                             },
                         }
                     }
-                    let mut routes = routes.lock().unwrap();
+                    let mut routes = routes.lock().unwrap_or_else(|e| e.into_inner());
                     stop.store(true, Ordering::Release);
                     routes.clear();
                 })?
@@ -219,7 +254,7 @@ impl MediaUdp {
     ) -> io::Result<Endpoint> {
         let mut attempt = 0;
         let (mut ports, channel) = loop {
-            let mut ports = self.0.lock().unwrap();
+            let mut ports = self.0.lock().unwrap_or_else(|e| e.into_inner());
             match ports.get(&address).and_then(Weak::upgrade) {
                 Some(channel) if !channel.stop.load(Ordering::Acquire) => {
                     break (ports, channel);
@@ -237,7 +272,7 @@ impl MediaUdp {
             match Channel::bind(address, nonblocking) {
                 Ok(ch) => {
                     let channel = Arc::new(ch);
-                    let ports = self.0.lock().unwrap();
+                    let ports = self.0.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(existing) = ports
                         .get(&address)
                         .and_then(Weak::upgrade)
@@ -245,7 +280,7 @@ impl MediaUdp {
                     {
                         drop(ports);
                         drop(channel);
-                        let ports = self.0.lock().unwrap();
+                        let ports = self.0.lock().unwrap_or_else(|e| e.into_inner());
                         break (ports, existing);
                     }
                     break (ports, channel);
@@ -255,7 +290,7 @@ impl MediaUdp {
                     // Prune any dead/stopped entries sharing this UDP port on another local IP
                     // (e.g. a lingering 127.0.0.1:48998 P2P channel before LAN 0.0.0.0:48998).
                     {
-                        let mut ports = self.0.lock().unwrap();
+                        let mut ports = self.0.lock().unwrap_or_else(|e| e.into_inner());
                         ports.retain(|k, w| {
                             if k.port() != address.port() {
                                 return true;
@@ -272,7 +307,7 @@ impl MediaUdp {
         let address = channel.socket.local_addr()?;
         let (notify, receive) = mpsc::sync_channel(1);
         {
-            let mut routes = channel.routes.lock().unwrap();
+            let mut routes = channel.routes.lock().unwrap_or_else(|e| e.into_inner());
             if channel.stop.load(Ordering::Acquire) {
                 return Err(io::Error::new(
                     ErrorKind::BrokenPipe,
@@ -548,9 +583,13 @@ impl Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        let mut ports = self.ports.lock().unwrap();
+        let mut ports = self.ports.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(channel) = self.channel.take() {
-            channel.routes.lock().unwrap().remove(&self.cookie);
+            channel
+                .routes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.cookie);
             if Arc::strong_count(&channel) == 1 {
                 ports.remove(&self.address);
             }

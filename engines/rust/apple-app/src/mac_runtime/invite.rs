@@ -103,12 +103,13 @@ impl MacRuntime {
 
         let same_invite = self.active_invitation_id.as_deref() == Some(inv.id.as_str());
         self.active_invitation_id = Some(inv.id);
-        if let Some(sec) = inv.secret.clone() {
+        if let Some(sec) = inv.secret.map(zeroize::Zeroizing::new) {
             self.active_invite_secret = Some(sec);
         }
-        let secret = inv
-            .secret
-            .or_else(|| self.active_invite_secret.clone())
+        let secret = self
+            .active_invite_secret
+            .as_ref()
+            .map(|s| s.as_str().to_owned())
             .unwrap_or_default();
 
         if secret.is_empty() {

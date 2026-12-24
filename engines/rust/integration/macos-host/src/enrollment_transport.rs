@@ -369,7 +369,7 @@ unsafe fn ipv4_address(address: *const libc::sockaddr) -> Option<Ipv4Addr> {
     {
         return None;
     }
-    let socket = &*address.cast::<libc::sockaddr_in>();
+    let socket = std::ptr::read_unaligned(address.cast::<libc::sockaddr_in>());
     Some(Ipv4Addr::from(socket.sin_addr.s_addr.to_ne_bytes()))
 }
 

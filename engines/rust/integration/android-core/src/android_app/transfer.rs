@@ -46,7 +46,22 @@ pub fn send_file(
     if addrs.is_empty() {
         bail!("unable to resolve {host}:{port}");
     }
-    let tcp = TcpStream::connect_timeout(&addrs[0], Duration::from_secs(10))?;
+    let mut tcp = None;
+    let mut last_err = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, Duration::from_secs(4)) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| {
+        last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow::anyhow!("unable to connect to {host}:{port}"))
+    })?;
     tcp.set_read_timeout(Some(Duration::from_secs(180)))?;
     tcp.set_write_timeout(Some(Duration::from_secs(120)))?;
     tcp.set_nodelay(true)?;

@@ -598,16 +598,32 @@ MobileAccessGrant *MobileAuthorizeDevice(NSString *host, uint16_t companionPort,
     return MobileAuthorizeDeviceCancellable(host, companionPort, pin, certificate, key, signer, name, password, secret, once, nil, error);
 }
 
+static inline const char *PLSafeReqCStr(NSString *value) {
+    if (![value isKindOfClass:NSString.class]) return "";
+    const char *utf8 = value.UTF8String;
+    return utf8 ? utf8 : "";
+}
+
+static inline const char *PLSafeOptCStr(NSString *value) {
+    if (![value isKindOfClass:NSString.class] || value.length == 0) return NULL;
+    return value.UTF8String;
+}
+
 MobileAccessGrant *MobileAuthorizeDeviceCancellable(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key,
     id<MobileDeviceSigner> signer, NSString *name, NSString *password, NSString *secret, BOOL once,
     PLAuthorizeCancelToken *cancelToken, NSError **error) {
+    if (!host.length || !pin.length) {
+        PLFinishCall(NULL, NO, error);
+        return nil;
+    }
     NSData *publicKey = [signer publicKey:error];
     if (!publicKey.length) return nil;
     char *rawError = NULL;
     const PLMobileCancelToken *rawToken = cancelToken ? [cancelToken rawToken] : NULL;
-    char *raw = pl_mobile_authorize_device_at_cancellable(host.UTF8String, companionPort, pin.UTF8String, certificate.bytes, certificate.length,
-        key.bytes, key.length, publicKey.bytes, publicKey.length, PLSignWithDeviceKey, (__bridge void *)signer,
-        name.UTF8String, password.UTF8String, secret.UTF8String, once, rawToken, &rawError);
+    char *raw = pl_mobile_authorize_device_at_cancellable(PLSafeReqCStr(host), companionPort, PLSafeReqCStr(pin),
+        certificate.bytes, certificate.length, key.bytes, key.length, publicKey.bytes, publicKey.length,
+        PLSignWithDeviceKey, (__bridge void *)signer, PLSafeReqCStr(name), PLSafeOptCStr(password),
+        PLSafeOptCStr(secret), once, rawToken, &rawError);
     NSDictionary *result = PLReplyObject(raw, rawError, error);
     if (!result) return nil;
     MobileAccessGrant *grant = [MobileAccessGrant new];
@@ -619,8 +635,12 @@ MobileAccessGrant *MobileAuthorizeDeviceCancellable(NSString *host, uint16_t com
 
 MobileDisplayInventory *MobileReadDisplayInventory(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate,
     NSData *key, NSError **error) {
+    if (!host.length || !pin.length) {
+        PLFinishCall(NULL, NO, error);
+        return nil;
+    }
     char *rawError = NULL;
-    char *raw = pl_mobile_read_display_inventory_at(host.UTF8String, companionPort, pin.UTF8String,
+    char *raw = pl_mobile_read_display_inventory_at(PLSafeReqCStr(host), companionPort, PLSafeReqCStr(pin),
         certificate.bytes, certificate.length, key.bytes, key.length, &rawError);
     NSDictionary *result = PLReplyObject(raw, rawError, error);
     if (!result) return nil;
@@ -646,33 +666,41 @@ MobileDisplayInventory *MobileReadDisplayInventory(NSString *host, uint16_t comp
 
 BOOL MobilePrepareDesktopOnDisplay(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key,
     NSString *permit, NSString *requestID, NSString *displayID, BOOL exclusive, NSError **error) {
+    if (!host.length || !pin.length) {
+        PLFinishCall(NULL, NO, error);
+        return NO;
+    }
     char *rawError = NULL;
-    BOOL success = pl_mobile_prepare_desktop_on_display_at(host.UTF8String, companionPort, pin.UTF8String,
-        certificate.bytes, certificate.length, key.bytes, key.length, permit.UTF8String, requestID.UTF8String,
-        displayID.UTF8String, exclusive, &rawError) == 0;
+    BOOL success = pl_mobile_prepare_desktop_on_display_at(PLSafeReqCStr(host), companionPort, PLSafeReqCStr(pin),
+        certificate.bytes, certificate.length, key.bytes, key.length, PLSafeReqCStr(permit), PLSafeReqCStr(requestID),
+        PLSafeOptCStr(displayID), exclusive, &rawError) == 0;
     PLFinishCall(rawError, success, error);
     return success;
 }
 
 BOOL MobileAbortDesktop(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key,
     NSString *requestID, NSError **error) {
+    if (!host.length || !pin.length) {
+        PLFinishCall(NULL, NO, error);
+        return NO;
+    }
     char *rawError = NULL;
-    BOOL success = pl_mobile_abort_desktop_at(host.UTF8String, companionPort, pin.UTF8String, certificate.bytes, certificate.length,
-        key.bytes, key.length, requestID.UTF8String, &rawError) == 0;
+    BOOL success = pl_mobile_abort_desktop_at(PLSafeReqCStr(host), companionPort, PLSafeReqCStr(pin),
+        certificate.bytes, certificate.length, key.bytes, key.length, PLSafeReqCStr(requestID), &rawError) == 0;
     PLFinishCall(rawError, success, error);
     return success;
 }
 
 NSString *MobileCheckUpdate(NSString *channel, NSString *installed, NSError **error) {
     char *rawError = NULL;
-    char *raw = pl_mobile_check_update(channel.UTF8String, installed.UTF8String, &rawError);
+    char *raw = pl_mobile_check_update(PLSafeReqCStr(channel), PLSafeReqCStr(installed), &rawError);
     return PLTakeReply(raw, rawError, error);
 }
 
 NSString *MobilePrepareConfirmedUpdate(NSString *channel, NSString *installed, NSString *cache, NSString *seed,
     NSString *version, NSString *sha256, NSError **error) {
     char *rawError = NULL;
-    char *raw = pl_mobile_prepare_confirmed_update(channel.UTF8String, installed.UTF8String, cache.UTF8String,
-        seed.UTF8String, version.UTF8String, sha256.UTF8String, &rawError);
+    char *raw = pl_mobile_prepare_confirmed_update(PLSafeReqCStr(channel), PLSafeReqCStr(installed), PLSafeReqCStr(cache),
+        PLSafeReqCStr(seed), PLSafeReqCStr(version), PLSafeReqCStr(sha256), &rawError);
     return PLTakeReply(raw, rawError, error);
 }

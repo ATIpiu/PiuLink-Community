@@ -7277,6 +7277,7 @@ private String hudModeKey(int mode) {
                     }
                 });
         try {
+            setStreamMenuOpen(false, false);
             virtualControlsPresetManager.show();
         } catch (RuntimeException e) {
             virtualControlsPresetManager = null;

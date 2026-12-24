@@ -1,6 +1,6 @@
 <resources>
     <string name="connect_input_empty">請貼上邀請連結，或輸入電腦的 IP 位址或主機名稱。</string>
-    <string name="connect_input_invalid">請檢查邀請連結是否完整，或輸入有效的電腦位址。連接埠範圍為 1–65535。</string>
+    <string name="connect_input_invalid">請檢查邀請連結是否完整，或輸入有效的電腦位址（host:port 連接埠 1–65535，帶連接埠 IPv6 請用 [IPv6]:port）。</string>
     <string name="connect_input_title">邀請連結或電腦位址</string>
     <string name="connect_input_hint">邀請連結、IP 或主機名稱</string>
     <string name="connect_input_help">在電腦端 PiuLink 的「接收連線」中顯示邀請 QR 碼或複製邀請連結。同一 Wi-Fi 下，也可以直接點選自動發現的電腦或輸入本機 IP。</string>

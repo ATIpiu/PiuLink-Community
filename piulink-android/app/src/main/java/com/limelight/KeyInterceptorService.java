@@ -39,23 +39,41 @@ public class KeyInterceptorService extends AccessibilityService {
 
     public void updateKeyFiltering(boolean enable) {
         Game owner = Game.activeInstance;
-        enable = enable && owner != null && owner.isSessionActive() && prefs != null &&
+        boolean wantEnable = enable && owner != null && owner.isSessionActive() && prefs != null &&
                 prefs.getBoolean("checkbox_keyboard_interceptor", false);
         filteringEnabled = false;
         try {
             android.accessibilityservice.AccessibilityServiceInfo info = getServiceInfo();
             if (info != null) {
-                if (enable) {
+                if (wantEnable) {
                     info.flags |= android.accessibilityservice.AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS;
                 } else {
                     info.flags &= ~android.accessibilityservice.AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS;
                 }
                 setServiceInfo(info);
-                filteringEnabled = enable;
+                filteringEnabled = wantEnable;
+                return;
+            }
+            if (wantEnable) {
+                LimeLog.warning("KeyInterceptorService.updateKeyFiltering: AccessibilityServiceInfo unavailable");
+                onFilteringEnableFailed();
             }
         } catch (Exception e) {
             LimeLog.warning("KeyInterceptorService.updateKeyFiltering failed: " + e);
+            if (wantEnable) {
+                onFilteringEnableFailed();
+            }
         }
+    }
+
+    private void onFilteringEnableFailed() {
+        if (prefs != null) {
+            prefs.edit().putBoolean("checkbox_keyboard_interceptor", false).apply();
+        }
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                android.widget.Toast.makeText(getApplicationContext(),
+                        R.string.key_interceptor_enable_failed,
+                        android.widget.Toast.LENGTH_LONG).show());
     }
 
     @Override

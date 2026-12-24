@@ -15,6 +15,13 @@ use super::{
     DATE, EXCHANGE_TIMEOUT, MAX_MESSAGE, POLL,
 };
 
+fn read_array_4(bytes: &[u8], start: usize) -> io::Result<[u8; 4]> {
+    bytes
+        .get(start..start + 4)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Truncated RTSP header bytes"))
+}
+
 pub(super) fn cleartext_rtsp_message_len(reply: &[u8], expect_body: bool) -> io::Result<Option<usize>> {
     let Some(pos) = reply.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Ok(None);
@@ -239,7 +246,8 @@ impl RtspClient<'_> {
                     Err(e) => return Err(e),
                 }
                 if self.key.is_some() && reply.len() >= 4 {
-                    let size = rtsp_record::encrypted_payload_length(reply[..4].try_into().unwrap())
+                    let header_len = read_array_4(&reply, 0)?;
+                    let size = rtsp_record::encrypted_payload_length(header_len)
                         .ok_or_else(|| {
                             io::Error::new(io::ErrorKind::InvalidData, "Cleartext RTSP reply")
                         })? as usize;
@@ -276,7 +284,7 @@ impl RtspClient<'_> {
                     "RTSP auth failed",
                 ));
             }
-            let seq = u32::from_be_bytes(reply[4..8].try_into().unwrap());
+            let seq = u32::from_be_bytes(read_array_4(&reply, 4)?);
             if seq <= self.server_seq {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "RTSP replay"));
             }

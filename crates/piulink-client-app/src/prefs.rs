@@ -61,7 +61,7 @@ pub struct StreamPrefs {
     pub play_audio_on_host: bool,
     #[serde(default = "default_true")]
     pub optimize_game_settings: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub stretch_video: bool,
     #[serde(default)]
     pub enable_pip: bool,
@@ -87,7 +87,7 @@ impl Default for StreamPrefs {
             hdr_enabled: false,
             play_audio_on_host: false,
             optimize_game_settings: true,
-            stretch_video: true,
+            stretch_video: false,
             enable_pip: false,
             preferred_display_id: None,
         }

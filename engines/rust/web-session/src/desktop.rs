@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use image::codecs::jpeg::JpegEncoder;
@@ -110,7 +111,19 @@ fn capture_rgb_scaled(max_w: usize, max_h: usize) -> Result<(usize, usize, Vec<u
             },
             bmiColors: [std::mem::zeroed()],
         };
-        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+        let sw = usize::try_from(w).map_err(|_| "invalid desktop width".to_string())?;
+        let sh = usize::try_from(h).map_err(|_| "invalid desktop height".to_string())?;
+        if sw == 0 || sh == 0 || sw > 16384 || sh > 16384 {
+            DeleteObject(bmp as _);
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return Err("desktop capture dimensions out of range".to_string());
+        }
+        let bgra_len = sw
+            .checked_mul(sh)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "desktop capture buffer overflow".to_string())?;
+        let mut bgra = vec![0u8; bgra_len];
         let lines = GetDIBits(
             mem_dc,
             bmp,
@@ -127,12 +140,14 @@ fn capture_rgb_scaled(max_w: usize, max_h: usize) -> Result<(usize, usize, Vec<u
             return Err("GetDIBits failed".to_string());
         }
 
-        let sw = w as usize;
-        let sh = h as usize;
         let scale = 1.0_f64.min((max_w as f64 / sw as f64).min(max_h as f64 / sh as f64));
         let dw = ((sw as f64 * scale) as usize).max(1);
         let dh = ((sh as f64 * scale) as usize).max(1);
-        let mut rgb = vec![0u8; dw * dh * 3];
+        let rgb_len = dw
+            .checked_mul(dh)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| "desktop scaled buffer overflow".to_string())?;
+        let mut rgb = vec![0u8; rgb_len];
         for y in 0..dh {
             let src_row = (y * sh / dh) * sw * 4;
             let dst_row = y * dw * 3;
@@ -333,14 +348,17 @@ pub trait InputSink: Send + Sync {
     fn release(&self);
 }
 
+const INPUT_IDLE_RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct DesktopInput {
-    inner: Mutex<DesktopInputState>,
+    inner: Arc<Mutex<DesktopInputState>>,
 }
 
 struct DesktopInputState {
     held: HashSet<u16>,
     buttons: [bool; 3],
     stopped: bool,
+    last_activity: Option<Instant>,
 }
 
 #[derive(Deserialize, Default)]
@@ -364,13 +382,41 @@ struct InputMessage {
 
 impl DesktopInput {
     pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(DesktopInputState {
-                held: HashSet::new(),
-                buttons: [false; 3],
-                stopped: false,
-            }),
+        let inner = Arc::new(Mutex::new(DesktopInputState {
+            held: HashSet::new(),
+            buttons: [false; 3],
+            stopped: false,
+            last_activity: None,
+        }));
+        let watchdog_inner = Arc::clone(&inner);
+        let _ = thread::Builder::new()
+            .name("web-session-input-watchdog".into())
+            .spawn(move || loop {
+                thread::sleep(Duration::from_secs(5));
+                let Ok(mut st) = watchdog_inner.lock() else {
+                    break;
+                };
+                if st.stopped {
+                    break;
+                }
+                Self::release_if_idle_locked(&mut st, Instant::now(), INPUT_IDLE_RELEASE_TIMEOUT);
+            });
+        Self { inner }
+    }
+
+    fn release_if_idle_locked(st: &mut DesktopInputState, now: Instant, timeout: Duration) -> bool {
+        let has_held = !st.held.is_empty() || st.buttons.iter().any(|&b| b);
+        if !has_held {
+            return false;
         }
+        if let Some(last) = st.last_activity {
+            if now.saturating_duration_since(last) >= timeout {
+                Self::release_locked(st);
+                st.last_activity = None;
+                return true;
+            }
+        }
+        false
     }
 
     fn release_locked(st: &mut DesktopInputState) {
@@ -388,8 +434,15 @@ impl DesktopInput {
     pub fn stop(&self) {
         if let Ok(mut st) = self.inner.lock() {
             st.stopped = true;
+            st.last_activity = None;
             Self::release_locked(&mut st);
         }
+    }
+}
+
+impl Drop for DesktopInput {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -410,8 +463,13 @@ impl InputSink for DesktopInput {
         if st.stopped || !interactive_desktop() {
             return;
         }
+        st.last_activity = Some(Instant::now());
         match v.kind.as_str() {
-            "release" => Self::release_locked(&mut st),
+            "release" => {
+                Self::release_locked(&mut st);
+                st.last_activity = None;
+            }
+            "heartbeat" => {}
             "move" | "down" | "up" => {
                 if !(0.0..=1.0).contains(&v.x) || !(0.0..=1.0).contains(&v.y) {
                     return;
@@ -466,5 +524,35 @@ impl InputSink for DesktopInput {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_watchdog_releases_idle_keys_and_buttons() {
+        let now = Instant::now();
+        let mut st = DesktopInputState {
+            held: [65u16].into_iter().collect(),
+            buttons: [true, false, false],
+            stopped: false,
+            last_activity: Some(now),
+        };
+        assert!(!DesktopInput::release_if_idle_locked(
+            &mut st,
+            now + Duration::from_secs(10),
+            INPUT_IDLE_RELEASE_TIMEOUT
+        ));
+        assert!(!st.held.is_empty());
+
+        assert!(DesktopInput::release_if_idle_locked(
+            &mut st,
+            now + Duration::from_secs(31),
+            INPUT_IDLE_RELEASE_TIMEOUT
+        ));
+        assert!(st.held.is_empty());
+        assert!(!st.buttons[0]);
     }
 }

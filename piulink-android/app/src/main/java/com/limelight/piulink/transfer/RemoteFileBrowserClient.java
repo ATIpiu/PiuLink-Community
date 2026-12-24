@@ -149,6 +149,20 @@ public final class RemoteFileBrowserClient {
                 throw new IOException("下载失败 (HTTP " + code + ")");
             }
             long total = Build.VERSION.SDK_INT >= 24 ? conn.getContentLengthLong() : conn.getContentLength();
+            if (total > TransferIo.MAX_BYTES) {
+                throw new IOException("下载文件超过 2 GiB 上限");
+            }
+            File spaceProbeDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (spaceProbeDir == null || !spaceProbeDir.exists()) {
+                spaceProbeDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+            }
+            if (spaceProbeDir != null && spaceProbeDir.exists()) {
+                android.os.StatFs stats = new android.os.StatFs(spaceProbeDir.getAbsolutePath());
+                long needed = (total > 0 ? total : 0L) + 100L * 1024L * 1024L;
+                if (stats.getAvailableBytes() < needed) {
+                    throw new IOException("手机剩余存储空间不足");
+                }
+            }
             String safeName = sanitizeFilename(fileName);
             String savedLabel;
             OutputStream destStream = null;
@@ -184,6 +198,9 @@ public final class RemoteFileBrowserClient {
                     long lastNotify = 0;
                     int n;
                     while ((n = in.read(buf)) != -1) {
+                        if (received + n > TransferIo.MAX_BYTES) {
+                            throw new IOException("下载文件超过 2 GiB 上限");
+                        }
                         out.write(buf, 0, n);
                         received += n;
                         long now = android.os.SystemClock.elapsedRealtime();
@@ -203,7 +220,9 @@ public final class RemoteFileBrowserClient {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && createdUri != null) {
                     ContentValues done = new ContentValues();
                     done.put(MediaStore.Downloads.IS_PENDING, 0);
-                    context.getContentResolver().update(createdUri, done, null, null);
+                    if (context.getContentResolver().update(createdUri, done, null, null) != 1) {
+                        throw new IOException("无法提交下载文件到媒体库");
+                    }
                 }
                 return savedLabel;
             } catch (Exception e) {
@@ -281,8 +300,12 @@ public final class RemoteFileBrowserClient {
 
     private static String sanitizeFilename(String raw) {
         if (raw == null || raw.trim().isEmpty()) return "download.bin";
-        String cleaned = raw.trim().replaceAll("[\\\\/:*?\"<>|]", "_");
-        return cleaned.isEmpty() ? "download.bin" : cleaned;
+        String cleaned = raw.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
+        cleaned = cleaned.replaceAll("[. ]+$", "");
+        if (cleaned.isEmpty() || ".".equals(cleaned) || "..".equals(cleaned)) {
+            return "download.bin";
+        }
+        return cleaned;
     }
 
     private static File uniqueFile(File dir, String name) {

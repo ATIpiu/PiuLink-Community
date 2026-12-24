@@ -72,6 +72,10 @@ pub(super) fn advertise(bind: HostAddress, name: &str, port: u16) -> Option<Adve
     // Bonjour advertises on all interfaces. A specific address offers manual
     // connections so discovery cannot advertise a listener on the wrong interface.
     if !bind.ip().is_unspecified() {
+        let ip = bind.ip();
+        eprintln!(
+            "Bonjour/mDNS discovery disabled because host is bound to specific address {ip}."
+        );
         return None;
     }
     let mut service = ptr::null_mut();

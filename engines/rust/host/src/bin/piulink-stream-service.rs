@@ -23,12 +23,22 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Security::{
-        Authorization::*, DuplicateTokenEx, ImpersonateLoggedOnUser, RevertToSelf,
-        SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId, TokenUIAccess,
-        SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
+        Authorization::*, CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx,
+        GetSecurityDescriptorDacl, ImpersonateLoggedOnUser, RevertToSelf, SecurityImpersonation,
+        SetTokenInformation, TokenPrimary, TokenSessionId, TokenUIAccess,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+        TOKEN_QUERY,
     },
     Storage::FileSystem::{
-        GetFileAttributesW, WriteFile, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+        CreateDirectoryW, CreateFileW, FileDispositionInfo, GetFileInformationByHandle,
+        MoveFileExW, SetFileInformationByHandle, WriteFile, BY_HANDLE_FILE_INFORMATION,
+        CREATE_ALWAYS, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING,
+        OPEN_ALWAYS, OPEN_EXISTING, SYNCHRONIZE,
     },
     System::{
         Diagnostics::Debug::{
@@ -171,15 +181,15 @@ fn init_crash_log() {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
     let dir = program_data.join("PiuLink");
-    if std::fs::create_dir_all(&dir).is_err() {
+    if ensure_programdata_piulink_dir(&program_data, &dir).is_err() {
         return;
     }
     let path = dir.join("service-crash.log");
-    if let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
+    if let Ok(file) = open_regular_file_no_reparse(
+        &path,
+        FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        OPEN_ALWAYS,
+    ) {
         use std::os::windows::io::IntoRawHandle;
         let raw = file.into_raw_handle();
         let prev = CRASH_LOG_HANDLE.swap(raw, Ordering::AcqRel);
@@ -416,13 +426,25 @@ fn prelogin_profile_record_path() -> std::path::PathBuf {
 
 #[cfg(windows)]
 fn write_prelogin_profile_if_changed(record: &Path, content: &str) -> io::Result<bool> {
-    if std::fs::read_to_string(record).ok().as_deref() == Some(content) {
-        return Ok(false);
+    if let Ok(mut f) = open_regular_file_no_reparse(record, FILE_GENERIC_READ, OPEN_EXISTING) {
+        use std::io::Read;
+        let mut existing = String::new();
+        if f.read_to_string(&mut existing).is_ok() && existing == content {
+            return Ok(false);
+        }
     }
     if let Some(parent) = record.parent() {
-        std::fs::create_dir_all(parent)?;
+        let base = parent.parent().unwrap_or(parent);
+        ensure_programdata_piulink_dir(base, parent)?;
     }
-    std::fs::write(record, content)?;
+    let mut file = open_regular_file_no_reparse(
+        record,
+        FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        CREATE_ALWAYS,
+    )?;
+    use std::io::Write;
+    file.write_all(content.as_bytes())?;
+    file.flush()?;
     Ok(true)
 }
 
@@ -498,29 +520,291 @@ impl Drop for ImpersonationGuard {
 }
 
 #[cfg(windows)]
-fn is_reparse_point(path: &Path) -> bool {
-    let w = wide(path.as_os_str());
-    let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
-    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+fn verify_handle_not_reparse_dir(handle: HANDLE) -> io::Result<()> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    checked(unsafe { GetFileInformationByHandle(handle, &mut info) })?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "directory is a reparse point",
+        ));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "target path is not a directory",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
-fn any_reparse_point_in_chain(base: &Path, leaf: &Path) -> bool {
-    let mut cur = base.to_path_buf();
-    if is_reparse_point(&cur) {
-        return true;
+fn open_dir_handle_no_reparse(path: &Path) -> io::Result<OwnedHandle> {
+    let w = wide(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
     }
-    if let Ok(rel) = leaf.strip_prefix(base) {
-        for comp in rel.components() {
-            cur.push(comp.as_os_str());
-            if is_reparse_point(&cur) {
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    verify_handle_not_reparse_dir(owned.as_raw_handle())?;
+    Ok(owned)
+}
+
+#[cfg(windows)]
+fn ensure_safe_dir_chain(base: &Path, leaf: &Path) -> io::Result<()> {
+    let _ = open_dir_handle_no_reparse(base)?;
+    let Ok(rel) = leaf.strip_prefix(base) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "leaf directory is not under base",
+        ));
+    };
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        let w = wide(cur.as_os_str());
+        let created = unsafe { CreateDirectoryW(w.as_ptr(), null()) };
+        if created == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+                return Err(err);
+            }
+        }
+        let _ = open_dir_handle_no_reparse(&cur)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn harden_dir_admin_system_only(path: &Path) -> io::Result<()> {
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    let w = wide(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    verify_handle_not_reparse_dir(owned.as_raw_handle())?;
+
+    // SYSTEM + Builtin Administrators full control, protected from untrusted ProgramData inheritance.
+    let sddl = wide(OsStr::new("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    checked(unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1 as u32,
+            &mut sd,
+            null_mut(),
+        )
+    })?;
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0.cast()) };
+            }
+        }
+    }
+    let _sd_guard = SdGuard(sd);
+
+    let mut dacl_present: i32 = 0;
+    let mut dacl: *mut ACL = null_mut();
+    let mut dacl_defaulted: i32 = 0;
+    checked(unsafe {
+        GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+    })?;
+    let status = unsafe {
+        SetSecurityInfo(
+            owned.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_system_or_elevated_admin() -> bool {
+    for well_known in [WinLocalSystemSid, WinBuiltinAdministratorsSid] {
+        let mut sid = [0u8; 68];
+        let mut len = sid.len() as u32;
+        if unsafe { CreateWellKnownSid(well_known, null_mut(), sid.as_mut_ptr().cast(), &mut len) }
+            != 0
+        {
+            let mut is_member = 0;
+            if unsafe { CheckTokenMembership(null_mut(), sid.as_mut_ptr().cast(), &mut is_member) }
+                != 0
+                && is_member != 0
+            {
                 return true;
             }
         }
-    } else if is_reparse_point(leaf) {
-        return true;
     }
     false
+}
+
+#[cfg(windows)]
+fn ensure_programdata_piulink_dir(program_data: &Path, piulink_dir: &Path) -> io::Result<()> {
+    ensure_safe_dir_chain(program_data, piulink_dir)?;
+    if is_system_or_elevated_admin() {
+        harden_dir_admin_system_only(piulink_dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_regular_file_no_reparse(
+    path: &Path,
+    desired_access: u32,
+    creation_disposition: u32,
+) -> io::Result<std::fs::File> {
+    let w = wide(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            desired_access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            creation_disposition,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    checked(unsafe { GetFileInformationByHandle(owned.as_raw_handle(), &mut info) })?;
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing reparse point or directory file target",
+        ));
+    }
+    if info.nNumberOfLinks > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing hard-linked file target",
+        ));
+    }
+    Ok(std::fs::File::from(owned))
+}
+
+#[cfg(windows)]
+fn delete_verified_file_handle(file: std::fs::File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    checked(unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&info as *const FILE_DISPOSITION_INFO).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    })?;
+    drop(file);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn prepare_and_open_log_file(base: &Path, dir: &Path, file_name: &str, backup_name: &str) -> Option<std::fs::File> {
+    if let Err(err) = ensure_safe_dir_chain(base, dir) {
+        eprintln!("Service: refusing unsafe log directory {}: {err}", dir.display());
+        return None;
+    }
+    let path = dir.join(file_name);
+    let backup = dir.join(backup_name);
+    let retention = Duration::from_secs(7 * 24 * 60 * 60);
+
+    if let Ok(backup_file) =
+        open_regular_file_no_reparse(&backup, DELETE, OPEN_EXISTING)
+    {
+        if backup_file
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age > retention)
+        {
+            let _ = delete_verified_file_handle(backup_file);
+        }
+    }
+
+    if let Ok(existing) = open_regular_file_no_reparse(&path, DELETE, OPEN_EXISTING) {
+        if let Ok(meta) = existing.metadata() {
+            let expired = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age > retention);
+            if expired {
+                let _ = delete_verified_file_handle(existing);
+            } else if meta.len() >= STREAM_HOST_LOG_MAX_BYTES {
+                drop(existing);
+                if let Ok(old_backup) =
+                    open_regular_file_no_reparse(&backup, DELETE, OPEN_EXISTING)
+                {
+                    let _ = delete_verified_file_handle(old_backup);
+                }
+                if open_regular_file_no_reparse(&path, FILE_READ_ATTRIBUTES, OPEN_EXISTING).is_ok() {
+                    let src_w = wide(path.as_os_str());
+                    let dst_w = wide(backup.as_os_str());
+                    if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
+                        eprintln!(
+                            "Service: failed to rotate {}: {}",
+                            file_name,
+                            io::Error::last_os_error()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let file = match open_regular_file_no_reparse(&path, FILE_APPEND_DATA, OPEN_ALWAYS) {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("Service: failed to open {}: {err}", path.display());
+            return None;
+        }
+    };
+    if unsafe { SetHandleInformation(file.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        eprintln!(
+            "Service: failed to mark {} handle inheritable: {}",
+            file_name,
+            io::Error::last_os_error()
+        );
+        return None;
+    }
+    Some(file)
 }
 
 #[cfg(windows)]
@@ -539,55 +823,7 @@ fn open_stream_host_log(local_app_data: &OsStr, token: &OwnedHandle) -> Option<s
         .join("ATIPiu Labs")
         .join("PiuLink Host")
         .join("logs");
-    if any_reparse_point_in_chain(&base, &dir) {
-        eprintln!("Service: refusing to use reparse point in stream-host log dir {}", dir.display());
-        return None;
-    }
-    if let Err(err) = std::fs::create_dir_all(&dir) {
-        eprintln!("Service: failed to create stream-host log dir {}: {err}", dir.display());
-        return None;
-    }
-    let path = dir.join("stream-host.log");
-    let backup = dir.join("stream-host.log.1");
-    if any_reparse_point_in_chain(&base, &path) || any_reparse_point_in_chain(&base, &backup) {
-        eprintln!("Service: refusing to rotate/open reparse point in {}", dir.display());
-        return None;
-    }
-    let retention = std::time::Duration::from_secs(7 * 24 * 60 * 60);
-    if let Ok(meta) = std::fs::symlink_metadata(&backup) {
-        if !meta.file_type().is_symlink()
-            && meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > retention)
-        {
-            let _ = std::fs::remove_file(&backup);
-        }
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() {
-            eprintln!("Service: refusing to open symlink stream-host.log");
-            return None;
-        }
-        let expired = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > retention);
-        if expired {
-            let _ = std::fs::remove_file(&path);
-        } else if meta.len() >= STREAM_HOST_LOG_MAX_BYTES {
-            let _ = std::fs::remove_file(&backup);
-            if let Err(err) = std::fs::rename(&path, &backup) {
-                eprintln!("Service: failed to rotate stream-host.log: {err}");
-            }
-        }
-    }
-    let file = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        Ok(file) => file,
-        Err(err) => {
-            eprintln!("Service: failed to open {}: {err}", path.display());
-            return None;
-        }
-    };
-    if unsafe { SetHandleInformation(file.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
-        eprintln!("Service: failed to mark stream-host.log handle inheritable: {}", io::Error::last_os_error());
-        return None;
-    }
-    Some(file)
+    prepare_and_open_log_file(&base, &dir, "stream-host.log", "stream-host.log.1")
 }
 
 #[cfg(windows)]
@@ -595,56 +831,13 @@ fn open_prelogin_stream_host_log() -> Option<std::fs::File> {
     let base = std::env::var_os("ProgramData")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
-    let dir = base.join("PiuLink").join("logs");
-    if any_reparse_point_in_chain(&base, &dir) {
-        eprintln!("Service: refusing to use reparse point in prelogin log dir {}", dir.display());
+    let piulink_dir = base.join("PiuLink");
+    if let Err(err) = ensure_programdata_piulink_dir(&base, &piulink_dir) {
+        eprintln!("Service: failed to harden {}: {err}", piulink_dir.display());
         return None;
     }
-    if let Err(err) = std::fs::create_dir_all(&dir) {
-        eprintln!("Service: failed to create prelogin log dir {}: {err}", dir.display());
-        return None;
-    }
-    let path = dir.join("prelogin-host.log");
-    let backup = dir.join("prelogin-host.log.1");
-    if any_reparse_point_in_chain(&base, &path) || any_reparse_point_in_chain(&base, &backup) {
-        eprintln!("Service: refusing to rotate/open reparse point in {}", dir.display());
-        return None;
-    }
-    let retention = std::time::Duration::from_secs(7 * 24 * 60 * 60);
-    if let Ok(meta) = std::fs::symlink_metadata(&backup) {
-        if !meta.file_type().is_symlink()
-            && meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > retention)
-        {
-            let _ = std::fs::remove_file(&backup);
-        }
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() {
-            eprintln!("Service: refusing to open symlink prelogin-host.log");
-            return None;
-        }
-        let expired = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > retention);
-        if expired {
-            let _ = std::fs::remove_file(&path);
-        } else if meta.len() >= STREAM_HOST_LOG_MAX_BYTES {
-            let _ = std::fs::remove_file(&backup);
-            if let Err(err) = std::fs::rename(&path, &backup) {
-                eprintln!("Service: failed to rotate prelogin-host.log: {err}");
-            }
-        }
-    }
-    let file = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        Ok(file) => file,
-        Err(err) => {
-            eprintln!("Service: failed to open {}: {err}", path.display());
-            return None;
-        }
-    };
-    if unsafe { SetHandleInformation(file.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
-        eprintln!("Service: failed to mark prelogin-host.log handle inheritable: {}", io::Error::last_os_error());
-        return None;
-    }
-    Some(file)
+    let dir = piulink_dir.join("logs");
+    prepare_and_open_log_file(&base, &dir, "prelogin-host.log", "prelogin-host.log.1")
 }
 
 #[cfg(windows)]
@@ -657,7 +850,13 @@ fn launch_in_session_ex(
     extra_env: &[(&str, &OsStr)],
 ) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let app = wide(executable.as_os_str());
-    let cwd = wide(executable.parent().unwrap().as_os_str());
+    let parent_dir = executable.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("executable has no parent directory: {}", executable.display()),
+        )
+    })?;
+    let cwd = wide(parent_dir.as_os_str());
     let mut command = OsString::from("\"");
     command.push(executable.as_os_str());
     command.push("\" ");
@@ -766,11 +965,16 @@ fn launch_in_session_ex(
 
 #[cfg(windows)]
 fn token_with_ui_access(token: &OwnedHandle) -> io::Result<OwnedHandle> {
+    const DUPLICATE_RIGHTS: u32 = TOKEN_QUERY
+        | TOKEN_DUPLICATE
+        | TOKEN_ASSIGN_PRIMARY
+        | TOKEN_ADJUST_DEFAULT
+        | TOKEN_ADJUST_SESSIONID;
     let mut duplicated = null_mut();
     checked(unsafe {
         DuplicateTokenEx(
             token.as_raw_handle(),
-            TOKEN_ALL_ACCESS,
+            DUPLICATE_RIGHTS,
             null(),
             SecurityImpersonation,
             TokenPrimary,
@@ -792,14 +996,21 @@ fn token_with_ui_access(token: &OwnedHandle) -> io::Result<OwnedHandle> {
 
 #[cfg(windows)]
 fn system_session_token(session: u32) -> io::Result<OwnedHandle> {
+    const DUPLICATE_RIGHTS: u32 = TOKEN_QUERY
+        | TOKEN_DUPLICATE
+        | TOKEN_ASSIGN_PRIMARY
+        | TOKEN_ADJUST_DEFAULT
+        | TOKEN_ADJUST_SESSIONID;
     let mut current = null_mut();
-    checked(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut current) })?;
+    checked(unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &mut current)
+    })?;
     let current = unsafe { OwnedHandle::from_raw_handle(current) };
     let mut duplicated = null_mut();
     checked(unsafe {
         DuplicateTokenEx(
             current.as_raw_handle(),
-            TOKEN_ALL_ACCESS,
+            DUPLICATE_RIGHTS,
             null(),
             SecurityImpersonation,
             TokenPrimary,
@@ -816,14 +1027,16 @@ fn system_session_token(session: u32) -> io::Result<OwnedHandle> {
         )
     })?;
     let ui_access: u32 = 1;
-    let _ = unsafe {
+    if let Err(err) = checked(unsafe {
         SetTokenInformation(
             duplicated.as_raw_handle(),
             TokenUIAccess,
             (&ui_access as *const u32).cast(),
             size_of::<u32>() as u32,
         )
-    };
+    }) {
+        eprintln!("Service: failed to set TokenUIAccess on system session token: {err}");
+    }
     Ok(duplicated)
 }
 
@@ -2632,5 +2845,22 @@ mod tests {
         assert!(tray_watchdog.retry_at.is_none());
         assert!(tray_check_at.is_none());
         assert!(!tray_circuit_logged);
+    }
+
+    #[test]
+    fn no_reparse_open_and_hardlink_rejection_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-svc-log-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("log.txt");
+        let f = open_regular_file_no_reparse(&target, FILE_APPEND_DATA, OPEN_ALWAYS).unwrap();
+        drop(f);
+        let hard = dir.join("hard.txt");
+        std::fs::hard_link(&target, &hard).unwrap();
+        let err = open_regular_file_no_reparse(&target, FILE_APPEND_DATA, OPEN_ALWAYS).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

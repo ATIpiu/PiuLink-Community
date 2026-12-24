@@ -124,7 +124,12 @@ static char PLReleaseUpdateAssociationKey;
         } @finally {
             if (scoped) [seed stopAccessingSecurityScopedResource];
         }
-        id parsed = json ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&error] : nil;
+        NSError *jsonError = nil;
+        id parsed = json ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&jsonError] : nil;
+        if (jsonError) {
+            NSLog(@"PiuLink PLUpdate prepare JSON parse error: %@", jsonError);
+            if (!error) error = jsonError;
+        }
         NSDictionary *result = [parsed isKindOfClass:NSDictionary.class] ? parsed : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             self.inFlight = NO;
@@ -155,8 +160,13 @@ static char PLReleaseUpdateAssociationKey;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSError *error = nil;
         NSString *json = MobileCheckUpdate(@"ios-client", self.version, &error);
+        NSError *jsonError = nil;
         id parsed = json && ![[json stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:@"null"]
-            ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&error] : nil;
+            ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&jsonError] : nil;
+        if (jsonError) {
+            NSLog(@"PiuLink PLUpdate check JSON parse error: %@", jsonError);
+            if (!error) error = jsonError;
+        }
         NSDictionary *release = [parsed isKindOfClass:NSDictionary.class] ? parsed : nil;
         if (parsed && !release && !error) {
             error = [NSError errorWithDomain:@"PLUpdate" code:1 userInfo:@{NSLocalizedDescriptionKey: @"更新清单格式无效。"}];
@@ -165,10 +175,13 @@ static char PLReleaseUpdateAssociationKey;
             if (!release) { self.inFlight = NO; [self message:error.localizedDescription ?: @"当前已是最新版本。"]; return; }
             self.confirmedVersion = release[@"version"];
             self.confirmedSha256 = release[@"sha256"];
-            if (![self.confirmedVersion isKindOfClass:NSString.class] || !self.confirmedVersion.length ||
-                ![self.confirmedSha256 isKindOfClass:NSString.class] || self.confirmedSha256.length != 64) {
+            NSCharacterSet *nonHex = [NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"].invertedSet;
+            BOOL validSha = [self.confirmedSha256 isKindOfClass:NSString.class] &&
+                self.confirmedSha256.length == 64 &&
+                [self.confirmedSha256 rangeOfCharacterFromSet:nonHex].location == NSNotFound;
+            if (![self.confirmedVersion isKindOfClass:NSString.class] || !self.confirmedVersion.length || !validSha) {
                 self.inFlight = NO;
-                [self message:@"更新清单缺少版本或文件校验值。"];
+                [self message:@"更新清单缺少版本或有效的文件校验值。"];
                 return;
             }
             UIViewController *presenter = [self topPresenter];

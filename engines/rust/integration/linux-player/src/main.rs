@@ -15,7 +15,7 @@ use piulink_linux_player::{
     x11::{probe_x11, WindowEvent, X11Window},
     yuv::{
         draw_floating_bar_overlay, draw_stats_banner, draw_toast_pill, hit_test_floating_bar,
-        is_in_floating_bar_hot_zone, scale_bgrx_nearest, FloatingBarAction,
+        is_in_floating_bar_hot_zone, scale_bgrx_bilinear, FloatingBarAction,
     },
 };
 use serde::Serialize;
@@ -149,7 +149,7 @@ fn build_start_params(cfg: &PlayerConfig) -> StartParams {
         ri_aes_key: cfg.ri_key,
         ri_key_id: cfg.ri_key_id,
         video_capabilities: 0x01, // direct submit
-        color_space: 1,           // Rec.709
+        color_space: if cfg.hdr { 2 } else { 1 }, // Rec.2020 when HDR, else Rec.709
         color_range: i32::from(!cfg.hdr && cfg.color_range.trim().eq_ignore_ascii_case("full")),
     }
 }
@@ -309,9 +309,14 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         piulink_client_app::HudMode::Off
     };
     let mut last_hud_log = Instant::now() - Duration::from_secs(2);
-    let linux_hud_log_path = std::env::var_os("HOME")
+    let linux_hud_log_path: Option<std::path::PathBuf> = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
         .map(|h| std::path::PathBuf::from(h).join(".local/share/piulink/logs/stream-hud.jsonl"))
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/piulink-stream-hud.jsonl"));
+        .or_else(|| {
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|d| !d.is_empty())
+                .map(|d| std::path::PathBuf::from(d).join("piulink/stream-hud.jsonl"))
+        });
     let mut view_only = false;
     let mut scaled_buf: Vec<u8> = Vec::new();
     let mut last_fps_tick = Instant::now();
@@ -330,8 +335,11 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let pacing_mode = parse_frame_pacing_mode(&cfg.frame_pacing);
     let target_frame_interval = Duration::from_secs_f64(1.0 / f64::from(cfg.fps.max(1)));
     let mut last_present = Instant::now() - target_frame_interval;
-    if cfg.desktop_mouse_mode {
-        let _ = session::send_piulink_control(4, 1);
+    if cfg.desktop_mouse_mode && session::send_piulink_control(4, 1) < 0 {
+        eprintln!("piulink-linux-player: initial send_piulink_control(desktopMouseMode) failed");
+        if let Some(ref mut ipc_bridge) = ipc {
+            let _ = ipc_bridge.send_control_error("desktopMouseMode", "host control send failed");
+        }
     }
     if cfg.smart_super_screen {
         // Record smart super-screen preference so the session state reflects the client setting
@@ -345,11 +353,17 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
             cfg.capture_system_keys
         );
     }
-    if cfg.privacy_screen {
-        let _ = session::send_piulink_control(6, 1);
+    if cfg.privacy_screen && session::send_piulink_control(6, 1) < 0 {
+        eprintln!("piulink-linux-player: initial send_piulink_control(privacyScreen) failed");
+        if let Some(ref mut ipc_bridge) = ipc {
+            let _ = ipc_bridge.send_control_error("setPrivacyScreen", "host control send failed");
+        }
     }
-    if cfg.lock_on_disconnect {
-        let _ = session::send_piulink_control(7, 1);
+    if cfg.lock_on_disconnect && session::send_piulink_control(7, 1) < 0 {
+        eprintln!("piulink-linux-player: initial send_piulink_control(lockOnDisconnect) failed");
+        if let Some(ref mut ipc_bridge) = ipc {
+            let _ = ipc_bridge.send_control_error("setLockOnDisconnect", "host control send failed");
+        }
     }
 
     loop {
@@ -372,18 +386,68 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
             for cmd in ipc_bridge.poll_commands() {
                 match cmd {
                     IpcCommand::SetBitrateKbps(kbps) => {
-                        let _ = session::send_piulink_control(1, kbps);
+                        let rc = session::send_piulink_control(1, kbps);
+                        if rc < 0 {
+                            eprintln!(
+                                "piulink-linux-player: send_piulink_control(bitrate={kbps}) failed (rc={rc})"
+                            );
+                            let _ = ipc_bridge.send_control_error(
+                                "setBitrateKbps",
+                                &format!("send_piulink_control failed (rc={rc})"),
+                            );
+                            active_toast = Some((
+                                format!("BITRATE CHANGE FAILED ({kbps} KBPS)"),
+                                Instant::now() + Duration::from_millis(2200),
+                            ));
+                        }
                     }
                     IpcCommand::SetDisplay(idx) => {
-                        eprintln!(
-                            "piulink-linux-player: runtime SetDisplay({idx}) requires host Companion /v1/displays/select"
-                        );
+                        if ipc_bridge.send_display_select(idx) {
+                            active_toast = Some((
+                                format!("SWITCHING DISPLAY #{idx}..."),
+                                Instant::now() + Duration::from_millis(2200),
+                            ));
+                        } else {
+                            eprintln!(
+                                "piulink-linux-player: failed to forward SetDisplay({idx}) to client Companion bridge"
+                            );
+                            let _ = ipc_bridge.send_control_error(
+                                "setDisplay",
+                                "IPC channel closed or failed writing display selection",
+                            );
+                        }
                     }
                     IpcCommand::SetPrivacyScreen { enabled } => {
-                        let _ = session::send_piulink_control(6, if enabled { 1 } else { 0 });
+                        let rc = session::send_piulink_control(6, if enabled { 1 } else { 0 });
+                        if rc < 0 {
+                            eprintln!(
+                                "piulink-linux-player: send_piulink_control(privacy={enabled}) failed (rc={rc})"
+                            );
+                            let _ = ipc_bridge.send_control_error(
+                                "setPrivacyScreen",
+                                &format!("send_piulink_control failed (rc={rc})"),
+                            );
+                            active_toast = Some((
+                                "PRIVACY SCREEN UPDATE FAILED".to_string(),
+                                Instant::now() + Duration::from_millis(2200),
+                            ));
+                        }
                     }
                     IpcCommand::SetLockOnDisconnect { enabled } => {
-                        let _ = session::send_piulink_control(7, if enabled { 1 } else { 0 });
+                        let rc = session::send_piulink_control(7, if enabled { 1 } else { 0 });
+                        if rc < 0 {
+                            eprintln!(
+                                "piulink-linux-player: send_piulink_control(lockOnDisconnect={enabled}) failed (rc={rc})"
+                            );
+                            let _ = ipc_bridge.send_control_error(
+                                "setLockOnDisconnect",
+                                &format!("send_piulink_control failed (rc={rc})"),
+                            );
+                            active_toast = Some((
+                                "LOCK-ON-DISCONNECT UPDATE FAILED".to_string(),
+                                Instant::now() + Duration::from_millis(2200),
+                            ));
+                        }
                     }
                     IpcCommand::SendKeyChord { vk, modifiers } => {
                         if !view_only {
@@ -715,11 +779,13 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                     ..Default::default()
                                 };
                                 let line = snap.format_detailed_log_jsonl("linux");
-                                let _ = piulink_client_app::append_bounded_log_line(
-                                    &linux_hud_log_path,
-                                    &line,
-                                    piulink_client_app::DEFAULT_GLOBAL_LOG_MAX_BYTES,
-                                );
+                                if let Some(ref log_path) = linux_hud_log_path {
+                                    let _ = piulink_client_app::append_bounded_log_line(
+                                        log_path,
+                                        &line,
+                                        piulink_client_app::DEFAULT_GLOBAL_LOG_MAX_BYTES,
+                                    );
+                                }
                             }
                             format!(
                                 "DETAIL FPS:{:.1} RTT:{}MS {}X{} {}KBPS LOG:ON",
@@ -753,7 +819,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     }
                     win.present_bgrx(&frame.bgrx, frame.width, frame.height);
                 } else {
-                    scale_bgrx_nearest(
+                    scale_bgrx_bilinear(
                         &frame.bgrx,
                         frame.width,
                         frame.height,
@@ -781,11 +847,13 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                     ..Default::default()
                                 };
                                 let line = snap.format_detailed_log_jsonl("linux");
-                                let _ = piulink_client_app::append_bounded_log_line(
-                                    &linux_hud_log_path,
-                                    &line,
-                                    piulink_client_app::DEFAULT_GLOBAL_LOG_MAX_BYTES,
-                                );
+                                if let Some(ref log_path) = linux_hud_log_path {
+                                    let _ = piulink_client_app::append_bounded_log_line(
+                                        log_path,
+                                        &line,
+                                        piulink_client_app::DEFAULT_GLOBAL_LOG_MAX_BYTES,
+                                    );
+                                }
                             }
                             format!(
                                 "DETAIL FPS:{:.1} RTT:{}MS {}X{} {}KBPS LOG:ON",

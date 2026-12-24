@@ -127,6 +127,9 @@ pub unsafe extern "C" fn pl_feedback_hdr(
     if bytes.is_null() || length == 0 || enabled.is_null() {
         return false;
     }
+    if !metadata.is_null() && length < 3 {
+        return false;
+    }
     let body = slice::from_raw_parts(bytes, length);
     *enabled = body[0] != 0;
     if let Some(metadata) = metadata.as_mut() {
@@ -160,6 +163,7 @@ mod tests {
             assert_eq!(metadata, core::array::from_fn(|i| 0x1200 + i as u16));
             assert!(pl_feedback_hdr([0u8].as_ptr(), 1, &mut enabled, core::ptr::null_mut()));
             assert!(!enabled);
+            assert!(!pl_feedback_hdr([1u8].as_ptr(), 1, &mut enabled, &mut metadata));
             assert!(!pl_feedback_hdr(packet.as_ptr(), 0, &mut enabled, &mut metadata));
             assert!(!enabled);
             assert_eq!(metadata[12], 0x120c);

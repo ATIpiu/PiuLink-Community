@@ -77,13 +77,8 @@ impl ClientIdentity {
         fs::create_dir_all(identity_dir)?;
         let generated = generate_client_identity(None, None)
             .map_err(|e| anyhow::anyhow!("generate client TLS identity: {e}"))?;
-        fs::write(&cert_path, &generated.cert_pem)?;
-        fs::write(&key_path, generated.pkcs8_pem.as_slice())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-        }
+        write_private_file(&cert_path, &generated.cert_pem, 0o644)?;
+        write_private_file(&key_path, generated.pkcs8_pem.as_slice(), 0o600)?;
         let fp = cert_fingerprint_hex(&generated.cert_pem)?;
         Ok(Self {
             cert_pem: generated.cert_pem,
@@ -93,6 +88,12 @@ impl ClientIdentity {
     }
 
     pub fn rustls_config(&self, pinned_host_sha256: Option<[u8; 32]>) -> Result<Arc<rustls::ClientConfig>> {
+        let Some(expected) = pinned_host_sha256 else {
+            bail!("TLS server certificate SHA-256 fingerprint pin is required");
+        };
+        if expected == [0u8; 32] {
+            bail!("TLS server certificate SHA-256 fingerprint pin must be non-zero");
+        }
         let certs = certificates_from_pem(&self.cert_pem)
             .map_err(|_| anyhow::anyhow!("parse client cert PEM failed"))?;
         let mut key_reader = std::io::Cursor::new(&self.key_pem);
@@ -108,7 +109,7 @@ impl ClientIdentity {
             .context("configure rustls protocol versions")?;
 
         let verifier = Arc::new(FingerprintOrSelfSignedVerifier {
-            expected_sha256: pinned_host_sha256,
+            expected_sha256: Some(expected),
             algorithms,
         });
         let config = builder
@@ -168,23 +169,45 @@ impl rustls::client::danger::ServerCertVerifier for FingerprintOrSelfSignedVerif
         _intermediates: &[rustls::pki_types::CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
+        now: rustls::pki_types::UnixTime,
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         use subtle::ConstantTimeEq;
-        if let Some(expected) = self.expected_sha256 {
-            let cert_digest = Sha256::digest(end_entity.as_ref());
-            let cert_match = bool::from(cert_digest.as_slice().ct_eq(&expected));
-            let spki_match = x509_parser::parse_x509_certificate(end_entity.as_ref())
-                .ok()
-                .is_some_and(|(_, parsed)| {
-                    let spki_digest = Sha256::digest(parsed.tbs_certificate.subject_pki.raw);
-                    bool::from(spki_digest.as_slice().ct_eq(&expected))
-                });
-            if !cert_match && !spki_match {
-                return Err(rustls::Error::InvalidCertificate(
-                    rustls::CertificateError::UnknownIssuer,
-                ));
-            }
+        let Some(expected) = self.expected_sha256 else {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ));
+        };
+        if expected == [0u8; 32] {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ));
+        }
+        let (_, parsed) = x509_parser::parse_x509_certificate(end_entity.as_ref())
+            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+        let Ok(asn1_now) = x509_parser::time::ASN1Time::from_timestamp(now.as_secs() as i64) else {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Other(rustls::OtherError(Arc::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid current timestamp",
+                )))),
+            ));
+        };
+        if !parsed.validity().is_valid_at(asn1_now) {
+            let err = if asn1_now > parsed.validity().not_after {
+                rustls::CertificateError::Expired
+            } else {
+                rustls::CertificateError::NotValidYet
+            };
+            return Err(rustls::Error::InvalidCertificate(err));
+        }
+        let cert_digest = Sha256::digest(end_entity.as_ref());
+        let cert_match = bool::from(cert_digest.as_slice().ct_eq(&expected));
+        let spki_digest = Sha256::digest(parsed.tbs_certificate.subject_pki.raw);
+        let spki_match = bool::from(spki_digest.as_slice().ct_eq(&expected));
+        if !cert_match && !spki_match {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ));
         }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
@@ -240,6 +263,42 @@ impl rustls::client::danger::ServerCertVerifier for FingerprintOrSelfSignedVerif
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.algorithms.supported_schemes()
+    }
+}
+
+pub fn der_to_pem_cert(der: &[u8]) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let b64 = STANDARD.encode(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        fs::write(path, bytes)?;
+        Ok(())
     }
 }
 
@@ -431,10 +490,10 @@ pub fn fetch_server_info(host: &str, http_port: u16, timeout: Duration) -> Resul
     })
 }
 
-/// Fetches `/applist` over mTLS HTTPS (falling back to plain HTTP for local/test hosts if needed).
+/// Fetches `/applist` strictly over pinned mTLS HTTPS (never falling back to plaintext HTTP).
 pub fn fetch_app_list(
     host: &str,
-    http_port: u16,
+    _http_port: u16,
     https_port: u16,
     identity: &ClientIdentity,
     pinned_fp: Option<[u8; 32]>,
@@ -444,10 +503,7 @@ pub fn fetch_app_list(
         "/applist?uniqueid={CLIENT_UNIQUE_ID}&uuid={}",
         uuid::Uuid::new_v4().simple()
     );
-    let body = match https_get_mtls(host, https_port, &path, identity, pinned_fp, timeout) {
-        Ok(xml) => xml,
-        Err(tls_err) => http_get_plain(host, http_port, &path, timeout).map_err(|_| tls_err)?,
-    };
+    let body = https_get_mtls(host, https_port, &path, identity, pinned_fp, timeout)?;
     parse_app_list_xml(&body)
 }
 
@@ -734,10 +790,7 @@ pub fn negotiate_stream_launch_with_client_size(
         prepared_request_id,
     );
 
-    let body = match https_get_mtls(host, https_port, &path, identity, pinned_fp, timeout) {
-        Ok(xml) => xml,
-        Err(tls_err) => http_get_plain(host, http_port, &path, timeout).map_err(|_| tls_err)?,
-    };
+    let body = https_get_mtls(host, https_port, &path, identity, pinned_fp, timeout)?;
 
     let doc = Document::parse(&body)
         .map_err(|e| anyhow::anyhow!("parse launch/resume XML: {e}"))?;
@@ -811,7 +864,7 @@ pub fn negotiate_stream_launch_with_client_size(
 /// Sends `/cancel` to quit the currently running Host application.
 pub fn quit_remote_app(
     host: &str,
-    http_port: u16,
+    _http_port: u16,
     https_port: u16,
     identity: &ClientIdentity,
     pinned_fp: Option<[u8; 32]>,
@@ -821,10 +874,7 @@ pub fn quit_remote_app(
         "/cancel?uniqueid={CLIENT_UNIQUE_ID}&uuid={}",
         uuid::Uuid::new_v4().simple()
     );
-    let body = match https_get_mtls(host, https_port, &path, identity, pinned_fp, timeout) {
-        Ok(xml) => xml,
-        Err(tls_err) => http_get_plain(host, http_port, &path, timeout).map_err(|_| tls_err)?,
-    };
+    let body = https_get_mtls(host, https_port, &path, identity, pinned_fp, timeout)?;
     let doc = Document::parse(&body).map_err(|e| anyhow::anyhow!("parse /cancel XML: {e}"))?;
     let root = doc.root_element();
     if let Some(code) = root.attribute("status_code") {
@@ -913,5 +963,86 @@ mod tests {
         assert_eq!(normalize_stream_dimension(100, 100), None);
         assert_eq!(normalize_stream_dimension(9999, 5001), Some((7680, 5000)));
         assert_eq!(normalize_stream_dimension(1921, 1081), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn tls_pinning_rejects_missing_or_mismatched_pin_and_never_falls_back_to_plaintext() {
+        use rustls::client::danger::ServerCertVerifier;
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-tls-pin-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let identity = ClientIdentity::load_or_create(&dir).unwrap();
+        assert!(identity.rustls_config(None).is_err());
+        assert!(identity.rustls_config(Some([0u8; 32])).is_err());
+
+        // Verify FingerprintOrSelfSignedVerifier itself rejects None and mismatched certs
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let verifier = FingerprintOrSelfSignedVerifier {
+            expected_sha256: None,
+            algorithms: provider.signature_verification_algorithms,
+        };
+        let certs = certificates_from_pem(&identity.cert_pem).unwrap();
+        let now = rustls::pki_types::UnixTime::now();
+        let sn = ServerName::try_from("localhost".to_string()).unwrap();
+        assert!(verifier
+            .verify_server_cert(&certs[0], &[], &sn, &[], now)
+            .is_err());
+
+        let pinned_verifier = FingerprintOrSelfSignedVerifier {
+            expected_sha256: Some([0xAA; 32]),
+            algorithms: provider.signature_verification_algorithms,
+        };
+        assert!(pinned_verifier
+            .verify_server_cert(&certs[0], &[], &sn, &[], now)
+            .is_err());
+
+        let actual_fp = cert_pem_fingerprint_bytes(std::str::from_utf8(&identity.cert_pem).unwrap()).unwrap();
+        let ok_verifier = FingerprintOrSelfSignedVerifier {
+            expected_sha256: Some(actual_fp),
+            algorithms: provider.signature_verification_algorithms,
+        };
+        assert!(ok_verifier
+            .verify_server_cert(&certs[0], &[], &sn, &[], now)
+            .is_ok());
+
+        // Verify fetch_app_list / quit_remote_app NEVER touch plaintext HTTP when TLS fails
+        let plain_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let plain_port = plain_listener.local_addr().unwrap().port();
+        let hit_plain = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_clone = Arc::clone(&hit_plain);
+        plain_listener.set_nonblocking(true).unwrap();
+
+        let bogus_tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_port = bogus_tls_listener.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = bogus_tls_listener.accept() {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            }
+            if let Ok((mut s, _)) = plain_listener.accept() {
+                hit_clone.store(true, std::sync::atomic::Ordering::Release);
+                let mut buf = [0u8; 64];
+                let _ = s.read(&mut buf);
+            }
+        });
+        assert!(fetch_app_list(
+            "127.0.0.1",
+            plain_port,
+            tls_port,
+            &identity,
+            Some(actual_fp),
+            Duration::from_secs(2)
+        )
+        .is_err());
+        let _ = t.join();
+        assert!(
+            !hit_plain.load(std::sync::atomic::Ordering::Acquire),
+            "fetch_app_list must never fall back to plaintext HTTP"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

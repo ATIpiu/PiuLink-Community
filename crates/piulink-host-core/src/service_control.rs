@@ -579,19 +579,35 @@ fn format_open_service_error(service_name: &str, op: &str, err: &std::io::Error)
 }
 
 #[cfg(windows)]
+fn resolve_system_binary(rel: &str) -> String {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    let sys_dir = if len > 0 && (len as usize) < buf.len() {
+        String::from_utf16_lossy(&buf[..len as usize])
+    } else {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        format!("{root}\\System32")
+    };
+    format!("{sys_dir}\\{rel}")
+}
+
+#[cfg(windows)]
 fn run_sc_elevated(args: &[&str]) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let sc_exe = resolve_system_binary("sc.exe").replace('\'', "''");
+    let ps_exe = resolve_system_binary(r"WindowsPowerShell\v1.0\powershell.exe");
     let arg_list = args
         .iter()
         .map(|arg| format!("'{}'", arg.replace('\'', "''")))
         .collect::<Vec<_>>()
         .join(",");
     let ps_cmd = format!(
-        "$p = Start-Process -FilePath 'sc.exe' -ArgumentList @({arg_list}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode"
+        "$p = Start-Process -FilePath '{sc_exe}' -ArgumentList @({arg_list}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode"
     );
     let child = std::cell::RefCell::new(
-        std::process::Command::new("powershell.exe")
+        std::process::Command::new(ps_exe)
             .args([
                 "-NoProfile",
                 "-NonInteractive",

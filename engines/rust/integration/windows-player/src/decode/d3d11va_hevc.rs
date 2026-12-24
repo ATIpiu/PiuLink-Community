@@ -11,22 +11,25 @@ pub mod pool;
 pub mod syntax;
 
 use std::{
+    mem::ManuallyDrop,
     slice,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use windows::{
     core::{Error, Interface, Result, HRESULT},
     Win32::{
-        Foundation::{E_INVALIDARG, E_UNEXPECTED},
-        Graphics::Direct3D11::{
-            ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D, ID3D11VideoContext,
-            ID3D11VideoDevice, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        Foundation::{E_INVALIDARG, E_UNEXPECTED, RECT},
+        Graphics::{
+            Direct3D11::*,
+            Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC},
         },
         Media::MediaFoundation::MF_E_UNSUPPORTED_FORMAT,
     },
 };
 
 use super::{Aperture, Packed444Format, Packed444Frame, PixelFormat, MAX_ACCESS_UNIT, MAX_DIMENSION};
+use crate::GpuFrame;
 use dpb::{HevcDpb, HevcParamSetStore, HevcPictureRefs, HevcRefSlot, HevcSliceHeader};
 use dxva::{
     build_dxva_pic_params_main, build_dxva_pic_params_rext, build_dxva_qmatrix, dxva_struct_bytes,
@@ -75,12 +78,46 @@ impl DeviceLostBudget {
     }
 }
 
+struct AyuvGpuPoolSlot {
+    texture: ID3D11Texture2D,
+    output_view: ID3D11VideoProcessorOutputView,
+    width: u32,
+    height: u32,
+    token: Arc<()>,
+}
+
+struct AyuvZeroCopy {
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    input_key: usize,
+    input_views: Vec<ID3D11VideoProcessorInputView>,
+    pool: Vec<AyuvGpuPoolSlot>,
+    size: (u32, u32),
+}
+
+const AYUV_GPU_POOL_CAP: usize = 12;
+
+pub(crate) const fn vp_color_space_for_range(full_color_range: bool) -> D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+    let nominal_range = if full_color_range {
+        D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255.0 as u32
+    } else {
+        D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235.0 as u32
+    };
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+        _bitfield: (1 << 2) | (nominal_range << 4),
+    }
+}
+
 /// Native D3D11VA HEVC RExt 4:4:4 (`AYUV`) hardware video decoder.
 pub(crate) struct D3d11vaHevcDecoder {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
+    device_epoch: u64,
+    zero_copy: bool,
+    full_color_range: bool,
+    gpu_blitter: Option<AyuvZeroCopy>,
     ayuv_staging: Option<(u32, u32, ID3D11Texture2D)>,
     params: HevcParamSetStore,
     dpb: HevcDpb,
@@ -107,11 +144,16 @@ impl D3d11vaHevcDecoder {
         }
         let (device, context, video_device, video_context) =
             create_hevc_444_video_device(width, height)?;
+        let device_epoch = crate::d3d_video::shared_device_epoch();
         Ok(Self {
             device,
             context,
             video_device,
             video_context,
+            device_epoch,
+            zero_copy: false,
+            full_color_range: false,
+            gpu_blitter: None,
             ayuv_staging: None,
             params: HevcParamSetStore::default(),
             dpb: HevcDpb::new(),
@@ -121,6 +163,18 @@ impl D3d11vaHevcDecoder {
             initial_height: height,
             device_lost_budget: DeviceLostBudget::default(),
         })
+    }
+
+    pub(crate) fn set_zero_copy(&mut self, enabled: bool) {
+        self.zero_copy = enabled;
+    }
+
+    pub(crate) fn set_full_color_range(&mut self, full: bool) {
+        self.full_color_range = full;
+    }
+
+    pub(crate) fn shared_device_epoch_mismatch(&self) -> bool {
+        self.device_epoch != crate::d3d_video::shared_device_epoch()
     }
 
     pub(crate) fn push(&mut self, access_unit: &[u8], timestamp: i64) -> Result<Vec<Packed444Frame>> {
@@ -167,10 +221,12 @@ impl D3d11vaHevcDecoder {
         if !is_dxgi_device_lost_hresult(hr) {
             return Ok(false);
         }
+        crate::d3d_video::clear_shared_device_if(&self.device);
         if !self.device_lost_budget.try_consume(Instant::now()) {
             return Err(Error::from(hr));
         }
         self.pool = None;
+        self.gpu_blitter = None;
         self.ayuv_staging = None;
         self.dpb.clear();
         let (device, context, video_device, video_context) =
@@ -179,6 +235,7 @@ impl D3d11vaHevcDecoder {
         self.context = context;
         self.video_device = video_device;
         self.video_context = video_context;
+        self.device_epoch = crate::d3d_video::shared_device_epoch();
         Ok(true)
     }
 
@@ -200,7 +257,7 @@ impl D3d11vaHevcDecoder {
                 if (nal[2] & 0x80) != 0 {
                     if let Some(pic) = pending.take() {
                         if let Some(decoded) = self.decode_one_picture(pic)? {
-                            frames.push(self.readback_frame(decoded, timestamp)?);
+                            frames.push(self.export_frame(decoded, timestamp)?);
                         }
                     }
                     let sh = HevcSliceHeader::parse(nal, &self.params)?;
@@ -220,7 +277,7 @@ impl D3d11vaHevcDecoder {
             } else if t == NAL_EOS {
                 if let Some(pic) = pending.take() {
                     if let Some(decoded) = self.decode_one_picture(pic)? {
-                        frames.push(self.readback_frame(decoded, timestamp)?);
+                        frames.push(self.export_frame(decoded, timestamp)?);
                     }
                 }
                 self.dpb.mark_end_of_sequence();
@@ -228,7 +285,7 @@ impl D3d11vaHevcDecoder {
         }
         if let Some(pic) = pending.take() {
             if let Some(decoded) = self.decode_one_picture(pic)? {
-                frames.push(self.readback_frame(decoded, timestamp)?);
+                frames.push(self.export_frame(decoded, timestamp)?);
             }
         }
         Ok(frames)
@@ -357,6 +414,216 @@ impl D3d11vaHevcDecoder {
         Err(Error::from(E_UNEXPECTED))
     }
 
+    fn export_frame(&mut self, decoded: DecodedSurface, timestamp: i64) -> Result<Packed444Frame> {
+        if self.zero_copy {
+            if let Ok(gpu_frame) = self.blit_zero_copy_gpu_frame(&decoded) {
+                return Ok(Packed444Frame {
+                    width: decoded.aperture.width,
+                    height: decoded.aperture.height,
+                    timestamp: Some(timestamp),
+                    bytes: Vec::new(),
+                    gpu_frame: Some(gpu_frame),
+                    format: Packed444Format::Ayuv,
+                });
+            }
+        }
+        self.readback_frame(decoded, timestamp)
+    }
+
+    fn blit_zero_copy_gpu_frame(&mut self, decoded: &DecodedSurface) -> Result<GpuFrame> {
+        let (tex, tex_views_len, aligned_w, aligned_h) = {
+            let p = self.pool.as_ref().ok_or_else(|| Error::from(E_UNEXPECTED))?;
+            (
+                p.texture.clone(),
+                p.views.len(),
+                p.aligned_width,
+                p.aligned_height,
+            )
+        };
+        let area = decoded.aperture;
+        if !area.fits(aligned_w, aligned_h) || decoded.surface_idx >= tex_views_len {
+            return Err(Error::from(E_UNEXPECTED));
+        }
+        let tex_key = tex.as_raw() as usize;
+        let out_size = (area.width, area.height);
+        let needs_rebuild = self
+            .gpu_blitter
+            .as_ref()
+            .is_none_or(|b| b.input_key != tex_key || b.size != out_size);
+        if needs_rebuild {
+            let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL {
+                    Numerator: 60,
+                    Denominator: 1,
+                },
+                InputWidth: aligned_w,
+                InputHeight: aligned_h,
+                OutputFrameRate: DXGI_RATIONAL {
+                    Numerator: 60,
+                    Denominator: 1,
+                },
+                OutputWidth: area.width,
+                OutputHeight: area.height,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            };
+            unsafe {
+                let enumerator = self.video_device.CreateVideoProcessorEnumerator(&content)?;
+                let processor = self.video_device.CreateVideoProcessor(&enumerator, 0)?;
+                let tex_res: ID3D11Resource = tex.cast()?;
+                let mut input_views = Vec::with_capacity(tex_views_len);
+                for slice in 0..tex_views_len as u32 {
+                    let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                        FourCC: 0,
+                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_VPIV {
+                                MipSlice: 0,
+                                ArraySlice: slice,
+                            },
+                        },
+                    };
+                    let mut view = None;
+                    self.video_device.CreateVideoProcessorInputView(
+                        &tex_res,
+                        &enumerator,
+                        &iv_desc,
+                        Some(&mut view),
+                    )?;
+                    input_views.push(view.ok_or_else(|| Error::from(E_UNEXPECTED))?);
+                }
+                self.gpu_blitter = Some(AyuvZeroCopy {
+                    enumerator,
+                    processor,
+                    input_key: tex_key,
+                    input_views,
+                    pool: Vec::new(),
+                    size: out_size,
+                });
+            }
+        }
+        let blitter = self
+            .gpu_blitter
+            .as_mut()
+            .ok_or_else(|| Error::from(E_UNEXPECTED))?;
+        let slot_idx = if let Some(idx) = blitter
+            .pool
+            .iter()
+            .position(|slot| Arc::strong_count(&slot.token) == 1)
+        {
+            idx
+        } else if blitter.pool.len() < AYUV_GPU_POOL_CAP {
+            let tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: area.width,
+                Height: area.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            unsafe {
+                let mut out_tex = None;
+                self.device
+                    .CreateTexture2D(&tex_desc, None, Some(&mut out_tex))?;
+                let out_tex = out_tex.ok_or_else(|| Error::from(E_UNEXPECTED))?;
+                let out_res: ID3D11Resource = out_tex.cast()?;
+                let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                    },
+                };
+                let mut out_view = None;
+                self.video_device.CreateVideoProcessorOutputView(
+                    &out_res,
+                    &blitter.enumerator,
+                    &ov_desc,
+                    Some(&mut out_view),
+                )?;
+                let out_view = out_view.ok_or_else(|| Error::from(E_UNEXPECTED))?;
+                blitter.pool.push(AyuvGpuPoolSlot {
+                    texture: out_tex,
+                    output_view: out_view,
+                    width: area.width,
+                    height: area.height,
+                    token: Arc::new(()),
+                });
+            }
+            blitter.pool.len() - 1
+        } else {
+            return Err(Error::from(E_UNEXPECTED));
+        };
+
+        let slot = &blitter.pool[slot_idx];
+        let input_view = blitter.input_views[decoded.surface_idx].clone();
+        let src_rect = RECT {
+            left: area.x as i32,
+            top: area.y as i32,
+            right: (area.x + area.width) as i32,
+            bottom: (area.y + area.height) as i32,
+        };
+        let dst_rect = RECT {
+            left: 0,
+            top: 0,
+            right: area.width as i32,
+            bottom: area.height as i32,
+        };
+        let color_space = vp_color_space_for_range(self.full_color_range);
+        unsafe {
+            self.video_context.VideoProcessorSetStreamFrameFormat(
+                &blitter.processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            self.video_context.VideoProcessorSetStreamColorSpace(
+                &blitter.processor,
+                0,
+                &color_space,
+            );
+            self.video_context.VideoProcessorSetStreamSourceRect(
+                &blitter.processor,
+                0,
+                true,
+                Some(&src_rect),
+            );
+            self.video_context.VideoProcessorSetStreamDestRect(
+                &blitter.processor,
+                0,
+                true,
+                Some(&dst_rect),
+            );
+            let mut stream = [D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: ManuallyDrop::new(Some(input_view)),
+                ..Default::default()
+            }];
+            let blt_res = self.video_context.VideoProcessorBlt(
+                &blitter.processor,
+                &slot.output_view,
+                0,
+                &stream,
+            );
+            ManuallyDrop::drop(&mut stream[0].pInputSurface);
+            blt_res?;
+            self.context.Flush();
+        }
+        Ok(crate::d3d_video::wrap_direct_gpu_frame(
+            self.device.clone(),
+            slot.texture.clone(),
+            area.width,
+            area.height,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            Arc::clone(&slot.token),
+        ))
+    }
+
     fn readback_frame(&mut self, decoded: DecodedSurface, timestamp: i64) -> Result<Packed444Frame> {
         let (tex, aligned_w, aligned_h) = {
             let p = self.pool.as_ref().expect("pool ensured");
@@ -407,6 +674,7 @@ impl D3d11vaHevcDecoder {
             height: area.height,
             timestamp: Some(timestamp),
             bytes,
+            gpu_frame: None,
             format: Packed444Format::Ayuv,
         })
     }
@@ -917,5 +1185,19 @@ mod tests {
         assert_eq!(uv(33, 32), (224, 48));
         assert_eq!(uv(32, 33), (32, 208));
         assert_eq!(uv(33, 33), (224, 208));
+    }
+
+    #[test]
+    fn vp_color_space_maps_limited_to_1_and_full_to_2() {
+        assert_eq!(D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235.0, 1);
+        assert_eq!(D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255.0, 2);
+
+        let limited = vp_color_space_for_range(false);
+        assert_eq!((limited._bitfield >> 2) & 0x1, 1);
+        assert_eq!((limited._bitfield >> 4) & 0x3, 1);
+
+        let full = vp_color_space_for_range(true);
+        assert_eq!((full._bitfield >> 2) & 0x1, 1);
+        assert_eq!((full._bitfield >> 4) & 0x3, 2);
     }
 }

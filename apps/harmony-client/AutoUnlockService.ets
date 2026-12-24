@@ -262,6 +262,12 @@ export class AutoUnlockService {
       try {
         parsed = JSON.parse(response.body) as AutoUnlockWireReply;
       } catch (_e) {
+        const trimmed = response.body.trim();
+        const inferredContentType = trimmed.startsWith('<') ? 'text/html' : 'text/plain';
+        Logger.warn(
+          TAG,
+          `parseReply JSON parse failed: status=${response.statusCode}, contentType=${inferredContentType}, bodyLen=${response.body.length}`
+        );
         parsed = null;
       }
     }

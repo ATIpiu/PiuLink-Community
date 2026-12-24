@@ -205,10 +205,13 @@ fn every_macos_html_button_and_cmd_is_handled_and_succeeds() {
         ctrl.state.host_settings.password_hash_set = true;
         let payload = make_payload_for_cmd(cmd);
         let res = ctrl.dispatch_live_or_host_cmd(cmd, &payload);
-        if cfg!(not(target_os = "macos")) && cmd == "reset-tcc-permissions" {
+        if cmd == "reset-tcc-permissions"
+            && (cfg!(not(target_os = "macos"))
+                || std::env::var("PIULINK_MAC_REAL_HOST").as_deref() != Ok("1"))
+        {
             assert!(
                 !res.ok && res.message.contains("TCC"),
-                "expected non-macOS reset-tcc-permissions rejection, got ok={} msg={}",
+                "expected reset-tcc-permissions rejection without active macOS host runtime, got ok={} msg={}",
                 res.ok,
                 res.message
             );
@@ -660,9 +663,22 @@ fn real_jsc_clicks_every_matte_button_and_dispatches_to_rust() {
     }
 
     let html = piulink_apple_app::markup::build_macos_matte_html().unwrap();
-    let script_start = html.find("<script>").expect("missing <script>") + "<script>".len();
-    let script_end = html.rfind("</script>").expect("missing </script>");
-    let js = &html[script_start..script_end];
+    let mut js = String::new();
+    let mut rest = html.as_str();
+    while let Some(open) = rest.find("<script") {
+        let after_open = &rest[open + "<script".len()..];
+        let Some(tag_end) = after_open.find('>') else {
+            break;
+        };
+        let body = &after_open[tag_end + 1..];
+        let Some(close) = body.find("</script>") else {
+            break;
+        };
+        js.push_str(&body[..close]);
+        js.push('\n');
+        rest = &body[close + "</script>".len()..];
+    }
+    assert!(!js.is_empty(), "missing <script> in macOS matte HTML");
 
     let mut actions = extract_quoted_tokens(&html, "data-action=\"", '"');
     actions.extend(extract_quoted_tokens(&html, "withAction('", '\''));

@@ -45,29 +45,54 @@ mod imp {
         (is_mouse || is_kbd) && !is_pad
     }
 
+    struct ReleaseAllGrabs(Arc<Mutex<HashMap<String, RawFd>>>);
+
+    impl Drop for ReleaseAllGrabs {
+        fn drop(&mut self) {
+            let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, fd) in map.drain() {
+                unsafe {
+                    libc::ioctl(fd, EVIOCGRAB as _, 0);
+                    libc::close(fd);
+                }
+            }
+        }
+    }
+
     pub fn run() -> i32 {
         let Some(name) = env::args().nth(1) else { return -1 };
         let Ok(address) = SocketAddr::from_abstract_name(name.as_bytes()) else { return -1 };
         let Ok(stream) = UnixStream::connect_addr(&address) else { return -1 };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-        let writer = Arc::new(Mutex::new(
-            stream.try_clone().expect("clone evdev loopback socket"),
-        ));
+        let Ok(cloned_writer) = stream.try_clone() else {
+            return -1;
+        };
+        let writer = Arc::new(Mutex::new(cloned_writer));
         let grabbing = Arc::new(AtomicBool::new(true));
+        let disconnected = Arc::new(AtomicBool::new(false));
         let devices: Arc<Mutex<HashMap<String, RawFd>>> = Arc::new(Mutex::new(HashMap::new()));
+        let _release_guard = ReleaseAllGrabs(Arc::clone(&devices));
 
         let scan = |devices: &Arc<Mutex<HashMap<String, RawFd>>>,
                     grabbing: &Arc<AtomicBool>,
+                    disconnected: &Arc<AtomicBool>,
                     writer: &Arc<Mutex<UnixStream>>| {
             let Ok(entries) = fs::read_dir("/dev/input") else {
                 return;
             };
             for entry in entries.flatten() {
+                if disconnected.load(Ordering::Acquire) {
+                    return;
+                }
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if !name.contains("event") {
                     continue;
                 }
-                if devices.lock().unwrap().contains_key(&name) {
+                if devices
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&name)
+                {
                     continue;
                 }
                 let Ok(cpath) = std::ffi::CString::new(format!("/dev/input/{name}")) else {
@@ -81,16 +106,20 @@ mod imp {
                     unsafe { libc::close(fd) };
                     continue;
                 }
-                devices.lock().unwrap().insert(name.clone(), fd);
+                devices
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(name.clone(), fd);
                 let devs_cl = Arc::clone(devices);
                 let grab_cl = Arc::clone(grabbing);
+                let disc_cl = Arc::clone(disconnected);
                 let wrt_cl = Arc::clone(writer);
                 thread::spawn(move || {
                     if grab_cl.load(Ordering::Acquire) {
                         unsafe { libc::ioctl(fd, EVIOCGRAB as _, 1) };
                     }
                     let mut buf = [0u8; 24];
-                    loop {
+                    while !disc_cl.load(Ordering::Acquire) {
                         let mut pfd = libc::pollfd {
                             fd,
                             events: libc::POLLIN,
@@ -112,24 +141,42 @@ mod imp {
                             let mut pkt = Vec::with_capacity(4 + n as usize);
                             pkt.extend_from_slice(&len.to_ne_bytes());
                             pkt.extend_from_slice(&buf[..n as usize]);
-                            if let Ok(mut w) = wrt_cl.lock() {
-                                let _ = w.write_all(&pkt);
+                            match wrt_cl.lock() {
+                                Ok(mut w) => {
+                                    if w.write_all(&pkt).is_err() {
+                                        disc_cl.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    disc_cl.store(true, Ordering::Release);
+                                    break;
+                                }
                             }
                         }
                     }
-                    devs_cl.lock().unwrap().remove(&name);
-                    unsafe {
-                        libc::ioctl(fd, EVIOCGRAB as _, 0);
-                        libc::close(fd);
+                    if devs_cl
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&name)
+                        .is_some()
+                    {
+                        unsafe {
+                            libc::ioctl(fd, EVIOCGRAB as _, 0);
+                            libc::close(fd);
+                        }
                     }
                 });
             }
         };
 
-        scan(&devices, &grabbing, &writer);
+        scan(&devices, &grabbing, &disconnected, &writer);
         let mut reader = stream;
         let mut req = [0u8; 1];
         loop {
+            if disconnected.load(Ordering::Acquire) {
+                return -1;
+            }
             match reader.read(&mut req) {
                 Ok(1) => {
                     let enable = match req[0] {
@@ -138,7 +185,7 @@ mod imp {
                         other => return i32::from(other),
                     };
                     grabbing.store(enable, Ordering::Release);
-                    for &fd in devices.lock().unwrap().values() {
+                    for &fd in devices.lock().unwrap_or_else(|e| e.into_inner()).values() {
                         unsafe { libc::ioctl(fd, EVIOCGRAB as _, i32::from(enable)) };
                     }
                 }
@@ -149,7 +196,7 @@ mod imp {
                         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                     ) =>
                 {
-                    scan(&devices, &grabbing, &writer);
+                    scan(&devices, &grabbing, &disconnected, &writer);
                 }
                 _ => return -1,
             }

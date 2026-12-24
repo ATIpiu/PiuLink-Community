@@ -54,13 +54,63 @@ pub fn autostart_command_line() -> String {
     }
 }
 
+fn validate_shell_target(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        bail!("Empty or malformed shell launch target.");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        if trimmed.chars().any(char::is_whitespace) {
+            bail!("URL launch target contains whitespace.");
+        }
+        return Ok(trimmed);
+    }
+    if lower.starts_with("ms-settings:") {
+        if trimmed.chars().any(char::is_whitespace) {
+            bail!("Settings URI contains whitespace.");
+        }
+        return Ok(trimmed);
+    }
+    // Reject any other URI schemes (file:, javascript:, ms-msdt:, search-ms:, shell:, etc.).
+    let path = std::path::Path::new(trimmed);
+    let non_drive = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix(r"\\.\"))
+        .unwrap_or(trimmed);
+    let has_drive = non_drive.len() >= 2
+        && non_drive.as_bytes()[0].is_ascii_alphabetic()
+        && non_drive.as_bytes()[1] == b':';
+    let after_drive = if has_drive { &non_drive[2..] } else { non_drive };
+    if after_drive.contains(':') {
+        bail!("Disallowed URI scheme or colon syntax in shell target.");
+    }
+    if path.is_dir() {
+        return Ok(trimmed);
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    const BLOCKED_EXECUTABLE_EXTS: &[&str] = &[
+        "exe", "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
+        "msi", "msp", "msu", "scr", "pif", "com", "hta", "cpl", "msc", "lnk", "url", "reg", "dll",
+        "inf", "scf", "shs", "jar",
+    ];
+    if BLOCKED_EXECUTABLE_EXTS.contains(&ext.as_str()) {
+        bail!("Refusing to shell-execute blocked file extension '.{ext}'.");
+    }
+    if !path.is_file() {
+        bail!("Shell launch target is neither an allowed URL/settings URI nor an existing file or directory.");
+    }
+    Ok(trimmed)
+}
+
 /// Launches a Windows shell target (folder path, `ms-settings:*` URI, or `https://` URL)
 /// via Win32 `ShellExecuteW("open", target)`.
 pub fn launch_shell_target(target: &str) -> Result<()> {
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
-        bail!("Empty shell launch target.");
-    }
+    let trimmed = validate_shell_target(target)?;
     #[cfg(windows)]
     {
         use std::ptr::{null, null_mut};
@@ -92,6 +142,22 @@ pub fn launch_shell_target(target: &str) -> Result<()> {
     {
         let _ = trimmed;
         bail!("Shell launch is only supported on Windows.");
+    }
+}
+
+#[cfg(test)]
+mod shell_target_tests {
+    use super::validate_shell_target;
+
+    #[test]
+    fn validate_shell_target_allows_safe_uris_and_blocks_scripts_and_schemes() {
+        assert!(validate_shell_target("https://github.com/atipiu/PiuLink").is_ok());
+        assert!(validate_shell_target("ms-settings:display").is_ok());
+        assert!(validate_shell_target("javascript:alert(1)").is_err());
+        assert!(validate_shell_target("ms-msdt:/id PCWDiagnostic").is_err());
+        assert!(validate_shell_target("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_shell_target(r"C:\Windows\System32\cmd.exe").is_err());
+        assert!(validate_shell_target(r"C:\temp\payload.ps1").is_err());
     }
 }
 

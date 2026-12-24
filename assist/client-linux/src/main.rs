@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,11 +16,13 @@ static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
+const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
 
 extern "C" {
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     fn geteuid() -> u32;
+    fn kill(pid: i32, sig: i32) -> i32;
 }
 
 extern "C" fn handle_stop_signal(_sig: i32) {
@@ -111,6 +115,7 @@ impl TempSession {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn()
             .map_err(|e| {
                 let _ = fs::remove_dir_all(&temp_dir);
@@ -121,10 +126,96 @@ impl TempSession {
     }
 
     fn cleanup(&mut self) {
+        let pid = self.child.id() as i32;
+        if pid > 0 {
+            unsafe {
+                let _ = kill(-pid, SIGKILL);
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = fs::remove_dir_all(&self.temp_dir);
     }
+}
+
+fn collect_proc_tree_pids(root_pid: u32) -> HashSet<u32> {
+    let mut pids = HashSet::new();
+    let mut queue = vec![root_pid];
+    while let Some(pid) = queue.pop() {
+        if !pids.insert(pid) {
+            continue;
+        }
+        let task_dir = format!("/proc/{pid}/task");
+        if let Ok(entries) = fs::read_dir(&task_dir) {
+            for entry in entries.flatten() {
+                let children_path = entry.path().join("children");
+                if let Ok(content) = fs::read_to_string(children_path) {
+                    for tok in content.split_whitespace() {
+                        if let Ok(cpid) = tok.parse::<u32>() {
+                            if !pids.contains(&cpid) {
+                                queue.push(cpid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pids
+}
+
+fn proc_net_has_established_inode(path: &str, inodes: &HashSet<String>, is_v6: bool) -> bool {
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() <= 9 {
+            continue;
+        }
+        // st == "01" means TCP_ESTABLISHED
+        if cols[3] != "01" {
+            continue;
+        }
+        let inode = cols[9];
+        if !inodes.contains(inode) {
+            continue;
+        }
+        let remote_hex = cols[2].split(':').next().unwrap_or("");
+        let is_zero_or_loopback = if is_v6 {
+            remote_hex == "00000000000000000000000000000000"
+                || remote_hex == "00000000000000000000000001000000"
+        } else {
+            remote_hex == "00000000" || remote_hex == "0100007F"
+        };
+        if !is_zero_or_loopback {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_established_remote_tcp(root_pid: u32) -> bool {
+    let pids = collect_proc_tree_pids(root_pid);
+    let mut inodes = HashSet::new();
+    for pid in pids {
+        let fd_dir = format!("/proc/{pid}/fd");
+        if let Ok(entries) = fs::read_dir(&fd_dir) {
+            for entry in entries.flatten() {
+                if let Ok(target) = fs::read_link(entry.path()) {
+                    let s = target.to_string_lossy();
+                    if let Some(rest) = s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) {
+                        inodes.insert(rest.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if inodes.is_empty() {
+        return false;
+    }
+    proc_net_has_established_inode("/proc/net/tcp", &inodes, false)
+        || proc_net_has_established_inode("/proc/net/tcp6", &inodes, true)
 }
 
 impl Drop for TempSession {
@@ -206,7 +297,7 @@ fn main() {
     };
 
     let mut announced = false;
-    let mut ticks: u32 = 0;
+    let child_pid = session.child.id();
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         match session.child.try_wait() {
@@ -222,13 +313,12 @@ fn main() {
             }
         }
 
-        if !announced && ticks >= 12 {
+        if !announced && has_established_remote_tcp(child_pid) {
             announced = true;
             println!("✓ 通道已就绪并已授权。请告知协助人员本机名称「{host}」。");
             println!("  随时按 Ctrl+C 即可立即断开并退出。");
         }
 
-        ticks = ticks.saturating_add(1);
         thread::sleep(Duration::from_millis(250));
     }
 

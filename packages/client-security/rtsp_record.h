@@ -8,6 +8,7 @@
 
 typedef struct {
     bool headerComplete;
+    bool seenContentLength;
     size_t expected; // Zero means the legacy server must close the connection.
 } PlRtspRecord;
 
@@ -43,7 +44,8 @@ static inline int pl_rtsp_record(PlRtspRecord* record, const unsigned char* data
                     i++;
                 }
                 if (i != sizeof(name) - 1) continue;
-                if (record->expected) return -1;
+                if (record->seenContentLength) return -1;
+                record->seenContentLength = true;
                 size_t at = line + i, length = 0;
                 while (at < stop && (data[at] == ' ' || data[at] == '\t')) at++;
                 while (stop > at && (data[stop-1] == ' ' || data[stop-1] == '\t')) stop--;

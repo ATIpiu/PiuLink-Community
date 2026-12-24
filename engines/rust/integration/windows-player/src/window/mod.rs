@@ -114,7 +114,7 @@ fn show_picture(
 }
 
 pub fn run() -> io::Result<()> {
-    let config = PlayerConfig::read()?;
+    let mut config = PlayerConfig::read()?;
     let name = std::env::var("PIULINK_ENGINE_PIPE").ok().filter(|name| {
         (10..=160).contains(&name.len())
             && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
@@ -215,13 +215,26 @@ pub fn run() -> io::Result<()> {
                 VideoColor::Hdr10
             };
             if let Ok(surface) = VideoSurface::new(window, frame, color) {
+                surface.set_target_fps(config.fps);
                 state.bind_gpu_surface(window, &surface);
                 state.surface.replace(Some(surface));
                 true
             } else {
-                state.failure.set(Some(
-                    "当前显示器无法使用 HDR。请在 Windows 设置中开启 HDR，或关闭串流 HDR。",
-                ));
+                config.hdr = false;
+                let sdr_color = match (config.enable_yuv444, state.full_color_range) {
+                    (true, true) => VideoColor::Bt709Full444,
+                    (true, false) => VideoColor::Bt709Limited444,
+                    (false, true) => VideoColor::Bt709Full,
+                    (false, false) => VideoColor::Bt709Limited,
+                };
+                if let Ok(sdr_surface) = VideoSurface::new(window, frame, sdr_color) {
+                    sdr_surface.set_target_fps(config.fps);
+                    state.bind_gpu_surface(window, &sdr_surface);
+                    state.surface.replace(Some(sdr_surface));
+                }
+                crate::stream_bar::push_hot_apply_toast(
+                    "当前显示器未开启 HDR，已自动平滑切换为 SDR 串流",
+                );
                 false
             }
         } else {

@@ -163,7 +163,7 @@ impl Host {
             }
         }
         if let Some(files) = &self.files {
-            for job in files.jobs.lock().unwrap().values() {
+            for job in files.jobs.lock().unwrap_or_else(|e| e.into_inner()).values() {
                 job.store(true, Ordering::Release);
             }
         }
@@ -175,7 +175,7 @@ impl Host {
             return json!({"ok": false, "error": "invalid_host_identity"});
         };
         let tunnel_companion = {
-            let access = self.access.lock().unwrap();
+            let access = self.access.lock().unwrap_or_else(|e| e.into_inner());
             access
                 .tunnel_listener
                 .as_ref()
@@ -198,7 +198,7 @@ impl Host {
                 "deviceAccess": self.authority.enabled(),
                 "clipboard": self.clipboard.is_some(),
                 "microphone": self.microphone.is_some(),
-                "virtualDisplays": self.virtual_displays.lock().unwrap().available(),
+                "virtualDisplays": self.virtual_displays.lock().unwrap_or_else(|e| e.into_inner()).available(),
                 "superScreenIsolate": self.super_screen_isolate_enabled(),
                 "gamepad": crate::gamepad_native::authorized(),
                 "hevc": self.sessions.codecs().hevc >= 2,
@@ -224,7 +224,7 @@ impl Host {
         let owned: Vec<_> = self
             .virtual_displays
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .displays()
             .into_iter()
             .map(|display| display.id)
@@ -247,7 +247,7 @@ impl Host {
                 [Some(width), Some(height), Some(fps)] => self
                     .virtual_displays
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .create(width, height, fps),
                 _ => Err("invalid_request"),
             },
@@ -259,7 +259,7 @@ impl Host {
             }
             _ => Err("invalid_request"),
         };
-        let mut virtuals = self.virtual_displays.lock().unwrap();
+        let mut virtuals = self.virtual_displays.lock().unwrap_or_else(|e| e.into_inner());
         let reason = virtuals.unavailable_reason();
         let available = reason.is_none();
         let displays = virtuals.displays();
@@ -275,7 +275,7 @@ impl Host {
 
     pub(super) fn remove_virtual_display(&self, id: u32) -> std::result::Result<(), &'static str> {
         let detached = {
-            let mut access = self.access.lock().unwrap();
+            let mut access = self.access.lock().unwrap_or_else(|e| e.into_inner());
             access.expire();
             if access
                 .pending_display
@@ -311,7 +311,7 @@ impl Host {
                 "trustedDevices": self.authority.trusted_devices(),
             }));
         }
-        let mut access = self.access.lock().unwrap();
+        let mut access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         match command {
             "device-access" if payload.is_empty() => (),
             "device-access-reveal-password" if payload.is_empty() => {
@@ -404,7 +404,7 @@ impl Host {
     }
 
     pub(super) fn invitation_command(&self, command: &str, payload: &str) -> Result<Value> {
-        let mut access = self.access.lock().unwrap();
+        let mut access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         let addresses = enrollment_transport::invitation_addresses(self.bind.ip());
         if !self.authority.invitation_active()
             || access
@@ -515,7 +515,7 @@ impl Host {
     }
 
     pub(super) fn app_command(&self, command: &str, payload: &str) -> Result<Vec<Application>> {
-        let _access = self.access.lock().unwrap();
+        let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         match command {
             "apps" if payload.is_empty() => self.catalog.list(),
             "publish-app" => self.catalog.publish(payload),
@@ -543,7 +543,7 @@ impl Host {
         &self,
         mut arguments: impl Iterator<Item = &'a str>,
     ) -> Value {
-        let _access = self.access.lock().unwrap();
+        let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         let result = match (arguments.next(), arguments.next()) {
             (None, None) => Ok(()),
             (Some(value), None) => value
@@ -564,7 +564,7 @@ impl Host {
         command: &str,
         mut arguments: impl Iterator<Item = &'a str>,
     ) -> Value {
-        let _access = self.access.lock().unwrap();
+        let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         let result = match (command, arguments.next(), arguments.next()) {
             ("session", None, None) => Ok(()),
             ("session-guardian", Some(value), None) => value.parse::<bool>()
@@ -628,7 +628,7 @@ impl Host {
             .name("piulink-display-switch".into())
             .spawn(move || {
                 let ticket = {
-                    let _access = host.access.lock().unwrap();
+                    let _access = host.access.lock().unwrap_or_else(|e| e.into_inner());
                     host.sessions.switch_local_display(session, target)
                 };
                 let result = match ticket {

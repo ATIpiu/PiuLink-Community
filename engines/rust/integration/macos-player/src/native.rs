@@ -376,7 +376,8 @@ pub fn poll_gamepads(swap_face_buttons: bool) -> Vec<RawGamepadState> {
     {
         let mut buf = [RawGamepadState::default(); 4];
         let n = unsafe { ffi::pl_gamepads_poll(buf.as_mut_ptr(), 4, swap_face_buttons) };
-        buf[..(n.max(0) as usize)].to_vec()
+        let count = n.clamp(0, buf.len() as i32) as usize;
+        buf[..count].to_vec()
     }
     #[cfg(not(target_os = "macos"))]
     {

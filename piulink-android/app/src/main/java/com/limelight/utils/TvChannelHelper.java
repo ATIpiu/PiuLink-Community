@@ -7,6 +7,7 @@ import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteException;
 import android.graphics.Bitmap;
@@ -140,12 +141,14 @@ public class TvChannelHelper {
                 return;
             }
 
+            Uri posterUri = PosterContentProvider.createBoxArtUri(computer.uuid, "" + app.getAppId());
+            grantPosterUriToTvLaunchers(posterUri);
             PreviewProgramBuilder builder = new PreviewProgramBuilder()
                     .setChannelId(channelId)
                     .setType(TYPE_GAME)
                     .setTitle(app.getAppName())
                     .setPosterArtAspectRatio(ASPECT_RATIO_MOVIE_POSTER)
-                    .setPosterArtUri(PosterContentProvider.createBoxArtUri(computer.uuid, ""+app.getAppId()))
+                    .setPosterArtUri(posterUri)
                     .setIntent(ServerHelper.createAppShortcutIntent(context, computer, app))
                     .setInternalProviderId(""+app.getAppId())
                     // Weight should increase each time we run the game
@@ -169,6 +172,32 @@ public class TvChannelHelper {
             }
 
             TvContract.requestChannelBrowsable(context, channelId);
+        }
+    }
+
+    private void grantPosterUriToTvLaunchers(Uri posterUri) {
+        if (posterUri == null) {
+            return;
+        }
+        PackageManager pm = context.getPackageManager();
+        if (pm == null) {
+            return;
+        }
+        String[] categories = new String[] {
+                Intent.CATEGORY_HOME,
+                Intent.CATEGORY_LEANBACK_LAUNCHER
+        };
+        for (String category : categories) {
+            Intent query = new Intent(Intent.ACTION_MAIN).addCategory(category);
+            for (ResolveInfo info : pm.queryIntentActivities(query, 0)) {
+                if (info != null && info.activityInfo != null && info.activityInfo.packageName != null) {
+                    try {
+                        context.grantUriPermission(info.activityInfo.packageName, posterUri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    } catch (SecurityException ignored) {
+                    }
+                }
+            }
         }
     }
 

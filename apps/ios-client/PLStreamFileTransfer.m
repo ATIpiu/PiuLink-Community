@@ -160,21 +160,41 @@ extern void PLPresentSendFile(UIViewController *owner, TemporaryHost *host, UIVi
     });
 }
 
+static UIViewController *PLTopPresenter(UIViewController *root) {
+    UIViewController *top = root;
+    while (top.presentedViewController && !top.presentedViewController.isBeingDismissed) {
+        top = top.presentedViewController;
+    }
+    return top;
+}
+
 static NSString *PLSanitizedDownloadFileName(NSString *rawName) {
     if (![rawName isKindOfClass:NSString.class]) return nil;
     NSString *base = rawName.lastPathComponent ?: @"";
-    base = [[base stringByReplacingOccurrencesOfString:@"/" withString:@"_"]
-            stringByReplacingOccurrencesOfString:@"\\" withString:@"_"];
+    NSCharacterSet *forbidden = [NSCharacterSet characterSetWithCharactersInString:@"/\\:*?\"<>|"];
     NSMutableString *clean = [NSMutableString stringWithCapacity:base.length];
     NSCharacterSet *controlChars = NSCharacterSet.controlCharacterSet;
     for (NSUInteger i = 0; i < base.length; i++) {
         unichar ch = [base characterAtIndex:i];
         if ([controlChars characterIsMember:ch]) continue;
-        [clean appendFormat:@"%C", ch];
+        if ([forbidden characterIsMember:ch]) {
+            [clean appendString:@"_"];
+        } else {
+            [clean appendFormat:@"%C", ch];
+        }
     }
     NSString *trimmed = [clean stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!trimmed.length || [trimmed isEqualToString:@"."] || [trimmed isEqualToString:@".."]) {
         return nil;
+    }
+    if (trimmed.length > 240) {
+        NSString *ext = trimmed.pathExtension;
+        if (ext.length > 0 && ext.length <= 24) {
+            NSString *stem = [trimmed.stringByDeletingPathExtension substringToIndex:MIN(trimmed.stringByDeletingPathExtension.length, (NSUInteger)(239 - ext.length))];
+            trimmed = [NSString stringWithFormat:@"%@.%@", stem, ext];
+        } else {
+            trimmed = [trimmed substringToIndex:240];
+        }
     }
     return trimmed;
 }
@@ -213,7 +233,7 @@ static NSString *PLSanitizedDownloadFileName(NSString *rawName) {
             message:PLClientText(@"Invalid remote file name.", @"无效的远端文件名。")
             preferredStyle:UIAlertControllerStyleAlert];
         [errAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"确定") style:UIAlertActionStyleCancel handler:nil]];
-        [self presentViewController:errAlert animated:YES completion:nil];
+        [PLTopPresenter(self) presentViewController:errAlert animated:YES completion:nil];
         return;
     }
     NSProgress *progress = [NSProgress progressWithTotalUnitCount:(int64_t)entry.size];
@@ -222,7 +242,7 @@ static NSString *PLSanitizedDownloadFileName(NSString *rawName) {
     [alert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Cancel", @"取消")
                                               style:UIAlertActionStyleCancel
                                             handler:^(UIAlertAction *a) { [progress cancel]; }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    [PLTopPresenter(self) presentViewController:alert animated:YES completion:nil];
 
     PLRemoteFileBrowser *browser = self.browser;
     __weak typeof(self) weakSelf = self;
@@ -251,16 +271,16 @@ static NSString *PLSanitizedDownloadFileName(NSString *rawName) {
                         UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[destURL] applicationActivities:nil];
                         share.popoverPresentationController.sourceView = owner.tableView;
                         share.popoverPresentationController.sourceRect = rect;
-                        [owner presentViewController:share animated:YES completion:nil];
+                        [PLTopPresenter(owner) presentViewController:share animated:YES completion:nil];
                     }]];
                     [done addAction:[UIAlertAction actionWithTitle:PLClientText(@"Done", @"完成") style:UIAlertActionStyleCancel handler:nil]];
-                    [owner presentViewController:done animated:YES completion:nil];
+                    [PLTopPresenter(owner) presentViewController:done animated:YES completion:nil];
                 } else if (!progress.isCancelled) {
                     UIAlertController *errAlert = [UIAlertController alertControllerWithTitle:PLClientText(@"Download Failed", @"下载失败")
                         message:error.localizedDescription ?: PLClientText(@"Could not download file.", @"无法下载该文件。")
                         preferredStyle:UIAlertControllerStyleAlert];
                     [errAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"确定") style:UIAlertActionStyleCancel handler:nil]];
-                    [owner presentViewController:errAlert animated:YES completion:nil];
+                    [PLTopPresenter(owner) presentViewController:errAlert animated:YES completion:nil];
                 }
             };
             if (alert.presentingViewController) {

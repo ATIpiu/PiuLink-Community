@@ -16,6 +16,13 @@
 #define DS5_OFF_BUTTONS2 ALK_DS5_INPUT_BUTTONS2_OFFSET
 #define DS5_OFF_BUTTONS3 ALK_DS5_INPUT_BUTTONS3_OFFSET
 #define DS5_AUDIO_QUEUE_FRAMES 2400u
+#define ALK_DS5_MAX_REPORT_ID 256u
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(ALK_DS5_MAX_REPORT_ID == 256u, "uint8_t report_id requires 256-entry report table");
+#else
+typedef char alk_ds5_max_report_id_assert[(ALK_DS5_MAX_REPORT_ID == 256u) ? 1 : -1];
+#endif
 
 struct AlkDs5Core {
   AlkDs5Profile profile;
@@ -32,9 +39,9 @@ struct AlkDs5Core {
   uint32_t audio_read[ALK_DS5_CORE_MAX_DEVICES];
   uint32_t audio_write[ALK_DS5_CORE_MAX_DEVICES];
   uint32_t audio_frames[ALK_DS5_CORE_MAX_DEVICES];
-  uint8_t feature_data[ALK_DS5_CORE_MAX_DEVICES][256][64];
-  uint8_t feature_lengths[ALK_DS5_CORE_MAX_DEVICES][256];
-  bool feature_present[ALK_DS5_CORE_MAX_DEVICES][256];
+  uint8_t feature_data[ALK_DS5_CORE_MAX_DEVICES][ALK_DS5_MAX_REPORT_ID][64];
+  uint8_t feature_lengths[ALK_DS5_CORE_MAX_DEVICES][ALK_DS5_MAX_REPORT_ID];
+  bool feature_present[ALK_DS5_CORE_MAX_DEVICES][ALK_DS5_MAX_REPORT_ID];
   uint8_t stable_macs[ALK_DS5_CORE_MAX_DEVICES][6];
   AlkDs5IrHaptics last_ir[ALK_DS5_CORE_MAX_DEVICES];
   bool ir_present[ALK_DS5_CORE_MAX_DEVICES];
@@ -462,8 +469,8 @@ AlkDs5Error alk_ds5_core_get_feature_report(const AlkDs5Core *core, uint8_t repo
 
 AlkDs5Error alk_ds5_core_get_feature_report_for_device(const AlkDs5Core *core, uint32_t device_index, uint8_t report_id,
                                                        uint8_t *report, size_t capacity, size_t *length) {
-  if (core == NULL || device_index >= ALK_DS5_CORE_MAX_DEVICES || report == NULL || length == NULL ||
-      !core->feature_present[device_index][report_id]) {
+  if (core == NULL || device_index >= ALK_DS5_CORE_MAX_DEVICES || (size_t)report_id >= ALK_DS5_MAX_REPORT_ID ||
+      report == NULL || length == NULL || !core->feature_present[device_index][report_id]) {
     return ALK_DS5_ERROR_NOT_FOUND;
   }
   if (capacity < core->feature_lengths[device_index][report_id]) {

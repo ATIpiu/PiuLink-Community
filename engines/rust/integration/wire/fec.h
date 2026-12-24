@@ -32,6 +32,7 @@ bool pl_read_key(const uint8_t *, PlKey *);
 bool pl_write_header(uint8_t *, size_t, uint32_t, bool, bool, int64_t);
 bool pl_read_header(const uint8_t *, uint32_t, const int32_t *, PlFrameHeader *);
 int32_t pl_opus_crypt(const uint8_t*,size_t,const uint8_t*,bool,const uint8_t*,size_t,uint8_t*,size_t);
+int32_t pl_opus_crypt_aead(const uint8_t*,size_t,const uint8_t*,size_t,const uint8_t*,size_t,bool,const uint8_t*,size_t,uint8_t*,size_t);
 bool pl_control_record(const uint8_t*,size_t,bool,bool,uint32_t,uint8_t*,size_t);
 typedef struct PlVideoCipher PlVideoCipher;
 PlVideoCipher *pl_video_cipher_new(const uint8_t*,size_t);

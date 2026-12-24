@@ -190,14 +190,14 @@ impl ControlHost {
         stop: Weak<SessionStop>,
     ) -> io::Result<Endpoint> {
         let port = match {
-            let ports = self.0.lock().unwrap();
+            let ports = self.0.lock().unwrap_or_else(|e| e.into_inner());
             ports.get(&address).and_then(Weak::upgrade)
         } {
             Some(port) => port,
             None => {
                 let bound = Arc::new(Port::bind(address)?);
                 let chosen = {
-                    let mut ports = self.0.lock().unwrap();
+                    let mut ports = self.0.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(existing) = ports.get(&bound.address).and_then(Weak::upgrade) {
                         existing
                     } else {
@@ -220,7 +220,7 @@ impl ControlHost {
         };
         port.request(|reply| Command::Register(token, route, reply))?;
         Ok(Endpoint {
-            port: Some(port),
+            port,
             ports: self.0.clone(),
             token,
             events,
@@ -229,7 +229,7 @@ impl ControlHost {
 }
 
 pub(crate) struct Endpoint {
-    port: Option<Arc<Port>>,
+    port: Arc<Port>,
     ports: Arc<Ports>,
     token: u32,
     events: IncomingQueue<Receiver<Incoming>>,
@@ -237,7 +237,7 @@ pub(crate) struct Endpoint {
 
 impl Endpoint {
     pub(crate) fn local_addr(&self) -> SocketAddr {
-        self.port.as_ref().unwrap().address
+        self.port.address
     }
 
     pub(crate) fn poll(&self) -> Option<Incoming> {
@@ -250,39 +250,28 @@ impl Endpoint {
 
     pub(crate) fn activate(&self) -> io::Result<()> {
         self.port
-            .as_ref()
-            .unwrap()
             .request(|reply| Command::Activate(self.token, reply))
     }
 
     pub(crate) fn send(&self, record: Vec<u8>) -> io::Result<()> {
         self.port
-            .as_ref()
-            .unwrap()
             .request(|reply| Command::Send(self.token, record, reply))
     }
 
     pub(crate) fn flush(&self) {
-        let _ = self.port.as_ref().unwrap().request(Command::Flush);
+        let _ = self.port.request(Command::Flush);
     }
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        let port = {
-            let mut ports = self.ports.lock().unwrap();
-            let port = self.port.take();
-            if let Some(port) = port.as_ref() {
-                if Arc::strong_count(port) == 1 {
-                    ports.remove(&port.address);
-                }
+        {
+            let mut ports = self.ports.lock().unwrap_or_else(|e| e.into_inner());
+            if Arc::strong_count(&self.port) == 1 {
+                ports.remove(&self.port.address);
             }
-            port
-        };
-        if let Some(port) = port {
-            let _ = port.request(|reply| Command::Release(self.token, reply));
-            drop(port);
         }
+        let _ = self.port.request(|reply| Command::Release(self.token, reply));
     }
 }
 

@@ -451,6 +451,32 @@ pub async fn accept(
 }
 
 #[derive(Debug)]
+pub struct ClockSkewError {
+    pub direction: &'static str,
+    pub skew_secs: i64,
+}
+
+impl std::fmt::Display for ClockSkewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ClockSkew: peer certificate {} by {}s — please synchronize system clock",
+            self.direction, self.skew_secs
+        )
+    }
+}
+
+impl std::error::Error for ClockSkewError {}
+
+fn cert_clock_skew_secs() -> i64 {
+    std::env::var("PIULINK_CERT_CLOCK_SKEW_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|v| v.clamp(60, 86_400))
+        .unwrap_or(120)
+}
+
+#[derive(Debug)]
 struct Fingerprint {
     pin: String,
     algorithms: WebPkiSupportedAlgorithms,
@@ -465,7 +491,7 @@ impl ServerCertVerifier for Fingerprint {
         _: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        const CERT_CLOCK_SKEW_SECS: i64 = 120;
+        let clock_skew_secs = cert_clock_skew_secs();
         let actual = hex_lower(&Sha256::digest(leaf.as_ref()));
         if !chain.is_empty() || !bool::from(actual.as_bytes().ct_eq(self.pin.as_bytes())) {
             return Err(Error::InvalidCertificate(CertificateError::UnknownIssuer));
@@ -476,11 +502,21 @@ impl ServerCertVerifier for Fingerprint {
         let now_secs = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
         let not_before = parsed.validity().not_before.timestamp();
         let not_after = parsed.validity().not_after.timestamp();
-        if now_secs < not_before.saturating_sub(CERT_CLOCK_SKEW_SECS) {
-            return Err(Error::InvalidCertificate(CertificateError::NotValidYet));
+        if now_secs < not_before.saturating_sub(clock_skew_secs) {
+            return Err(Error::InvalidCertificate(CertificateError::Other(
+                rustls::OtherError(Arc::new(ClockSkewError {
+                    direction: "not valid yet",
+                    skew_secs: not_before - now_secs,
+                })),
+            )));
         }
-        if now_secs > not_after.saturating_add(CERT_CLOCK_SKEW_SECS) {
-            return Err(Error::InvalidCertificate(CertificateError::Expired));
+        if now_secs > not_after.saturating_add(clock_skew_secs) {
+            return Err(Error::InvalidCertificate(CertificateError::Other(
+                rustls::OtherError(Arc::new(ClockSkewError {
+                    direction: "expired",
+                    skew_secs: now_secs - not_after,
+                })),
+            )));
         }
         Ok(ServerCertVerified::assertion())
     }

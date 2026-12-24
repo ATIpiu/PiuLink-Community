@@ -168,20 +168,30 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
                 .or_else(|| output_key.map(CaptureTarget::Output))
                 .ok_or(INVALID)?,
         ),
-        "disable" if output_key.is_some() => SessionAction::Disable(output_key.unwrap()),
+        "disable" if output_key.is_some() => {
+            let Some(key) = output_key else {
+                return Err(INVALID);
+            };
+            SessionAction::Disable(key)
+        }
         "enable" | "disable" if has_output => SessionAction::Unsupported("output_protected"),
         "create"
             if key.is_none() && command.expected_count.is_some_and(|n| (0..16).contains(&n)) =>
         {
+            let Some(count) = command.expected_count else {
+                return Err(INVALID);
+            };
             SessionAction::Create {
-                expected_count: command.expected_count.unwrap() as usize,
+                expected_count: count as usize,
             }
         }
         "resize-display-stream" | "resize-stream"
             if output_key.is_some() && dimensions.is_some_and(|(w, h)| w > 0 && h > 0) =>
         {
-            let (width, height) = dimensions.unwrap();
-            let (key, width, height) = (output_key.unwrap(), width as u32, height as u32);
+            let (Some(key), Some((width, height))) = (output_key, dimensions) else {
+                return Err(INVALID);
+            };
+            let (width, height) = (width as u32, height as u32);
             let fps = command.fps.map(|value| {
                 u32::try_from(value).ok().filter(|rate| (1..=240).contains(rate)).ok_or(INVALID)
             }).transpose()?;

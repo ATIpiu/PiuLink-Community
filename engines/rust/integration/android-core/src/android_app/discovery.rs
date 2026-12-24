@@ -213,7 +213,15 @@ pub fn scan_lan_hosts(duration: Duration) -> Vec<DiscoveredHost> {
                     }
                 }
             }
-            Err(_) => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue
+            }
+            Err(_) => break,
         }
     }
     results

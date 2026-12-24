@@ -9,8 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::{
-    clipboard, export_ui_bundle, fetch_companion_displays, files,
-    gamestream, guard_app_list_fetch, host_primary_action, launch_gui, load_prefs, load_registry,
+    clipboard, export_ui_bundle, files, gamestream, guard_app_list_fetch, host_primary_action, launch_gui, load_prefs, load_registry,
     local_host, parse_invite_link, player::PlayerManager, probe_companion_fingerprint,
     run_diagnostics, save_host_record, save_prefs, save_registry, ssh, ClientPaths,
     HostPrimaryAction, DEFAULT_COMPANION_PORT,
@@ -55,7 +54,8 @@ pub fn print_help(bin_name: &str) {
            prefs [show|set|reset]    View or update streaming preferences\n\
            local-host [status|start|stop|mode <desktop|niri|headless>|invite <...>]\n\
                                      Control the built-in Linux Integrated Suite local host\n\
-           ssh [list|add|remove|exec] Manage SSH profiles and run remote commands\n\
+           ssh [list|add|remove|probe-host-key|trust-host-key|exec]\n\
+                                     Manage SSH profiles, pin host keys, and run remote commands\n\
            files [list|send|cancel|clear]\n\
                                      Manage file transfer queue\n\
            clipboard [status|read|write <text>]\n\
@@ -302,6 +302,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 .get_by_uuid(uuid)
                 .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' not found"))?;
             guard_app_list_fetch(rec)?;
+            let pinned_fp = crate::require_pinned_host_fp(rec)?;
             let host = rec
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no address"))?;
@@ -311,7 +312,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 rec.http_port,
                 rec.https_port,
                 &identity,
-                None,
+                Some(pinned_fp),
                 Duration::from_secs(5),
             )?;
             if opts.json {
@@ -355,6 +356,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             let rec = reg
                 .get_by_uuid(uuid)
                 .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' not found"))?;
+            let pinned_fp = crate::require_pinned_host_fp(rec)?;
             let host = rec
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no address"))?;
@@ -363,26 +365,20 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             let smart_super_screen = rec
                 .smart_super_screen
                 .unwrap_or(ui_prefs.smart_super_screen);
+            let companion_port = rec.companion_port.unwrap_or(DEFAULT_COMPANION_PORT);
             let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
-            let prepared_id = match crate::device_access::DeviceKey::load_or_create(&paths.identity_dir()) {
-                Ok(dev_key) => match crate::companion::prepare_host_display_select(
-                    host,
-                    DEFAULT_COMPANION_PORT,
-                    &identity,
-                    &dev_key,
-                    prefs.preferred_display_id.as_deref(),
-                    smart_super_screen,
-                    password.as_deref(),
-                    Duration::from_secs(10),
-                ) {
-                    Ok(id) => id,
-                    Err(err) => {
-                        eprintln!("warn: prepare_host_display_select failed: {err}");
-                        None
-                    }
-                },
-                Err(_) => None,
-            };
+            let dev_key = crate::device_access::DeviceKey::load_or_create(&paths.identity_dir())?;
+            let prepared_id = crate::companion::prepare_host_display_select(
+                host,
+                companion_port,
+                &identity,
+                pinned_fp,
+                &dev_key,
+                prefs.preferred_display_id.as_deref(),
+                smart_super_screen,
+                password.as_deref(),
+                Duration::from_secs(10),
+            )?;
             let cfg = gamestream::negotiate_stream_launch(
                 host,
                 rec.http_port,
@@ -391,7 +387,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 &title,
                 &prefs,
                 &identity,
-                None,
+                Some(pinned_fp),
                 prepared_id.as_deref(),
                 Duration::from_secs(8),
             )
@@ -433,6 +429,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             let rec = reg
                 .get_by_uuid(uuid)
                 .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' not found"))?;
+            let pinned_fp = crate::require_pinned_host_fp(rec)?;
             let host = rec
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no address"))?;
@@ -442,7 +439,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 rec.http_port,
                 rec.https_port,
                 &identity,
-                None,
+                Some(pinned_fp),
                 Duration::from_secs(5),
             )?;
             print_json(&serde_json::json!({ "uuid": uuid, "quit": true }))?;
@@ -494,16 +491,32 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
         }
         ["displays", host, rest @ ..] => {
             let port = parse_optional_port(rest, DEFAULT_COMPANION_PORT)?;
-            let inv = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())
-                .and_then(|id| {
-                    crate::companion::fetch_companion_displays_mtls(
-                        host,
-                        port,
-                        &id,
-                        Duration::from_secs(5),
-                    )
-                })
-                .or_else(|_| fetch_companion_displays(host, port, Duration::from_secs(5)))?;
+            let reg = load_registry(&paths)?;
+            let rec = reg
+                .get_by_uuid(host)
+                .or_else(|| reg.get_by_address(host))
+                .ok_or_else(|| anyhow::anyhow!("host '{host}' must be saved and authorized before querying displays"))?;
+            let pinned_fp = crate::require_pinned_host_fp(rec)?;
+            let addr = rec
+                .preferred_address()
+                .ok_or_else(|| anyhow::anyhow!("saved host '{}' has no address", rec.name))?;
+            let id = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
+            let inv = crate::companion::fetch_companion_displays_http_mtls(
+                addr,
+                port,
+                &id,
+                pinned_fp,
+                Duration::from_secs(5),
+            )
+            .or_else(|_| {
+                crate::companion::fetch_companion_displays_mtls(
+                    addr,
+                    port,
+                    &id,
+                    pinned_fp,
+                    Duration::from_secs(5),
+                )
+            })?;
             if opts.json {
                 print_json(&inv)?;
             } else {
@@ -637,12 +650,30 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             }
             print_json(&serde_json::json!({ "id": id, "removed": removed }))?;
         }
+        ["ssh", "probe-host-key", host, rest @ ..] => {
+            let port = parse_optional_port(rest, 22)?;
+            let info = ssh::probe_ssh_host_key(host, port)?;
+            print_json(&info)?;
+        }
+        ["ssh", "trust-host-key", id, fingerprint] => {
+            let mut store = ssh::SshStore::load(&paths.ssh_file())?;
+            let prof = store
+                .get_mut(id)
+                .ok_or_else(|| anyhow::anyhow!("SSH profile '{id}' not found"))?;
+            let info = ssh::confirm_and_pin_host_key(prof, &paths.ssh_known_hosts_file(), fingerprint)?;
+            store.save(&paths.ssh_file())?;
+            print_json(&info)?;
+        }
         ["ssh", "exec", id, command] => {
             let store = ssh::SshStore::load(&paths.ssh_file())?;
             let prof = store
                 .get(id)
                 .ok_or_else(|| anyhow::anyhow!("SSH profile '{id}' not found"))?;
-            print_json(&ssh::run_ssh_command(prof, command)?)?;
+            print_json(&ssh::run_ssh_command_pinned(
+                prof,
+                command,
+                &paths.ssh_known_hosts_file(),
+            )?)?;
         }
         ["files"] | ["files", "list"] => {
             print_json(&files::FileTransferStore::load(&paths.files_file())?)?;
@@ -738,8 +769,9 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 tunnel.session.alive()
             );
 
-            // 1. Companion 0x02 fingerprint probe over P2P tunnel
+            // 1. Companion 0x02 fingerprint probe over the encrypted P2P tunnel (authenticated by invite.host_key)
             let probe = probe_companion_fingerprint(&addr, DEFAULT_COMPANION_PORT, Duration::from_secs(8))?;
+            let p2p_pinned_fp = access_pin_from_probe_or_invite(&probe.fingerprint, parsed.host_key.as_deref())?;
             // 2. Marker 0x01 device access over P2P tunnel (password or invite accessSecret)
             let invite_secret_b64 = parsed.access_secret.as_deref().and_then(|hex| {
                 if hex.len() == 64 {
@@ -766,13 +798,13 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 bail!("P2P Marker 0x01 authorization not granted: status={}", access.status);
             }
 
-            // 3. Fetch displays & app list over P2P tunnel
+            // 3. Fetch displays & app list over P2P tunnel using pinned TLS
             let apps = gamestream::fetch_app_list(
                 &addr,
                 http_port,
                 https_port,
                 &identity,
-                None,
+                Some(p2p_pinned_fp),
                 Duration::from_secs(8),
             )?;
             let chosen_app = app_id_override
@@ -787,6 +819,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 &addr,
                 DEFAULT_COMPANION_PORT,
                 &identity,
+                p2p_pinned_fp,
                 &dev_key,
                 prefs.preferred_display_id.as_deref(),
                 ui_prefs.smart_super_screen,
@@ -802,7 +835,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 &chosen_app.title,
                 &prefs,
                 &identity,
-                None,
+                Some(p2p_pinned_fp),
                 prepared_id.as_deref(),
                 Duration::from_secs(10),
             )?;
@@ -834,7 +867,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                     http_port,
                     https_port,
                     &identity,
-                    None,
+                    Some(p2p_pinned_fp),
                     Duration::from_secs(5),
                 );
                 if !status.success() {
@@ -854,7 +887,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                     http_port,
                     https_port,
                     &identity,
-                    None,
+                    Some(p2p_pinned_fp),
                     Duration::from_secs(5),
                 );
             }
@@ -890,6 +923,21 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
     }
 
     Ok(())
+}
+
+fn access_pin_from_probe_or_invite(
+    probe_hex: &str,
+    invite_host_key: Option<&str>,
+) -> Result<[u8; 32]> {
+    if let Some(fp) = gamestream::parse_hex_fingerprint(probe_hex) {
+        return Ok(fp);
+    }
+    if let Some(hk) = invite_host_key {
+        if let Some(fp) = gamestream::parse_hex_fingerprint(hk) {
+            return Ok(fp);
+        }
+    }
+    bail!("missing valid 64-hex TLS fingerprint pin for P2P host")
 }
 
 fn resolve_cli_access_password(from_stdin: bool) -> Result<Option<String>> {

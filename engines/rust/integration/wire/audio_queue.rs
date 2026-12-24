@@ -401,31 +401,39 @@ pub extern "C" fn pl_audio_queue_new(bypass: bool) -> *mut Queue {
 }
 #[no_mangle]
 pub unsafe extern "C" fn pl_audio_queue_add(
-    q: &mut Queue,
+    q: *mut Queue,
     p: *const u8,
     n: u16,
     duration: u32,
     now: u64,
 ) -> i32 {
+    let Some(q) = q.as_mut() else {
+        return 0;
+    };
     if p.is_null() {
         return 0;
     }
     q.add(slice::from_raw_parts(p, n as usize), duration, now)
 }
 #[no_mangle]
-pub extern "C" fn pl_audio_queue_pop(
-    q: &mut Queue,
+pub unsafe extern "C" fn pl_audio_queue_pop(
+    q: *mut Queue,
     prefix: u16,
     alloc: extern "C" fn(usize) -> *mut c_void,
-    n: &mut u16,
+    n: *mut u16,
 ) -> *mut c_void {
+    let (Some(q), Some(n)) = (q.as_mut(), n.as_mut()) else {
+        return ptr::null_mut();
+    };
     q.pop(prefix as usize, alloc, n)
 }
 #[no_mangle]
-pub unsafe extern "C" fn pl_audio_queue_free(q: *mut Queue, stats: &mut [u64; 4]) {
+pub unsafe extern "C" fn pl_audio_queue_free(q: *mut Queue, stats: *mut [u64; 4]) {
     if !q.is_null() {
         let q = Box::from_raw(q);
-        *stats = [q.direct, q.delivered, q.recovered, q.concealed];
+        if let Some(stats) = stats.as_mut() {
+            *stats = [q.direct, q.delivered, q.recovered, q.concealed];
+        }
     }
 }
 

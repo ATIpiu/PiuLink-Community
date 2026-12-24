@@ -354,8 +354,9 @@ impl Gamepads {
                 }
             }
         }
-        let worker = self.worker.as_ref().unwrap();
-        worker.input.push(index, event);
+        if let Some(worker) = self.worker.as_ref() {
+            worker.input.push(index, event);
+        }
     }
     pub fn feedback(&self) -> Option<Feedback> {
         self.worker.as_ref()?.feedback.try_recv().ok()

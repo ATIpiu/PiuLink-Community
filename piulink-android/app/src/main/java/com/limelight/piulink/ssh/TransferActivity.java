@@ -66,6 +66,7 @@ public final class TransferActivity extends ThemedActivity {
         com.limelight.utils.UiHelper.setLocale(this);
         LimeLog.infoEvent("transfer.android.share_opened", "file-transfer", "share target opened", null, null);
         buildUi();
+        worker.execute(this::cleanupStaleStagedFiles);
         try { readShareIntent(getIntent()); }
         catch (RuntimeException error) { LimeLog.errEvent("transfer.android.share_parse_failed", "file-transfer", "unable to parse share intent", error, null, null); fail(getString(R.string.share_read_failed)); return; }
         if (state != null) {
@@ -124,9 +125,41 @@ public final class TransferActivity extends ThemedActivity {
         pendingText = text == null || text.length() == 0 ? null : text.toString();
     }
 
-    private static void addUri(java.util.Set<Uri> uris, Uri uri) {
-        // Exported activity: accept only content URIs for which Android granted access.
-        if (uri != null && "content".equalsIgnoreCase(uri.getScheme())) uris.add(uri);
+    private void addUri(java.util.Set<Uri> uris, Uri uri) {
+        // Exported activity: accept only external content URIs (block file:// and self-sandbox URIs).
+        if (uri == null || !"content".equalsIgnoreCase(uri.getScheme())) return;
+        String auth = uri.getAuthority();
+        String pkg = getPackageName();
+        if (auth != null && pkg != null && (auth.equalsIgnoreCase(pkg)
+                || auth.toLowerCase(Locale.ROOT).startsWith(pkg.toLowerCase(Locale.ROOT) + "."))) {
+            LimeLog.warning("TransferActivity blocked self-provider URI authority: " + auth);
+            return;
+        }
+        String path = uri.getPath();
+        String dataDir = getApplicationInfo() != null ? getApplicationInfo().dataDir : null;
+        if (path != null && dataDir != null && !dataDir.isEmpty() && path.contains(dataDir)) {
+            LimeLog.warning("TransferActivity blocked URI referencing private dataDir");
+            return;
+        }
+        uris.add(uri);
+    }
+
+    private void cleanupStaleStagedFiles() {
+        try {
+            java.io.File cache = getCacheDir();
+            if (cache == null || !cache.isDirectory()) return;
+            java.io.File[] files = cache.listFiles((dir, name) ->
+                    name != null && name.startsWith("piulink-upload-") && name.endsWith(".tmp"));
+            if (files == null) return;
+            long cutoff = System.currentTimeMillis() - 60L * 60L * 1000L;
+            for (java.io.File f : files) {
+                if (f.lastModified() < cutoff && !f.delete()) {
+                    LimeLog.warning("TransferActivity failed to prune stale staged file: " + f.getName());
+                }
+            }
+        } catch (Exception e) {
+            LimeLog.warning("TransferActivity staged cleanup error: " + e.getMessage());
+        }
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
@@ -155,13 +188,24 @@ public final class TransferActivity extends ThemedActivity {
     }
 
     private void chooseDestination() {
-        List<Destination> profiles;
-        try { profiles = loadDestinations(); }
-        catch (Exception e) { fail(getString(R.string.share_load_failure, message(e))); return; }
         if (pendingUris.isEmpty() && (pendingText == null || pendingText.trim().isEmpty())) {
             fail(getString(R.string.share_no_items));
             return;
         }
+        worker.execute(() -> {
+            List<Destination> profiles;
+            try {
+                profiles = loadDestinations();
+            } catch (Exception e) {
+                ui(() -> fail(getString(R.string.share_load_failure, message(e))));
+                return;
+            }
+            ui(() -> onDestinationsLoaded(profiles));
+        });
+    }
+
+    private void onDestinationsLoaded(List<Destination> profiles) {
+        if (stopped || isFinishing() || isDestroyed()) return;
         // Only our own activity can preselect a recipient. External shares use the normal chooser.
         if (getPackageName().equals(getCallingPackage()) && getIntent().hasExtra(EXTRA_LIBRARY_HOST)) {
             String target = getIntent().getStringExtra(EXTRA_LIBRARY_HOST);
@@ -296,7 +340,11 @@ public final class TransferActivity extends ThemedActivity {
                     send(client, name, staged.length(), input);
                 } finally { activeInput = null; }
             }
-        } finally { if (staged != null && !staged.delete()) staged.deleteOnExit(); }
+        } finally {
+            if (staged != null && !staged.delete()) {
+                LimeLog.warning("TransferActivity failed to delete staged temp file: " + staged.getName());
+            }
+        }
     }
 
     private long contentSize(Uri uri) {

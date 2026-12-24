@@ -208,6 +208,24 @@ fn escape_xml(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn write_portable_http_xml<W: Write + ?Sized>(stream: &mut W, code: u16, xml: &str) -> Result<()> {
+    let status_text = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        409 => "Conflict",
+        _ => "Not Found",
+    };
+    let response = format!(
+        "HTTP/1.1 {code} {status_text}\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        xml.len(),
+        xml
+    );
+    stream.write_all(response.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
 fn parse_query(uri: &str) -> (&str, Query) {
     let (path, raw_q) = uri.split_once('?').unwrap_or((uri, ""));
     let q = form_urlencoded::parse(raw_q.as_bytes())
@@ -229,7 +247,7 @@ impl PortableHost {
     fn reserve_session_key(&self, key: &[u8; 16]) -> bool {
         use sha2::{Digest, Sha256};
         let fingerprint: [u8; 32] = Sha256::digest(key).into();
-        let mut used = self.used_keys.lock().unwrap();
+        let mut used = self.used_keys.lock().unwrap_or_else(|e| e.into_inner());
         used.insert(fingerprint)
     }
 
@@ -241,7 +259,7 @@ impl PortableHost {
         let busy = self
             .pending_session
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|s| !s.stopped.load(Ordering::Acquire));
         let current = if busy { Self::desktop_id() } else { 0 };
@@ -446,9 +464,13 @@ impl PortableHost {
                 403,
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"403\"><paired>0</paired></root>".into(),
             ),
-            "/unpair" => (
+            "/unpair" if authenticated => (
                 200,
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"/>".into(),
+            ),
+            "/unpair" => (
+                403,
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"403\" status_message=\"Client certificate is not authenticated\"><error>unauthenticated</error></root>".into(),
             ),
             "/applist" if authenticated => {
                 let id = Self::desktop_id();
@@ -465,24 +487,43 @@ impl PortableHost {
             ),
             "/launch" | "/resume" if authenticated => {
                 let (ri_key, ri_key_id) = session_key(&q).context("invalid session key")?;
-                let mut pending = self.pending_session.lock().unwrap();
                 let owner = owner_der.context("missing authenticated owner")?;
-                if pending.as_ref().is_some_and(|p| !p.stopped.load(Ordering::Acquire)
-                    && p.owner != owner) {
-                    (409, "<root status_code=\"409\" status_message=\"session busy\"/>".into())
-                } else if !self.reserve_session_key(&ri_key) {
-                    (400, "<root status_code=\"400\" status_message=\"new session key required\"/>".into())
-                } else {
-                drop(pending.take());
-                let stream = PortableStream::new(&self.network, local, peer, self.port, ri_key, ri_key_id)?;
-                let key = stream.key;
-                let stopped = stream.stopped.clone();
-                *pending = Some(PortableSession {
+                let prev_session = {
+                    let mut pending = self.pending_session.lock().unwrap_or_else(|e| e.into_inner());
+                    if pending
+                        .as_ref()
+                        .is_some_and(|p| !p.stopped.load(Ordering::Acquire) && p.owner != owner)
+                    {
+                        return write_portable_http_xml(
+                            stream,
+                            409,
+                            "<root status_code=\"409\" status_message=\"session busy\"/>",
+                        );
+                    }
+                    if !self.reserve_session_key(&ri_key) {
+                        return write_portable_http_xml(
+                            stream,
+                            400,
+                            "<root status_code=\"400\" status_message=\"new session key required\"/>",
+                        );
+                    }
+                    pending.take()
+                };
+                drop(prev_session);
+                let stream_obj =
+                    PortableStream::new(&self.network, local, peer, self.port, ri_key, ri_key_id)?;
+                let key = stream_obj.key;
+                let stopped = stream_obj.stopped.clone();
+                let new_session = PortableSession {
                     owner: owner.to_vec(),
                     key,
                     stopped,
-                    stream: Arc::new(Mutex::new(stream)),
-                });
+                    stream: Arc::new(Mutex::new(stream_obj)),
+                };
+                let mut pending = self.pending_session.lock().unwrap_or_else(|e| e.into_inner());
+                let replaced = pending.replace(new_session);
+                drop(pending);
+                drop(replaced);
                 let rtsp_port = self.port + 21;
                 let field = if path == "/resume" { "resume" } else { "gamesession" };
                 let host_fmt = format_rtsp_authority(local, rtsp_port);
@@ -493,36 +534,25 @@ impl PortableHost {
                     ),
                 )
             }
-            }
             "/cancel" if authenticated => {
-                let mut pending = self.pending_session.lock().unwrap();
-                if pending.as_ref().is_some_and(|p| p.owner.as_slice() != owner_der.unwrap_or_default()
-                    && !p.stopped.load(Ordering::Acquire)) {
-                    (403, String::new())
-                } else {
-                    drop(pending.take());
-                    (200, "<root status_code=\"200\"><cancel>1</cancel></root>".into())
-                }
+                let cancelled = {
+                    let mut pending = self.pending_session.lock().unwrap_or_else(|e| e.into_inner());
+                    if pending.as_ref().is_some_and(|p| {
+                        p.owner.as_slice() != owner_der.unwrap_or_default()
+                            && !p.stopped.load(Ordering::Acquire)
+                    }) {
+                        return write_portable_http_xml(stream, 403, "");
+                    }
+                    pending.take()
+                };
+                drop(cancelled);
+                (200, "<root status_code=\"200\"><cancel>1</cancel></root>".into())
             }
             "/applist" | "/launch" | "/resume" | "/cancel" => (403, String::new()),
             _ => (404, String::new()),
         };
 
-        let status_text = match code {
-            200 => "OK",
-            400 => "Bad Request",
-            403 => "Forbidden",
-            409 => "Conflict",
-            _ => "Not Found",
-        };
-        let response = format!(
-            "HTTP/1.1 {code} {status_text}\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            xml.len(),
-            xml
-        );
-        stream.write_all(response.as_bytes())?;
-        stream.flush()?;
-        Ok(())
+        write_portable_http_xml(stream, code, &xml)
     }
 
     fn serve_socket(self: &Arc<Self>, socket: TcpStream, secure: bool) -> Result<()> {
@@ -596,14 +626,19 @@ impl PortableHost {
 
     fn handle_rtsp_client(&self, stream: TcpStream) -> Result<()> {
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
         let peer = stream.peer_addr()?;
-        let mut stream = DeadlineStream::new(stream, Instant::now() + Duration::from_secs(15), None);
+        let mut stream = DeadlineStream::new(stream, Instant::now() + Duration::from_secs(60), None);
         let (key, session_stream) = {
-            let pending = self.pending_session.lock().unwrap();
+            let pending = self.pending_session.lock().unwrap_or_else(|e| e.into_inner());
             let p = pending.as_ref().context("no pending RTSP session")?;
             (p.key, Arc::clone(&p.stream))
         };
-        if !session_stream.lock().unwrap().permits(peer) {
+        if !session_stream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .permits(peer)
+        {
             anyhow::bail!("no pending RTSP session");
         }
         loop {
@@ -624,19 +659,20 @@ impl PortableHost {
                 stream.read_exact(dst)?;
                 Ok(())
             })?;
-            let is_play = request.split_whitespace().next() == Some("PLAY");
-            let client_close = request
-                .lines()
-                .any(|l| l.eq_ignore_ascii_case("Connection: close"));
+            let parsed_req = crate::session::rtsp::Request::parse_any(&request)?;
+            let is_play = parsed_req.method == "PLAY";
+            let client_close = parsed_req
+                .header("Connection")
+                .is_some_and(|v| v.eq_ignore_ascii_case("close"));
             let still_active = self
                 .pending_session
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .is_some_and(|p| Arc::ptr_eq(&p.stream, &session_stream));
             ensure!(still_active, "session closed");
             let (outgoing, reply) = {
-                let mut stream_guard = session_stream.lock().unwrap();
+                let mut stream_guard = session_stream.lock().unwrap_or_else(|e| e.into_inner());
                 ensure!(
                     stream_guard.key == key && stream_guard.permits(peer),
                     "session closed"

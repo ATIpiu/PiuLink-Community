@@ -196,12 +196,40 @@ private func selectPreferredInputDevice() -> AVCaptureDevice? {
         session.addOutput(output)
         let flags = fcntl(STDOUT_FILENO, F_GETFL)
         guard flags >= 0, fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) == 0 else { exit(6) }
-        output.setSampleBufferDelegate(recorder, queue: DispatchQueue(label: "PiuLink.MicrophoneCapture"))
-        session.startRunning()
-        while session.isRunning {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            withExtendedLifetime(recorder) {}
+        let queue = DispatchQueue(label: "PiuLink.MicrophoneCapture")
+        output.setSampleBufferDelegate(recorder, queue: queue)
+        let stopBox = NSLock()
+        var stopSignaled = false
+        var observers: [NSObjectProtocol] = []
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let signalStop = {
+                stopBox.lock()
+                let shouldResume = !stopSignaled
+                stopSignaled = true
+                stopBox.unlock()
+                if shouldResume {
+                    continuation.resume()
+                }
+            }
+            let center = NotificationCenter.default
+            observers.append(center.addObserver(forName: AVCaptureSession.didStopRunningNotification, object: session, queue: nil) { _ in
+                signalStop()
+            })
+            observers.append(center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { _ in
+                signalStop()
+            })
+            observers.append(center.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: device, queue: nil) { _ in
+                signalStop()
+            })
+            session.startRunning()
+            if !session.isRunning {
+                signalStop()
+            }
         }
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        withExtendedLifetime(recorder) {}
         exit(4)
     }
 }

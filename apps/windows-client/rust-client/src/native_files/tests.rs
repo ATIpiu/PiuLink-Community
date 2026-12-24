@@ -316,19 +316,23 @@ fn active_receiver_recovers_the_rotated_token_from_its_paired_host() {
     assert_eq!(&*token, TOKEN);
     bind_events.recv_timeout(Duration::from_secs(1)).unwrap();
     let (saved, callbacks) = std::sync::mpsc::channel();
+    let slot_gate = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
     let worker = ReceiverWorker {
         tls,
         stopping: stopped.clone(),
+        slot_gate: slot_gate.clone(),
         inbox: inbox.clone(),
         session,
         companion_port: address.port(),
         port: DESKTOP_PORT,
         token: Mutex::new(token),
         saved: move |path| saved.send(path).unwrap(),
+        on_error: |_| {},
     };
     let _receiver = FileReceiver {
         port: receiver.port(),
         stopping: stopped,
+        slot_gate,
         listener: Some(thread::spawn(move || worker.listen(listener))),
     };
 
@@ -811,4 +815,32 @@ fn direct_listener_accepts_ipv4_and_ipv6() {
             }
         }
     }
+}
+
+#[test]
+fn chunked_body_decoder_and_header_sanitization() {
+    use super::session::{copy_chunked_body, percent_decode_header};
+    let wire = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n";
+    let mut cursor = io::Cursor::new(&wire[..]);
+    let dir = Scratch::new();
+    fs::create_dir_all(&dir.0).unwrap();
+    let out_path = dir.0.join("out.txt");
+    let mut out = fs::File::create(&out_path).unwrap();
+    let mut received = 0u64;
+    let mut calls = Vec::new();
+    copy_chunked_body(
+        &mut cursor,
+        |_| Ok(()),
+        &mut out,
+        &mut received,
+        &mut |done, total| calls.push((done, total)),
+    )
+    .unwrap();
+    drop(out);
+    assert_eq!(received, 11);
+    assert_eq!(fs::read_to_string(&out_path).unwrap(), "hello world");
+    assert_eq!(calls, vec![(5, 0), (11, 0)]);
+
+    // P2-184: %00 and ASCII control chars must be stripped at percent_decode_header exit.
+    assert_eq!(percent_decode_header("report%00%0A%1B.txt"), "report.txt");
 }

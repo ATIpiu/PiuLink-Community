@@ -27,9 +27,28 @@ import java.util.List;
  */
 final class GameShortcutRailController {
     private final Game game;
+    private Runnable pendingRightDockRelease;
+    private Runnable pendingRailRelease;
+    private long rightDockChordSeq;
+    private long railChordSeq;
 
     GameShortcutRailController(Game game) {
         this.game = game;
+    }
+
+    void cancelPendingActions() {
+        rightDockChordSeq++;
+        railChordSeq++;
+        if (game.streamView != null) {
+            if (pendingRightDockRelease != null) {
+                game.streamView.removeCallbacks(pendingRightDockRelease);
+            }
+            if (pendingRailRelease != null) {
+                game.streamView.removeCallbacks(pendingRailRelease);
+            }
+        }
+        pendingRightDockRelease = null;
+        pendingRailRelease = null;
     }
 
     void populateRightDock(LinearLayout dock) {
@@ -166,6 +185,11 @@ final class GameShortcutRailController {
 
     void sendRightDockChord(int keyCode, byte modifiers) {
         if (game.conn == null || game.keyboardTranslator == null || keyCode == KeyEvent.KEYCODE_UNKNOWN) return;
+        if (game.streamView == null || game.isFinishing() || game.isDestroyed()) return;
+        if (pendingRightDockRelease != null) {
+            game.streamView.removeCallbacks(pendingRightDockRelease);
+            pendingRightDockRelease = null;
+        }
         releaseActiveShortcutRailChord();
         sendShortcutModifiers(Game.RAIL_KEYS, modifiers, true);
         if (!sendTranslatedShortcutKey(Game.RAIL_KEYS, keyCode, KeyboardPacket.KEY_DOWN)) {
@@ -175,12 +199,17 @@ final class GameShortcutRailController {
         game.activeShortcutRailAction = "__right_dock__";
         game.activeShortcutRailKeyCode = keyCode;
         game.activeShortcutRailModifiers = modifiers;
-        game.streamView.postDelayed(() -> {
+        final long seq = ++rightDockChordSeq;
+        Runnable releaseTask = () -> {
+            pendingRightDockRelease = null;
+            if (seq != rightDockChordSeq || game.isFinishing() || game.isDestroyed()) return;
             if ("__right_dock__".equals(game.activeShortcutRailAction) && game.activeShortcutRailKeyCode == keyCode) {
                 releaseActiveShortcutRailChord();
             }
             if (game.streamView != null) game.streamView.requestFocus();
-        }, 80);
+        };
+        pendingRightDockRelease = releaseTask;
+        game.streamView.postDelayed(releaseTask, 80);
     }
 
     void setupShortcutRail() {
@@ -188,14 +217,15 @@ final class GameShortcutRailController {
         game.shortcutRailItems = game.findViewById(R.id.shortcutRailItems);
         game.shortcutRailTrigger = game.findViewById(R.id.shortcutRailHandle);
         LinearLayout dock = game.findViewById(R.id.streamQuickDock);
-        game.shortcutRailHandle = dock != null ? dock : game.shortcutRailTrigger;
+        View dockContainer = game.rightDockContainer();
+        game.shortcutRailHandle = dockContainer != null ? dockContainer : game.shortcutRailTrigger;
         if (dock != null) {
             populateRightDock(dock);
         }
 
         boolean showRightDock = StreamLayout.rightDockEnabled(game.layoutPrefs);
-        if (dock != null) {
-            dock.setVisibility(showRightDock ? View.VISIBLE : View.GONE);
+        if (dockContainer != null) {
+            dockContainer.setVisibility(showRightDock ? View.VISIBLE : View.GONE);
         }
 
         if (game.usesBottomShortcuts()) {
@@ -247,12 +277,25 @@ final class GameShortcutRailController {
             if (!ShortcutRailConfiguration.KEYBOARD.equals(action)) {
                 button.setOnClickListener(view -> {
                     view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    if (game.streamView != null && pendingRailRelease != null) {
+                        game.streamView.removeCallbacks(pendingRailRelease);
+                        pendingRailRelease = null;
+                    }
                     beginShortcutRailChord(action);
-                    view.postDelayed(() -> {
+                    final long seq = ++railChordSeq;
+                    Runnable releaseTask = () -> {
+                        pendingRailRelease = null;
+                        if (seq != railChordSeq || game.isFinishing() || game.isDestroyed()) return;
                         releaseShortcutRailChord(action);
                         setShortcutRailOpen(false, true);
-                        game.streamView.requestFocus();
-                    }, 80);
+                        if (game.streamView != null) game.streamView.requestFocus();
+                    };
+                    pendingRailRelease = releaseTask;
+                    if (game.streamView != null) {
+                        game.streamView.postDelayed(releaseTask, 80);
+                    } else {
+                        view.postDelayed(releaseTask, 80);
+                    }
                 });
                 button.setOnKeyListener((view, keyCode, event) -> {
                     if (isRemoteDpadEvent(event) && keyCode == KeyEvent.KEYCODE_DPAD_LEFT &&
@@ -311,7 +354,7 @@ final class GameShortcutRailController {
                                    boolean compact) {
         TextView button = new TextView(game);
         button.setText(label);
-        button.setTextColor(0xFFFFFFFF);
+        button.setTextColor(androidx.core.content.ContextCompat.getColor(game, R.color.piulink_text_primary));
         button.setTextSize(14f);
         button.setSingleLine(true);
         button.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -410,6 +453,9 @@ final class GameShortcutRailController {
     boolean isRemoteDpadEvent(KeyEvent event) {
         int source = event.getSource();
         if (game.television && TvStreamKeys.controller(Game.inputSources(event))) return false;
+        if (game.streamMenuOpen || game.shortcutRailOpen) {
+            return (source & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD;
+        }
         return (source & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD &&
                 (source & InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD &&
                 (source & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK;
@@ -672,6 +718,7 @@ final class GameShortcutRailController {
                     .setDuration(160)
                     .setInterpolator(new DecelerateInterpolator())
                     .withEndAction(() -> {
+                        if (game.shortcutRailOpen || game.isFinishing() || game.isDestroyed()) return;
                         game.shortcutRail.setVisibility(View.GONE);
                         game.shortcutRail.setTranslationX(0);
                         if (!game.isHidingOverlays) {
@@ -699,13 +746,13 @@ final class GameShortcutRailController {
 
     void restoreShortcutRailVisibility() {
         boolean showRightDock = StreamLayout.rightDockEnabled(game.layoutPrefs);
-        View dock = game.findViewById(R.id.streamQuickDock);
+        View dockContainer = game.rightDockContainer();
         if (game.usesBottomShortcuts()) {
-            if (dock != null) dock.setVisibility(showRightDock ? View.VISIBLE : View.GONE);
+            if (dockContainer != null) dockContainer.setVisibility(showRightDock ? View.VISIBLE : View.GONE);
             return;
         }
-        if (dock != null) {
-            dock.setVisibility(game.shortcutRailOpen || !showRightDock ? View.GONE : View.VISIBLE);
+        if (dockContainer != null) {
+            dockContainer.setVisibility(game.shortcutRailOpen || !showRightDock ? View.GONE : View.VISIBLE);
         }
         if (game.shortcutRail == null || game.shortcutRailHandle == null ||
                 !game.prefConfig.shortcutRailEnabled ||
@@ -717,7 +764,7 @@ final class GameShortcutRailController {
 
         game.shortcutRail.setVisibility(game.shortcutRailOpen ? View.VISIBLE : View.GONE);
         game.shortcutRail.setTranslationX(0);
-        if (game.shortcutRailHandle != dock) {
+        if (game.shortcutRailHandle != dockContainer) {
             game.shortcutRailHandle.setVisibility(game.shortcutRailOpen || !showRightDock ? View.GONE : View.VISIBLE);
         }
     }

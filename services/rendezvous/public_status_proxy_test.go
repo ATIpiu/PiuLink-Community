@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -42,7 +43,9 @@ func TestPublicStatusProxyPreservesLegacyRegistration(t *testing.T) {
 	hostID := "00000000-0000-4000-8000-000000000001"
 	room := roomKey(owner, hostID)
 	now := time.Now()
-	accept, cert := true, "the legacy service's certificate"
+	tlsSrv := httptest.NewTLSServer(nil)
+	defer tlsSrv.Close()
+	accept, cert := true, base64.StdEncoding.EncodeToString(tlsSrv.Certificate().Raw)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == prefix+"v2/host" {
 			if !accept {
@@ -61,6 +64,7 @@ func TestPublicStatusProxyPreservesLegacyRegistration(t *testing.T) {
 		t.Helper()
 		body, _ := json.Marshal(map[string]string{"hostId": hostID, "cert": cert})
 		r := httptest.NewRequest("POST", prefix+"v2/host", strings.NewReader(string(body)))
+		r.RemoteAddr = "127.0.0.1:12345"
 		r.Header.Set("Authorization", "Bearer "+owner)
 		r.Header.Set("X-PiuLink-Public-Direct", status)
 		w := httptest.NewRecorder()
@@ -95,5 +99,15 @@ func TestPublicStatusProxyPreservesLegacyRegistration(t *testing.T) {
 	now = now.Add(26 * time.Second)
 	check("enabled")
 	now = now.Add(10 * time.Second)
+	check("")
+
+	// Invalid certificates must not populate proxy publicDirect state.
+	badBody, _ := json.Marshal(map[string]string{"hostId": hostID, "cert": "not-a-valid-x509"})
+	badReq := httptest.NewRequest("POST", prefix+"v2/host", strings.NewReader(string(badBody)))
+	badReq.RemoteAddr = "127.0.0.1:12345"
+	badReq.Header.Set("Authorization", "Bearer "+owner)
+	badReq.Header.Set("X-PiuLink-Public-Direct", "enabled")
+	badW := httptest.NewRecorder()
+	proxy.ServeHTTP(badW, badReq)
 	check("")
 }

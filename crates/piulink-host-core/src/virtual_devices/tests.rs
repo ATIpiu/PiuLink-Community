@@ -424,14 +424,19 @@ fn vdd_instance_id_allowlist_accepts_display_and_mttvdd_roots() {
 }
 
 #[test]
-fn vdd_release_download_urls_include_official_and_mirror_fallbacks() {
+fn vdd_release_download_urls_pin_official_release_and_reject_mirrors() {
     let x64_urls = vdd::vdd_release_download_urls(false);
-    assert!(x64_urls.len() >= 2);
-    assert!(x64_urls[0].contains("VirtualDisplayDriver-x64.Driver.Only.zip"));
-    assert!(x64_urls.iter().skip(1).any(|u| u.contains("gh-proxy.com")));
+    assert_eq!(x64_urls.len(), 1);
+    assert!(x64_urls[0].contains("releases/download/25.7.23/VirtualDisplayDriver-x64.Driver.Only.zip"));
+    assert!(vdd::is_allowed_vdd_download_url(&x64_urls[0]));
+    assert!(!x64_urls.iter().any(|u| u.contains("gh-proxy.com") || u.contains("ghfast.top")));
+    assert!(!vdd::is_allowed_vdd_download_url("https://gh-proxy.com/https://github.com/a/b.zip"));
+    assert!(!vdd::is_allowed_vdd_download_url("http://github.com/VirtualDrivers/a.zip"));
 
     let arm64_urls = vdd::vdd_release_download_urls(true);
-    assert!(arm64_urls[0].contains("VirtualDisplayDriver-ARM64.Driver.Only.zip"));
+    assert_eq!(arm64_urls.len(), 1);
+    assert!(arm64_urls[0].contains("releases/download/25.7.23/VirtualDisplayDriver-ARM64.Driver.Only.zip"));
+    assert!(vdd::is_allowed_vdd_download_url(&arm64_urls[0]));
 }
 
 #[test]
@@ -553,5 +558,57 @@ fn refresh_and_verify_vdd_mode_distinguishes_verified_vs_xml_only_vs_skipped() {
     assert!(verify_vdd_mode_in_xml(&xml_path, 1720, 1080, Some(60)).unwrap());
     assert!(verify_vdd_mode_in_xml(&xml_path, 1720, 1080, None).unwrap());
     assert!(!verify_vdd_mode_in_xml(&xml_path, 1720, 1080, Some(120)).unwrap());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_1167_recovery_ps_script_uses_exact_mttvdd_hardware_match() {
+    let dir = temp_dir("vdd-1167-script");
+    let inf = dir.join("MttVDD.inf");
+    fs::write(&inf, b"[Version]\n").unwrap();
+    let script = vdd::build_1167_recovery_ps_script(
+        Path::new(r"C:\Windows\System32\pnputil.exe"),
+        r"ROOT\DISPLAY\0000",
+        Some(&inf),
+        None,
+    );
+    assert!(script.contains("^ROOT\\\\MttVDD$"));
+    assert!(script.contains("^[A-Za-z0-9_.-]+$"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_vdd_package_hashes_rejects_missing_or_tampered_files() {
+    let dir = temp_dir("vdd-hash-check");
+    let inf = dir.join("MttVDD.inf");
+    let dll = dir.join("MttVDD.dll");
+    let cat = dir.join("mttvdd.cat");
+    fs::write(&inf, b"tampered inf").unwrap();
+    fs::write(&dll, b"tampered dll").unwrap();
+    fs::write(&cat, b"tampered cat").unwrap();
+    let err = vdd::verify_vdd_package_hashes(&inf, false).unwrap_err();
+    assert!(err.to_string().contains("SHA-256"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn cached_vdd_verification_rejects_untrusted_directory_and_unsigned_devcon() {
+    let dir = temp_dir("vdd-cache-verify");
+    let inf = dir.join("MttVDD.inf");
+    let dll = dir.join("MttVDD.dll");
+    let cat = dir.join("mttvdd.cat");
+    let fake_devcon = dir.join("devcon.exe");
+    fs::write(&inf, b"fake").unwrap();
+    fs::write(&dll, b"fake").unwrap();
+    fs::write(&cat, b"fake").unwrap();
+    fs::write(&fake_devcon, b"not signed").unwrap();
+
+    let ps = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    assert!(vdd::verify_trusted_vdd_cache_assets(&ps, &inf, false).is_err());
+    assert!(!vdd::verify_microsoft_signed_executable(&fake_devcon));
+
+    let pnputil = vdd::resolve_pnputil_path();
+    assert!(pnputil.is_absolute(), "pnputil path must never be bare relative: {}", pnputil.display());
     let _ = fs::remove_dir_all(&dir);
 }

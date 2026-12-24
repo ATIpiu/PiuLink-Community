@@ -46,6 +46,143 @@ fn target_and_args(command: &str) -> Result<(&str, &str)> {
     Ok(s.split_at(end))
 }
 
+fn quote_win32_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn is_dangerous_assoc_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "javascript"
+            | "vbscript"
+            | "data"
+            | "file"
+            | "ms-msdt"
+            | "search-ms"
+            | "mhtml"
+            | "shell"
+            | "hcp"
+            | "cmd"
+    )
+}
+
+fn is_shell_or_script_handler(handler_exe: &Path) -> bool {
+    let name = handler_exe
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "cmd.exe"
+            | "cmd"
+            | "powershell.exe"
+            | "powershell"
+            | "pwsh.exe"
+            | "pwsh"
+            | "wscript.exe"
+            | "wscript"
+            | "cscript.exe"
+            | "cscript"
+            | "mshta.exe"
+            | "mshta"
+            | "rundll32.exe"
+            | "rundll32"
+    )
+}
+
+fn expand_assoc_template(template: &str, target: &str, args: &str) -> Result<String> {
+    ensure!(
+        !target.chars().any(|c| c.is_control() || c == '"'),
+        "unsafe characters in association target"
+    );
+    ensure!(
+        !args.chars().any(|c| c.is_control() || c == '"'),
+        "unsafe characters in association arguments"
+    );
+
+    let (handler_raw, _) = target_and_args(template)?;
+    ensure!(
+        !is_shell_or_script_handler(Path::new(handler_raw)),
+        "refusing shell/script interpreter association handler"
+    );
+
+    let mut resolved = String::new();
+    let mut chars = template.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.peek() {
+                Some('1' | 'l' | 'L') => {
+                    chars.next();
+                    if in_quotes {
+                        let trailing_bs = target.chars().rev().take_while(|&ch| ch == '\\').count();
+                        resolved.push_str(target);
+                        for _ in 0..trailing_bs {
+                            resolved.push('\\');
+                        }
+                    } else {
+                        resolved.push_str(&quote_win32_arg(target));
+                    }
+                    continue;
+                }
+                Some('*') => {
+                    chars.next();
+                    let trimmed = args.trim();
+                    if !trimmed.is_empty() {
+                        if in_quotes {
+                            let trailing_bs =
+                                trimmed.chars().rev().take_while(|&ch| ch == '\\').count();
+                            resolved.push_str(trimmed);
+                            for _ in 0..trailing_bs {
+                                resolved.push('\\');
+                            }
+                        } else {
+                            for (idx, part) in trimmed.split_whitespace().enumerate() {
+                                if idx > 0 {
+                                    resolved.push(' ');
+                                }
+                                resolved.push_str(&quote_win32_arg(part));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if c == '"' {
+            in_quotes = !in_quotes;
+        }
+        resolved.push(c);
+    }
+    Ok(resolved)
+}
+
 fn resolve(
     command: &str,
     directory: &Path,
@@ -59,6 +196,12 @@ fn resolve(
         || extension
             .is_some_and(|e| !e.eq_ignore_ascii_case("exe") && !e.eq_ignore_ascii_case("com"))
     {
+        if let Some(s) = scheme {
+            ensure!(
+                !is_dangerous_assoc_scheme(s),
+                "refusing dangerous URI scheme association: {s}"
+            );
+        }
         let association = scheme
             .map(str::to_owned)
             .unwrap_or_else(|| format!(".{}", extension.unwrap()));
@@ -93,26 +236,7 @@ fn resolve(
         let template = String::from_utf16(
             &buffer[..buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len())],
         )?;
-        let mut resolved = String::new();
-        let mut chars = template.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '%' {
-                match chars.peek() {
-                    Some('1' | 'l' | 'L') => {
-                        chars.next();
-                        resolved.push_str(target);
-                        continue;
-                    }
-                    Some('*') => {
-                        chars.next();
-                        resolved.push_str(args.trim_start());
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            resolved.push(c);
-        }
+        let resolved = expand_assoc_template(&template, target, args)?;
         return executable(&resolved, directory, env);
     }
     executable(command, directory, env)
@@ -181,6 +305,29 @@ fn inheritable(file: &File) -> io::Result<OwnedHandle> {
     }
 }
 
+fn build_windows_environment_block(env: &BTreeMap<String, String>) -> Result<Vec<u16>> {
+    let mut sorted = BTreeMap::<String, (String, String)>::new();
+    for (key, value) in env {
+        ensure!(
+            !key.is_empty() && !key.contains('='),
+            "invalid environment variable name"
+        );
+        let upper = key.to_uppercase();
+        let replace = sorted
+            .get(&upper)
+            .is_none_or(|(prev_key, _)| key == &upper || prev_key != &upper);
+        if replace {
+            sorted.insert(upper, (key.clone(), value.clone()));
+        }
+    }
+    let mut environment = Vec::new();
+    for (_, (key, value)) in sorted {
+        environment.extend(wide(format!("{key}={value}"))?);
+    }
+    environment.push(0);
+    Ok(environment)
+}
+
 pub struct Process {
     handle: OwnedHandle,
     job: Option<OwnedHandle>,
@@ -200,11 +347,7 @@ impl Process {
             Path::new(cwd)
         };
         let (exe, mut line, directory) = (wide(exe.as_os_str())?, wide(command)?, wide(directory)?);
-        let mut environment = Vec::new();
-        for (key, value) in env {
-            environment.extend(wide(format!("{key}={value}"))?);
-        }
-        environment.push(0);
+        let environment = build_windows_environment_block(env)?;
         let mut startup = STARTUPINFOEXW::default();
         let handles = log
             .map(|f| -> io::Result<_> { Ok([inheritable(&File::open("NUL")?)?, inheritable(f)?]) })
@@ -366,5 +509,51 @@ impl Process {
         while Instant::now() < deadline && self.group_running().unwrap_or(false) {
             thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assoc_template_quotes_unquoted_target_and_blocks_shell_handlers() {
+        let out = expand_assoc_template(r#"C:\Viewer\app.exe %1"#, r"C:\My Docs\a b.pdf", "").unwrap();
+        assert_eq!(out, r#"C:\Viewer\app.exe "C:\My Docs\a b.pdf""#);
+
+        let quoted =
+            expand_assoc_template(r#""C:\Viewer\app.exe" "%1""#, r"C:\My Docs\a b.pdf", "").unwrap();
+        assert_eq!(quoted, r#""C:\Viewer\app.exe" "C:\My Docs\a b.pdf""#);
+
+        let wildcard_bs = expand_assoc_template(
+            r#""C:\Viewer\app.exe" "%*""#,
+            "",
+            r#"C:\My Docs\"#,
+        )
+        .unwrap();
+        assert_eq!(wildcard_bs, r#""C:\Viewer\app.exe" "C:\My Docs\\""#);
+
+        assert!(expand_assoc_template(
+            r#""C:\Viewer\app.exe" "%1""#,
+            r#"foo.txt" --inject"#,
+            ""
+        )
+        .is_err());
+        assert!(expand_assoc_template(r#"cmd.exe /c "%1""#, "foo.bat", "").is_err());
+        assert!(is_dangerous_assoc_scheme("ms-msdt"));
+        assert!(!is_dangerous_assoc_scheme("steam"));
+    }
+
+    #[test]
+    fn env_block_sorts_case_insensitively_and_dedups() {
+        let mut env = BTreeMap::new();
+        env.insert("z_var".to_string(), "1".to_string());
+        env.insert("A_VAR".to_string(), "2".to_string());
+        env.insert("Path".to_string(), "old".to_string());
+        env.insert("PATH".to_string(), "new".to_string());
+        let block = build_windows_environment_block(&env).unwrap();
+        let text = String::from_utf16_lossy(&block);
+        let entries: Vec<&str> = text.split('\0').filter(|s| !s.is_empty()).collect();
+        assert_eq!(entries, vec!["A_VAR=2", "PATH=new", "z_var=1"]);
     }
 }

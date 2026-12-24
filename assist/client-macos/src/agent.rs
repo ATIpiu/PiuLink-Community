@@ -1,9 +1,12 @@
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+const SIGKILL: i32 = 9;
 
 static MESHAGENT_BYTES: &[u8] = include_bytes!("../assets/meshagent-mac-universal");
 static MSH_BYTES: &[u8] = include_bytes!("../assets/piulink-agent.msh");
@@ -11,6 +14,35 @@ static MSH_BYTES: &[u8] = include_bytes!("../assets/piulink-agent.msh");
 extern "C" {
     fn piulink_ui_on_connected(gen: u64);
     fn piulink_ui_on_exited(gen: u64, code: i32);
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn has_established_remote_tcp(pid: u32) -> bool {
+    let Ok(out) = Command::new("/usr/sbin/lsof")
+        .args([
+            "-nP",
+            "-a",
+            "-p",
+            &pid.to_string(),
+            "-iTCP",
+            "-sTCP:ESTABLISHED",
+        ])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().skip(1).any(|line| {
+        if let Some((_, remote)) = line.split_once("->") {
+            let host = remote.trim();
+            !host.starts_with("127.0.0.1:") && !host.starts_with("[::1]:")
+        } else {
+            false
+        }
+    })
 }
 
 #[derive(Default)]
@@ -98,14 +130,16 @@ impl MacAgentController {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn()
             .map_err(|e| {
                 let _ = fs::remove_dir_all(&temp_dir);
                 format!("无法启动底层协助通道：{e}")
             })?;
 
+        let child_pid = child.id();
         let gen = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.generation = guard.generation.wrapping_add(1);
             guard.child = Some(child);
             guard.temp_dir = Some(temp_dir);
@@ -114,24 +148,10 @@ impl MacAgentController {
 
         let inner_ref = Arc::clone(&self.inner);
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(3200));
-            let still_running = {
-                let mut guard = inner_ref.lock().unwrap();
-                if guard.generation != gen {
-                    return;
-                }
-                match guard.child.as_mut() {
-                    Some(c) => matches!(c.try_wait(), Ok(None)),
-                    None => false,
-                }
-            };
-            if still_running {
-                unsafe { piulink_ui_on_connected(gen) };
-            }
-
+            let mut connected_announced = false;
             loop {
                 thread::sleep(Duration::from_millis(250));
-                let mut guard = inner_ref.lock().unwrap();
+                let mut guard = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.generation != gen {
                     return;
                 }
@@ -147,7 +167,15 @@ impl MacAgentController {
                             unsafe { piulink_ui_on_exited(gen, code) };
                             return;
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            if !connected_announced {
+                                drop(guard);
+                                if has_established_remote_tcp(child_pid) {
+                                    connected_announced = true;
+                                    unsafe { piulink_ui_on_connected(gen) };
+                                }
+                            }
+                        }
                         Err(_) => {
                             guard.child = None;
                             if let Some(dir) = guard.temp_dir.take() {
@@ -168,9 +196,15 @@ impl MacAgentController {
     }
 
     pub fn cleanup(&self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.generation = guard.generation.wrapping_add(1);
         if let Some(mut child) = guard.child.take() {
+            let pid = child.id() as i32;
+            if pid > 0 {
+                unsafe {
+                    let _ = kill(-pid, SIGKILL);
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
         }

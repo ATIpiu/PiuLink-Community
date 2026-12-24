@@ -35,9 +35,12 @@ pub struct Operations {
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_rtsp_handshake(
     context: *mut c_void,
-    config: &Configuration,
-    ops: &Operations,
+    config: *const Configuration,
+    ops: *const Operations,
 ) -> i32 {
+    let (Some(config), Some(ops)) = (config.as_ref(), ops.as_ref()) else {
+        return -1;
+    };
     let use_enet = (5..=7).contains(&config.major) && config.patch < 404;
     let modern = (config.major, config.minor, config.patch) >= (7, 1, 431);
     let version = match config.major {
@@ -197,6 +200,38 @@ pub struct Description {
     reference_frame_invalidation: bool,
 }
 
+fn sdp_has_rtpmap_codec(sdp: &[u8], codec: &[u8]) -> bool {
+    sdp.split(|&b| b == b'\n').any(|raw_line| {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(rest) = line.strip_prefix(b"a=rtpmap:") else {
+            return false;
+        };
+        rest.split(|&b| b == b' ')
+            .nth(1)
+            .is_some_and(|enc| enc.eq_ignore_ascii_case(codec))
+    })
+}
+
+fn sdp_has_fmtp_token(sdp: &[u8], token: &[u8]) -> bool {
+    sdp.split(|&b| b == b'\n').any(|raw_line| {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(rest) = line.strip_prefix(b"a=fmtp:") else {
+            return false;
+        };
+        after(rest, token).is_some()
+    })
+}
+
+fn sdp_has_attr(sdp: &[u8], attr: &[u8]) -> bool {
+    sdp.split(|&b| b == b'\n').any(|raw_line| {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(rest) = line.strip_prefix(b"a=") else {
+            return false;
+        };
+        rest.starts_with(attr)
+    })
+}
+
 /// `payload` contains `length` initialized bytes. `out` points to writable
 /// output storage. RTSP DESCRIBE metadata precedes the first NUL as in Moonlight.
 #[no_mangle]
@@ -220,13 +255,13 @@ pub unsafe extern "C" fn pl_client_rtsp_description(
         video_format: pl_client_rtsp_video_format(
             client_formats,
             server_formats,
-            after(sdp, b"AV1/90000").is_some(),
-            after(sdp, b"sprop-parameter-sets=AAAAAU").is_some(),
+            sdp_has_rtpmap_codec(sdp, b"AV1/90000"),
+            sdp_has_fmtp_token(sdp, b"sprop-parameter-sets=AAAAAU"),
         ),
         feature_flags: sdp_attribute(sdp, b"x-ss-general.featureFlags"),
         encryption_supported: sdp_attribute(sdp, b"x-ss-general.encryptionSupported"),
         encryption_requested: sdp_attribute(sdp, b"x-ss-general.encryptionRequested"),
-        reference_frame_invalidation: after(sdp, b"x-nv-video[0].refPicInvalidation").is_some(),
+        reference_frame_invalidation: sdp_has_attr(sdp, b"x-nv-video[0].refPicInvalidation"),
     });
     true
 }
@@ -305,4 +340,43 @@ pub unsafe extern "C" fn pl_client_rtsp_setup_metadata(
             [0; 16]
         },
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn description_matches_rtpmap_and_fmtp_lines_only() {
+        let decoy = b"s=My AV1/90000 Stream\r\ni=sprop-parameter-sets=AAAAAU\r\n";
+        let mut desc = Description {
+            video_format: 0,
+            feature_flags: 0,
+            encryption_supported: 0,
+            encryption_requested: 0,
+            reference_frame_invalidation: false,
+        };
+        unsafe {
+            assert!(pl_client_rtsp_description(
+                decoy.as_ptr(),
+                decoy.len() as i32,
+                0xffff,
+                0xffffffff,
+                &mut desc,
+            ));
+        }
+        assert_eq!(desc.video_format, 0x0004); // H264 High8 444 fallback, not AV1/HEVC
+
+        let real = b"a=rtpmap:98 AV1/90000\r\n";
+        unsafe {
+            assert!(pl_client_rtsp_description(
+                real.as_ptr(),
+                real.len() as i32,
+                0xffff,
+                0x400000,
+                &mut desc,
+            ));
+        }
+        assert_eq!(desc.video_format, 0x8000);
+    }
 }

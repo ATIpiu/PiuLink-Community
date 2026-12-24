@@ -291,13 +291,14 @@ fn enumerate_interface_ips() -> Vec<IpAddr> {
             let is_loopback = (ifa.ifa_flags as i32 & libc::IFF_LOOPBACK) != 0;
             if is_up && !is_loopback && !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
                 if let Ok(name) = std::ffi::CStr::from_ptr(ifa.ifa_name).to_str() {
-                    let family = (*ifa.ifa_addr).sa_family as i32;
+                    let sa = std::ptr::read_unaligned(ifa.ifa_addr);
+                    let family = sa.sa_family as i32;
                     let maybe_ip = if family == libc::AF_INET {
-                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let sin = std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in);
                         let octets = sin.sin_addr.s_addr.to_ne_bytes();
                         Some(IpAddr::V4(Ipv4Addr::from(octets)))
                     } else if family == libc::AF_INET6 {
-                        let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                        let sin6 = std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in6);
                         if sin6.sin6_scope_id == 0 {
                             Some(IpAddr::V6(std::net::Ipv6Addr::from(
                                 sin6.sin6_addr.s6_addr,
@@ -340,15 +341,20 @@ fn enumerate_interface_ips() -> Vec<IpAddr> {
 }
 
 /// Resolves the `piulink-direct` sidecar binary path on Linux:
-/// 1. `PIULINK_DIRECT_BIN` environment override (if set and non-empty)
+/// 1. In debug builds only: `PIULINK_DIRECT_BIN` environment override (if set and non-empty)
 /// 2. Sibling `piulink-direct` next to the current executable
 /// 3. `<data_dir>/app/piulink-direct` (standard `install-user.sh` location)
-/// 4. Fallback bare `"piulink-direct"` for `PATH` lookup.
+/// 4. Trusted system paths (`/usr/bin/piulink-direct`, `/usr/local/bin/piulink-direct`)
+/// Never falls back to an unqualified `PATH` lookup.
 pub fn resolve_direct_binary(paths: &XdgPaths) -> PathBuf {
+    #[cfg(debug_assertions)]
     if let Ok(override_path) = std::env::var("PIULINK_DIRECT_BIN") {
         let trimmed = override_path.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                return p;
+            }
         }
     }
     let bin_name = if cfg!(windows) {
@@ -368,7 +374,67 @@ pub fn resolve_direct_binary(paths: &XdgPaths) -> PathBuf {
     if installed.is_file() {
         return installed;
     }
-    PathBuf::from(bin_name)
+    for system_dir in ["/usr/bin", "/usr/local/bin"] {
+        let candidate = Path::new(system_dir).join(bin_name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    installed
+}
+
+/// Verifies that a resolved `piulink-direct` sidecar executable is an absolute path,
+/// exists as a regular file, and on Unix is owned by root or the effective UID with
+/// non-group/world-writable permissions on both binary and parent directory.
+pub fn verify_trusted_direct_binary(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!(
+            "refusing non-absolute direct binary path: {}",
+            path.display()
+        ));
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|err| format!("direct binary missing {}: {err}", path.display()))?;
+    if !canonical.is_file() {
+        return Err(format!(
+            "direct binary is not a regular file: {}",
+            canonical.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|err| format!("stat direct binary {}: {err}", canonical.display()))?;
+        let uid = meta.uid();
+        let mode = meta.mode();
+        if uid != 0 && uid != euid {
+            return Err(format!(
+                "untrusted direct binary owner uid={uid} (expected 0 or {euid}): {}",
+                canonical.display()
+            ));
+        }
+        if (mode & 0o022) != 0 {
+            return Err(format!(
+                "refusing group/world-writable direct binary mode={mode:o}: {}",
+                canonical.display()
+            ));
+        }
+        if let Some(parent) = canonical.parent() {
+            let pmeta = std::fs::metadata(parent)
+                .map_err(|err| format!("stat direct binary dir {}: {err}", parent.display()))?;
+            let puid = pmeta.uid();
+            let pmode = pmeta.mode();
+            if (puid != 0 && puid != euid) || (pmode & 0o022) != 0 {
+                return Err(format!(
+                    "untrusted direct binary directory {}: uid={puid} mode={pmode:o}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    Ok(canonical)
 }
 
 /// Computes the canonical invite room hash (`sha256_lower_hex("{owner}\n{host_id_d}")`),
@@ -1145,9 +1211,9 @@ fn serve_offer(
     host_private_key: &RsaPrivateKey,
     public_enabled: bool,
     direct_exe: &Path,
-    slot_cancel: &AtomicBool,
-    global_stop: &AtomicBool,
-    worker_stop: &AtomicBool,
+    slot_cancel: &Arc<AtomicBool>,
+    global_stop: &Arc<AtomicBool>,
+    worker_stop: &Arc<AtomicBool>,
     slot_ready: &AtomicBool,
     slot_child: &Arc<Mutex<Option<Child>>>,
 ) {
@@ -1158,6 +1224,14 @@ fn serve_offer(
     {
         return;
     }
+
+    let verified_exe = match verify_trusted_direct_binary(direct_exe) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("P2P sidecar verification failed: {err}");
+            return;
+        }
+    };
 
     let secret = match verify_and_unwrap_offer(&pending.offer, room, host_private_key) {
         Ok(s) => s,
@@ -1184,7 +1258,7 @@ fn serve_offer(
     let stderr_stdio = crate::host_state::open_host_log_append()
         .map(Stdio::from)
         .unwrap_or_else(Stdio::null);
-    let mut cmd = Command::new(direct_exe);
+    let mut cmd = Command::new(&verified_exe);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(stderr_stdio);
@@ -1192,7 +1266,7 @@ fn serve_offer(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("P2P failed to spawn {}: {err}", direct_exe.display());
+            eprintln!("P2P failed to spawn {}: {err}", verified_exe.display());
             return;
         }
     };
@@ -1224,6 +1298,32 @@ fn serve_offer(
         return;
     }
 
+    // Watch stop/cancel flags asynchronously so a hung sidecar without newline output is
+    // terminated promptly instead of wedging `read_line()` forever.
+    let watcher_done = Arc::new(AtomicBool::new(false));
+    let watcher_handle = {
+        let watcher_done = Arc::clone(&watcher_done);
+        let slot_cancel = Arc::clone(slot_cancel);
+        let global_stop = Arc::clone(global_stop);
+        let worker_stop = Arc::clone(worker_stop);
+        let slot_child = Arc::clone(slot_child);
+        thread::Builder::new()
+            .name("piulink-direct-cancel-watch".to_string())
+            .spawn(move || {
+                while !watcher_done.load(Ordering::Acquire) {
+                    if slot_cancel.load(Ordering::Relaxed)
+                        || global_stop.load(Ordering::Relaxed)
+                        || worker_stop.load(Ordering::Relaxed)
+                    {
+                        cleanup_child(&slot_child, None);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            })
+            .ok()
+    };
+
     // Keep stdin open while `piulink-direct` runs; closing stdin signals cancellation.
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -1254,7 +1354,11 @@ fn serve_offer(
         }
     }
 
+    watcher_done.store(true, Ordering::Release);
     cleanup_child(slot_child, Some(stdin));
+    if let Some(handle) = watcher_handle {
+        let _ = handle.join();
+    }
 }
 
 fn cleanup_child(slot_child: &Arc<Mutex<Option<Child>>>, stdin: Option<std::process::ChildStdin>) {
@@ -1454,5 +1558,12 @@ mod tests {
             "tun0",
             IpAddr::V4(Ipv4Addr::new(114, 242, 10, 20))
         ));
+    }
+
+    #[test]
+    fn direct_binary_verification_rejects_relative_or_missing_paths() {
+        assert!(verify_trusted_direct_binary(Path::new("piulink-direct")).is_err());
+        let missing = std::env::temp_dir().join("piulink_missing_direct_bin_12345");
+        assert!(verify_trusted_direct_binary(&missing).is_err());
     }
 }

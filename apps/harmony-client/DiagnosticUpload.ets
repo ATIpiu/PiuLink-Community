@@ -7,9 +7,16 @@ import { http } from '@kit.NetworkKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { Logger } from '../common/Logger';
+import { HttpClient } from '../utils/HttpClient';
+import { PreferencesUtil } from '../utils/PreferencesUtil';
 
 const TAG = 'DiagnosticUpload';
-const PRIMARY_ENDPOINT = 'https://47.93.41.226:8443/piulink/v1/diagnostics';
+const DIAGNOSTIC_ENDPOINT_PREF_KEY = 'piulink.diagnostic.endpoint';
+const DEFAULT_ENDPOINTS: string[] = [
+  'https://piulink.atipiu.org:8443/piulink/v1/diagnostics',
+  'https://atipiu.org:8443/piulink/v1/diagnostics',
+  'https://47.93.41.226:8443/piulink/v1/diagnostics'
+];
 const EVENTS_FILE = 'piulink-diagnostic-events.json';
 const MAX_STORED_EVENTS = 64;
 const MAX_PAYLOAD_BYTES = 32768;
@@ -69,9 +76,42 @@ interface DiagnosticPayload {
 
 export class DiagnosticUpload {
   private static filesDir: string = '';
+  private static configuredEndpoint: string = '';
 
   static init(filesDir: string): void {
     DiagnosticUpload.filesDir = filesDir;
+  }
+
+  static setEndpointOverride(url: string): void {
+    const trimmed = (url || '').trim();
+    if (!trimmed) {
+      DiagnosticUpload.configuredEndpoint = '';
+      return;
+    }
+    if (/^https:\/\/[^\s/?#@\\]+(?::\d{1,5})?\/[^\s]*$/i.test(trimmed)) {
+      DiagnosticUpload.configuredEndpoint = trimmed;
+    }
+  }
+
+  private static async resolveEndpoints(): Promise<string[]> {
+    const list: string[] = [];
+    const pushUnique = (u: string): void => {
+      const clean = (u || '').trim();
+      if (clean && /^https:\/\/[^\s/?#@\\]+(?::\d{1,5})?\/[^\s]*$/i.test(clean) && !list.includes(clean)) {
+        list.push(clean);
+      }
+    };
+    pushUnique(DiagnosticUpload.configuredEndpoint);
+    try {
+      const saved = await PreferencesUtil.get<string>(DIAGNOSTIC_ENDPOINT_PREF_KEY, '');
+      pushUnique(saved);
+    } catch (_e) {
+      // ignore prefs lookup failure
+    }
+    for (const def of DEFAULT_ENDPOINTS) {
+      pushUnique(def);
+    }
+    return list;
   }
 
   static classifyReason(err: Error | string): string {
@@ -142,8 +182,8 @@ export class DiagnosticUpload {
     let s = raw
       .replace(/(?:https?|piulink|rtsp|ws|wss):\/\/[^\s"'<>]+/gi, '[url]')
       .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [redacted]')
-      .replace(/("(?:password|passwd|pwd|secret|token|permit|pin|authorization|bearer|invite|apikey|api_key)"\s*:\s*")([^"\\]|\\.)*"/gi, '$1[redacted]"')
-      .replace(/\b(password|passwd|pwd|secret|token|permit|pin|authorization|bearer|invite|apikey|api_key)\s*([:=])\s*[^\s,;"'&]+/gi, '$1$2[redacted]')
+      .replace(/("(?:password|passwd|pwd|secret|secret_key|private_key|token|access_token|refresh_token|permit|pin|authorization|bearer|invite|apikey|api_key|code|session|sig|key|auth|signature)"\s*:\s*")([^"\\]|\\.)*"/gi, '$1[redacted]"')
+      .replace(/\b(password|passwd|pwd|secret|secret_key|private_key|token|access_token|refresh_token|permit|pin|authorization|bearer|invite|apikey|api_key|code|session|sig|key|auth|signature)\s*([:=])\s*[^\s,;"'&]+/gi, '$1$2[redacted]')
       .replace(/(?:[A-Za-z]:[/\\]Users[/\\]|\/Users\/|\/home\/|\/data\/storage\/)[^\s"'<>]+/gi, '[path]')
       .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g, '[ip]')
       .replace(/\[?(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%[a-z0-9._-]+)?\]?(?::\d{1,5})?/gi, '[ip]')
@@ -217,6 +257,7 @@ export class DiagnosticUpload {
   private static saveEvents(dir: string, events: DiagnosticEvent[]): void {
     if (!dir) return;
     const path = `${dir}/${EVENTS_FILE}`;
+    const tmpPath = `${path}.tmp`;
     try {
       const trimmed = DiagnosticUpload.trimPriorityFirst(events, MAX_STORED_EVENTS);
       let data = JSON.stringify(trimmed);
@@ -225,13 +266,27 @@ export class DiagnosticUpload {
         trimmed.splice(idx >= 0 ? idx : 0, 1);
         data = JSON.stringify(trimmed);
       }
-      const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      const bytes = new util.TextEncoder().encodeInto(data);
+      const exactBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      const file = fs.openSync(tmpPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(file.fd, data);
+        const written = fs.writeSync(file.fd, exactBuf);
+        if (written !== bytes.byteLength) {
+          throw new Error(`Short write (${written}/${bytes.byteLength})`);
+        }
+        try { fs.fsyncSync(file.fd); } catch (_syncErr) {}
       } finally {
         fs.closeSync(file);
       }
+      fs.renameSync(tmpPath, path);
     } catch (err) {
+      try {
+        if (fs.accessSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch (_cleanupErr) {
+        // ignore
+      }
       Logger.warn(TAG, `Failed to save diagnostic events: ${(err as Error).message}`);
     }
   }
@@ -331,55 +386,59 @@ export class DiagnosticUpload {
   private static async postToEndpoints(body: string): Promise<DiagnosticUploadResult> {
     let lastError = '诊断上传失败';
     let lastHttpError = '';
+    const endpoints = await DiagnosticUpload.resolveEndpoints();
     // Direct connection first (bypass broken system proxies), then retry via system proxy on transport/5xx errors.
     const proxyModes: boolean[] = [false, true];
-    for (let i = 0; i < proxyModes.length; i++) {
-      const useProxy = proxyModes[i];
-      const client = http.createHttp();
-      try {
-        const response = await client.request(PRIMARY_ENDPOINT, {
-          method: http.RequestMethod.POST,
-          header: {
-            'Content-Type': 'application/json'
-          },
-          extraData: body,
-          expectDataType: http.HttpDataType.STRING,
-          usingCache: false,
-          usingProxy: useProxy,
-          maxRedirects: 0,
-          connectTimeout: 8000,
-          readTimeout: 15000
-        });
-        if (response.responseCode === 429) {
-          return { ok: false, error: '提交过于频繁，请稍后重试' };
-        }
-        if (response.responseCode === 201 || response.responseCode === 200) {
-          const id = ((response.result as string) || '').trim();
-          if (RECEIPT_REGEX.test(id)) {
-            return { ok: true, receiptId: id };
+    for (let eIdx = 0; eIdx < endpoints.length; eIdx++) {
+      const endpoint = endpoints[eIdx];
+      for (let i = 0; i < proxyModes.length; i++) {
+        const useProxy = proxyModes[i];
+        const client = http.createHttp();
+        try {
+          const response = await client.request(endpoint, {
+            method: http.RequestMethod.POST,
+            header: {
+              'Content-Type': 'application/json'
+            },
+            extraData: body,
+            expectDataType: http.HttpDataType.STRING,
+            usingCache: false,
+            usingProxy: useProxy,
+            maxRedirects: 0,
+            connectTimeout: 8000,
+            readTimeout: 15000
+          });
+          if (response.responseCode === 429) {
+            return { ok: false, error: '提交过于频繁，请稍后重试' };
           }
-          lastError = '服务器回执格式无效';
-          return { ok: false, error: lastError };
+          if (response.responseCode === 201 || response.responseCode === 200) {
+            const id = ((response.result as string) || '').trim();
+            if (RECEIPT_REGEX.test(id)) {
+              return { ok: true, receiptId: id };
+            }
+            lastError = '服务器回执格式无效';
+            return { ok: false, error: lastError };
+          }
+          if (response.responseCode === 400) {
+            const detail = ((response.result as string) || '').trim().substring(0, 200);
+            const msg = detail
+              ? `服务器拒绝了报告 (HTTP 400: ${detail})`
+              : '服务器未确认接收 (HTTP 400)';
+            return { ok: false, error: msg };
+          }
+          lastError = `服务器未确认接收 (HTTP ${response.responseCode})`;
+          if (response.responseCode === 502 || response.responseCode === 503 || response.responseCode === 504) {
+            lastHttpError = lastError;
+          } else {
+            return { ok: false, error: lastError };
+          }
+        } catch (err) {
+          const msg = (err as Error).message || '网络请求异常';
+          Logger.warn(TAG, `Upload failed on ${endpoint} (proxy=${useProxy}): ${msg}`);
+          lastError = lastHttpError ? `${lastHttpError}；${msg}` : msg;
+        } finally {
+          client.destroy();
         }
-        if (response.responseCode === 400) {
-          const detail = ((response.result as string) || '').trim().substring(0, 200);
-          const msg = detail
-            ? `服务器拒绝了报告 (HTTP 400: ${detail})`
-            : '服务器未确认接收 (HTTP 400)';
-          return { ok: false, error: msg };
-        }
-        lastError = `服务器未确认接收 (HTTP ${response.responseCode})`;
-        if (response.responseCode === 502 || response.responseCode === 503 || response.responseCode === 504) {
-          lastHttpError = lastError;
-        } else {
-          return { ok: false, error: lastError };
-        }
-      } catch (err) {
-        const msg = (err as Error).message || '网络请求异常';
-        Logger.warn(TAG, `Upload failed on ${PRIMARY_ENDPOINT} (proxy=${useProxy}): ${msg}`);
-        lastError = lastHttpError ? `${lastHttpError}；${msg}` : msg;
-      } finally {
-        client.destroy();
       }
     }
     return { ok: false, error: lastError };
@@ -443,13 +502,43 @@ export class DiagnosticUpload {
     return res.receiptId;
   }
 
+  private static normalizePinnedCert(serverCert?: string): string {
+    if (!serverCert) return '';
+    return serverCert
+      .replace(/-----BEGIN CERTIFICATE-----/g, '')
+      .replace(/-----END CERTIFICATE-----/g, '')
+      .replace(/\s+/g, '');
+  }
+
   /**
    * 联合日志上传：向在线且可通信的被控端主机 Companion 发送轻量信号，
-   * 携带相同的 correlationId 触发主机同步上传诊断日志。
+   * 携带相同的 correlationId 触发主机同步上传诊断日志（走已配对 mTLS 凭据）。
    */
-  static async triggerJointHostUpload(host: string, port: number, receiptId: string): Promise<boolean> {
+  static async triggerJointHostUpload(
+    host: string,
+    port: number,
+    receiptId: string,
+    serverCert?: string
+  ): Promise<boolean> {
     if (!host || !receiptId) return false;
-    const req = http.createHttp();
+    const filesDir = DiagnosticUpload.filesDir || PreferencesUtil.getFilesDir();
+    const pinnedCert = DiagnosticUpload.normalizePinnedCert(serverCert);
+    if (!filesDir || !pinnedCert) {
+      Logger.warn(TAG, 'joint host upload skipped: missing mTLS filesDir or pinned host cert');
+      return false;
+    }
+    const clientCertPath = `${filesDir}/client_cert.pem`;
+    const clientKeyPath = `${filesDir}/client_key.pem`;
+    try {
+      if (!fs.accessSync(clientCertPath) || !fs.accessSync(clientKeyPath)) {
+        Logger.warn(TAG, 'joint host upload skipped: client mTLS cert/key missing');
+        return false;
+      }
+    } catch (_accessErr) {
+      Logger.warn(TAG, 'joint host upload skipped: client mTLS cert/key inaccessible');
+      return false;
+    }
+
     try {
       const targetPort = port > 0 && port <= 65535 ? port : 48011;
       const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
@@ -460,24 +549,27 @@ export class DiagnosticUpload {
         clientReportId: receiptId,
         reason: 'user_diagnostic_upload',
       });
-      const resp = await req.request(url, {
-        method: http.RequestMethod.POST,
-        header: { 'Content-Type': 'application/json' },
-        extraData: payload,
-        connectTimeout: 3000,
-        readTimeout: 4000,
-      });
-      if (resp.responseCode !== 200) {
-        Logger.warn(TAG, `joint host upload rejected: HTTP ${resp.responseCode} on port ${targetPort} (mTLS client cert required)`);
+      const resp = await HttpClient.postWithClientCert(
+        url,
+        payload,
+        clientCertPath,
+        clientKeyPath,
+        {
+          pinnedCert: pinnedCert,
+          headers: { 'Content-Type': 'application/json' },
+          connectTimeout: 3000,
+          transferTimeout: 4000
+        }
+      );
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        Logger.warn(TAG, `joint host upload rejected: HTTP ${resp.statusCode} on port ${targetPort}`);
         return false;
       }
       return true;
     } catch (e) {
       const msg = (e as Error)?.message || String(e);
-      Logger.warn(TAG, `joint host upload failed (paired mTLS cert not configured on http.createHttp): ${msg}`);
+      Logger.warn(TAG, `joint host upload failed: ${msg}`);
       return false;
-    } finally {
-      req.destroy();
     }
   }
 }

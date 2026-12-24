@@ -48,6 +48,24 @@ pub fn open(key: &[u8], host: bool, msg: &mut [u8]) -> bool {
 }
 
 pub fn open_checked(key: &[u8], host: bool, msg: &mut [u8]) -> Result<(), OpenError> {
+    open_checked_inner(key, host, msg).map(|_| ())
+}
+
+pub fn open_checked_with_seq(
+    key: &[u8],
+    host: bool,
+    msg: &mut [u8],
+    last_seq: &mut u32,
+) -> Result<u32, OpenError> {
+    let seq = open_checked_inner(key, host, msg)?;
+    if seq <= *last_seq {
+        return Err(OpenError::Authentication);
+    }
+    *last_seq = seq;
+    Ok(seq)
+}
+
+fn open_checked_inner(key: &[u8], host: bool, msg: &mut [u8]) -> Result<u32, OpenError> {
     if msg.len() <= HEADER {
         return Err(OpenError::ShortHeader);
     }
@@ -71,7 +89,8 @@ pub fn open_checked(key: &[u8], host: bool, msg: &mut [u8]) -> Result<(), OpenEr
             body,
             Tag::from_slice(&hdr[8..]),
         )
-        .map_err(|_| OpenError::Authentication)
+        .map_err(|_| OpenError::Authentication)?;
+    Ok(seq)
 }
 #[no_mangle]
 pub unsafe extern "C" fn pl_rtsp_record(
@@ -116,5 +135,18 @@ mod tests {
         assert!(open(&key, false, &mut record));
         assert_eq!(&record[HEADER..], &plain);
         assert!(!seal(&key, true, 0, &mut record));
+
+        // Monotonic sequence enforcement rejects replayed or stale records.
+        let mut r1 = vec![0; HEADER];
+        r1.extend_from_slice(&plain);
+        assert!(seal(&key, true, 5, &mut r1));
+        let mut r2 = vec![0; HEADER];
+        r2.extend_from_slice(&plain);
+        assert!(seal(&key, true, 6, &mut r2));
+        let mut last_seq = 0;
+        assert_eq!(open_checked_with_seq(&key, true, &mut r1.clone(), &mut last_seq).ok(), Some(5));
+        assert!(open_checked_with_seq(&key, true, &mut r1.clone(), &mut last_seq).is_err());
+        assert_eq!(open_checked_with_seq(&key, true, &mut r2.clone(), &mut last_seq).ok(), Some(6));
+        assert_eq!(last_seq, 6);
     }
 }

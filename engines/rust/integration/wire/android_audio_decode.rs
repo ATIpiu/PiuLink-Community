@@ -19,7 +19,7 @@ pub struct Ops {
 /// deliver clear Opus or a PLC placeholder through the native callback shim.
 #[no_mangle]
 pub unsafe extern "C" fn pl_audio_decode_input(
-    last_sequence: &mut u16,
+    last_sequence: *mut u16,
     packet: *const u8,
     length: usize,
     encrypted: bool,
@@ -27,8 +27,11 @@ pub unsafe extern "C" fn pl_audio_decode_input(
     key_length: usize,
     key_id: u32,
     context: *mut c_void,
-    ops: &Ops,
+    ops: *const Ops,
 ) -> i32 {
+    let (Some(last_sequence), Some(ops)) = (last_sequence.as_mut(), ops.as_ref()) else {
+        return BAD_PACKET;
+    };
     if length == 0 {
         (ops.sample)(context, ptr::null(), 0, true, encrypted);
         return OK;

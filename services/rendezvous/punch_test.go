@@ -549,3 +549,60 @@ func TestPruneLockedRemovesUnusedHostWakeEntries(t *testing.T) {
 		t.Fatal("orphan host wake channel was not pruned")
 	}
 }
+
+func TestV3SignalPreservesEssentialEventsAndRateLimits(t *testing.T) {
+	now := time.Now()
+	d := &directory{rooms: map[string]entry{}, now: func() time.Time { return now }}
+	punches.Lock()
+	punches.calls = map[string]*call{}
+	punches.hosts = map[string]hostPoll{}
+	punches.hostWake = map[string]chan struct{}{}
+	punches.Unlock()
+
+	id := strings.Repeat("a", 32)
+	c := &call{
+		room:    strings.Repeat("b", 64),
+		expires: now.Add(time.Minute),
+		tickets: [2]string{strings.Repeat("1", 64), strings.Repeat("2", 64)},
+	}
+	punches.Lock()
+	punches.calls[id] = c
+	punches.Unlock()
+
+	send := func(payload string) int {
+		body, _ := json.Marshal(map[string]any{"id": id, "payload": json.RawMessage(payload)})
+		r := httptest.NewRequest("POST", prefix+"v3/signal", bytes.NewReader(body))
+		r.RemoteAddr = "127.0.0.1:12345"
+		w := httptest.NewRecorder()
+		punches.serveV3(w, r, c.tickets[0], d)
+		return w.Code
+	}
+
+	if code := send(`{"type":"offer","sdp":"v=0..."}`); code != 200 {
+		t.Fatalf("essential offer failed with %d", code)
+	}
+	for i := 0; i < maxV3Events+4; i++ {
+		if code := send(`{"type":"candidate","cand":"x"}`); code != 200 {
+			t.Fatalf("candidate %d failed with %d", i, code)
+		}
+	}
+	punches.Lock()
+	firstPayload := string(c.v3Events[0][0].Payload)
+	qLen := len(c.v3Events[0])
+	punches.Unlock()
+	if qLen != maxV3Events || !strings.Contains(firstPayload, `"type":"offer"`) {
+		t.Fatalf("essential offer was evicted: len=%d first=%s", qLen, firstPayload)
+	}
+
+	// Exceed v3SignalMaxPerWindow -> must get 429
+	got429 := false
+	for i := 0; i < v3SignalMaxPerWindow; i++ {
+		if send(`{"type":"candidate","cand":"flood"}`) == 429 {
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatal("expected 429 rate limit on v3/signal flood")
+	}
+}

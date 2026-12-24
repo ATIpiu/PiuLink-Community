@@ -185,8 +185,8 @@ fn build_cli_search_dirs(user_home: Option<&Path>) -> Vec<PathBuf> {
 }
 
 fn find_cli_in_dirs(names: &[&str], dirs: &[PathBuf]) -> Option<PathBuf> {
-    // 优先匹配 .exe / .cmd / .bat，再匹配 .ps1（Windows 下 .cmd/.exe 启动更快）
-    const EXTS: &[&str] = &[".exe", ".cmd", ".bat", ".ps1", ""];
+    // 仅探测原生 .exe 或无扩展名二进制，避免通过 cmd.exe / PowerShell 脚本包装器触发注入风险
+    const EXTS: &[&str] = &[".exe", ""];
     for dir in dirs {
         for name in names {
             for ext in EXTS {

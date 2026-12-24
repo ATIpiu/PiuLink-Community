@@ -159,39 +159,31 @@ pub unsafe extern "C" fn pl_receive_video(
     entry: usize,
     key: *const u8,
     poll_first: bool,
-    ops: &VideoBackend,
+    ops: *const VideoBackend,
 ) -> i32 {
-    if !(12..=65535).contains(&cap) {
+    let Some(ops) = ops.as_ref() else {
+        return -1;
+    };
+    if key.is_null() || !(12..=65535).contains(&cap) {
         return -1;
     }
     let cap = cap as usize;
     let Some(total) = cap.checked_add(entry) else {
         return -1;
     };
+    let Some(cipher) = super::video_cipher::VideoCipher::new(slice::from_raw_parts(key, 16)) else {
+        return -1;
+    };
+    let mut replay = super::video_cipher::PlReplayWindow::new();
     let mut packet = Allocation(ptr::null_mut());
-    let cipher = if key.is_null() {
-        None
-    } else {
-        super::video_cipher::VideoCipher::new(slice::from_raw_parts(key, 16))
-    };
-    let encrypted = cipher.is_some();
-    let mut ciphertext = if encrypted {
-        vec![0u8; cap + 32]
-    } else {
-        Vec::new()
-    };
+    let mut ciphertext = vec![0u8; cap + 32];
     let mut start = Instant::now();
     while !(ops.interrupted)() {
         let buf = match packet.ensure(total) {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let (dst, limit) = if encrypted {
-            (ciphertext.as_mut_ptr(), ciphertext.len())
-        } else {
-            (buf, cap)
-        };
-        let mut n = match read(fd, dst, limit, poll_first) {
+        let mut n = match read(fd, ciphertext.as_mut_ptr(), ciphertext.len(), poll_first) {
             Ok(n) => n,
             Err(e) => return e,
         };
@@ -201,25 +193,23 @@ pub unsafe extern "C" fn pl_receive_video(
         if !KEYFRAME.load(Ordering::Acquire) && start.elapsed() >= Duration::from_secs(10) {
             return if pl_media_seen(true) { -101 } else { -100 };
         }
-        if n < 12 + if encrypted { 32 } else { 0 } {
+        if n < 12 + 32 {
             continue;
         }
-        if encrypted {
-            let hinted = u32::from_le_bytes([
-                ciphertext[12],
-                ciphertext[13],
-                ciphertext[14],
-                ciphertext[15],
-            ]);
-            if super::video_cipher::hint_is_stale(hinted, (ops.current)()) {
-                continue;
-            }
-            if !cipher.as_ref().unwrap().open(&mut ciphertext[..n]) {
-                continue;
-            }
-            n -= 32;
-            ptr::copy_nonoverlapping(ciphertext.as_ptr().add(32), buf, n);
+        let hinted = u32::from_le_bytes([
+            ciphertext[12],
+            ciphertext[13],
+            ciphertext[14],
+            ciphertext[15],
+        ]);
+        if super::video_cipher::hint_is_stale(hinted, (ops.current)()) {
+            continue;
         }
+        if !cipher.open_with_replay(&mut ciphertext[..n], &mut replay) {
+            continue;
+        }
+        n -= 32;
+        ptr::copy_nonoverlapping(ciphertext.as_ptr().add(32), buf, n);
         native_rtp(slice::from_raw_parts_mut(buf, 12));
         if (ops.queue)(buf, n as i32, buf.add(cap)) {
             packet.transfer();
@@ -241,14 +231,17 @@ pub unsafe extern "C" fn pl_receive_audio(
     prefix: u16,
     duration: u32,
     poll_first: bool,
-    queue: &mut Queue,
-    ops: &AudioBackend,
+    queue: *mut Queue,
+    ops: *const AudioBackend,
 ) -> i32 {
+    let (Some(queue), Some(ops)) = (queue.as_mut(), ops.as_ref()) else {
+        return -1;
+    };
     if cap < 12 || duration == 0 {
         return -1;
     }
     let mut packet = Allocation(ptr::null_mut());
-    let mut discard = 500 / duration;
+    let mut discard = 500u32.div_ceil(duration).max(1);
     while !(ops.interrupted)() {
         let base = match packet.ensure(usize::from(cap) + usize::from(prefix)) {
             Ok(p) => p,

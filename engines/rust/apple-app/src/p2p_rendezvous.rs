@@ -710,6 +710,12 @@ fn compute_invite_room(owner: &str, host_id: &str) -> Option<String> {
 }
 
 fn verify_offer_signature(offer: &PunchOffer, room: &str) -> bool {
+    use rsa::pkcs1v15::{Signature, VerifyingKey};
+    use rsa::pkcs8::DecodePublicKey;
+    use rsa::signature::Verifier;
+    use rsa::RsaPublicKey;
+    use sha2::Sha256;
+
     if offer.id.len() != 32 || !offer.id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
@@ -722,62 +728,24 @@ fn verify_offer_signature(offer: &PunchOffer, room: &str) -> bool {
     let Some(sig_bytes) = b64_decode_bytes(&offer.signature) else {
         return false;
     };
-    let nonce = uuid::Uuid::new_v4().simple();
-    let dir_path = std::env::temp_dir().join(format!("piulink-offer-verify-{nonce}"));
-    #[cfg(unix)]
-    let created = {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(&dir_path)
+    let Ok((rest, parsed)) = x509_parser::parse_x509_certificate(&cert_der) else {
+        return false;
     };
-    #[cfg(not(unix))]
-    let created = fs::create_dir(&dir_path);
-    if created.is_err() {
+    if !rest.is_empty() {
         return false;
     }
-    let _guard = TempDirGuard(dir_path.clone());
-
-    let cert_path = dir_path.join("cert.der");
-    let pub_path = dir_path.join("pub.pem");
-    let sig_path = dir_path.join("sig.bin");
-    let msg_path = dir_path.join("msg.txt");
+    let Ok(pub_key) = RsaPublicKey::from_public_key_der(parsed.public_key().raw) else {
+        return false;
+    };
+    let Ok(sig) = Signature::try_from(sig_bytes.as_slice()) else {
+        return false;
+    };
     let signed_payload = format!(
         "piulink-punch-v2\n{room}\n{}\n{}\n{}",
         offer.id, offer.time, offer.wrapped
     );
-    if fs::write(&cert_path, &cert_der).is_err()
-        || fs::write(&sig_path, &sig_bytes).is_err()
-        || fs::write(&msg_path, signed_payload.as_bytes()).is_err()
-    {
-        return false;
-    }
-    // macOS ships LibreSSL, whose `x509 -pubkey` ignores `-out` and always writes the
-    // PEM to stdout. Capture stdout instead of relying on the output file.
-    let Ok(extracted) = Command::new("/usr/bin/openssl")
-        .args(["x509", "-inform", "DER", "-in"])
-        .arg(&cert_path)
-        .args(["-pubkey", "-noout"])
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    if !extracted.status.success()
-        || !extracted.stdout.starts_with(b"-----BEGIN PUBLIC KEY-----")
-        || fs::write(&pub_path, &extracted.stdout).is_err()
-    {
-        return false;
-    }
-    Command::new("/usr/bin/openssl")
-        .args(["dgst", "-sha256", "-verify"])
-        .arg(&pub_path)
-        .arg("-signature")
-        .arg(&sig_path)
-        .arg(&msg_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let verifying_key = VerifyingKey::<Sha256>::new(pub_key);
+    verifying_key.verify(signed_payload.as_bytes(), &sig).is_ok()
 }
 
 fn decrypt_offer_secret(profile_dir: &PathBuf, wrapped_b64: &str) -> Option<Vec<u8>> {

@@ -33,7 +33,13 @@
 @end
 
 static inline NSString *PLWebJSONString(id value) {
-    NSData *bytes = [NSJSONSerialization dataWithJSONObject:value options:NSJSONWritingFragmentsAllowed error:nil];
+    if (!value) return @"null";
+    NSError *jsonError = nil;
+    NSData *bytes = [NSJSONSerialization dataWithJSONObject:value options:NSJSONWritingFragmentsAllowed error:&jsonError];
+    if (!bytes || jsonError) {
+        NSLog(@"PiuLink Matte JSON serialization error: %@", jsonError);
+        return @"null";
+    }
     return [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding] ?: @"null";
 }
 
@@ -55,10 +61,15 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
     NSString *_bridgeInstance;
     BOOL _loaded;
     NSTimeInterval _lastTerminateUptime;
+    UIButton *_reloadButton;
     NSString *_selectedComputer;
     NSArray<NSDictionary *> *_computers;
     NSDictionary *_settings;
     UIEdgeInsets _insets;
+}
+
+- (void)dealloc {
+    [self.configuration.userContentController removeScriptMessageHandlerForName:@"piulink"];
 }
 - (instancetype)initWithPage:(NSURL *)page settings:(NSDictionary *)settings {
     WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
@@ -237,6 +248,9 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
         }
         owner->_bridgeInstance = [result copy];
         owner->_loaded = YES;
+        if (owner->_reloadButton) {
+            owner->_reloadButton.hidden = YES;
+        }
         NSLog(@"PiuLink Matte startup: bundled WKWebView DOM and bridge ready");
         fputs("PiuLink Matte startup: bundled WKWebView DOM and bridge ready\n", stderr);
         [owner callPage:@"window.onComputersUpdated(value);" arguments:@{@"value": PLWebJSONString(owner->_computers ?: @[])}];
@@ -268,10 +282,35 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     [self activateFallback:@"navigation"];
 }
 
+- (void)reloadMatteHomeTapped {
+    if (_reloadButton) _reloadButton.hidden = YES;
+    _lastTerminateUptime = 0;
+    _navigation = [self loadFileURL:_page allowingReadAccessToURL:_page];
+}
+
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     [self activateFallback:@"WebContent process"];
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    if (_lastTerminateUptime > 0 && (now - _lastTerminateUptime) < 10.0) return;
+    if (_lastTerminateUptime > 0 && (now - _lastTerminateUptime) < 10.0) {
+        if (!_reloadButton) {
+            UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+            btn.translatesAutoresizingMaskIntoConstraints = NO;
+            [btn setTitle:@"页面加载异常，点击重新加载" forState:UIControlStateNormal];
+            btn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+            btn.backgroundColor = PLClientSurface();
+            btn.layer.cornerRadius = 12;
+            btn.contentEdgeInsets = UIEdgeInsetsMake(10, 18, 10, 18);
+            [btn addTarget:self action:@selector(reloadMatteHomeTapped) forControlEvents:UIControlEventTouchUpInside];
+            [self addSubview:btn];
+            [NSLayoutConstraint activateConstraints:@[
+                [btn.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+                [btn.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            ]];
+            _reloadButton = btn;
+        }
+        _reloadButton.hidden = NO;
+        return;
+    }
     _lastTerminateUptime = now;
     _navigation = [self loadFileURL:_page allowingReadAccessToURL:_page];
 }
@@ -288,7 +327,10 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     if (!count || args.count != count.unsignedIntegerValue) return;
     for (id value in args) {
         if ([value isKindOfClass:NSString.class]) {
-            if ([(NSString *)value length] > 2048) return;
+            if ([(NSString *)value length] > 16384) {
+                [self toast:@"请求参数过长，未执行该操作。"];
+                return;
+            }
         } else if (![value isKindOfClass:NSNumber.class]) {
             return;
         }
@@ -305,7 +347,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     [self callPage:@"window.onInsetsChanged(top, bottom); "
                    "document.documentElement.style.setProperty('--safe-left', left + 'px'); "
                    "document.documentElement.style.setProperty('--safe-right', right + 'px');" arguments:@{
-        @"top": @(MAX(24, _insets.top)), @"bottom": @(MAX(16, _insets.bottom)),
+        @"top": @(MAX(0, _insets.top)), @"bottom": @(MAX(0, _insets.bottom)),
         @"left": @(MAX(0, _insets.left)), @"right": @(MAX(0, _insets.right))}];
 }
 

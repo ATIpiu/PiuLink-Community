@@ -294,7 +294,9 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             deviceContext.destroy();
         }
 
-        deviceVibrator.cancel();
+        if (deviceVibrator != null) {
+            deviceVibrator.cancel();
+        }
     }
 
     public void destroy() {
@@ -587,6 +589,9 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         return context;
     }
 
+    private static volatile boolean buttonUnderPadReflectionUnavailable;
+    private static volatile boolean isExternalReflectionUnavailable;
+
     private static boolean hasButtonUnderTouchpad(InputDevice dev, byte type) {
         // It has to have a touchpad to have a button under it
         if ((dev.getSources() & InputDevice.SOURCE_TOUCHPAD) != InputDevice.SOURCE_TOUCHPAD) {
@@ -594,17 +599,12 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         }
 
         // Landroid/view/InputDevice;->hasButtonUnderPad()Z is blocked after O
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.O) {
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.O && !buttonUnderPadReflectionUnavailable) {
             try {
                 return (Boolean) dev.getClass().getMethod("hasButtonUnderPad").invoke(dev);
-            } catch (NoSuchMethodException e) {
-                e.printStackTrace();
-            } catch (IllegalAccessException e) {
-                e.printStackTrace();
-            } catch (InvocationTargetException e) {
-                e.printStackTrace();
-            } catch (ClassCastException e) {
-                e.printStackTrace();
+            } catch (NoSuchMethodException | IllegalAccessException | InvocationTargetException | ClassCastException e) {
+                buttonUnderPadReflectionUnavailable = true;
+                LimeLog.warning("InputDevice.hasButtonUnderPad unavailable: " + e.getClass().getSimpleName());
             }
         }
 
@@ -638,18 +638,13 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             // Landroid/view/InputDevice;->isExternal()Z is officially public on Android Q
             return dev.isExternal();
         }
-        else {
+        else if (!isExternalReflectionUnavailable) {
             try {
                 // Landroid/view/InputDevice;->isExternal()Z is on the light graylist in Android P
                 return (Boolean)dev.getClass().getMethod("isExternal").invoke(dev);
-            } catch (NoSuchMethodException e) {
-                e.printStackTrace();
-            } catch (IllegalAccessException e) {
-                e.printStackTrace();
-            } catch (InvocationTargetException e) {
-                e.printStackTrace();
-            } catch (ClassCastException e) {
-                e.printStackTrace();
+            } catch (NoSuchMethodException | IllegalAccessException | InvocationTargetException | ClassCastException e) {
+                isExternalReflectionUnavailable = true;
+                LimeLog.warning("InputDevice.isExternal unavailable: " + e.getClass().getSimpleName());
             }
         }
 

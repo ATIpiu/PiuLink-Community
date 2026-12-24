@@ -193,6 +193,9 @@ public class ComputerDatabaseManager {
     }
 
     public void deleteComputer(ComputerDetails details) {
+        if (details == null || details.uuid == null || details.uuid.trim().isEmpty()) {
+            return;
+        }
         computerDb.delete(COMPUTER_TABLE_NAME, COMPUTER_UUID_COLUMN_NAME+"=? COLLATE NOCASE", new String[]{details.uuid});
     }
 
@@ -223,13 +226,13 @@ public class ComputerDatabaseManager {
     }
 
     public boolean updateComputer(ComputerDetails details) {
-        String normalizedUuid = normalizeUuid(details.uuid);
+        String normalizedUuid = details == null ? null : normalizeUuid(details.uuid);
         if (normalizedUuid == null || normalizedUuid.isEmpty()) {
             return false;
         }
         ContentValues values = new ContentValues();
         values.put(COMPUTER_UUID_COLUMN_NAME, normalizedUuid);
-        values.put(COMPUTER_NAME_COLUMN_NAME, details.name);
+        values.put(COMPUTER_NAME_COLUMN_NAME, details.name != null ? details.name : "");
 
         try {
             JSONObject addresses = new JSONObject();
@@ -251,8 +254,9 @@ public class ComputerDatabaseManager {
                 values.put(SERVER_CERT_COLUMN_NAME, (byte[])null);
             }
         } catch (CertificateEncodingException e) {
-            values.put(SERVER_CERT_COLUMN_NAME, (byte[])null);
-            e.printStackTrace();
+            LimeLog.warning("ComputerDatabaseManager.updateComputer failed to encode server certificate for "
+                    + normalizedUuid + ": " + e.getMessage());
+            return false;
         }
         computerDb.beginTransaction();
         try {
@@ -305,7 +309,7 @@ public class ComputerDatabaseManager {
                         .generateCertificate(new ByteArrayInputStream(derCertData));
             }
         } catch (CertificateException e) {
-            e.printStackTrace();
+            LimeLog.warning("ComputerDatabaseManager.getComputerFromCursor failed to decode server cert: " + e.getMessage());
         }
 
         // This signifies we don't have dynamic state (like pair state)

@@ -108,6 +108,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 @property(nonatomic, assign) BOOL presented;
 @property(nonatomic, assign) BOOL tornDown;
 @property(nonatomic, assign) NSUInteger recoveryCount;
+@property(nonatomic, assign) NSTimeInterval recoveryWindowStart;
 @property(nonatomic, strong) NSTimer *pollTimer;
 @property(nonatomic, strong) NSTimer *permissionPollTimer;
 @property(nonatomic, strong) NSPanel *permissionGuidePanel;
@@ -237,21 +238,44 @@ static PLRustMacShell *gActiveRustMacShell = nil;
             self.lastPendingApprovalId = @"";
         }
     }
-    NSString *js = [NSString stringWithFormat:@"window.PiuLinkRender && window.PiuLinkRender(%@)", json];
-    __weak typeof(self) weakSelf = self;
-    [self.webView evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
-        (void)result;
-        PLRustMacShell *strong = weakSelf;
-        if (!strong || strong.tornDown) return;
-        if (error) {
-            if (!strong.presented) [strong recoverWebView];
-            return;
-        }
-        if (!strong.presented) {
-            strong.presented = YES;
-            strong.webView.hidden = NO;
-        }
-    }];
+    if (@available(macOS 11.0, *)) {
+        __weak typeof(self) weakSelf = self;
+        [self.webView callAsyncJavaScript:@"if (window.PiuLinkRender) window.PiuLinkRender(JSON.parse(payload));"
+                                arguments:@{@"payload": json}
+                                  inFrame:nil
+                           inContentWorld:WKContentWorld.pageWorld
+                        completionHandler:^(id result, NSError *error) {
+            (void)result;
+            PLRustMacShell *strong = weakSelf;
+            if (!strong || strong.tornDown) return;
+            if (error) {
+                if (!strong.presented) [strong recoverWebView];
+                return;
+            }
+            if (!strong.presented) {
+                strong.presented = YES;
+                strong.webView.hidden = NO;
+            }
+        }];
+    } else {
+        NSString *escaped = [[json stringByReplacingOccurrencesOfString:@"\u2028" withString:@"\\u2028"]
+            stringByReplacingOccurrencesOfString:@"\u2029" withString:@"\\u2029"];
+        NSString *js = [NSString stringWithFormat:@"window.PiuLinkRender && window.PiuLinkRender(%@)", escaped];
+        __weak typeof(self) weakSelf = self;
+        [self.webView evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
+            (void)result;
+            PLRustMacShell *strong = weakSelf;
+            if (!strong || strong.tornDown) return;
+            if (error) {
+                if (!strong.presented) [strong recoverWebView];
+                return;
+            }
+            if (!strong.presented) {
+                strong.presented = YES;
+                strong.webView.hidden = NO;
+            }
+        }];
+    }
 }
 
 - (void)teardown {
@@ -281,6 +305,11 @@ static PLRustMacShell *gActiveRustMacShell = nil;
 
 - (void)recoverWebView {
     if (self.tornDown || !self.webView || !self.markup) return;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (self.recoveryWindowStart <= 0 || (now - self.recoveryWindowStart) > 30.0) {
+        self.recoveryWindowStart = now;
+        self.recoveryCount = 0;
+    }
     if (self.recoveryCount >= 3) {
         self.webView.hidden = NO;
         return;
@@ -692,15 +721,48 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     [self pushRustState];
 }
 
+- (BOOL)isAllowedLocalPath:(NSString *)canonicalPath {
+    if (!canonicalPath.length) return NO;
+    NSString *ext = canonicalPath.pathExtension.lowercaseString;
+    NSSet<NSString *> *blockedExts = [NSSet setWithArray:@[
+        @"app", @"command", @"pkg", @"mpkg", @"terminal", @"sh", @"bash", @"zsh",
+        @"scpt", @"applescript", @"workflow", @"dmg", @"exe", @"bat", @"cmd", @"action"
+    ]];
+    if (ext.length > 0 && [blockedExts containsObject:ext]) {
+        return NO;
+    }
+    NSString *home = NSHomeDirectory();
+    NSArray<NSString *> *allowedRoots = @[
+        [home stringByAppendingPathComponent:@"Library/Application Support/PiuLink"],
+        [home stringByAppendingPathComponent:@"Library/Logs/PiuLink"],
+        [home stringByAppendingPathComponent:@"Downloads/PiuLink"],
+        NSTemporaryDirectory()
+    ];
+    for (NSString *rawRoot in allowedRoots) {
+        if (!rawRoot.length) continue;
+        NSString *root = [[NSURL fileURLWithPath:rawRoot] URLByResolvingSymlinksInPath].URLByStandardizingPath.path;
+        if (!root.length) continue;
+        if ([canonicalPath isEqualToString:root]) return YES;
+        NSString *prefix = [root hasSuffix:@"/"] ? root : [root stringByAppendingString:@"/"];
+        if ([canonicalPath hasPrefix:prefix]) return YES;
+    }
+    return NO;
+}
+
 - (void)openValidatedURLString:(NSString *)urlString allowedSchemes:(NSArray<NSString *> *)schemes {
     if (![urlString isKindOfClass:NSString.class] || urlString.length == 0) return;
     if ([urlString.lowercaseString hasPrefix:@"file://"] && [schemes containsObject:@"file"]) {
-        NSString *rawPath = [urlString substringFromIndex:7];
-        NSString *decoded = rawPath.stringByRemovingPercentEncoding ?: rawPath;
-        NSURL *fileURL = [NSURL fileURLWithPath:decoded];
-        if (fileURL) {
-            [NSWorkspace.sharedWorkspace openURL:fileURL];
-        }
+        NSURL *parsed = [NSURL URLWithString:urlString];
+        NSURL *rawFileURL = (parsed && parsed.isFileURL && parsed.path.length > 0)
+            ? parsed
+            : [NSURL fileURLWithPath:([urlString substringFromIndex:7].stringByRemovingPercentEncoding ?: [urlString substringFromIndex:7])];
+        if (!rawFileURL || !rawFileURL.isFileURL) return;
+        NSURL *resolvedURL = [[rawFileURL URLByResolvingSymlinksInPath] URLByStandardizingPath];
+        NSString *canonicalPath = resolvedURL.path;
+        if (![self isAllowedLocalPath:canonicalPath]) return;
+        BOOL isDir = NO;
+        if (![NSFileManager.defaultManager fileExistsAtPath:canonicalPath isDirectory:&isDir]) return;
+        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[resolvedURL]];
         return;
     }
     NSURL *url = [NSURL URLWithString:urlString];
@@ -726,8 +788,15 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     alert.messageText = @"PiuLink";
     alert.informativeText = message ?: @"";
     [alert addButtonWithTitle:@"好"];
-    [alert runModal];
-    completionHandler();
+    if (self.window) {
+        [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse returnCode) {
+            (void)returnCode;
+            completionHandler();
+        }];
+    } else {
+        [alert runModal];
+        completionHandler();
+    }
 }
 
 - (void)webView:(WKWebView *)webView
@@ -740,8 +809,14 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     alert.informativeText = message ?: @"";
     [alert addButtonWithTitle:@"确定"];
     [alert addButtonWithTitle:@"取消"];
-    BOOL ok = ([alert runModal] == NSAlertFirstButtonReturn);
-    completionHandler(ok);
+    if (self.window) {
+        [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse returnCode) {
+            completionHandler(returnCode == NSAlertFirstButtonReturn);
+        }];
+    } else {
+        BOOL ok = ([alert runModal] == NSAlertFirstButtonReturn);
+        completionHandler(ok);
+    }
 }
 
 - (void)handleScriptMessage:(WKScriptMessage *)message {

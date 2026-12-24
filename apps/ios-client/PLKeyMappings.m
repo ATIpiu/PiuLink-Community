@@ -155,6 +155,23 @@ void PLReleaseHardwareKeys(void) {
                 [editor showError:@"请选择不同的本地和远端按键。"];
                 return;
             }
+            NSString *targetKey = target.stringValue;
+            for (NSString *existingSrc in editor.mappings) {
+                if (oldSource && [existingSrc isEqualToString:oldSource]) continue;
+                if ([existingSrc isEqualToString:key]) continue;
+                if ([editor.mappings[existingSrc] isEqual:target]) {
+                    [editor showError:@"已有其他按键映射到此远端按键，可能造成键位冲突，请先调整原有映射。"];
+                    return;
+                }
+                if ([editor.mappings[existingSrc] isEqual:source]) {
+                    [editor showError:@"当前本地按键已被其他规则设为目标，请避免级联或循环映射。"];
+                    return;
+                }
+            }
+            if (editor.mappings[targetKey]) {
+                [editor showError:@"目标按键本身已作为其他映射的源按键，请避免级联或循环映射。"];
+                return;
+            }
             if (oldSource) [editor.mappings removeObjectForKey:oldSource];
             editor.mappings[key] = target;
             [editor persist];

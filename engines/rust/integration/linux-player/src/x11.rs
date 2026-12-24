@@ -277,6 +277,17 @@ type FnXTranslateCoordinates = unsafe extern "C" fn(
     *mut c_int,
     *mut c_ulong,
 ) -> c_int;
+type FnXGetGeometry = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    *mut c_ulong,
+    *mut c_int,
+    *mut c_int,
+    *mut c_uint,
+    *mut c_uint,
+    *mut c_uint,
+    *mut c_uint,
+) -> c_int;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -322,6 +333,7 @@ struct X11Api {
     x_convert_selection: FnXConvertSelection,
     x_get_window_property: FnXGetWindowProperty,
     x_translate_coordinates: FnXTranslateCoordinates,
+    x_get_geometry: Option<FnXGetGeometry>,
 }
 
 impl X11Api {
@@ -362,6 +374,7 @@ impl X11Api {
                 x_convert_selection: lib.symbol("XConvertSelection")?,
                 x_get_window_property: lib.symbol("XGetWindowProperty")?,
                 x_translate_coordinates: lib.symbol("XTranslateCoordinates")?,
+                x_get_geometry: lib.symbol("XGetGeometry").ok(),
                 _lib: lib,
             })
         }
@@ -525,7 +538,7 @@ impl X11Window {
             return Err("XCreateSimpleWindow failed".to_string());
         }
 
-        let c_title = CString::new(title).unwrap_or_else(|_| CString::new("PiuLink").unwrap());
+        let c_title = sanitize_x11_title(title);
         unsafe {
             (api.x_store_name)(display, window, c_title.as_ptr());
             (api.x_select_input)(
@@ -639,6 +652,40 @@ impl X11Window {
         compute_video_viewport(self.video_width, self.video_height, self.width, self.height)
     }
 
+    fn drawable_viewport(&self) -> VideoViewportRect {
+        if let Some(get_geom) = self.api.x_get_geometry {
+            let mut root_ret: c_ulong = 0;
+            let mut x_ret: c_int = 0;
+            let mut y_ret: c_int = 0;
+            let mut w_ret: c_uint = 0;
+            let mut h_ret: c_uint = 0;
+            let mut bw_ret: c_uint = 0;
+            let mut depth_ret: c_uint = 0;
+            let rc = unsafe {
+                get_geom(
+                    self.display,
+                    self.window,
+                    &mut root_ret,
+                    &mut x_ret,
+                    &mut y_ret,
+                    &mut w_ret,
+                    &mut h_ret,
+                    &mut bw_ret,
+                    &mut depth_ret,
+                )
+            };
+            if rc != 0 && w_ret > 0 && h_ret > 0 {
+                return compute_video_viewport(
+                    self.video_width,
+                    self.video_height,
+                    w_ret as usize,
+                    h_ret as usize,
+                );
+            }
+        }
+        self.video_viewport()
+    }
+
     pub fn is_fullscreen(&self) -> bool {
         self.fullscreen
     }
@@ -648,11 +695,10 @@ impl X11Window {
     }
 
     pub fn set_title(&self, title: &str) {
-        if let Ok(c) = CString::new(title) {
-            unsafe {
-                (self.api.x_store_name)(self.display, self.window, c.as_ptr());
-                (self.api.x_flush)(self.display);
-            }
+        let c = sanitize_x11_title(title);
+        unsafe {
+            (self.api.x_store_name)(self.display, self.window, c.as_ptr());
+            (self.api.x_flush)(self.display);
         }
     }
 
@@ -1138,7 +1184,7 @@ impl X11Window {
             );
         }
         let (drop_nx, drop_ny) =
-            normalize_drop_to_viewport(win_x, win_y, self.video_viewport());
+            normalize_drop_to_viewport(win_x, win_y, self.drawable_viewport());
         let accepted = !paths.is_empty();
         self.send_xdnd_finished(source, accepted);
         self.xdnd_state = XdndState::default();
@@ -1173,6 +1219,16 @@ impl X11Window {
     }
 }
 
+fn sanitize_x11_title(title: &str) -> CString {
+    let cleaned: String = title.chars().filter(|&c| c != '\0').collect();
+    let effective = if cleaned.trim().is_empty() {
+        "PiuLink"
+    } else {
+        cleaned.as_str()
+    };
+    CString::new(effective).unwrap_or_else(|_| CString::new("PiuLink").expect("static fallback"))
+}
+
 pub fn normalize_drop_to_viewport(
     win_x: i32,
     win_y: i32,
@@ -1183,6 +1239,39 @@ pub fn normalize_drop_to_viewport(
     let nx = ((win_x - vp.off_x as i32) as f32 / w).clamp(0.0, 1.0);
     let ny = ((win_y - vp.off_y as i32) as f32 / h).clamp(0.0, 1.0);
     (nx, ny)
+}
+
+pub fn parse_xdnd_uri_list_paths(raw: &str) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let rest = if let Some(r) = trimmed.strip_prefix("file://localhost") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("file://") {
+            r
+        } else {
+            continue;
+        };
+        let bytes = percent_decode_uri_bytes(rest);
+        if bytes.is_empty() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            paths.push(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)));
+        }
+        #[cfg(not(unix))]
+        {
+            paths.push(std::path::PathBuf::from(
+                String::from_utf8_lossy(&bytes).into_owned(),
+            ));
+        }
+    }
+    paths
 }
 
 pub fn parse_xdnd_uri_list(raw: &str) -> Vec<String> {
@@ -1207,7 +1296,7 @@ pub fn parse_xdnd_uri_list(raw: &str) -> Vec<String> {
     paths
 }
 
-fn percent_decode_uri(input: &str) -> String {
+fn percent_decode_uri_bytes(input: &str) -> Vec<u8> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1224,7 +1313,12 @@ fn percent_decode_uri(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+    out
+}
+
+fn percent_decode_uri(input: &str) -> String {
+    let bytes = percent_decode_uri_bytes(input);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn intern(api: &X11Api, display: *mut c_void, name: &str) -> c_ulong {
@@ -1286,5 +1380,22 @@ mod tests {
         assert_eq!(normalize_drop_to_viewport(500, 250, vp), (0.5, 0.5));
         assert_eq!(normalize_drop_to_viewport(0, 0, vp), (0.0, 0.0));
         assert_eq!(normalize_drop_to_viewport(1200, 900, vp), (1.0, 1.0));
+    }
+
+    #[test]
+    fn sanitize_title_strips_nul_bytes_and_percent_decode_handles_non_utf8() {
+        let title = sanitize_x11_title("PiuLink\0 — Host");
+        assert_eq!(title.to_str().unwrap(), "PiuLink — Host");
+        let empty = sanitize_x11_title("\0\0");
+        assert_eq!(empty.to_str().unwrap(), "PiuLink");
+
+        let decoded = parse_xdnd_uri_list("file:///tmp/my%20file_%FF.txt\n");
+        assert_eq!(decoded.len(), 1);
+        assert!(decoded[0].starts_with("/tmp/my file_"));
+        assert!(!decoded[0].contains("%20"));
+        assert_eq!(
+            percent_decode_uri_bytes("/tmp/a%20%FF"),
+            b"/tmp/a \xFF"
+        );
     }
 }

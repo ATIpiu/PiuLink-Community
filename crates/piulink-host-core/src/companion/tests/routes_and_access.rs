@@ -1723,3 +1723,83 @@ fn session_enable_virtual_target_does_not_teardown_managed_vdd() {
     server.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn clipboard_concurrent_stale_sequence_never_calls_writer() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-comp-clipboard-stale-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host_id = HostTlsIdentity::generate().unwrap();
+    let client_id = HostTlsIdentity::generate().unwrap();
+    let auth = Arc::new(Mutex::new(
+        DeviceAccessAuthority::open(dir.join("da.json")).unwrap(),
+    ));
+    auth.lock()
+        .unwrap()
+        .register_device(&client_id.fingerprint_sha256_upper, "Tester", true)
+        .unwrap();
+
+    let writes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let writes_cb = writes.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+
+    let ctx = CompanionContext::new(host_id.fingerprint_sha256_upper.clone())
+        .with_authority(auth)
+        .with_tls_identity(&host_id)
+        .with_clipboard_reader(|| Ok(ClipboardReadOutcome::Text(None)))
+        .with_clipboard_writer(move |text| {
+            writes_cb.lock().unwrap().push(text.to_string());
+            if text == "first" {
+                let _ = started_tx.send(());
+                let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+            }
+            Ok(())
+        });
+    let mut server =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let addr = server.local_addr();
+
+    let c1 = client_id.clone();
+    let h1 = std::thread::spawn(move || {
+        send_mtls_http(
+            addr,
+            &c1,
+            "POST",
+            "/v1/displays/clipboard",
+            Some(&serde_json::json!({"text": "first", "sequence": 1})),
+        )
+    });
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let c2 = client_id;
+    let h2 = std::thread::spawn(move || {
+        send_mtls_http(
+            addr,
+            &c2,
+            "POST",
+            "/v1/displays/clipboard",
+            Some(&serde_json::json!({"text": "stale", "sequence": 1})),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = release_tx.send(());
+
+    let (st1, j1) = h1.join().unwrap();
+    let (st2, j2) = h2.join().unwrap();
+    assert_eq!(st1, 200);
+    assert_eq!(st2, 200);
+    assert_eq!(j1["applied"], true);
+    assert_eq!(j2["applied"], false);
+    assert_eq!(
+        *writes.lock().unwrap(),
+        vec!["first".to_string()],
+        "stale concurrent caller must never reach OS clipboard writer"
+    );
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

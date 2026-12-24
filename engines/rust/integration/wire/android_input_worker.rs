@@ -42,18 +42,26 @@ struct Packet {
 }
 
 impl Packet {
-    unsafe fn prefix(&self, len: usize) -> &[u8] {
-        debug_assert!(len <= self.len);
-        slice::from_raw_parts(self.data, len)
+    unsafe fn prefix(&self, len: usize) -> Option<&[u8]> {
+        (!self.data.is_null() && len <= self.len).then(|| slice::from_raw_parts(self.data, len))
     }
 
-    unsafe fn magic(&self) -> u32 {
-        u32::from_le_bytes(self.prefix(HEADER_LEN)[4..].try_into().unwrap())
+    unsafe fn magic(&self) -> Option<u32> {
+        let hdr = self.prefix(HEADER_LEN)?;
+        let bytes: [u8; 4] = hdr[4..8].try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
     }
 
-    unsafe fn write(&self, offset: usize, bytes: &[u8]) {
-        debug_assert!(offset + bytes.len() <= self.len);
+    unsafe fn write(&self, offset: usize, bytes: &[u8]) -> bool {
+        if self.data.is_null()
+            || offset
+                .checked_add(bytes.len())
+                .is_none_or(|end| end > self.len)
+        {
+            return false;
+        }
         ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(offset), bytes.len());
+        true
     }
 }
 
@@ -91,14 +99,20 @@ impl Worker<'_> {
     }
 
     unsafe fn batch_controller(&self, packet: &Packet) {
+        let Some(first_bytes) = packet.prefix(CONTROLLER_LEN) else {
+            return;
+        };
+        let mut merged = [0; CONTROLLER_LEN];
+        merged.copy_from_slice(first_bytes);
         while let Some(next) = self.packet((self.ops.peek)()) {
             // Mouse and sensor holders have uninitialized fields until dispatch.
-            if next.len != CONTROLLER_LEN || next.magic() != self.controller_magic {
+            if next.len != CONTROLLER_LEN || next.magic() != Some(self.controller_magic) {
                 break;
             }
-            let mut merged = [0; CONTROLLER_LEN];
-            merged.copy_from_slice(packet.prefix(CONTROLLER_LEN));
-            if batch(&mut merged, next.prefix(CONTROLLER_LEN)) != Batch::Merged {
+            let Some(next_bytes) = next.prefix(CONTROLLER_LEN) else {
+                break;
+            };
+            if batch(&mut merged, next_bytes) != Batch::Merged {
                 break;
             }
             let discarded = (self.ops.poll)();
@@ -112,10 +126,12 @@ impl Worker<'_> {
 
     unsafe fn batch_pen(&self, mut holder: Holder, state: [u8; 3]) -> Holder {
         while let Some(next) = self.packet((self.ops.peek)()) {
-            if next.len < 11 || next.magic() != PEN {
+            if next.len < 11 || next.magic() != Some(PEN) {
                 break;
             }
-            let prefix = next.prefix(11);
+            let Some(prefix) = next.prefix(11) else {
+                break;
+            };
             if prefix[8..11] != state {
                 break;
             }
@@ -180,9 +196,16 @@ impl Worker<'_> {
             (self.ops.release)(holder);
             return true;
         };
-        match packet.magic() {
+        let Some(magic) = packet.magic() else {
+            (self.ops.release)(holder);
+            return true;
+        };
+        match magic {
             kind if kind == self.controller_magic && packet.len == CONTROLLER_LEN => {
-                let bytes = packet.prefix(12);
+                let Some(bytes) = packet.prefix(12) else {
+                    (self.ops.release)(holder);
+                    return true;
+                };
                 let controller = u16::from_le_bytes([bytes[10], bytes[11]]) as usize;
                 let Some(&last) = self.last_controller.get(controller) else {
                     (self.ops.release)(holder);
@@ -204,14 +227,20 @@ impl Worker<'_> {
                 (self.ops.absolute)(holder);
                 self.last_mouse = now;
             }
-            PEN if packet.len >= 11 && matches!(packet.prefix(11)[8], 0 | 3) => {
-                let bytes = packet.prefix(11);
-                let now = paced_time(self.ops, self.last_pen);
-                holder = self.batch_pen(holder, [bytes[8], bytes[9], bytes[10]]);
-                self.last_pen = now;
+            PEN if packet.len >= 11 => {
+                if let Some(bytes) = packet.prefix(11) {
+                    if matches!(bytes[8], 0 | 3) {
+                        let now = paced_time(self.ops, self.last_pen);
+                        holder = self.batch_pen(holder, [bytes[8], bytes[9], bytes[10]]);
+                        self.last_pen = now;
+                    }
+                }
             }
             CONTROLLER_MOTION if packet.len == 24 => {
-                let bytes = packet.prefix(10);
+                let Some(bytes) = packet.prefix(10) else {
+                    (self.ops.release)(holder);
+                    return true;
+                };
                 let (controller, motion) = (bytes[8], bytes[9]);
                 if usize::from(controller) >= MAX_GAMEPADS || !matches!(motion, 1 | GYRO) {
                     (self.ops.release)(holder);
@@ -225,7 +254,10 @@ impl Worker<'_> {
                 }
             }
             UTF8_TEXT => {
-                let bytes = packet.prefix(packet.len);
+                let Some(bytes) = packet.prefix(packet.len) else {
+                    (self.ops.release)(holder);
+                    return true;
+                };
                 let sent = self.send_text(holder, &bytes[HEADER_LEN..]);
                 (self.ops.release)(holder);
                 return sent;
@@ -242,7 +274,10 @@ impl Worker<'_> {
 /// The sole consuming worker owns dequeued holders until it sends or releases
 /// them. Peeked storage stays live while the worker is the only queue consumer.
 #[no_mangle]
-pub unsafe extern "C" fn pl_android_input_worker(modern: bool, ops: &InputOps) {
+pub unsafe extern "C" fn pl_android_input_worker(modern: bool, ops: *const InputOps) {
+    let Some(ops) = ops.as_ref() else {
+        return;
+    };
     let mut worker = Worker {
         ops,
         controller_magic: if modern { 12 } else { 13 },
@@ -255,6 +290,29 @@ pub unsafe extern "C" fn pl_android_input_worker(modern: bool, ops: &InputOps) {
         let holder = (ops.wait)();
         if holder.is_null() || !worker.process(holder) {
             break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_prefix_and_write_enforce_runtime_bounds_and_null_ops() {
+        let mut buf = [0u8; 8];
+        let pkt = Packet {
+            data: buf.as_mut_ptr(),
+            len: buf.len(),
+        };
+        unsafe {
+            assert!(pkt.prefix(8).is_some());
+            assert!(pkt.prefix(9).is_none());
+            assert!(!pkt.write(6, &[1, 2, 3]));
+            assert!(!pkt.write(usize::MAX, &[1]));
+            assert!(pkt.write(4, &[1, 2, 3, 4]));
+            assert_eq!(pkt.magic(), Some(u32::from_le_bytes([1, 2, 3, 4])));
+            pl_android_input_worker(true, ptr::null());
         }
     }
 }

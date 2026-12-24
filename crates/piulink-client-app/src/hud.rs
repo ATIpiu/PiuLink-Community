@@ -16,7 +16,12 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static BOUNDED_LOG_LOCK: Mutex<()> = Mutex::new(());
+static BOUNDED_LOG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use serde::{Deserialize, Serialize};
 
@@ -273,6 +278,7 @@ impl HudSnapshot {
 /// lines are discarded cleanly at UTF-8 newline boundaries and the file is overwritten
 /// in place with the newest ~75% of `max_bytes` plus the new line.
 pub fn append_bounded_log_line(path: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
+    let _guard = BOUNDED_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cap = max_bytes.max(1024) as usize;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -319,13 +325,30 @@ pub fn append_bounded_log_line(path: &Path, line: &str, max_bytes: u64) -> std::
     combined.extend_from_slice(tail);
     combined.extend_from_slice(&payload);
 
-    let tmp_path = path.with_extension(format!("log.tmp-{}", std::process::id()));
-    if fs::write(&tmp_path, &combined).is_ok() && fs::rename(&tmp_path, path).is_ok() {
-        Ok(())
-    } else {
+    let seq = BOUNDED_LOG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("log.tmp-{}-{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut tmp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        tmp.write_all(&combined)?;
+        tmp.sync_all()?;
+        drop(tmp);
+        for attempt in 0..4 {
+            match fs::rename(&tmp_path, path) {
+                Ok(()) => return Ok(()),
+                Err(_) if attempt < 3 => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
+    })();
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        fs::write(path, &combined)
+        return Err(err);
     }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -539,7 +539,8 @@ impl AudioReceiver {
                 }
                 if decrypted > 0 {
                     self.consecutive_decrypt_failures = 0;
-                    &clear_buffer[..decrypted as usize]
+                    let clear_len = (decrypted as usize).min(clear_buffer.len());
+                    &clear_buffer[..clear_len]
                 } else {
                     self.consecutive_decrypt_failures =
                         self.consecutive_decrypt_failures.saturating_add(1);

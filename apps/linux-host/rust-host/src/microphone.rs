@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_MIC_SINK: &str = "piulink_remote_mic_sink";
 pub const DEFAULT_MIC_SOURCE: &str = "piulink_remote_mic_source";
@@ -444,37 +445,46 @@ fn spawn_and_verify_pacat(
         .spawn()
         .map_err(|e| classify_audio_tool_spawn_error(program, &e))?;
 
-    std::thread::sleep(settle);
+    let settle_deadline = Instant::now() + settle;
+    let exited_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                let remaining = settle_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break None;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("Failed to verify '{program}' startup status: {e}");
+            }
+        }
+    };
 
-    match child.try_wait() {
-        Ok(Some(status)) => {
-            let mut err_buf = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut err_buf);
-            }
-            let trimmed = err_buf.trim();
-            let detail = if trimmed.is_empty() {
-                String::new()
-            } else {
-                format!(": {trimmed}")
-            };
-            bail!("'{program}' exited immediately after launch ({status}){detail}.");
+    if let Some(status) = exited_status {
+        let mut err_buf = String::new();
+        if let Some(stderr) = child.stderr.take() {
+            let _ = std::io::Read::take(stderr, 64 * 1024).read_to_string(&mut err_buf);
         }
-        Ok(None) => {
-            // Drain stderr in the background so a long-lived pacat process never blocks on a full pipe.
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = std::thread::Builder::new()
-                    .name("piulink-pacat-stderr".to_string())
-                    .spawn(move || {
-                        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-                    });
-            }
-        }
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("Failed to verify '{program}' startup status: {e}");
-        }
+        let trimmed = err_buf.trim();
+        let detail = if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!(": {trimmed}")
+        };
+        bail!("'{program}' exited immediately after launch ({status}){detail}.");
+    }
+    // Drain stderr in the background so a long-lived pacat process never blocks on a full pipe.
+    if let Some(stderr) = child.stderr.take() {
+        let mut stderr = stderr;
+        let _ = std::thread::Builder::new()
+            .name("piulink-pacat-stderr".to_string())
+            .spawn(move || {
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            });
     }
 
     let stdin = child
@@ -579,14 +589,14 @@ fn run_pactl_with_timeout(
     let out_reader = std::thread::spawn(move || {
         let mut buf = String::new();
         if let Some(ref mut pipe) = stdout {
-            let _ = pipe.read_to_string(&mut buf);
+            let _ = std::io::Read::take(pipe, 1024 * 1024).read_to_string(&mut buf);
         }
         buf
     });
     let err_reader = std::thread::spawn(move || {
         let mut buf = String::new();
         if let Some(ref mut pipe) = stderr {
-            let _ = pipe.read_to_string(&mut buf);
+            let _ = std::io::Read::take(pipe, 1024 * 1024).read_to_string(&mut buf);
         }
         buf
     });
@@ -789,7 +799,12 @@ mod tests {
             vec!["-c".to_string(), "echo pacat-boom >&2; exit 2".to_string()],
         );
 
-        let exited = spawn_and_verify_pacat(prog, &args, Duration::from_millis(25));
+        let settle_budget = if cfg!(windows) {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(80)
+        };
+        let exited = spawn_and_verify_pacat(prog, &args, settle_budget);
         let exited_msg = exited.expect_err("immediate exit must fail").to_string();
         assert!(exited_msg.contains("exited immediately"), "unexpected: {exited_msg}");
         assert!(exited_msg.contains("pacat-boom"), "unexpected: {exited_msg}");

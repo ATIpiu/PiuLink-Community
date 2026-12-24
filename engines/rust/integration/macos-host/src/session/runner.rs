@@ -129,7 +129,7 @@ impl Session {
 
     fn negotiate(&self) -> Result<Option<Offer>> {
         let deadline = Instant::now() + NEGOTIATION_TIMEOUT;
-        let mode = Mode::from(self.capture_state.lock().unwrap().output);
+        let mode = Mode::from(self.capture_state.lock().unwrap_or_else(|e| e.into_inner()).output);
         let mut described = false;
         let mut setup = 0;
         let mut offer = None;
@@ -306,7 +306,8 @@ impl Session {
         struct StreamingScope<'a>(&'a Mutex<CaptureState>);
         impl Drop for StreamingScope<'_> {
             fn drop(&mut self) {
-                self.0.lock().unwrap().streaming = false;
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).streaming = false;
+                display_power::release_wake_assertion();
             }
         }
         let deadline = Instant::now() + NEGOTIATION_TIMEOUT;
@@ -334,7 +335,7 @@ impl Session {
                 thread::sleep(Duration::from_millis(5));
             }
         }
-        let initial = self.capture_state.lock().unwrap().output;
+        let initial = self.capture_state.lock().unwrap_or_else(|e| e.into_inner()).output;
         let mut current_display = initial.display;
         let mut last_keyframe_request: Option<Instant> = None;
         let mut display_power = display_power::IdleDisplay::new();
@@ -368,6 +369,7 @@ impl Session {
         let mut desktop_modes = display_modes::Leases::default();
         let mut incumbent_lost = false;
         let mut desktop_recovery_until: Option<Instant> = None;
+        let mut capture_restarts: Vec<Instant> = Vec::new();
         while !self.stop.load(Ordering::Acquire) {
             if candidate.is_none() {
                 if let Ok(request) = self.switch_requests.try_recv() {
@@ -389,7 +391,7 @@ impl Session {
                             || Ok::<bool, ()>(true),
                         );
                         if published.is_ok() {
-                            self.capture_state.lock().unwrap().output = target_display;
+                            self.capture_state.lock().unwrap_or_else(|e| e.into_inner()).output = target_display;
                             request.finish(Ok(target_display));
                             continue;
                         }
@@ -410,50 +412,51 @@ impl Session {
                 .as_ref()
                 .and_then(|candidate| candidate.poll(offer.codec))
             {
-                let staged = candidate.take().unwrap();
-                let mut result = result.and_then(|frame| {
-                    self.publish_capture(
-                        &staged.request,
-                        &frame,
-                        &mut packetizer,
-                        epoch,
-                        target,
-                        display_active,
-                    )
-                });
-                if result.is_ok() {
-                    current_display = staged.request.target.display;
-                    desktop_recovery_until = None;
-                } else {
-                    if let Some(change) = staged.request.desktop {
-                        desktop_recovery_until = Some(Instant::now() + Duration::from_secs(2));
-                        if let Err(failure) = Self::restore_desktop_mode(&mut desktop_modes, change)
-                        {
-                            result = Err(failure);
+                if let Some(staged) = candidate.take() {
+                    let mut result = result.and_then(|frame| {
+                        self.publish_capture(
+                            &staged.request,
+                            &frame,
+                            &mut packetizer,
+                            epoch,
+                            target,
+                            display_active,
+                        )
+                    });
+                    if result.is_ok() {
+                        current_display = staged.request.target.display;
+                        desktop_recovery_until = None;
+                    } else {
+                        if let Some(change) = staged.request.desktop {
+                            desktop_recovery_until = Some(Instant::now() + Duration::from_secs(2));
+                            if let Err(failure) = Self::restore_desktop_mode(&mut desktop_modes, change)
+                            {
+                                result = Err(failure);
+                            }
+                        }
+                        let incumbent_exited =
+                            incumbent_lost || matches!(capture.child.try_wait(), Ok(Some(_)));
+                        // The incumbent stays live. Request a new keyframe if the
+                        // candidate used packet counters before losing its socket write.
+                        if incumbent_exited && !self.stop.load(Ordering::Acquire) {
+                            let current = self.capture_state.lock().unwrap_or_else(|e| e.into_inner()).output;
+                            capture = CaptureWorker::start_with_cursor(
+                                &self.capture,
+                                Mode::from(current),
+                                offer.codec,
+                                offer.bitrate_kbps,
+                                current.display,
+                                false,
+                                !self.control.cursor_hidden(),
+                            )?;
+                            desktop_recovery_until = None;
+                        } else if !incumbent_exited {
+                            capture.request_keyframe();
                         }
                     }
-                    let incumbent_exited =
-                        incumbent_lost || matches!(capture.child.try_wait(), Ok(Some(_)));
-                    // The incumbent stays live. Request a new keyframe if the
-                    // candidate used packet counters before losing its socket write.
-                    if incumbent_exited && !self.stop.load(Ordering::Acquire) {
-                        let current = self.capture_state.lock().unwrap().output;
-                        capture = CaptureWorker::start_with_cursor(
-                            &self.capture,
-                            Mode::from(current),
-                            offer.codec,
-                            offer.bitrate_kbps,
-                            current.display,
-                            false,
-                            !self.control.cursor_hidden(),
-                        )?;
-                        desktop_recovery_until = None;
-                    } else if !incumbent_exited {
-                        capture.request_keyframe();
-                    }
+                    staged.finish(&mut capture, result);
+                    incumbent_lost = false;
                 }
-                staged.finish(&mut capture, result);
-                incumbent_lost = false;
             }
             let active_display = (!self.headless && !first_frame && self.control.connected())
                 .then_some(current_display);
@@ -491,7 +494,7 @@ impl Session {
                         self.video.socket().send_to(packet, target)
                     })?;
                     if first_frame && outcome.sent_any && !outcome.dropped {
-                        self.capture_state.lock().unwrap().streaming = true;
+                        self.capture_state.lock().unwrap_or_else(|e| e.into_inner()).streaming = true;
                         println!("Streaming to {target}");
                         if !self.control.connected() {
                             eprintln!("Waiting for authenticated control.");
@@ -526,7 +529,7 @@ impl Session {
                 {
                     // Single-shot recovery if incumbent SCStream exited shortly after desktop mode rollback.
                     desktop_recovery_until = None;
-                    let current = self.capture_state.lock().unwrap().output;
+                    let current = self.capture_state.lock().unwrap_or_else(|e| e.into_inner()).output;
                     capture = CaptureWorker::start_with_cursor(
                         &self.capture,
                         Mode::from(current),
@@ -537,8 +540,60 @@ impl Session {
                         !self.control.cursor_hidden(),
                     )?;
                 }
-                Ok(Err(error)) => return Err(error.into()),
-                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("screen capture stopped"),
+                Ok(Err(error)) => {
+                    if !first_frame && !self.stop.load(Ordering::Acquire) {
+                        let now = Instant::now();
+                        capture_restarts.retain(|t| now.duration_since(*t) < Duration::from_secs(10));
+                        if capture_restarts.len() < 3 {
+                            capture_restarts.push(now);
+                            eprintln!("Capture worker error ({error}); restarting capture helper");
+                            thread::sleep(Duration::from_millis(150));
+                            let current = self.capture_state.lock().unwrap_or_else(|e| e.into_inner()).output;
+                            if display_active(current.display) {
+                                if let Ok(restarted) = CaptureWorker::start_with_cursor(
+                                    &self.capture,
+                                    Mode::from(current),
+                                    offer.codec,
+                                    offer.bitrate_kbps,
+                                    current.display,
+                                    !self.headless,
+                                    !self.control.cursor_hidden(),
+                                ) {
+                                    capture = restarted;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    return Err(error.into());
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if !first_frame && !self.stop.load(Ordering::Acquire) {
+                        let now = Instant::now();
+                        capture_restarts.retain(|t| now.duration_since(*t) < Duration::from_secs(10));
+                        if capture_restarts.len() < 3 {
+                            capture_restarts.push(now);
+                            eprintln!("Capture worker stopped unexpectedly; restarting capture helper");
+                            thread::sleep(Duration::from_millis(150));
+                            let current = self.capture_state.lock().unwrap_or_else(|e| e.into_inner()).output;
+                            if display_active(current.display) {
+                                if let Ok(restarted) = CaptureWorker::start_with_cursor(
+                                    &self.capture,
+                                    Mode::from(current),
+                                    offer.codec,
+                                    offer.bitrate_kbps,
+                                    current.display,
+                                    !self.headless,
+                                    !self.control.cursor_hidden(),
+                                ) {
+                                    capture = restarted;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    bail!("screen capture stopped");
+                }
             }
         }
         Ok(())
@@ -626,7 +681,7 @@ impl Session {
         let packets = packetizer
             .packetize(frame, timestamp)
             .map_err(|_| DisplaySwitchError::OutputUnavailable)?;
-        let mut state = self.capture_state.lock().unwrap();
+        let mut state = self.capture_state.lock().unwrap_or_else(|e| e.into_inner());
         let video = [request.target.width, request.target.height];
         let published = self.control.publish_capture(display, video, || {
             can_commit()?;

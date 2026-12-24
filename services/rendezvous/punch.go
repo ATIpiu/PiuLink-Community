@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -41,16 +42,22 @@ const maxV3Events = 32
 const maxV3PayloadBytes = 4096
 const maxHostLongPollWait = 25 * time.Second
 const hostPollBaseTTL = 60 * time.Second
+const v3SignalWindow = 5 * time.Second
+const v3SignalMaxPerWindow = 48
+const maxCallsPerPeerIP = 16
 
 type call struct {
 	room        string
 	offer       offer
 	expires     time.Time
 	tickets     [2]string
+	openPeer    string
 	ice         [2]*iceInfo
 	lastOffered time.Time
 	v3Seen      [2]bool
 	v3Events    [2][]signalEvent
+	v3RateStart [2]time.Time
+	v3RateCount [2]int
 	v3Wake      [2]chan struct{}
 	diag        *punchCallDiag
 }
@@ -87,6 +94,7 @@ type hostPoll struct {
 	publicDirect string
 	busy         bool
 	seq          uint64
+	peer         string
 }
 
 var punches = punchState{
@@ -153,7 +161,35 @@ func (s *punchState) nextOfferLocked(room string, now time.Time) *call {
 var sidPattern = regexp.MustCompile("^[a-f0-9]{32}$")
 var candidatePattern = regexp.MustCompile(`^[[:alnum:]+/]{1,32} 1 (?i:udp) [0-9]+ [0-9a-fA-F:.]+ [0-9]+ typ (host|srflx)( raddr [0-9a-fA-F:.]+ rport [0-9]+)?( ufrag [[:alnum:]+/_-]{1,128})?( generation [0-9]+)?( network-id [0-9]+)?( network-cost [0-9]+)?$`)
 
-func newTicket() string { var b [32]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
+func newTicket() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func isEssentialSignalEvent(payload json.RawMessage) bool {
+	var meta struct {
+		Type   string `json:"type"`
+		Kind   string `json:"kind"`
+		Action string `json:"action"`
+		SDP    string `json:"sdp"`
+	}
+	if json.Unmarshal(payload, &meta) != nil {
+		return false
+	}
+	if meta.SDP != "" {
+		return true
+	}
+	for _, field := range []string{meta.Type, meta.Kind, meta.Action} {
+		switch strings.ToLower(strings.TrimSpace(field)) {
+		case "offer", "answer", "ice-info", "iceinfo", "init", "fingerprint", "ready":
+			return true
+		}
+	}
+	return false
+}
 func decodeSmall(w http.ResponseWriter, r *http.Request, v any) bool {
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
 	d.DisallowUnknownFields()
@@ -173,7 +209,9 @@ func validCert(s string) bool {
 }
 func sendJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("sendJSON encode failed: %v", err)
+	}
 }
 func (d *directory) online(room string) bool {
 	d.Lock()
@@ -303,7 +341,7 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		if minTTL := wait + 35*time.Second; minTTL > pollTTL {
 			pollTTL = minTTL
 		}
-		peerHeader := r.Header.Get("X-PiuLink-Peer")
+		peerHeader := resolvePeerIP(r)
 		s.Lock()
 		flushed := s.pruneLocked(now)
 		pollSeq := s.hosts[room].seq + 1
@@ -366,7 +404,7 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		s.emitAudits(flushedAfter)
 		w.WriteHeader(http.StatusNoContent)
 	case prefix + "v2/identity":
-		if peer := r.Header.Get("X-PiuLink-Peer"); peer != "" {
+		if peer := resolvePeerIP(r); peer != "" {
 			if ok, retry := s.identityRateLimiter().allow(peer, now); !ok {
 				secs := int(retry.Seconds()) + 1
 				if secs < 1 {
@@ -390,8 +428,9 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		}
 		sendJSON(w, reply)
 	case prefix + "v2/open":
-		if peer := r.Header.Get("X-PiuLink-Peer"); peer != "" {
-			if ok, retry := s.openRateLimiter().allow(peer, now); !ok {
+		peerIP := resolvePeerIP(r)
+		if peerIP != "" {
+			if ok, retry := s.openRateLimiter().allow(peerIP, now); !ok {
 				secs := int(retry.Seconds()) + 1
 				if secs < 1 {
 					secs = 1
@@ -443,17 +482,31 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 			return
 		}
 		n := 0
+		peerCalls := 0
 		for _, c := range s.calls {
 			if c.room == key {
 				n++
 			}
+			if peerIP != "" && c.openPeer == peerIP {
+				peerCalls++
+			}
 		}
-		if n >= 8 || len(s.calls) >= 512 {
+		if n >= 8 || (peerIP != "" && peerCalls >= maxCallsPerPeerIP) || len(s.calls) >= 512 {
 			w.WriteHeader(429)
 			return
 		}
-		c := &call{room: key, offer: o, expires: now.Add(65 * time.Second), tickets: [2]string{newTicket(), newTicket()}, diag: newPunchCallDiag(now)}
-		c.recordPeerIP(0, r.Header.Get("X-PiuLink-Peer"), now)
+		t0, err := newTicket()
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		t1, err := newTicket()
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		c := &call{room: key, offer: o, expires: now.Add(65 * time.Second), tickets: [2]string{t0, t1}, openPeer: peerIP, diag: newPunchCallDiag(now)}
+		c.recordPeerIP(0, peerIP, now)
 		s.calls[o.ID] = c
 		s.wakeHostLocked(key)
 		sendJSON(w, map[string]string{"ticket": c.tickets[0]})
@@ -495,7 +548,7 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 			c.ice[role] = &info
 			s.wakeV3Locked(c, 1-role)
 		}
-		c.recordV2Exchange(role, r.Header.Get("X-PiuLink-Peer"), &info, first, now)
+		c.recordV2Exchange(role, resolvePeerIP(r), &info, first, now)
 		if peer := c.ice[1-role]; peer != nil {
 			sendJSON(w, peer)
 		} else {
@@ -560,6 +613,17 @@ func (s *punchState) serveV3(w http.ResponseWriter, r *http.Request, key string,
 			w.WriteHeader(403)
 			return
 		}
+		if c.v3RateStart[role].IsZero() || !now.Before(c.v3RateStart[role].Add(v3SignalWindow)) {
+			c.v3RateStart[role] = now
+			c.v3RateCount[role] = 0
+		}
+		if c.v3RateCount[role] >= v3SignalMaxPerWindow {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		c.v3RateCount[role]++
+
 		var seq uint32 = 1
 		if n := len(c.v3Events[role]); n > 0 {
 			seq = c.v3Events[role][n-1].Seq + 1
@@ -570,12 +634,23 @@ func (s *punchState) serveV3(w http.ResponseWriter, r *http.Request, key string,
 			Payload:    append(json.RawMessage(nil), trimmed...),
 		}
 		if len(c.v3Events[role]) >= maxV3Events {
-			drop := len(c.v3Events[role]) - maxV3Events + 1
-			c.v3Events[role] = append([]signalEvent(nil), c.v3Events[role][drop:]...)
+			evictIdx := -1
+			for i, existing := range c.v3Events[role] {
+				if !isEssentialSignalEvent(existing.Payload) {
+					evictIdx = i
+					break
+				}
+			}
+			if evictIdx < 0 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			c.v3Events[role] = append(c.v3Events[role][:evictIdx], c.v3Events[role][evictIdx+1:]...)
 		}
 		c.v3Events[role] = append(c.v3Events[role], ev)
 		c.v3Seen[role] = true
-		toFlush = c.recordV3Signal(role, r.Header.Get("X-PiuLink-Peer"), trimmed, now, s.auditLogger().useFullIP())
+		toFlush = c.recordV3Signal(role, resolvePeerIP(r), trimmed, now, s.auditLogger().useFullIP())
 		if toFlush != nil && toFlush.CallID == "" {
 			toFlush.CallID = req.ID
 		}
@@ -645,7 +720,7 @@ func (s *punchState) serveV3(w http.ResponseWriter, r *http.Request, key string,
 			w.WriteHeader(403)
 			return
 		}
-		c.recordPeerIP(role, r.Header.Get("X-PiuLink-Peer"), now)
+		c.recordPeerIP(role, resolvePeerIP(r), now)
 		resp := collect(c, role, now)
 		events := resp["events"].([]signalEvent)
 		if len(events) > 0 || resp["peerMode"] == "v2" || waitMs == 0 {

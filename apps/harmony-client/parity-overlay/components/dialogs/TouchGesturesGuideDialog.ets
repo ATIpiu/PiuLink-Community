@@ -112,7 +112,7 @@ export struct TouchGesturesGuideDialog {
         }
         .width('100%')
       }
-      .constraintSize({ maxHeight: 400 })
+      .constraintSize({ maxHeight: '62%' })
       .scrollBar(BarState.Off)
 
       Button('我知道了')
@@ -129,7 +129,7 @@ export struct TouchGesturesGuideDialog {
     }
     .padding(18)
     .width('92%')
-    .constraintSize({ maxWidth: 440 })
+    .constraintSize({ maxWidth: 440, maxHeight: '90%' })
     .borderRadius(20)
     .backgroundColor('#F5181F2E')
     .backdropBlur(30)

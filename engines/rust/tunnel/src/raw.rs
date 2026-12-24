@@ -208,11 +208,11 @@ impl Receiver {
         {
             return None;
         }
-        let port = u16::from_be_bytes(wire[2..4].try_into().unwrap());
-        let seq = u64::from_be_bytes(wire[4..12].try_into().unwrap());
-        let id = u32::from_be_bytes(wire[12..16].try_into().unwrap());
-        let index = u16::from_be_bytes(wire[16..18].try_into().unwrap()) as usize;
-        let count = u16::from_be_bytes(wire[18..20].try_into().unwrap()) as usize;
+        let port = u16::from_be_bytes(wire[2..4].try_into().ok()?);
+        let seq = u64::from_be_bytes(wire[4..12].try_into().ok()?);
+        let id = u32::from_be_bytes(wire[12..16].try_into().ok()?);
+        let index = u16::from_be_bytes(wire[16..18].try_into().ok()?) as usize;
+        let count = u16::from_be_bytes(wire[18..20].try_into().ok()?) as usize;
         if !self.allowed.contains(&port) || !(1..=MAX_PARTS).contains(&count) || index >= count {
             return None;
         }

@@ -19,11 +19,15 @@ import android.os.Looper;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.Game;
+import com.limelight.binding.audio.AndroidAudioRenderer;
 
 public final class BackgroundStreamService extends Service {
     public static final String ACTION_STOP = "labs.atipiu.piulink.STOP_BACKGROUND_STREAM";
+    public static final String ACTION_FOREGROUND_DENIED = "labs.atipiu.piulink.BACKGROUND_STREAM_FOREGROUND_DENIED";
     public static final String EXTRA_SESSION = "backgroundSession";
     public static final String EXTRA_TIMEOUT_MINUTES = "timeoutMinutes";
+    private static final int MIN_TIMEOUT_MINUTES = 1;
+    private static final int MAX_TIMEOUT_MINUTES = 1440;
     private static final String CHANNEL_ID = "piulink_background_stream";
     private static final int NOTIFICATION_ID = 48014; // 48012 belongs to FileReceiveService.
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -34,7 +38,12 @@ public final class BackgroundStreamService extends Service {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
-                LimeLog.info("BackgroundStreamService: audio becoming noisy (output disconnected)");
+                LimeLog.info("BackgroundStreamService: audio becoming noisy (output disconnected); muting stream audio");
+                AndroidAudioRenderer.setNoisyMuted(true);
+                handler.post(() -> android.widget.Toast.makeText(
+                        getApplicationContext(),
+                        R.string.audio_noisy_muted_toast,
+                        android.widget.Toast.LENGTH_LONG).show());
             }
         }
     };
@@ -62,7 +71,8 @@ public final class BackgroundStreamService extends Service {
         String session = intent == null ? null : intent.getStringExtra(EXTRA_SESSION);
         if (session == null) { stopSelfResult(startId); return START_NOT_STICKY; }
         activeSession = session;
-        int minutes = intent.getIntExtra(EXTRA_TIMEOUT_MINUTES, 15);
+        int rawMinutes = intent.getIntExtra(EXTRA_TIMEOUT_MINUTES, 15);
+        int minutes = rawMinutes <= 0 ? 0 : Math.max(MIN_TIMEOUT_MINUTES, Math.min(MAX_TIMEOUT_MINUTES, rawMinutes));
         Intent stop = new Intent(this, BackgroundStreamActionReceiver.class).setAction(ACTION_STOP)
                 .setData(new android.net.Uri.Builder().scheme("piulink").authority("background").appendPath(session).build())
                 .putExtra(EXTRA_SESSION, session);
@@ -91,6 +101,14 @@ public final class BackgroundStreamService extends Service {
             }
         } catch (IllegalStateException | SecurityException unavailable) {
             LimeLog.warning("Could not promote the background stream service to foreground: " + unavailable.getClass().getSimpleName());
+            Intent denied = new Intent(ACTION_FOREGROUND_DENIED)
+                    .setPackage(getPackageName())
+                    .putExtra(EXTRA_SESSION, session);
+            sendBroadcast(denied);
+            handler.post(() -> android.widget.Toast.makeText(
+                    getApplicationContext(),
+                    R.string.background_stream_fg_denied,
+                    android.widget.Toast.LENGTH_LONG).show());
             stopSelfResult(startId);
             return START_NOT_STICKY;
         }

@@ -47,10 +47,26 @@ impl LiveStreamIpc {
         on_telemetry: impl Fn(String) + Send + 'static,
     ) -> Option<Self> {
         let dir = std::env::temp_dir().join(format!("pl-ipc-{}", &Uuid::new_v4().simple().to_string()[..12]));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .ok()?;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(&dir).ok()?;
         let sock_path = dir.join("s.sock");
         let _ = std::fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+        }
         let _ = listener.set_nonblocking(true);
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -227,10 +243,60 @@ pub fn read_companion_fingerprint_tcp(host: &str, port: u16) -> Result<String, S
     }
 }
 
+pub fn build_stream_list_args_and_env(
+    target: &str,
+    host_pin: Option<&str>,
+    host_id: Option<&str>,
+) -> (Vec<String>, Vec<(&'static str, String)>) {
+    let mut args = vec!["list".to_owned(), target.to_owned()];
+    let mut envs = vec![("PIULINK_QT_HEADLESS", "1".to_owned())];
+    if let Some(pin) = host_pin
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        let upper = pin.to_ascii_uppercase();
+        args.push("--host-pin".to_owned());
+        args.push(upper.clone());
+        envs.push(("PIULINK_HOST_PIN", upper));
+    }
+    if let Some(id) = host_id.map(str::trim).filter(|s| !s.is_empty()) {
+        envs.push(("PIULINK_HOST_ID", id.to_owned()));
+    }
+    (args, envs)
+}
+
 pub fn fetch_applist_via_stream(stream_bin: &Path, target: &str) -> Result<Vec<String>, String> {
-    let out = Command::new(stream_bin)
-        .args(["list", target])
-        .env("PIULINK_QT_HEADLESS", "1")
+    fetch_applist_via_stream_pinned(stream_bin, target, None, None)
+}
+
+pub fn fetch_applist_via_stream_pinned(
+    stream_bin: &Path,
+    target: &str,
+    host_pin: Option<&str>,
+    host_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let active = if host_pin.is_none() || host_id.is_none() {
+        active_p2p_host_pin(target)
+    } else {
+        None
+    };
+    let effective_pin = host_pin
+        .map(ToOwned::to_owned)
+        .or_else(|| active.as_ref().map(|(pin, _)| pin.clone()));
+    let effective_id = host_id
+        .map(ToOwned::to_owned)
+        .or_else(|| active.as_ref().map(|(_, id)| id.clone()));
+    let (args, envs) = build_stream_list_args_and_env(
+        target,
+        effective_pin.as_deref(),
+        effective_id.as_deref(),
+    );
+    let mut cmd = Command::new(stream_bin);
+    cmd.args(&args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd
         .output()
         .map_err(|e| format!("读取应用列表失败：{e}"))?;
     if !out.status.success() {
@@ -1017,6 +1083,8 @@ pub fn spawn_p2p_client_tunnel(
 
 struct ActiveClientTunnel {
     invite_key: String,
+    host_id: String,
+    host_pin: String,
     listen_host: String,
     target_endpoint: String,
     child: Child,
@@ -1058,6 +1126,24 @@ struct ClientInviteState {
 fn client_invite_state() -> &'static Mutex<ClientInviteState> {
     static STATE: OnceLock<Mutex<ClientInviteState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(ClientInviteState::default()))
+}
+
+pub fn active_p2p_host_pin(target_or_host: &str) -> Option<(String, String)> {
+    let candidate = target_or_host.trim();
+    let candidate_host = candidate
+        .split_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(candidate)
+        .trim_matches(['[', ']']);
+    let mut guard = client_invite_state().lock().ok()?;
+    let active = guard.active_tunnel.as_mut()?;
+    if (active.target_endpoint.eq_ignore_ascii_case(candidate)
+        || active.listen_host.eq_ignore_ascii_case(candidate_host))
+        && !active.host_pin.is_empty()
+    {
+        return Some((active.host_pin.clone(), active.host_id.clone()));
+    }
+    None
 }
 
 pub fn stop_active_p2p_client_tunnel() {
@@ -1219,13 +1305,38 @@ fn ensure_client_rsa_identity(stream_bin: Option<&Path>) -> Result<(String, Path
         }
     }
     if !cert_path.is_file() || !key_path.is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|e| format!("创建客户端身份目录失败：{e}"))?;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
         fs::create_dir_all(&dir)
             .map_err(|e| format!("创建客户端身份目录失败：{e}"))?;
         let generated = piulink_client_core::generate_client_identity(None, None)?;
         fs::write(&cert_path, &generated.cert_pem)
             .map_err(|e| format!("写入客户端证书失败：{e}"))?;
-        fs::write(&key_path, generated.pkcs8_pem.as_slice())
+        let mut key_opts = fs::OpenOptions::new();
+        key_opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            key_opts.mode(0o600);
+        }
+        let mut key_file = key_opts
+            .open(&key_path)
+            .map_err(|e| format!("创建客户端私钥文件失败：{e}"))?;
+        key_file
+            .write_all(generated.pkcs8_pem.as_slice())
             .map_err(|e| format!("写入客户端私钥失败：{e}"))?;
+        key_file
+            .sync_all()
+            .map_err(|e| format!("落盘客户端私钥失败：{e}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1259,7 +1370,7 @@ fn validate_host_cert_and_extract_pubkey(
     temp_dir: &Path,
     cert_b64: &str,
     expected_host_key: Option<&str>,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, String), String> {
     let cert_der = b64_decode_bytes(cert_b64.trim())
         .filter(|d| !d.is_empty() && d.len() <= 8192)
         .ok_or_else(|| "邀请服务返回的主机证书无效。".to_owned())?;
@@ -1284,21 +1395,22 @@ fn validate_host_cert_and_extract_pubkey(
         return Err("邀请服务返回的主机证书无法解析。".into());
     }
 
+    let spki_der = Command::new("/usr/bin/openssl")
+        .args(["pkey", "-pubin", "-in"])
+        .arg(&pub_pem_path)
+        .args(["-outform", "DER"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout)
+        .ok_or_else(|| "提取主机公钥信息失败。".to_owned())?;
+    let spki_fp = openssl_sha256_upper(&spki_der)
+        .ok_or_else(|| "计算主机公钥指纹失败。".to_owned())?;
+
     if let Some(expected) = expected_host_key.filter(|s| !s.is_empty()) {
         let expected_upper = expected.to_ascii_uppercase();
-        let spki_der = Command::new("/usr/bin/openssl")
-            .args(["pkey", "-pubin", "-in"])
-            .arg(&pub_pem_path)
-            .args(["-outform", "DER"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| o.stdout)
-            .ok_or_else(|| "提取主机公钥信息失败。".to_owned())?;
-        let spki_fp = openssl_sha256_upper(&spki_der)
-            .ok_or_else(|| "计算主机公钥指纹失败。".to_owned())?;
         let cert_fp = openssl_sha256_upper(&cert_der).unwrap_or_default();
         if !constant_time_eq_ascii(&spki_fp, &expected_upper)
             && !constant_time_eq_ascii(&cert_fp, &expected_upper)
@@ -1306,7 +1418,7 @@ fn validate_host_cert_and_extract_pubkey(
             return Err("邀请服务返回的主机证书与邀请链接中的主机标识不符。".into());
         }
     }
-    Ok(pub_pem_path)
+    Ok((pub_pem_path, spki_fp))
 }
 
 fn rsa_oaep_wrap_secret(pub_pem_path: &Path, secret: &[u8; 32]) -> Result<String, String> {
@@ -1579,7 +1691,7 @@ pub fn redeem_invite_endpoint(
     }
     let _tmp_guard = TempDirGuard(tmp_dir.clone());
 
-    let host_pub_pem = validate_host_cert_and_extract_pubkey(
+    let (host_pub_pem, tunnel_host_pin) = validate_host_cert_and_extract_pubkey(
         &tmp_dir,
         &identity_winner.cert_b64,
         invite.host_key.as_deref(),
@@ -1725,6 +1837,8 @@ pub fn redeem_invite_endpoint(
     guard.recent_failure = None;
     guard.active_tunnel = Some(ActiveClientTunnel {
         invite_key,
+        host_id: invite.host_id,
+        host_pin: tunnel_host_pin,
         listen_host: spawned.listen_host,
         target_endpoint: target_endpoint.clone(),
         child: spawned.child,
@@ -2261,7 +2375,7 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let pub_path = validate_host_cert_and_extract_pubkey(&dir, &cert_b64, None).unwrap();
+        let (pub_path, _) = validate_host_cert_and_extract_pubkey(&dir, &cert_b64, None).unwrap();
         assert!(pub_path.is_file());
         assert!(fs::read(&pub_path)
             .unwrap()
@@ -2356,5 +2470,22 @@ mod tests {
             Some("phys-1")
         );
         assert_eq!(pick_companion_display_id(&[], Some("phys-2")).as_deref(), Some("phys-2"));
+    }
+
+    #[test]
+    fn stream_list_command_propagates_host_pin_and_host_id() {
+        let pin = "ab".repeat(32);
+        let (args, envs) =
+            build_stream_list_args_and_env("127.0.0.1:48989", Some(&pin), Some("host-uuid-1"));
+        assert_eq!(
+            args,
+            vec!["list", "127.0.0.1:48989", "--host-pin", &"AB".repeat(32)]
+        );
+        assert!(envs
+            .iter()
+            .any(|(k, v)| *k == "PIULINK_HOST_PIN" && v == &"AB".repeat(32)));
+        assert!(envs
+            .iter()
+            .any(|(k, v)| *k == "PIULINK_HOST_ID" && v == "host-uuid-1"));
     }
 }

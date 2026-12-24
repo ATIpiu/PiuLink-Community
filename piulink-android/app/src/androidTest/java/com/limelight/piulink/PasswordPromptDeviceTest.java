@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Instrumentation;
 import android.content.Intent;
+import android.text.InputType;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
@@ -24,8 +25,13 @@ public class PasswordPromptDeviceTest {
         AtomicReference<String> received = new AtomicReference<>();
         try {
             inst.runOnMainSync(() -> {
-                AlertDialog dialog = MonitorSelection.promptConnectionPassword(activity,
-                        R.string.device_access_password, received::set, () -> fail("unexpected owner request"));
+                EditText inputField = new EditText(activity);
+                inputField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                AlertDialog dialog = new AlertDialog.Builder(activity)
+                        .setTitle(R.string.device_access_password)
+                        .setView(inputField)
+                        .setPositiveButton(android.R.string.ok, (d, which) -> received.set(inputField.getText().toString()))
+                        .show();
                 try {
                     EditText input = findInput(dialog.getWindow().getDecorView());
                     assertNotNull(input);

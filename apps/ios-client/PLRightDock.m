@@ -174,8 +174,18 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
 }
 
 + (NSArray<PLRightDockItem *> *)loadItems {
-    NSArray *raw = [NSUserDefaults.standardUserDefaults arrayForKey:kPLRightDockPrefKey];
-    if (![raw isKindOfClass:NSArray.class] || raw.count == 0) {
+    id stored = [NSUserDefaults.standardUserDefaults objectForKey:kPLRightDockPrefKey];
+    if (!stored) {
+        return [self defaultItems];
+    }
+    if (![stored isKindOfClass:NSArray.class]) {
+        NSLog(@"PiuLink RightDock config corrupt (non-array); backing up and resetting to defaults.");
+        [NSUserDefaults.standardUserDefaults setObject:stored forKey:@"piulink.stream.rightDockItems.corruptBackup"];
+        [NSNotificationCenter.defaultCenter postNotificationName:@"PLRightDockConfigCorruptReset" object:nil];
+        return [self defaultItems];
+    }
+    NSArray *raw = (NSArray *)stored;
+    if (raw.count == 0) {
         return [self defaultItems];
     }
     NSMutableArray<PLRightDockItem *> *out = [NSMutableArray array];
@@ -184,7 +194,13 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
         PLRightDockItem *item = [PLRightDockItem fromDictionary:entry];
         if (item) [out addObject:item];
     }
-    return out.count > 0 ? out : [self defaultItems];
+    if (out.count == 0) {
+        NSLog(@"PiuLink RightDock config contained 0 valid items; backing up and resetting to defaults.");
+        [NSUserDefaults.standardUserDefaults setObject:raw forKey:@"piulink.stream.rightDockItems.corruptBackup"];
+        [NSNotificationCenter.defaultCenter postNotificationName:@"PLRightDockConfigCorruptReset" object:nil];
+        return [self defaultItems];
+    }
+    return out;
 }
 
 + (void)saveItems:(NSArray<PLRightDockItem *> *)items {
@@ -313,6 +329,8 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
 
 @interface PLRightDockView ()
 @property (nonatomic, strong) UIVisualEffectView *glassView;
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) NSLayoutConstraint *scrollMaxHeightConstraint;
 @property (nonatomic, strong) UIStackView *stack;
 @property (nonatomic, strong) NSArray<PLRightDockItem *> *items;
 @property (nonatomic, strong) NSMutableSet<NSString *> *activeActions;
@@ -342,28 +360,57 @@ static NSString *PLDockCompactLabel(PLRightDockItem *item) {
         _glassView.contentView.backgroundColor = solid ? PLClientSurface() : PLClientGlass();
         [self addSubview:_glassView];
 
+        _scrollView = [[UIScrollView alloc] init];
+        _scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+        _scrollView.showsVerticalScrollIndicator = NO;
+        _scrollView.showsHorizontalScrollIndicator = NO;
+        _scrollView.alwaysBounceVertical = NO;
+        [_glassView.contentView addSubview:_scrollView];
+
         _stack = [[UIStackView alloc] init];
         _stack.translatesAutoresizingMaskIntoConstraints = NO;
         _stack.axis = UILayoutConstraintAxisVertical;
         _stack.alignment = UIStackViewAlignmentFill;
         _stack.spacing = 4;
-        [_glassView.contentView addSubview:_stack];
+        [_scrollView addSubview:_stack];
+
+        NSLayoutConstraint *fitHeight = [_scrollView.heightAnchor constraintEqualToAnchor:_stack.heightAnchor];
+        fitHeight.priority = UILayoutPriorityDefaultHigh;
+        _scrollMaxHeightConstraint = [_scrollView.heightAnchor constraintLessThanOrEqualToConstant:320.0];
 
         [NSLayoutConstraint activateConstraints:@[
             [_glassView.topAnchor constraintEqualToAnchor:self.topAnchor],
             [_glassView.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
             [_glassView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
             [_glassView.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
-            [_stack.topAnchor constraintEqualToAnchor:_glassView.contentView.topAnchor constant:6],
-            [_stack.bottomAnchor constraintEqualToAnchor:_glassView.contentView.bottomAnchor constant:-6],
-            [_stack.leadingAnchor constraintEqualToAnchor:_glassView.contentView.leadingAnchor constant:5],
-            [_stack.trailingAnchor constraintEqualToAnchor:_glassView.contentView.trailingAnchor constant:-5],
+            [_scrollView.topAnchor constraintEqualToAnchor:_glassView.contentView.topAnchor constant:6],
+            [_scrollView.bottomAnchor constraintEqualToAnchor:_glassView.contentView.bottomAnchor constant:-6],
+            [_scrollView.leadingAnchor constraintEqualToAnchor:_glassView.contentView.leadingAnchor constant:5],
+            [_scrollView.trailingAnchor constraintEqualToAnchor:_glassView.contentView.trailingAnchor constant:-5],
+            [_scrollView.widthAnchor constraintEqualToAnchor:_stack.widthAnchor],
+            [_stack.topAnchor constraintEqualToAnchor:_scrollView.contentLayoutGuide.topAnchor],
+            [_stack.bottomAnchor constraintEqualToAnchor:_scrollView.contentLayoutGuide.bottomAnchor],
+            [_stack.leadingAnchor constraintEqualToAnchor:_scrollView.contentLayoutGuide.leadingAnchor],
+            [_stack.trailingAnchor constraintEqualToAnchor:_scrollView.contentLayoutGuide.trailingAnchor],
+            fitHeight,
+            _scrollMaxHeightConstraint,
         ]];
 
         [self updateGlassAppearance];
         [self reloadButtons];
     }
     return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    UIView *container = self.superview;
+    if (container) {
+        CGFloat safeH = CGRectGetHeight(container.safeAreaLayoutGuide.layoutFrame);
+        if (safeH > 80.0) {
+            _scrollMaxHeightConstraint.constant = MAX(120.0, safeH - 36.0);
+        }
+    }
 }
 
 - (void)updateGlassAppearance {

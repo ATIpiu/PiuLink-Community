@@ -1,5 +1,6 @@
 [Unit]
 Description=PiuLink Host for Linux (Pure Rust Integrated Suite)
+PartOf=graphical-session.target
 After=graphical-session.target pipewire-pulse.service
 
 [Service]

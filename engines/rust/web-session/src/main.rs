@@ -223,6 +223,8 @@ async fn run_session(
     let suffix = if presentation { ".present" } else { "" };
     let mut rejected = false;
     let mut invalid_offers = 0usize;
+    let mut consecutive_poll_errs = 0usize;
+    const MAX_CONSECUTIVE_POLL_ERRS: usize = 12;
 
     let res = async {
         while Instant::now() < until {
@@ -234,13 +236,19 @@ async fn run_session(
                 .await
             {
                 Err(e) => {
-                    if first {
-                        eprintln!("web-session initial poll failed (retrying): {e}");
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        continue;
+                    consecutive_poll_errs = consecutive_poll_errs.saturating_add(1);
+                    let backoff_ms = (500u64 << (consecutive_poll_errs.min(5) - 1)).min(8000);
+                    eprintln!(
+                        "web-session poll failed ({consecutive_poll_errs}/{MAX_CONSECUTIVE_POLL_ERRS}): {e}"
+                    );
+                    if !first && consecutive_poll_errs >= MAX_CONSECUTIVE_POLL_ERRS {
+                        return Err(format!("信令轮询连续失败：{e}"));
                     }
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    continue;
                 }
                 Ok(reply) => {
+                    consecutive_poll_errs = 0;
                     if first {
                         notify(
                             "ready",
@@ -378,15 +386,16 @@ async fn serve_peer(
         }
     });
 
-    let mut host = parsed.host_str().unwrap_or("").to_string();
-    if dir.base == "https://atipiu.org:8443/piulink/" {
-        host = "172.245.182.117".to_string();
-    }
-    let stun_addr = format!("stun:{host}:3478");
+    let ice_servers = build_ice_servers(parsed.host_str());
 
     let mut settings = SettingEngine::default();
-    let ephemeral = EphemeralUDP::new(52620, 52635).map_err(|e| e.to_string())?;
-    settings.set_udp_network(UDPNetwork::Ephemeral(ephemeral));
+    let (udp_min, udp_max) = configured_udp_port_range();
+    match EphemeralUDP::new(udp_min, udp_max) {
+        Ok(ephemeral) => settings.set_udp_network(UDPNetwork::Ephemeral(ephemeral)),
+        Err(e) => {
+            eprintln!("web-session ephemeral UDP ({udp_min}..={udp_max}) unavailable ({e}), falling back to OS ephemeral ports");
+        }
+    }
 
     let api = if !suffix.is_empty() {
         presentation_api(settings)?
@@ -396,10 +405,7 @@ async fn serve_peer(
 
     let pc = Arc::new(
         api.new_peer_connection(RTCConfiguration {
-            ice_servers: vec![RTCIceServer {
-                urls: vec![stun_addr],
-                ..Default::default()
-            }],
+            ice_servers,
             ..Default::default()
         })
         .await
@@ -524,17 +530,31 @@ async fn serve_peer(
                 }));
 
                 let cancel_rx_msg = cancel_rx_dc.clone();
+                let dc_reply = Arc::clone(&dc);
                 dc.on_message(Box::new(move |m: DataChannelMessage| {
                     let stage_msg = stage_dc.clone();
                     let input_msg = Arc::clone(&input_dc);
                     let cancel_rx_msg = cancel_rx_msg.clone();
+                    let dc_reply = Arc::clone(&dc_reply);
                     Box::pin(async move {
-                        if m.is_string && m.data.len() <= 2048 && !*cancel_rx_msg.borrow() {
-                            if let Some(ref st) = stage_msg {
-                                st.receive(&m.data);
-                            } else {
-                                input_msg.handle(&m.data);
-                            }
+                        if *cancel_rx_msg.borrow() {
+                            return;
+                        }
+                        if !m.is_string {
+                            eprintln!("web-session ignored non-string DataChannel frame ({} bytes)", m.data.len());
+                            return;
+                        }
+                        if m.data.len() > 2048 {
+                            eprintln!("web-session rejected oversized DataChannel frame ({} > 2048 bytes)", m.data.len());
+                            let _ = dc_reply
+                                .send_text(r#"{"kind":"error","value":"message_too_large"}"#.to_string())
+                                .await;
+                            return;
+                        }
+                        if let Some(ref st) = stage_msg {
+                            st.receive(&m.data);
+                        } else {
+                            input_msg.handle(&m.data);
                         }
                     })
                 }));
@@ -570,7 +590,8 @@ async fn serve_peer(
         .local_description()
         .await
         .map(|d| d.sdp)
-        .unwrap_or_default();
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "无法生成本地 WebRTC 应答描述".to_string())?;
     let answer = Signal {
         action: "answer".into(),
         id: offer.id.clone(),
@@ -626,8 +647,12 @@ async fn serve_peer(
                     continue;
                 };
                 if cmd.kind == "voice" {
-                    if let Ok(audio) = BASE64.decode(cmd.text.as_bytes()) {
-                        st.voice(&audio).await;
+                    if cmd.text.len() <= 644 {
+                        if let Ok(audio) = BASE64.decode(cmd.text.as_bytes()) {
+                            if audio.len() <= 480 {
+                                st.voice(&audio).await;
+                            }
+                        }
                     }
                 } else {
                     st.command(cmd);
@@ -639,6 +664,61 @@ async fn serve_peer(
     input.stop();
     let _ = pc.close().await;
     Ok(())
+}
+
+fn configured_udp_port_range() -> (u16, u16) {
+    let min = std::env::var("PIULINK_WEB_UDP_PORT_MIN")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(52620);
+    let max = std::env::var("PIULINK_WEB_UDP_PORT_MAX")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p >= min)
+        .unwrap_or_else(|| min.saturating_add(60));
+    (min, max)
+}
+
+fn build_ice_servers(host: Option<&str>) -> Vec<RTCIceServer> {
+    let mut stun_urls = Vec::new();
+    if let Ok(custom) = std::env::var("PIULINK_WEB_STUN_URLS") {
+        for item in custom.split(',') {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                stun_urls.push(trimmed.to_string());
+            }
+        }
+    }
+    if stun_urls.is_empty() {
+        if let Some(h) = host.map(str::trim).filter(|s| !s.is_empty()) {
+            stun_urls.push(format!("stun:{h}:3478"));
+        }
+        for fallback in [
+            "stun:piulink.atipiu.org:3478",
+            "stun:stun.cloudflare.com:3478",
+        ] {
+            if !stun_urls.iter().any(|u| u == fallback) {
+                stun_urls.push(fallback.to_string());
+            }
+        }
+    }
+    let mut servers = vec![RTCIceServer {
+        urls: stun_urls,
+        ..Default::default()
+    }];
+    if let Ok(turn_url) = std::env::var("PIULINK_WEB_TURN_URL") {
+        let trimmed = turn_url.trim();
+        if !trimmed.is_empty() {
+            servers.push(RTCIceServer {
+                urls: vec![trimmed.to_string()],
+                username: std::env::var("PIULINK_WEB_TURN_USER").unwrap_or_default(),
+                credential: std::env::var("PIULINK_WEB_TURN_PASS").unwrap_or_default(),
+                ..Default::default()
+            });
+        }
+    }
+    servers
 }
 
 #[derive(Deserialize)]

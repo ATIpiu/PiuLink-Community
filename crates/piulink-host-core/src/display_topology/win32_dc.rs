@@ -168,13 +168,23 @@ fn utf16_slice_to_string(buf: &[u16]) -> String {
 }
 
 fn read_topology(flags: u32) -> Option<(Vec<PathInfo>, Vec<ModeInfo>)> {
+    const MAX_DISPLAY_PATHS: u32 = 4096;
+    const MAX_DISPLAY_MODES: u32 = 65536;
+
     let mut num_paths: u32 = 0;
     let mut num_modes: u32 = 0;
     if unsafe { GetDisplayConfigBufferSizes(flags, &mut num_paths, &mut num_modes) } != 0 {
         return None;
     }
-    let mut paths: Vec<PathInfo> = unsafe { vec![std::mem::zeroed(); num_paths as usize] };
-    let mut modes: Vec<ModeInfo> = unsafe { vec![std::mem::zeroed(); num_modes as usize] };
+    if num_paths > MAX_DISPLAY_PATHS || num_modes > MAX_DISPLAY_MODES {
+        return None;
+    }
+    let mut paths: Vec<PathInfo> = Vec::new();
+    paths.try_reserve_exact(num_paths as usize).ok()?;
+    paths.resize(num_paths as usize, unsafe { std::mem::zeroed() });
+    let mut modes: Vec<ModeInfo> = Vec::new();
+    modes.try_reserve_exact(num_modes as usize).ok()?;
+    modes.resize(num_modes as usize, unsafe { std::mem::zeroed() });
     let rc = unsafe {
         QueryDisplayConfig(
             flags,

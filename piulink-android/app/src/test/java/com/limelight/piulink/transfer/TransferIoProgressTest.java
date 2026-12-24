@@ -34,4 +34,16 @@ public class TransferIoProgressTest {
                 new ByteArrayOutputStream(), 5, updates::add));
         assertEquals(Arrays.asList(3L), updates);
     }
+
+    @Test public void safeNamePreservesExtensionsWhenTruncatingLongFilenames() {
+        String longStem = new String(new char[260]).replace('\0', 'a');
+        String out = TransferIo.safeName(longStem + ".pdf");
+        assertTrue("expected .pdf extension to be preserved: " + out, out.endsWith(".pdf"));
+        assertTrue("expected UTF-8 filename within limit: " + out.length(), out.length() <= 180);
+
+        String cjkStem = new String(new char[100]).replace('\0', '测');
+        String cjkOut = TransferIo.safeName(cjkStem + ".mp4");
+        assertTrue("expected .mp4 extension to be preserved: " + cjkOut, cjkOut.endsWith(".mp4"));
+        assertTrue(cjkOut.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 240);
+    }
 }

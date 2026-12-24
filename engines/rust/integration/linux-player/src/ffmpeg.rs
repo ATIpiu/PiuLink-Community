@@ -1,6 +1,7 @@
 use crate::dynlib::DynLib;
 use crate::yuv::{
-    nv12_to_bgrx, yuv420p10le_to_bgrx, yuv420p_to_bgrx, yuv444p_to_bgrx, PixelFormat,
+    nv12_to_bgrx, yuv420p10le_hdr_to_bgrx, yuv420p10le_to_bgrx, yuv420p_to_bgrx, yuv444p_to_bgrx,
+    PixelFormat,
 };
 use serde::Serialize;
 use std::ffi::{c_char, c_int, c_void, CString};
@@ -304,6 +305,7 @@ impl FfmpegDecoder {
         &mut self,
         pic_data: &[u8],
         convert_to_bgrx: bool,
+        hdr_active: bool,
     ) -> Result<Vec<DecodedFrame>, i32> {
         self.packet_scratch.clear();
         if !self.csd_buf.is_empty() {
@@ -345,7 +347,14 @@ impl FfmpegDecoder {
             if rc < 0 {
                 return Err(rc);
             }
-            let decoded = unsafe { extract_frame(self.frame, convert_to_bgrx, &mut self.bgrx_scratch) };
+            let decoded = unsafe {
+                extract_frame(
+                    self.frame,
+                    convert_to_bgrx,
+                    hdr_active,
+                    &mut self.bgrx_scratch,
+                )
+            };
             unsafe {
                 (self.api.av_frame_unref)(self.frame);
             }
@@ -360,6 +369,7 @@ impl FfmpegDecoder {
 unsafe fn extract_frame(
     frame_ptr: *const c_void,
     convert_to_bgrx: bool,
+    hdr_active: bool,
     bgrx: &mut Vec<u8>,
 ) -> Option<DecodedFrame> {
     let f = &*(frame_ptr as *const AvFrameHead);
@@ -463,7 +473,11 @@ unsafe fn extract_frame(
             let y_slice = std::slice::from_raw_parts(f.data[0], y_len);
             let u_slice = std::slice::from_raw_parts(f.data[1], u_len);
             let v_slice = std::slice::from_raw_parts(f.data[2], v_len);
-            yuv420p10le_to_bgrx(y_slice, u_slice, v_slice, ys, us, vs, width, height, bgrx);
+            if hdr_active {
+                yuv420p10le_hdr_to_bgrx(y_slice, u_slice, v_slice, ys, us, vs, width, height, bgrx);
+            } else {
+                yuv420p10le_to_bgrx(y_slice, u_slice, v_slice, ys, us, vs, width, height, bgrx);
+            }
         }
     }
     Some(DecodedFrame {

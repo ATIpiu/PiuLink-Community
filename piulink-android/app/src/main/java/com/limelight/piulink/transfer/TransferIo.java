@@ -20,16 +20,31 @@ public final class TransferIo {
         if (name.isEmpty()) name = "shared-file";
         String stem = name.split("\\.", 2)[0].trim().toUpperCase(Locale.ROOT);
         if (stem.matches("CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]")) name = "_" + name;
-        // Use a byte limit, not a UTF-16 character limit. 180 Chinese characters exceed 512 bytes.
+        // Preserve extension when truncating long filenames so OS file handlers still recognize the type.
+        int dot = name.lastIndexOf('.');
+        String ext = "";
+        String body = name;
+        if (dot > 0 && dot < name.length() - 1) {
+            String candidateExt = name.substring(dot);
+            if (candidateExt.getBytes(StandardCharsets.UTF_8).length <= 24 && candidateExt.length() <= 16) {
+                ext = candidateExt;
+                body = name.substring(0, dot);
+            }
+        }
+        int extBytes = ext.getBytes(StandardCharsets.UTF_8).length;
+        int maxBodyBytes = Math.max(1, 240 - extBytes);
+        int maxBodyChars = Math.max(1, 180 - ext.length());
         int end = 0, bytes = 0;
-        while (end < name.length() && end < 180) {
-            int codepoint = name.codePointAt(end);
+        while (end < body.length() && end < maxBodyChars) {
+            int codepoint = body.codePointAt(end);
             int chars = Character.charCount(codepoint);
             int count = new String(Character.toChars(codepoint)).getBytes(StandardCharsets.UTF_8).length;
-            if (bytes + count > 240 || end + chars > 180) break;
+            if (bytes + count > maxBodyBytes || end + chars > maxBodyChars) break;
             bytes += count; end += chars;
         }
-        name = name.substring(0, end).replaceAll("[. ]+$", "");
+        String trimmedBody = body.substring(0, end).replaceAll("[. ]+$", "");
+        if (trimmedBody.isEmpty()) trimmedBody = "file";
+        name = trimmedBody + ext;
         return name.isEmpty() ? "shared-file" : name;
     }
 

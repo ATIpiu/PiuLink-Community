@@ -55,19 +55,19 @@ impl LiveCapture {
         let until = duration
             .filter(|d| !d.is_zero())
             .map(|d| Instant::now() + d.min(Duration::from_secs(8)));
-        *self.topology_hold_until.lock().unwrap() = until;
+        *self.topology_hold_until.lock().unwrap_or_else(|e| e.into_inner()) = until;
     }
 
     pub fn clear_topology_hold(&self) -> bool {
         self.topology_hold_until
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .take()
             .is_some_and(|until| Instant::now() < until)
     }
 
     pub fn topology_hold_active(&self) -> bool {
-        let mut guard = self.topology_hold_until.lock().unwrap();
+        let mut guard = self.topology_hold_until.lock().unwrap_or_else(|e| e.into_inner());
         match *guard {
             Some(until) if Instant::now() < until => true,
             Some(_) => {
@@ -86,7 +86,7 @@ impl LiveCapture {
         adapter: Option<&str>,
         feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
     ) {
-        *self.opened.lock().unwrap() = Some(Opened {
+        *self.opened.lock().unwrap_or_else(|e| e.into_inner()) = Some(Opened {
             output: output.map(str::to_owned),
             mode,
             method: method.map(str::to_owned),
@@ -98,7 +98,7 @@ impl LiveCapture {
     fn current(&self) -> Result<Opened> {
         self.opened
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .context("capture has not produced a frame")
     }
@@ -111,7 +111,7 @@ impl LiveCapture {
     pub(super) fn bitrate(&self) -> Option<u32> {
         self.opened
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|capture| capture.mode.bitrate_kbps)
     }
@@ -130,7 +130,7 @@ impl LiveCapture {
     fn current_within(&self, timeout: Duration) -> Result<Opened> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(opened) = self.opened.lock().unwrap().clone() {
+            if let Some(opened) = self.opened.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 return Ok(opened);
             }
             if Instant::now() >= deadline {
@@ -230,7 +230,7 @@ impl LiveCapture {
             }
         }
         if native {
-            *self.opened.lock().unwrap() = Some(opened);
+            *self.opened.lock().unwrap_or_else(|e| e.into_inner()) = Some(opened);
         } else {
             self.replace(opened, Duration::from_secs(5))?;
         }
@@ -335,10 +335,10 @@ impl LiveCapture {
         {
             // Serialize cancellation with the media-thread commit. Once an error
             // is returned a delayed encoder must never change the displayed screen.
-            *cancelled.lock().unwrap() = true;
+            *cancelled.lock().unwrap_or_else(|e| e.into_inner()) = true;
             rx.try_recv().context("capture change was not confirmed")?;
         }
-        *self.opened.lock().unwrap() = Some(record_as);
+        *self.opened.lock().unwrap_or_else(|e| e.into_inner()) = Some(record_as);
         Ok(())
     }
 }
@@ -349,7 +349,7 @@ impl Replacement {
         display_generation: u64,
         commit: impl FnOnce(Capture, PointerTarget, Mode) -> Result<()>,
     ) -> Result<()> {
-        let cancelled = self.cancelled.lock().unwrap();
+        let cancelled = self.cancelled.lock().unwrap_or_else(|e| e.into_inner());
         if !*cancelled && Instant::now() < self.deadline && self.display_generation == display_generation {
             if let Some(id) = self.next.output_id.as_deref() {
                 let same_monitor = crate::display::capture_target(Some(id), None)

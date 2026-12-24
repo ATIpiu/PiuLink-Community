@@ -23,8 +23,10 @@ static NSString *PLConnectionFromQRCode(NSString *text) {
             [Utils gameStreamRoutesForAddress:link preferLegacy:NO].count ? link : nil;
     }
     NSURLComponents *url = [NSURLComponents componentsWithString:[link substringToIndex:fragment.location]];
+    NSString *path = url.percentEncodedPath;
     if (![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host.length ||
-        url.user || url.password || url.query || ![url.percentEncodedPath isEqualToString:@"/piulink/join"]) {
+        url.user || url.password || url.query ||
+        (![path isEqualToString:@"/piulink/join"] && ![path isEqualToString:@"/piulink/join/"])) {
         return nil;
     }
     return MobileParseAccessInvite(link, nil).hostID.length ? link : nil;
@@ -209,7 +211,9 @@ static NSOrderedSet<NSString *> *PLReadGalleryInvitations(NSURL *url) {
 
 - (void)openCameraSettings {
     NSURL *settings = [NSURL URLWithString:UIApplicationOpenSettingsURLString];
-    if (settings) [UIApplication.sharedApplication openURL:settings options:@{} completionHandler:nil];
+    if (settings && [UIApplication.sharedApplication canOpenURL:settings]) {
+        [UIApplication.sharedApplication openURL:settings options:@{} completionHandler:nil];
+    }
 }
 
 - (void)stopCamera {

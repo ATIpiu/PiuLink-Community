@@ -664,14 +664,19 @@ fn try_upnp_igd(
         if desc_res.status() != 200 {
             continue;
         }
+        const MAX_IGD_DESC_BYTES: u64 = 256 * 1024;
         let Ok(desc_xml) = desc_res
             .into_body()
             .into_with_config()
-            .limit(64 * 1024)
+            .limit(MAX_IGD_DESC_BYTES + 1)
             .read_to_string()
         else {
             continue;
         };
+        if desc_xml.len() as u64 > MAX_IGD_DESC_BYTES {
+            eprintln!("upnp: device description exceeded 256 KiB limit at {}", disc.location);
+            continue;
+        }
 
         let services = find_igd_services(&desc_xml);
         if services.is_empty() {
@@ -822,12 +827,18 @@ fn send_port_mapping_soap(
     };
 
     let status = res.status();
-    let body = res
+    let body = match res
         .into_body()
         .into_with_config()
         .limit(16 * 1024)
         .read_to_string()
-        .unwrap_or_default();
+    {
+        Ok(body) => body,
+        Err(err) => {
+            eprintln!("upnp: failed reading SOAP response body (status {status}): {err}");
+            return SoapCallResult::Error(None);
+        }
+    };
 
     if status == 200 {
         return match action {
@@ -962,6 +973,20 @@ fn find_igd_services(xml: &str) -> Vec<IgdService> {
         };
         let lt = pos + rel_lt;
         let rest = &xml[lt + 1..];
+        if rest.starts_with("!--") {
+            let Some(end_rel) = rest[3..].find("-->") else {
+                break;
+            };
+            pos = lt + 1 + 3 + end_rel + 3;
+            continue;
+        }
+        if rest.starts_with("![CDATA[") {
+            let Some(end_rel) = rest[8..].find("]]>") else {
+                break;
+            };
+            pos = lt + 1 + 8 + end_rel + 3;
+            continue;
+        }
         let Some(gt_rel) = rest.find('>') else {
             break;
         };
@@ -1053,6 +1078,13 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
                 break;
             };
             i = lt + 1 + 3 + end_rel + 3;
+            continue;
+        }
+        if rest.starts_with("![CDATA[") {
+            let Some(end_rel) = rest[8..].find("]]>") else {
+                break;
+            };
+            i = lt + 1 + 8 + end_rel + 3;
             continue;
         }
         if rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('!') {
@@ -1415,13 +1447,17 @@ mod tests {
     fn xml_tag_skips_comments_and_unescapes_control_url_and_case_insensitive_service() {
         let xml = r#"
         <root>
-          <!-- <NewExternalIPAddress>100.64.0.1</NewExternalIPAddress> -->
+          <!-- <NewExternalIPAddress>100.64.0.1</NewExternalIPAddress>
+          <service>
+            <serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType>
+            <controlURL>/ctl/commented-out</controlURL>
+          </service> -->
           <NewExternalIPAddress>203.0.113.7</NewExternalIPAddress>
           <device>
             <serviceList>
               <service>
                 <serviceType>urn:custom:service:wanipconnection:1</serviceType>
-                <controlURL>/upnp/control?svc=wan&amp;v=1</controlURL>
+                <controlURL>/ctl/control?svc=wan&amp;v=1</controlURL>
               </service>
             </serviceList>
           </device>
@@ -1432,7 +1468,7 @@ mod tests {
         );
         let svcs = find_igd_services(xml);
         assert_eq!(svcs.len(), 1);
-        assert_eq!(svcs[0].control_url, "/upnp/control?svc=wan&v=1");
+        assert_eq!(svcs[0].control_url, "/ctl/control?svc=wan&v=1");
         assert_eq!(svcs[0].priority, 5);
     }
 

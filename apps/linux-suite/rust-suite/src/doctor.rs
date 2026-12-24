@@ -100,25 +100,30 @@ pub fn resolve_home_dir(override_home: Option<&Path>) -> PathBuf {
     PathBuf::from(".")
 }
 
-pub fn find_binary(name: &str, extra_bin_dir: Option<&Path>, home_dir: &Path) -> Option<PathBuf> {
+fn build_binary_search_dirs(
+    extra_bin_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    home_dir: &Path,
+) -> Vec<PathBuf> {
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     if let Some(dir) = extra_bin_dir {
         search_dirs.push(dir.to_path_buf());
     }
-    search_dirs.push(home_dir.join(".local/bin"));
-    if let Ok(exe) = env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            search_dirs.push(parent.to_path_buf());
-        }
+    if let Some(parent) = exe_dir {
+        search_dirs.push(parent.to_path_buf());
     }
     search_dirs.push(PathBuf::from("/usr/bin"));
     search_dirs.push(PathBuf::from("/usr/local/bin"));
+    search_dirs.push(home_dir.join(".local/bin"));
     if let Some(path_var) = env::var_os("PATH") {
         for p in env::split_paths(&path_var) {
             search_dirs.push(p);
         }
     }
+    search_dirs
+}
 
+fn find_binary_in_dirs(name: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
     for dir in search_dirs {
         let candidate = dir.join(name);
         if candidate.is_file() {
@@ -133,6 +138,14 @@ pub fn find_binary(name: &str, extra_bin_dir: Option<&Path>, home_dir: &Path) ->
         }
     }
     None
+}
+
+pub fn find_binary(name: &str, extra_bin_dir: Option<&Path>, home_dir: &Path) -> Option<PathBuf> {
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let search_dirs = build_binary_search_dirs(extra_bin_dir, exe_dir.as_deref(), home_dir);
+    find_binary_in_dirs(name, &search_dirs)
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -362,7 +375,7 @@ pub fn collect_doctor_report(opts: &DoctorOptions, suite_version: &str) -> Docto
         }
     }
 
-    evaluate_doctor_report(
+    let mut report = evaluate_doctor_report(
         suite_version,
         DoctorProbe {
             components,
@@ -373,7 +386,23 @@ pub fn collect_doctor_report(opts: &DoctorOptions, suite_version: &str) -> Docto
             subsystems,
             legacy_artifacts,
         },
-    )
+    );
+    let user_local_bin = home_dir.join(".local/bin");
+    for comp in &report.components {
+        if let Some(ref resolved) = comp.path {
+            let resolved_path = Path::new(resolved);
+            let local_shadow = user_local_bin.join(&comp.name);
+            if local_shadow.is_file() && resolved_path.parent() != Some(user_local_bin.as_path()) {
+                report.warnings.push(format!(
+                    "duplicate user-local binary in {} shadows or duplicates {}: {}",
+                    user_local_bin.display(),
+                    resolved,
+                    local_shadow.display()
+                ));
+            }
+        }
+    }
+    report
 }
 
 pub fn evaluate_doctor_report(suite_version: &str, probe: DoctorProbe) -> DoctorReport {
@@ -600,4 +629,35 @@ pub fn format_doctor_human(report: &DoctorReport) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_binary_prefers_exe_dir_over_user_local_bin() {
+        let root = std::env::temp_dir().join(format!("piulink_doctor_order_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe_dir = root.join("usr_bin");
+        let home_dir = root.join("home");
+        let local_bin = home_dir.join(".local/bin");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+
+        let sys_bin = exe_dir.join("piulink-linux-host");
+        let user_bin = local_bin.join("piulink-linux-host");
+        std::fs::write(&sys_bin, b"sys").unwrap();
+        std::fs::write(&user_bin, b"user").unwrap();
+
+        let dirs = build_binary_search_dirs(None, Some(&exe_dir), &home_dir);
+        assert_eq!(find_binary_in_dirs("piulink-linux-host", &dirs), Some(sys_bin));
+
+        let override_dirs = build_binary_search_dirs(Some(&local_bin), Some(&exe_dir), &home_dir);
+        assert_eq!(
+            find_binary_in_dirs("piulink-linux-host", &override_dirs),
+            Some(user_bin)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

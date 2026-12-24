@@ -39,6 +39,7 @@ pub struct LinuxPlatformBridge {
     frames_decoded: Arc<AtomicU64>,
     audio_packets_played: Arc<AtomicU64>,
     audio_muted: Arc<AtomicBool>,
+    hdr_active: Arc<AtomicBool>,
     connection_started: AtomicBool,
     terminated: AtomicBool,
     terminated_code: AtomicI32,
@@ -64,6 +65,7 @@ impl LinuxPlatformBridge {
             frames_decoded: Arc::new(AtomicU64::new(0)),
             audio_packets_played: Arc::new(AtomicU64::new(0)),
             audio_muted: Arc::new(AtomicBool::new(false)),
+            hdr_active: Arc::new(AtomicBool::new(false)),
             connection_started: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
             terminated_code: AtomicI32::new(0),
@@ -175,6 +177,7 @@ impl IdrBackoff {
 struct LinuxVideoSink {
     decoder: FfmpegDecoder,
     convert_to_bgrx: bool,
+    hdr_active: Arc<AtomicBool>,
     frame_tx: Option<mpsc::SyncSender<DecodedFrame>>,
     units_submitted: Arc<AtomicU64>,
     frames_decoded: Arc<AtomicU64>,
@@ -199,7 +202,8 @@ impl VideoSink for LinuxVideoSink {
                 0
             }
             BUFFER_TYPE_PICDATA => {
-                match self.decoder.decode_picture(data, self.convert_to_bgrx) {
+                let hdr = self.hdr_active.load(Ordering::Acquire);
+                match self.decoder.decode_picture(data, self.convert_to_bgrx, hdr) {
                     Ok(frames) => {
                         if !frames.is_empty() {
                             self.idr_backoff.reset();
@@ -268,7 +272,9 @@ impl ClientPlatformBridge for LinuxPlatformBridge {
 
     fn cl_connection_status_update(&self, _status: i32) {}
 
-    fn cl_set_hdr_mode(&self, _enabled: bool, _metadata_le_bytes: Option<&[u8]>) {}
+    fn cl_set_hdr_mode(&self, enabled: bool, _metadata_le_bytes: Option<&[u8]>) {
+        self.hdr_active.store(enabled, Ordering::Release);
+    }
 
     fn cl_rumble_triggers(&self, _controller: u16, _left: u16, _right: u16) {}
 
@@ -314,6 +320,7 @@ impl ClientPlatformBridge for LinuxPlatformBridge {
                 Some(Box::new(LinuxVideoSink {
                     decoder,
                     convert_to_bgrx: !self.headless,
+                    hdr_active: Arc::clone(&self.hdr_active),
                     frame_tx: self.frame_tx.clone(),
                     units_submitted: Arc::clone(&self.video_units_submitted),
                     frames_decoded: Arc::clone(&self.frames_decoded),

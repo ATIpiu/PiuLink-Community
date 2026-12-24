@@ -87,7 +87,7 @@ impl DesktopLease {
 
     pub(super) fn share(group: Arc<SharedDesktop>) -> Option<(Self, DesktopRoute)> {
         let route = {
-            let mut access = group.access.lock().unwrap();
+            let mut access = group.access.lock().unwrap_or_else(|e| e.into_inner());
             if access.switching || access.users == 0 {
                 return None;
             }
@@ -98,7 +98,7 @@ impl DesktopLease {
     }
 
     pub(crate) fn begin_capture_change(&self) -> Option<DesktopCaptureChange> {
-        let mut access = self.0.access.lock().unwrap();
+        let mut access = self.0.access.lock().unwrap_or_else(|e| e.into_inner());
         if access.users != 1 || access.switching {
             return None;
         }
@@ -125,14 +125,20 @@ impl DesktopLease {
 
 impl Drop for DesktopLease {
     fn drop(&mut self) {
-        self.0.access.lock().unwrap().users -= 1;
+        let mut access = self.0.access.lock().unwrap_or_else(|e| e.into_inner());
+        access.users = access.users.saturating_sub(1);
     }
 }
 
 impl DesktopCaptureChange {
     pub(crate) fn switched(self, output: String) {
         if let Some(group) = self.0.upgrade() {
-            group.access.lock().unwrap().route.output = Some(output);
+            group
+                .access
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .route
+                .output = Some(output);
         }
     }
 }
@@ -140,7 +146,11 @@ impl DesktopCaptureChange {
 impl Drop for DesktopCaptureChange {
     fn drop(&mut self) {
         if let Some(group) = self.0.upgrade() {
-            group.access.lock().unwrap().switching = false;
+            group
+                .access
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .switching = false;
         }
     }
 }

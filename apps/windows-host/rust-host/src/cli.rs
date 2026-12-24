@@ -261,10 +261,24 @@ fn run_inner(raw_args: &[String]) -> Result<u8> {
             Ok(if report.tcp_reachable { 0 } else { 1 })
         }
         "logs" => {
-            let max_lines: usize = extract_flag_value(&mut args, "--lines")?
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(50)
-                .clamp(1, 500);
+            let max_lines: usize = match extract_flag_value(&mut args, "--lines")? {
+                Some(raw) => match raw.trim().parse::<usize>() {
+                    Ok(n) if n >= 1 => n.min(500),
+                    _ => {
+                        let err = format!("Invalid --lines value '{raw}': expected integer >= 1.");
+                        if as_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({ "error": err }))?
+                            );
+                        } else {
+                            eprintln!("{err}");
+                        }
+                        return Ok(64);
+                    }
+                },
+                None => 50,
+            };
             let config = make_config();
             let mut entries: Vec<serde_json::Value> = Vec::new();
             for (source, name) in [
@@ -272,10 +286,8 @@ fn run_inner(raw_args: &[String]) -> Result<u8> {
                 ("last-launch-error.log", "last-launch-error.log"),
             ] {
                 let path = config.root_dir.join(name);
-                if let Ok(content) = std::fs::read_to_string(&path) {
-                    let lines: Vec<&str> = content.lines().collect();
-                    let start = lines.len().saturating_sub(max_lines);
-                    for line in &lines[start..] {
+                if let Ok(tail_lines) = read_tail_lines(&path, max_lines) {
+                    for line in tail_lines {
                         entries.push(serde_json::json!({
                             "source": source,
                             "line": line,
@@ -327,5 +339,90 @@ pub fn run_cli(raw_args: &[String]) -> u8 {
             }
             1
         }
+    }
+}
+
+fn read_tail_lines(path: &std::path::Path, max_lines: usize) -> Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    if max_lines == 0 {
+        return Ok(Vec::new());
+    }
+    let mut file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len == 0 {
+        return Ok(Vec::new());
+    }
+    const CHUNK_SIZE: u64 = 64 * 1024;
+    const MAX_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+
+    let mut pos = file_len;
+    let mut scanned = 0u64;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut newline_count = 0usize;
+
+    while pos > 0 && scanned < MAX_SCAN_BYTES {
+        let to_read = pos.min(CHUNK_SIZE).min(MAX_SCAN_BYTES - scanned);
+        pos -= to_read;
+        scanned += to_read;
+        file.seek(SeekFrom::Start(pos))?;
+        let mut buf = vec![0u8; to_read as usize];
+        file.read_exact(&mut buf)?;
+        newline_count += buf.iter().filter(|&&b| b == b'\n').count();
+        chunks.push(buf);
+        if newline_count > max_lines {
+            break;
+        }
+    }
+
+    chunks.reverse();
+    let total_len: usize = chunks.iter().map(Vec::len).sum();
+    let mut combined = Vec::with_capacity(total_len);
+    for c in chunks {
+        combined.extend_from_slice(&c);
+    }
+    let text = String::from_utf8_lossy(&combined);
+    let mut lines: Vec<&str> = text.lines().collect();
+    if pos > 0 && !lines.is_empty() {
+        // Drop potentially split first line unless the read chunk started right after '\n'.
+        if !combined.starts_with(b"\n") {
+            lines.remove(0);
+        }
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    Ok(lines[start..].iter().map(|s| (*s).to_string()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_tail_lines_returns_exact_tail_without_loading_whole_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-cli-tail-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.log");
+        let mut content = String::new();
+        for i in 1..=5000 {
+            content.push_str(&format!("line-{i:04}: payload padding abcdefghijklmnopqrstuvwxyz\n"));
+        }
+        std::fs::write(&path, content.as_bytes()).unwrap();
+        let tail = read_tail_lines(&path, 5).unwrap();
+        assert_eq!(tail.len(), 5);
+        assert!(tail[0].starts_with("line-4996:"));
+        assert!(tail[4].starts_with("line-5000:"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logs_rejects_invalid_lines_flag_instead_of_defaulting() {
+        let code = run_cli(&[
+            "logs".to_string(),
+            "--lines".to_string(),
+            "not_a_number".to_string(),
+        ]);
+        assert_eq!(code, 64);
     }
 }

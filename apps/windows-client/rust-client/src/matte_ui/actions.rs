@@ -139,11 +139,23 @@ pub(super) fn spawn_background_receiver(mut state: Signal<MatteUiState>, target:
             };
             let saved_tx = tx.clone();
             let saved_request = Arc::clone(&cancel);
-            let listener = session.start_receiver(&inbox, &cancel, move |path| {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                let kind = if path.is_dir() { "文件夹" } else { "文件" };
-                let _ = saved_tx.send(UiEvent::FileStatus(Arc::clone(&saved_request), format!("已接收{kind}: {name}")));
-            })?;
+            let err_tx = tx.clone();
+            let err_request = Arc::clone(&cancel);
+            let listener = session.start_receiver_with_events(
+                &inbox,
+                &cancel,
+                move |path| {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    let kind = if path.is_dir() { "文件夹" } else { "文件" };
+                    let _ = saved_tx.send(UiEvent::FileStatus(
+                        Arc::clone(&saved_request),
+                        format!("已接收{kind}: {name}"),
+                    ));
+                },
+                move |err| {
+                    let _ = err_tx.send(UiEvent::FileStatus(Arc::clone(&err_request), err));
+                },
+            )?;
             Ok(ActiveFileReceiver {
                 listener,
                 _route: route,

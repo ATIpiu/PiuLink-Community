@@ -7,6 +7,7 @@ use crate::tailscale;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -50,18 +51,49 @@ impl HostDiagnosticsService {
         let windows_version = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
         let architecture = std::env::consts::ARCH.to_string();
 
-        let gpus = detect_gpus();
-        let lan_addresses = detect_lan_ipv4();
-        let (tailscale_health, tailscale_ip) = probe_tailscale();
-
         let ports = self.config.derived_ports();
         let expected_host_id = self.config.read_host_unique_id();
-        let engine_probe = crate::service_control::probe_local_stream_engine(
-            ports.http,
-            expected_host_id.as_deref(),
-        );
+
+        let (
+            gpus,
+            lan_addresses,
+            (tailscale_health, tailscale_ip),
+            (engine_probe, svc_snap),
+            firewall_health,
+            (has_physical_display, vdd_info),
+        ) = std::thread::scope(|scope| {
+            let gpu_h = scope.spawn(detect_gpus);
+            let lan_h = scope.spawn(detect_lan_ipv4);
+            let ts_h = scope.spawn(probe_tailscale);
+            let fw_h = scope.spawn(|| probe_firewall(ports.http));
+            let vdd_h = scope.spawn(|| {
+                (
+                    crate::companion::has_active_physical_display(),
+                    crate::virtual_devices::inspect_vdd(None),
+                )
+            });
+            let engine_probe = crate::service_control::probe_local_stream_engine(
+                ports.http,
+                expected_host_id.as_deref(),
+            );
+            let svc_snap = crate::service_control::guardian_check();
+            (
+                gpu_h.join().unwrap_or_default(),
+                lan_h.join().unwrap_or_default(),
+                ts_h.join().unwrap_or_else(|_| {
+                    (
+                        ComponentHealth::new("Tailscale", ComponentState::Missing, "Tailscale probe panicked", None),
+                        None,
+                    )
+                }),
+                (engine_probe, svc_snap),
+                fw_h.join().unwrap_or_else(|_| {
+                    ComponentHealth::new("Windows Firewall", ComponentState::Unknown, "Firewall probe panicked", None)
+                }),
+                vdd_h.join().unwrap_or_else(|_| (false, crate::virtual_devices::VddDeviceInfo::default())),
+            )
+        });
         let endpoint_ready = engine_probe.verified;
-        let svc_snap = crate::service_control::guardian_check();
         let svc_running =
             svc_snap.installed && svc_snap.state == crate::service_control::ServiceRunState::Running;
         let engine_ready = endpoint_ready && svc_running;
@@ -135,9 +167,7 @@ impl HostDiagnosticsService {
             None,
         ));
 
-        let firewall = Some(probe_firewall(ports.http));
-        let has_physical_display = crate::companion::has_active_physical_display();
-        let vdd_info = crate::virtual_devices::inspect_vdd(None);
+        let firewall = Some(firewall_health);
         let display = Some(
             if crate::companion::is_host_display_ready(has_physical_display, vdd_info.installed) {
                 let summary = match (has_physical_display, vdd_info.installed) {
@@ -356,6 +386,13 @@ fn detect_gpus() -> Vec<GpuInfo> {
     if !cfg!(windows) {
         return Vec::new();
     }
+    #[cfg(windows)]
+    {
+        let reg_gpus = detect_gpus_from_registry();
+        if !reg_gpus.is_empty() {
+            return reg_gpus;
+        }
+    }
     let mut cmd = Command::new(system_powershell_exe());
     cmd.args([
         "-NoProfile",
@@ -363,7 +400,7 @@ fn detect_gpus() -> Vec<GpuInfo> {
         "-Command",
         "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join \"`n\"",
     ]);
-    let Some(output) = run_command_with_timeout(cmd, SUBPROCESS_TIMEOUT) else {
+    let Some(output) = run_command_with_timeout(cmd, Duration::from_millis(2000)) else {
         return Vec::new();
     };
     if !output.status.success() {
@@ -375,6 +412,102 @@ fn detect_gpus() -> Vec<GpuInfo> {
         .filter(|l| !l.is_empty())
         .map(GpuInfo::classify)
         .collect()
+}
+
+#[cfg(windows)]
+fn detect_gpus_from_registry() -> Vec<GpuInfo> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
+        KEY_READ, REG_SZ,
+    };
+
+    struct RegKey(HKEY);
+    impl Drop for RegKey {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { RegCloseKey(self.0) };
+            }
+        }
+    }
+
+    let subkey: Vec<u16> = std::ffi::OsStr::new(
+        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}",
+    )
+    .encode_wide()
+    .chain(Some(0))
+    .collect();
+    let mut class_key: HKEY = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut class_key) }
+        != ERROR_SUCCESS
+        || class_key.is_null()
+    {
+        return Vec::new();
+    }
+    let _class_guard = RegKey(class_key);
+    let value_name: Vec<u16> = std::ffi::OsStr::new("DriverDesc")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut gpus = Vec::new();
+    for idx in 0..64u32 {
+        let mut name_buf = [0u16; 128];
+        let mut name_len = name_buf.len() as u32;
+        if unsafe {
+            RegEnumKeyExW(
+                class_key,
+                idx,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } != ERROR_SUCCESS
+        {
+            break;
+        }
+        let child_name = &name_buf[..name_len as usize];
+        if !child_name.iter().all(|c| (*c >= b'0' as u16) && (*c <= b'9' as u16)) {
+            continue;
+        }
+        let mut adapter_key: HKEY = std::ptr::null_mut();
+        let mut child_nul = child_name.to_vec();
+        child_nul.push(0);
+        if unsafe { RegOpenKeyExW(class_key, child_nul.as_ptr(), 0, KEY_READ, &mut adapter_key) }
+            != ERROR_SUCCESS
+            || adapter_key.is_null()
+        {
+            continue;
+        }
+        let _adapter_guard = RegKey(adapter_key);
+        let mut reg_type = 0u32;
+        let mut buf = vec![0u16; 256];
+        let mut bytes = (buf.len() * 2) as u32;
+        if unsafe {
+            RegQueryValueExW(
+                adapter_key,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        } == ERROR_SUCCESS
+            && reg_type == REG_SZ
+            && bytes >= 2
+        {
+            let words = (bytes as usize / 2).min(buf.len());
+            let end = buf[..words].iter().position(|&c| c == 0).unwrap_or(words);
+            let desc = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+            if !desc.is_empty() {
+                gpus.push(GpuInfo::classify(&desc));
+            }
+        }
+    }
+    gpus
 }
 
 /// Returns `true` if `ip` is a valid local/LAN/Tailscale IPv4 hint address,
@@ -776,10 +909,225 @@ pub fn detect_lan_ipv4() -> Vec<String> {
     filter_lan_ipv4_candidates(candidates)
 }
 
+#[cfg(windows)]
+fn is_running_elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return true;
+    }
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut needed,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    ok == 0 || elevation.TokenIsElevated != 0
+}
+
+#[cfg(windows)]
+fn is_safe_non_reparse_chain(path: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    };
+
+    for ancestor in path.ancestors() {
+        if ancestor.parent().is_none() {
+            break;
+        }
+        let w: Vec<u16> = ancestor.as_os_str().encode_wide().chain(Some(0)).collect();
+        let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+        if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn is_trusted_tailscale_exe(candidate: &std::path::Path, from_local_appdata: bool) -> bool {
+    if !candidate.is_file() || !is_safe_non_reparse_chain(candidate) {
+        return false;
+    }
+    if !from_local_appdata {
+        return true;
+    }
+    if is_running_elevated() {
+        return false;
+    }
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, EqualSid, GetAce, GetAclInformation, WinAuthenticatedUserSid,
+        WinBuiltinUsersSid, WinWorldSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID,
+    };
+
+    const WRITE_MASK: u32 = 0x4000_0000
+        | 0x1000_0000
+        | 0x0008_0000
+        | 0x0004_0000
+        | 0x0000_0002
+        | 0x0000_0004
+        | 0x0000_0100;
+
+    let path_not_publicly_writable = |target: &std::path::Path| -> bool {
+        let w: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        if unsafe {
+            GetNamedSecurityInfoW(
+                w.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        } != ERROR_SUCCESS
+        {
+            return false;
+        }
+        struct SdGuard(PSECURITY_DESCRIPTOR);
+        impl Drop for SdGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { LocalFree(self.0 as HLOCAL) };
+                }
+            }
+        }
+        let _sd = SdGuard(sd);
+        if dacl.is_null() {
+            return false;
+        }
+        let mut untrusted = Vec::new();
+        for wk in [WinWorldSid, WinBuiltinUsersSid, WinAuthenticatedUserSid] {
+            let mut sz = 68u32;
+            let mut buf = vec![0u8; sz as usize];
+            if unsafe {
+                CreateWellKnownSid(wk, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut sz)
+            } != 0
+            {
+                untrusted.push(buf);
+            }
+        }
+        let mut info = ACL_SIZE_INFORMATION::default();
+        if unsafe {
+            GetAclInformation(
+                dacl.cast(),
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return false;
+        }
+        for idx in 0..info.AceCount {
+            let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+            if unsafe { GetAce(dacl.cast(), idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                continue;
+            }
+            let hdr = unsafe { &*ace_ptr.cast::<ACE_HEADER>() };
+            if hdr.AceType == 0 {
+                let ace = unsafe { &*ace_ptr.cast::<ACCESS_ALLOWED_ACE>() };
+                if (ace.Mask & WRITE_MASK) == 0 {
+                    continue;
+                }
+                let sid = (&ace.SidStart as *const u32) as PSID;
+                if untrusted
+                    .iter()
+                    .any(|u| unsafe { EqualSid(sid, u.as_ptr().cast_mut().cast()) } != 0)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    candidate
+        .parent()
+        .is_some_and(|parent| path_not_publicly_writable(parent) && path_not_publicly_writable(candidate))
+}
+
+fn resolve_tailscale_executable() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(base) = std::env::var(var) {
+                if !base.trim().is_empty() {
+                    let candidate = PathBuf::from(base).join("Tailscale").join("tailscale.exe");
+                    if is_trusted_tailscale_exe(&candidate, false) {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        if !is_running_elevated() {
+            if let Ok(base) = std::env::var("LOCALAPPDATA") {
+                if !base.trim().is_empty() {
+                    let candidate = PathBuf::from(base).join("Tailscale").join("tailscale.exe");
+                    if is_trusted_tailscale_exe(&candidate, true) {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        let default = PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe");
+        is_trusted_tailscale_exe(&default, false).then_some(default)
+    }
+    #[cfg(not(windows))]
+    {
+        for candidate in [
+            "/usr/bin/tailscale",
+            "/usr/local/bin/tailscale",
+            "/opt/homebrew/bin/tailscale",
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+}
+
 pub(crate) fn probe_tailscale() -> (ComponentHealth, Option<String>) {
-    let mut cmd = Command::new("tailscale");
+    let Some(exe) = resolve_tailscale_executable() else {
+        return (
+            ComponentHealth::new(
+                "Tailscale",
+                ComponentState::Missing,
+                "Tailscale CLI not found or timed out",
+                None,
+            ),
+            None,
+        );
+    };
+    let mut cmd = Command::new(exe);
     cmd.args(["status", "--json", "--peers=false"]);
-    let Some(output) = run_command_with_timeout(cmd, SUBPROCESS_TIMEOUT) else {
+    let Some(output) = run_command_with_timeout(cmd, Duration::from_millis(2000)) else {
         return (
             ComponentHealth::new(
                 "Tailscale",
@@ -865,7 +1213,9 @@ pub fn parse_probe_target(target: &str, default_port: u16) -> Result<String, Str
     }
     let colon_count = trimmed.bytes().filter(|&b| b == b':').count();
     if colon_count == 1 {
-        let (host, port_str) = trimmed.split_once(':').unwrap();
+        let Some((host, port_str)) = trimmed.split_once(':') else {
+            return Err(format!("Invalid port in target: {trimmed}"));
+        };
         if host.trim().is_empty() {
             return Err(format!("Invalid port in target: {trimmed}"));
         }
@@ -1148,7 +1498,7 @@ fn probe_firewall(http_port: u16) -> ComponentHealth {
     );
     let mut cmd = Command::new(system_powershell_exe());
     cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script]);
-    let Some(output) = run_command_with_timeout(cmd, Duration::from_secs(10)) else {
+    let Some(output) = run_command_with_timeout(cmd, Duration::from_millis(2500)) else {
         return ComponentHealth::new(
             "Windows Firewall",
             ComponentState::Unknown,
@@ -1360,5 +1710,24 @@ mod tests {
         );
         assert_eq!(blocked.code.as_deref(), Some("FIREWALL_BLOCKED"));
         assert_eq!(blocked.state, ComponentState::NeedsAttention);
+    }
+
+    #[test]
+    fn diagnostics_check_finishes_within_local_access_ipc_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-diag-perf-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let start = Instant::now();
+        let snap = HostDiagnosticsService::new(HostConfig::new(dir.clone())).check();
+        let elapsed = start.elapsed();
+        assert!(!snap.checked_at.is_empty());
+        assert!(
+            elapsed < Duration::from_millis(3500),
+            "HostDiagnosticsService::check took {elapsed:?}, exceeding LocalAccess budget"
+        );
     }
 }

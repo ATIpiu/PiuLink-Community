@@ -58,6 +58,10 @@ impl Authority {
         })
     }
 
+    fn state_lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn host_pin(&self) -> &str {
         &self.host_pin
     }
@@ -67,28 +71,19 @@ impl Authority {
     }
 
     pub fn is_once_owner(&self, owner: &[u8; 32]) -> bool {
-        self.state.lock().unwrap().once_devices.contains_key(owner)
+        self.state_lock().once_devices.contains_key(owner)
     }
 
     pub fn has_password(&self) -> bool {
-        self.state.lock().unwrap().settings.password.is_some()
+        self.state_lock().settings.password.is_some()
     }
 
     pub fn current_password(&self) -> Option<Zeroizing<String>> {
-        self.state
-            .lock()
-            .unwrap()
-            .current_password
-            .clone()
+        self.state_lock().current_password.clone()
     }
 
-    pub fn has_active_grant(
-        &self,
-        owner: [u8; 32],
-        local: crate::listener::HostAddress,
-        remote: crate::listener::HostAddress,
-    ) -> bool {
-        let mut state = self.state.lock().unwrap();
+    pub fn has_active_grant(&self, owner: [u8; 32], local: crate::listener::HostAddress, remote: crate::listener::HostAddress) -> bool {
+        let mut state = self.state_lock();
         let now = Instant::now();
         state.purge(now);
         state.permits.values().any(|permit| {
@@ -108,7 +103,7 @@ impl Authority {
 
     pub fn verify_local_password(&self, candidate: &str) -> std::result::Result<(), &'static str> {
         let (verifier, now) = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state_lock();
             let now = Instant::now();
             state.purge(now);
             let Some(verifier) = state.settings.password.clone() else {
@@ -120,11 +115,11 @@ impl Authority {
             (verifier, now)
         };
         if verifier.matches(candidate) {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state_lock();
             state.failed_local_passwords.clear();
             return Ok(());
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         state.purge(now);
         state.failed_local_passwords.push_back(now);
         Err("连接密码不正确，请重试。")
@@ -133,7 +128,7 @@ impl Authority {
     pub fn configure(&self, enabled: bool, password: Option<&str>) -> Result<()> {
         ensure!(enabled, "device access is always enabled");
         let derived = password.map(Password::derive).transpose()?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         if state.settings.enabled && derived.is_none() && self.path.exists() {
             return Ok(());
         }
@@ -186,7 +181,7 @@ impl Authority {
     }
 
     fn mint_for(&self, route: InvitationRoute) -> Result<Zeroizing<[u8; 32]>> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         ensure!(state.settings.enabled, "device access is disabled");
         let mut secret = Zeroizing::new([0; 32]);
         OsRng.fill_bytes(&mut *secret);
@@ -200,32 +195,33 @@ impl Authority {
     }
 
     pub fn close_invitation(&self) {
-        self.state.lock().unwrap().close_invitation();
+        self.state_lock().close_invitation();
     }
 
     pub fn tunnel_active(&self) -> bool {
-        self.state.lock().unwrap().tunnel_active(Instant::now())
+        self.state_lock().tunnel_active(Instant::now())
     }
 
     pub fn renew_tunnel_invitation(&self) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         let now = Instant::now();
         if !state.tunnel_active(now) {
             return false;
         }
-        state.invitation.as_mut().unwrap().expires = now + INVITATION_LIFETIME;
-        true
+        if let Some(ref mut inv) = state.invitation {
+            inv.expires = now + INVITATION_LIFETIME;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn route_enabled(&self, channel: Channel) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .route_enabled(channel, Instant::now())
+        self.state_lock().route_enabled(channel, Instant::now())
     }
 
     pub fn invitation_active(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state_lock();
         state.settings.enabled
             && state
                 .invitation
@@ -235,11 +231,11 @@ impl Authority {
 
     #[cfg(test)]
     pub(super) fn clear_pending(&self) {
-        self.state.lock().unwrap().clear_pending();
+        self.state_lock().clear_pending();
     }
 
     pub fn trusted_devices(&self) -> Vec<TrustedDevice> {
-        let state = self.state.lock().unwrap();
+        let state = self.state_lock();
         let mut devices: Vec<_> = state
             .settings
             .devices
@@ -264,7 +260,7 @@ impl Authority {
     pub fn grant_trust(&self, fingerprint: &str) -> Result<()> {
         let normalized = fingerprint.trim().to_ascii_uppercase();
         ensure!(is_token(&normalized), "Invalid device fingerprint");
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         ensure!(
             state.settings.password.is_some(),
             "未设置连接密码时无法永久信任设备。"
@@ -288,7 +284,11 @@ impl Authority {
             })
             .map(|(owner, _)| *owner)
             .context("Device is not registered")?;
-        let mut promoted = state.once_devices.get(&once_owner).unwrap().clone();
+        let mut promoted = state
+            .once_devices
+            .get(&once_owner)
+            .context("Device is not registered")?
+            .clone();
         promoted.trusted = true;
         let p_name = promoted.name.trim().to_owned();
         if !p_name.is_empty()
@@ -311,7 +311,7 @@ impl Authority {
     /// Grants permanent passwordless trust to an already-paired client by its
     /// TLS certificate SHA-256, enrolling a device-access record if none exists yet.
     pub fn grant_trust_for_paired(&self, certificate: [u8; 32], name: &str) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         ensure!(
             state.settings.password.is_some(),
             "未设置连接密码时无法永久信任设备。"
@@ -360,7 +360,7 @@ impl Authority {
     pub fn revoke_trust(&self, fingerprint: &str) -> Result<[u8; 32]> {
         let normalized = fingerprint.trim().to_ascii_uppercase();
         ensure!(is_token(&normalized), "Invalid trusted device fingerprint");
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         let mut next = state.settings.clone();
         let device = next
             .devices
@@ -381,7 +381,7 @@ impl Authority {
     }
 
     pub fn revoke(&self, owner: [u8; 32]) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         if state
             .settings
             .devices
@@ -400,7 +400,7 @@ impl Authority {
     }
 
     pub fn revoke_all(&self) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         state.clear_pending();
         state.close_invitation();
         state.once_devices.clear();
@@ -418,7 +418,7 @@ impl Authority {
     }
 
     pub fn approval_id_pending(&self, id: Uuid) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         state.purge(Instant::now());
         state
             .entries
@@ -427,7 +427,7 @@ impl Authority {
     }
 
     pub fn begin(&self, channel: Channel, allow_approval: bool) -> Option<Challenge> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         let now = Instant::now();
         state.purge(now);
         let allow_approval = allow_approval
@@ -458,11 +458,11 @@ impl Authority {
     }
 
     pub fn end(&self, id: Uuid) {
-        self.state.lock().unwrap().entries.remove(&id);
+        self.state_lock().entries.remove(&id);
     }
 
     pub fn evaluate(&self, challenge: &Challenge, proof: Proof) -> Result<Outcome> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         state.purge(Instant::now());
         if !state.settings.enabled {
             return Ok(Outcome::reject("Unavailable"));
@@ -473,7 +473,9 @@ impl Authority {
         if !matches!(entry.stage, Stage::Challenge) || entry.nonce != challenge.nonce {
             return Ok(Outcome::reject("ProofRejected"));
         }
-        let mut entry = state.entries.remove(&challenge.id).unwrap();
+        let Some(mut entry) = state.entries.remove(&challenge.id) else {
+            return Ok(Outcome::reject("ProofRejected"));
+        };
         let Some(key) = verified_key(&proof, &self.host_pin, &entry.nonce, &entry.channel.owner)
         else {
             return Ok(Outcome::reject("ProofRejected"));
@@ -563,7 +565,7 @@ impl Authority {
 
         let verified = verifier.matches(password);
         let now = Instant::now();
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         state.verifying_passwords -= 1;
         state.purge(now);
         let Some(entry) = state.entries.remove(&challenge.id) else {
@@ -589,7 +591,7 @@ impl Authority {
     }
 
     pub fn decide(&self, approval: Approval, decision: Decision) -> Result<Outcome> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         state.purge(Instant::now());
         let Some(entry) = state.entries.get(&approval.id) else {
             return Ok(Outcome::reject("ApprovalInterrupted"));
@@ -598,7 +600,9 @@ impl Authority {
             return Ok(Outcome::reject("ApprovalInterrupted"));
         };
         let mut device = device.clone();
-        let entry = state.entries.remove(&approval.id).unwrap();
+        let Some(entry) = state.entries.remove(&approval.id) else {
+            return Ok(Outcome::reject("ApprovalInterrupted"));
+        };
         let method = match decision {
             Decision::Once => "once",
             Decision::Trust => {
@@ -620,7 +624,7 @@ impl Authority {
     ) -> Result<Reply> {
         let id = enrollment.id;
         let (device, method) = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state_lock();
             let now = Instant::now();
             state.purge(now);
             let Some(entry) = state.entries.get(&id) else {
@@ -634,7 +638,9 @@ impl Authority {
                 return Ok(Reply::new("InviteRequired"));
             }
             let (device, method) = (device.clone(), *method);
-            state.entries.get_mut(&id).unwrap().stage = Stage::Enrolling(device.clone());
+            if let Some(entry_mut) = state.entries.get_mut(&id) {
+                entry_mut.stage = Stage::Enrolling(device.clone());
+            }
             (device, method)
         };
         if let Err(error) = register(&device.name) {
@@ -643,7 +649,7 @@ impl Authority {
         }
 
         let now = Instant::now();
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         state.purge(now);
         let Some(entry) = state.entries.remove(&id) else {
             return Ok(Reply::new("Unavailable"));
@@ -707,7 +713,7 @@ impl Authority {
     }
 
     pub fn reserve(&self, token: &str, channel: Channel, request: Uuid) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         state.purge(Instant::now());
         if !state.settings.enabled
             || !state.route_enabled(channel, Instant::now())
@@ -727,7 +733,7 @@ impl Authority {
     }
 
     pub fn consume(&self, token: &str, channel: Channel, request: Uuid) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state_lock();
         state.purge(Instant::now());
         if !state.settings.enabled
             || !state.route_enabled(channel, Instant::now())

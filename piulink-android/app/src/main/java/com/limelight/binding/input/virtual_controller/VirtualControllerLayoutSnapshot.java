@@ -112,11 +112,13 @@ public final class VirtualControllerLayoutSnapshot {
     }
 
     private static int resolveSafeInsetLeft(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return 0;
         DisplayCutout cutout = displayCutout(context);
         return cutout == null ? 0 : cutout.getSafeInsetLeft();
     }
 
     private static int resolveSafeInsetRight(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return 0;
         DisplayCutout cutout = displayCutout(context);
         return cutout == null ? 0 : cutout.getSafeInsetRight();
     }
@@ -131,8 +133,10 @@ public final class VirtualControllerLayoutSnapshot {
 
     private static int resolveBottomClearance(Context context) {
         int safeBottom = 0;
-        DisplayCutout cutout = displayCutout(context);
-        if (cutout != null) safeBottom = cutout.getSafeInsetBottom();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            DisplayCutout cutout = displayCutout(context);
+            if (cutout != null) safeBottom = cutout.getSafeInsetBottom();
+        }
 
         int barClearance = 0;
         if (context instanceof Activity) {

@@ -6,8 +6,8 @@ use piulink_macos_player::{
     bridge::{is_retryable_error, is_retryable_termination, MacPlatformBridge},
     config::{parse_cli_args, CliAction, PlayerConfig},
     gamestream::{
-        authorize_device_access, fetch_app_list, negotiate_stream_session, quit_remote_app,
-        sign_device_access_proof, ClientIdentity,
+        authorize_device_access_with_pin, fetch_app_list_with_pin, negotiate_stream_session,
+        pair_and_pin_host, quit_remote_app_with_pin, sign_device_access_proof, ClientIdentity,
     },
     ipc::{AutoFitStreamRequest, IpcBridge, IpcCommand, TelemetryMessage},
     keymap::{detect_hotkey, mac_keycode_to_moonlight_vk, PlayerHotkey},
@@ -192,9 +192,37 @@ fn build_start_params(cfg: &PlayerConfig) -> StartParams {
 fn send_shortcut_chord(modifiers: i32, keycode: i32) {
     let vk = keycode as i16;
     let mods = modifiers as i8;
+    struct ModifierCleanupGuard {
+        mods: i8,
+        vk: i16,
+        disarmed: bool,
+    }
+    impl Drop for ModifierCleanupGuard {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                session::send_keyboard_input(self.vk, 0x04, 0, 0);
+                for (bit, mod_vk) in [(0x08i8, 0x5Bi16), (0x04, 0xA4), (0x01, 0xA0), (0x02, 0xA2)] {
+                    if (self.mods & bit) != 0 {
+                        session::send_keyboard_input((0x8000u16 as i16) | mod_vk, 0x04, 0, 0);
+                    }
+                }
+            }
+        }
+    }
+    let mut guard = ModifierCleanupGuard {
+        mods,
+        vk,
+        disarmed: false,
+    };
     session::send_keyboard_input(vk, 0x03, mods, 0);
     thread::sleep(Duration::from_millis(25));
     session::send_keyboard_input(vk, 0x04, 0, 0);
+    for (bit, mod_vk) in [(0x08i8, 0x5Bi16), (0x04, 0xA4), (0x01, 0xA0), (0x02, 0xA2)] {
+        if (mods & bit) != 0 {
+            session::send_keyboard_input((0x8000u16 as i16) | mod_vk, 0x04, 0, 0);
+        }
+    }
+    guard.disarmed = true;
 }
 
 fn format_toolbar_status(width: u32, height: u32, fps: u16, view_only: bool) -> String {
@@ -704,13 +732,21 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
             }
         }
 
-        thread::sleep(Duration::from_millis(4));
+        let poll_sleep_ms = if window.is_some() { 2 } else { 4 };
+        thread::sleep(Duration::from_millis(poll_sleep_ms));
     }
 
     let snap = bridge.snapshot(current_rtt_ms());
-    if host_cursor_hidden_sent {
-        let _ = session::send_piulink_control(2, 0);
-        thread::sleep(Duration::from_millis(20));
+    let control_alive = bridge.terminated_code().is_none() && snap.connection_started;
+    if control_alive {
+        // Release any lingering modifier keys on clean disconnect.
+        for mod_vk in [0xA2i16, 0xA0, 0xA4, 0x5B] {
+            session::send_keyboard_input((0x8000u16 as i16) | mod_vk, 0x04, 0, 0);
+        }
+        if host_cursor_hidden_sent {
+            let _ = session::send_piulink_control(2, 0);
+            thread::sleep(Duration::from_millis(20));
+        }
     }
     session::stop_connection();
 
@@ -776,6 +812,7 @@ fn main() -> ExitCode {
         Ok(CliAction::AccessAuthorize {
             target,
             request_approval,
+            host_pin,
         }) => {
             let (host, port) = if let Some((h, p)) = target.rsplit_once(':') {
                 if let Ok(port_num) = p.parse::<u16>() {
@@ -789,11 +826,12 @@ fn main() -> ExitCode {
             let password = std::env::var("PIULINK_ACCESS_PASSWORD")
                 .ok()
                 .filter(|s| !s.is_empty());
-            match authorize_device_access(
+            match authorize_device_access_with_pin(
                 &host,
                 port,
                 password.as_deref(),
                 request_approval,
+                host_pin.as_deref(),
                 Duration::from_secs(6),
             ) {
                 Ok(val) => {
@@ -806,38 +844,40 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(CliAction::ListApps { target }) => match fetch_app_list(&target, Duration::from_secs(5)) {
-            Ok(apps) => {
-                for app in apps {
-                    println!("{}", app.title);
+        Ok(CliAction::ListApps { target, host_pin }) => {
+            match fetch_app_list_with_pin(&target, host_pin.as_deref(), Duration::from_secs(5)) {
+                Ok(apps) => {
+                    for app in apps {
+                        println!("{}", app.title);
+                    }
+                    ExitCode::SUCCESS
                 }
-                ExitCode::SUCCESS
+                Err(err) => {
+                    eprintln!("PiuLinkStream: list failed: {err}");
+                    ExitCode::FAILURE
+                }
             }
-            Err(err) => {
-                eprintln!("PiuLinkStream: list failed: {err}");
-                ExitCode::FAILURE
-            }
-        },
-        Ok(CliAction::QuitApp { target }) => match quit_remote_app(&target, Duration::from_secs(5)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("PiuLinkStream: quit failed: {err}");
-                ExitCode::FAILURE
+        }
+        Ok(CliAction::QuitApp { target, host_pin }) => {
+            match quit_remote_app_with_pin(&target, host_pin.as_deref(), Duration::from_secs(5)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("PiuLinkStream: quit failed: {err}");
+                    ExitCode::FAILURE
+                }
             }
         },
         Ok(CliAction::PairHost { target, pin }) => {
-            // Ensure client TLS identity is initialized; PIN pairing is handled via Host companion / PiuLink UI
-            match ClientIdentity::load_or_create() {
-                Ok(id) => {
+            match pair_and_pin_host(&target, pin.as_deref(), Duration::from_secs(6)) {
+                Ok(host_pin) => {
                     eprintln!(
-                        "PiuLinkStream: client identity ready ({}) for target {target} (pin: {})",
-                        &id.fingerprint[..16],
-                        pin.as_deref().unwrap_or("none")
+                        "PiuLinkStream: paired & pinned host {target} (fp: {}...)",
+                        &host_pin[..16]
                     );
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("PiuLinkStream: pair init failed: {err}");
+                    eprintln!("PiuLinkStream: pair failed: {err:#}");
                     ExitCode::FAILURE
                 }
             }
@@ -849,9 +889,10 @@ fn main() -> ExitCode {
             }
             let quit_after = cfg.quit_after;
             let endpoint = cfg.endpoint.clone();
+            let host_pin = cfg.host_pin.clone();
             let code = run_session(*cfg);
             if quit_after {
-                let _ = quit_remote_app(&endpoint, Duration::from_secs(4));
+                let _ = quit_remote_app_with_pin(&endpoint, host_pin.as_deref(), Duration::from_secs(4));
             }
             code
         }

@@ -50,9 +50,15 @@
                 @{@"icon": @"rectangle.bottomthird.inset.filled", @"title": @"底部可折叠快捷栏", @"detail": @"点 ⌄ 收起、拖 ↕ 调整高度；Ctrl/Alt/Shift/Win 支持粘滞组合，长按自定义键可删除"},
                 @{@"icon": @"square.grid.2x2", @"title": @"自定义屏幕按键", @"detail": @"在输入菜单开启编辑后自由摆放按键并调节大小与透明度，支持与视角滑动同时多点触控"},
                 @{@"icon": @"gamecontroller", @"title": @"虚拟手柄与 WASD", @"detail": @"支持在输入菜单编辑虚拟手柄位置/缩放/透明度，自动适配安全区与横竖屏"},
-                @{@"icon": @"slider.horizontal.3", @"title": @"悬浮球与画面设置", @"detail": @"支持闲置自动半透明、隐藏左右悬浮按钮、自由切换横屏/竖屏/自动旋转"},
+                @{@"icon": @"slider.horizontal.3", @"title": @"悬浮球与画面设置", @"detail": @"支持闲置自动半透明、隐藏左右悬浮按钮（隐藏左侧球后可从屏幕左边缘右滑唤出菜单）、自由切换横屏/竖屏/自动旋转"},
             ],
         },
+    ];
+}
+
+- (NSArray<UIKeyCommand *> *)keyCommands {
+    return @[
+        [UIKeyCommand keyCommandWithInput:UIKeyInputEscape modifierFlags:0 action:@selector(closeTapped)],
     ];
 }
 

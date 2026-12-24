@@ -4,21 +4,26 @@ use crate::{
 };
 use rusty_enet::{PacketReceived, Socket, SocketOptions, MTU_MAX};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::{SocketAddr, UdpSocket},
+    time::{Duration, Instant},
 };
 mod qos;
 mod shared;
 use qos::{Decision, Handshake};
 pub(crate) use shared::{ControlHost, Endpoint, Incoming};
 
+const MAX_MIGRATED_PEERS: usize = 256;
+const MIGRATED_PEER_TTL: Duration = Duration::from_secs(10 * 60);
+
 struct ControlSocket<'a> {
     socket: &'a UdpSocket,
     registered: HashMap<SocketAddr, usize>,
     clients: HashMap<SocketAddr, usize>,
     allowed_tokens: HashSet<u32>,
-    migrated_peers: HashSet<SocketAddr>,
+    migrated_peers: HashMap<SocketAddr, Instant>,
+    migrated_order: VecDeque<(SocketAddr, Instant)>,
     tags: HashMap<SocketAddr, PeerQos<'a>>,
 }
 
@@ -34,9 +39,37 @@ impl<'a> ControlSocket<'a> {
             registered: HashMap::new(),
             clients: HashMap::new(),
             allowed_tokens: HashSet::new(),
-            migrated_peers: HashSet::new(),
+            migrated_peers: HashMap::new(),
+            migrated_order: VecDeque::new(),
             tags: HashMap::new(),
         }
+    }
+
+    fn prune_and_insert_migrated_peer(&mut self, peer: SocketAddr, now: Instant) {
+        while let Some(&(oldest_peer, seen_at)) = self.migrated_order.front() {
+            if now.duration_since(seen_at) >= MIGRATED_PEER_TTL
+                || self.migrated_peers.len() >= MAX_MIGRATED_PEERS
+            {
+                self.migrated_order.pop_front();
+                if self.migrated_peers.get(&oldest_peer).copied() == Some(seen_at) {
+                    self.migrated_peers.remove(&oldest_peer);
+                }
+            } else {
+                break;
+            }
+        }
+        self.migrated_peers.insert(peer, now);
+        self.migrated_order.push_back((peer, now));
+        if self.migrated_order.len() > MAX_MIGRATED_PEERS * 2 {
+            self.migrated_order
+                .retain(|(p, t)| self.migrated_peers.get(p).copied() == Some(*t));
+        }
+    }
+
+    fn is_migrated_peer(&self, peer: &SocketAddr, now: Instant) -> bool {
+        self.migrated_peers
+            .get(peer)
+            .is_some_and(|seen| now.duration_since(*seen) < MIGRATED_PEER_TTL)
     }
 
     fn register_token(&mut self, token: u32) {
@@ -92,7 +125,7 @@ impl<'a> ControlSocket<'a> {
 
     fn retain_peers(&mut self, live: &HashSet<SocketAddr>) {
         self.tags.retain(|peer, _| live.contains(peer));
-        self.migrated_peers.retain(|peer| live.contains(peer));
+        self.migrated_peers.retain(|peer, _| live.contains(peer));
     }
 }
 
@@ -151,11 +184,12 @@ impl Socket for ControlSocket<'_> {
 
     fn send(&mut self, peer: SocketAddr, packet: &[u8]) -> io::Result<usize> {
         let addr = HostAddress::from(peer).with_port(0);
-        if !self.registered.contains_key(&addr) && !self.migrated_peers.contains(&peer) {
+        let now = Instant::now();
+        let migrated = self.is_migrated_peer(&peer, now);
+        if !self.registered.contains_key(&addr) && !migrated {
             return Ok(packet.len());
         }
-        let verify = (self.clients.contains_key(&addr) || self.migrated_peers.contains(&peer))
-            && verification(packet);
+        let verify = (self.clients.contains_key(&addr) || migrated) && verification(packet);
         let mut tag = verify.then(|| {
             self.tags.entry(peer).or_insert_with(|| PeerQos {
                 handshake: Handshake::Starting,
@@ -198,12 +232,13 @@ impl Socket for ControlSocket<'_> {
             match self.socket.recv_from(buffer) {
                 Ok((size, peer)) => {
                     let addr = HostAddress::from(peer).with_port(0);
-                    if !self.registered.contains_key(&addr) && !self.migrated_peers.contains(&peer)
+                    let now = Instant::now();
+                    if !self.registered.contains_key(&addr) && !self.is_migrated_peer(&peer, now)
                     {
                         if extract_enet_connect_data(&buffer[..size])
                             .is_some_and(|token| self.allowed_tokens.contains(&token))
                         {
-                            self.migrated_peers.insert(peer);
+                            self.prune_and_insert_migrated_peer(peer, now);
                         } else {
                             continue;
                         }

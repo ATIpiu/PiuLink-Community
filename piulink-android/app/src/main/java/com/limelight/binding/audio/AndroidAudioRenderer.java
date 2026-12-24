@@ -21,7 +21,32 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     private AudioTrack track;
     private volatile boolean released;
+    private static volatile boolean noisyMuted;
+    private static volatile AndroidAudioRenderer activeInstance;
     private java.nio.ByteBuffer legacyWriteBuffer;
+
+    public static void setNoisyMuted(boolean muted) {
+        noisyMuted = muted;
+        AndroidAudioRenderer current = activeInstance;
+        if (current != null) {
+            current.applyVolume();
+        }
+    }
+
+    public static boolean isNoisyMuted() {
+        return noisyMuted;
+    }
+
+    private void applyVolume() {
+        synchronized (trackLock) {
+            if (!released && track != null) {
+                try {
+                    track.setVolume(noisyMuted ? 0.0f : 1.0f);
+                } catch (IllegalStateException ignored) {
+                }
+            }
+        }
+    }
 
     public AndroidAudioRenderer(Context context, boolean enableAudioFx) {
         this.context = context;
@@ -184,6 +209,9 @@ public class AndroidAudioRenderer implements AudioRenderer {
                 // Couldn't create any audio track for playback
                 return -2;
             }
+            noisyMuted = false;
+            activeInstance = this;
+            applyVolume();
         }
 
         return 0;
@@ -191,41 +219,22 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     @Override
     public void playDecodedAudio(short[] audioData) {
-        if (released || audioData == null || audioData.length == 0) {
+        if (released || noisyMuted || audioData == null || audioData.length == 0) {
             return;
         }
         // This callback runs on the native UDP receive worker. Leave excess audio behind
         // when the device buffer is full so subsequent network packets remain current.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            int offset = 0;
-            int remaining = audioData.length;
-            for (int attempt = 0; attempt < 4 && remaining > 0; attempt++) {
-                int written;
-                synchronized (trackLock) {
-                    if (released || track == null) {
-                        return;
-                    }
-                    try {
-                        written = track.write(audioData, offset, remaining, AudioTrack.WRITE_NON_BLOCKING);
-                    } catch (IllegalStateException e) {
-                        return;
-                    }
+            // Single non-blocking write: drop overflow samples rather than sleeping on the
+            // UDP audio receive thread and accumulating latency.
+            synchronized (trackLock) {
+                if (released || track == null) {
+                    return;
                 }
-                if (written < 0) {
-                    break;
-                }
-                offset += written;
-                remaining -= written;
-                if (remaining > 0 && attempt < 3) {
-                    if (released) {
-                        return;
-                    }
-                    try {
-                        Thread.sleep(2);
-                    } catch (InterruptedException ignored) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    }
+                try {
+                    track.write(audioData, 0, audioData.length, AudioTrack.WRITE_NON_BLOCKING);
+                } catch (IllegalStateException e) {
+                    return;
                 }
             }
         } else {
@@ -287,6 +296,9 @@ public class AndroidAudioRenderer implements AudioRenderer {
     @Override
     public void cleanup() {
         released = true;
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
         synchronized (trackLock) {
             if (track != null) {
                 // Immediately drop all pending data

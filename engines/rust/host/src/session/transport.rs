@@ -184,7 +184,7 @@ impl Transport {
                     break;
                 }
             };
-            let Request { method, target, body, cseq, host, keep_alive } = request;
+            let Request { method, target, body, cseq, host, keep_alive, .. } = request;
             let mut extra = String::new();
             let mut payload = String::new();
             let mut play = false;
@@ -324,7 +324,7 @@ impl Transport {
                     self.control,
                     self.video,
                     key,
-                    mode.unwrap(),
+                    mode.context("missing negotiated stream mode")?,
                     self.output.as_deref(),
                     self.capture.as_deref(),
                     self.capture_adapter.as_deref(),

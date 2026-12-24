@@ -138,6 +138,20 @@ pub struct Release {
     pub map_sha256: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cdn_url: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub epoch: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub min_compatible_protocol_version: String,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ChannelWatermark {
+    epoch: u64,
+    version: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -475,6 +489,15 @@ fn check_catalog_bytes(
     channel: &str,
     installed: [u32; 3],
 ) -> Result<Option<Release>, String> {
+    check_catalog_bytes_with_watermark(data, channel, installed, None)
+}
+
+fn check_catalog_bytes_with_watermark(
+    data: &[u8],
+    channel: &str,
+    installed: [u32; 3],
+    watermark: Option<&ChannelWatermark>,
+) -> Result<Option<Release>, String> {
     let raw: serde_json::Value =
         serde_json::from_slice(data).map_err(|e| format!("invalid channels.json: {e}"))?;
     let obj = raw
@@ -498,10 +521,62 @@ fn check_catalog_bytes(
         || r.bytes < 1
         || r.bytes > MAX_SIZE
         || (!r.cdn_url.is_empty() && r.cdn_url != format!("{CDN}{}", release_path(RELEASE, &r)))
+        || (!r.min_compatible_protocol_version.is_empty()
+            && parse_version(&r.min_compatible_protocol_version).is_none())
     {
         return Err("invalid release metadata".into());
     }
+    if let Some(wm) = watermark {
+        let Some(wm_ver) = parse_version(&wm.version) else {
+            return Err("invalid persisted update watermark".into());
+        };
+        if (r.epoch, candidate) < (wm.epoch, wm_ver) {
+            return Err(format!(
+                "update rollback rejected for {channel}: candidate ({}, {}) < watermark ({}, {})",
+                r.epoch, r.version, wm.epoch, wm.version
+            ));
+        }
+    }
     Ok((candidate > installed).then_some(r))
+}
+
+fn watermark_path(channel_dir: &Path) -> PathBuf {
+    channel_dir.join(".watermark.json")
+}
+
+fn load_channel_watermark(channel_dir: &Path) -> Option<ChannelWatermark> {
+    let bytes = fs::read(watermark_path(channel_dir)).ok()?;
+    let wm: ChannelWatermark = serde_json::from_slice(&bytes).ok()?;
+    parse_version(&wm.version)?;
+    Some(wm)
+}
+
+fn save_channel_watermark(channel_dir: &Path, release: &Release) -> Result<(), String> {
+    let Some(candidate) = parse_version(&release.version) else {
+        return Err("invalid release version".into());
+    };
+    if let Some(existing) = load_channel_watermark(channel_dir) {
+        if let Some(existing_ver) = parse_version(&existing.version) {
+            if (release.epoch, candidate) < (existing.epoch, existing_ver) {
+                return Err("update rollback rejected against persisted watermark".into());
+            }
+            if (release.epoch, candidate) == (existing.epoch, existing_ver) {
+                return Ok(());
+            }
+        }
+    }
+    let wm = ChannelWatermark {
+        epoch: release.epoch,
+        version: release.version.clone(),
+    };
+    let bytes = serde_json::to_vec(&wm).map_err(|e| e.to_string())?;
+    let path = watermark_path(channel_dir);
+    let tmp = channel_dir.join(format!(".watermark-{}.tmp", uuid::Uuid::new_v4().simple()));
+    fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
 fn try_metadata_origins<T>(mut fetch: impl FnMut(&str) -> Result<T, String>) -> Result<T, String> {
@@ -773,18 +848,33 @@ fn prepare_inner(
     seed: &str,
     confirmed: Option<(&str, &str)>,
 ) -> Result<UpdateResult, String> {
-    let r = check(channel, installed)?.ok_or_else(|| "already up to date".to_string())?;
-    if let Some((ver, sha)) = confirmed {
-        if r.version != ver || r.sha256 != sha {
-            return Err("the available release changed; check for updates again".into());
-        }
-    }
     let cache_path = Path::new(cache);
     if !safe_name(channel) || !cache_path.is_absolute() {
         return Err("invalid update directory".into());
     }
     let dir = cache_path.join(channel);
+    let watermark = load_channel_watermark(&dir);
+    let r = check(channel, installed)?.ok_or_else(|| "already up to date".to_string())?;
+    if let Some(ref wm) = watermark {
+        let Some(candidate) = parse_version(&r.version) else {
+            return Err("invalid release version".into());
+        };
+        if let Some(wm_ver) = parse_version(&wm.version) {
+            if (r.epoch, candidate) < (wm.epoch, wm_ver) {
+                return Err(format!(
+                    "update rollback rejected for {channel}: candidate ({}, {}) < watermark ({}, {})",
+                    r.epoch, r.version, wm.epoch, wm.version
+                ));
+            }
+        }
+    }
+    if let Some((ver, sha)) = confirmed {
+        if r.version != ver || r.sha256 != sha {
+            return Err("the available release changed; check for updates again".into());
+        }
+    }
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    save_channel_watermark(&dir, &r)?;
     let target = dir.join(&r.name);
     if digest_file(&target).as_deref() == Some(r.sha256.as_str()) {
         return Ok(UpdateResult {
@@ -1150,5 +1240,68 @@ mod tests {
         assert!(is_newer_version("v0.8.0", "0.7.1"));
         assert!(!is_newer_version("0.7.1", "0.7.1"));
         assert!(!is_newer_version("0.6.9", "0.7.0"));
+    }
+
+    #[test]
+    fn anti_rollback_watermark_is_scoped_per_channel_and_enforces_epoch_version() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-updates-wm-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ch_a = dir.join("win-suite");
+        let ch_b = dir.join("mac-arm64");
+        fs::create_dir_all(&ch_a).unwrap();
+        fs::create_dir_all(&ch_b).unwrap();
+
+        let rel_new = Release {
+            version: "0.7.3".into(),
+            tag: "v0.7.3".into(),
+            name: "PiuLink-v0.7.3-win-x64.exe".into(),
+            bytes: 1024,
+            sha256: "a".repeat(64),
+            map_sha256: "b".repeat(64),
+            cdn_url: String::new(),
+            epoch: 2,
+            min_compatible_protocol_version: "0.7.0".into(),
+        };
+        save_channel_watermark(&ch_a, &rel_new).unwrap();
+        let wm_a = load_channel_watermark(&ch_a).unwrap();
+
+        let catalog = serde_json::json!({
+            "win-suite": {
+                "version": "0.7.2",
+                "tag": "v0.7.2",
+                "name": "PiuLink-v0.7.2-win-x64.exe",
+                "bytes": 1024,
+                "sha256": "a".repeat(64),
+                "mapSha256": "b".repeat(64),
+                "epoch": 2
+            },
+            "mac-arm64": {
+                "version": "0.7.1",
+                "tag": "v0.7.1",
+                "name": "PiuLink-v0.7.1-macos-arm64-unsigned.zip",
+                "bytes": 1024,
+                "sha256": "a".repeat(64),
+                "mapSha256": "b".repeat(64)
+            }
+        });
+        let raw = serde_json::to_vec(&catalog).unwrap();
+
+        // Older version on win-suite must be rejected against ch_a watermark.
+        assert!(
+            check_catalog_bytes_with_watermark(&raw, "win-suite", [0, 7, 0], Some(&wm_a))
+                .is_err()
+        );
+        // Same-epoch / lower-version on an independent channel (ch_b, no watermark) succeeds.
+        let wm_b = load_channel_watermark(&ch_b);
+        assert!(wm_b.is_none());
+        assert!(
+            check_catalog_bytes_with_watermark(&raw, "mac-arm64", [0, 7, 0], wm_b.as_ref())
+                .unwrap()
+                .is_some()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

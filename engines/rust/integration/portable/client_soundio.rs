@@ -13,17 +13,20 @@ const FRONT_RIGHT_CENTER: i32 = 8;
 const SIDE_LEFT: i32 = 10;
 const SIDE_RIGHT: i32 = 11;
 
+const MAX_SOUNDIO_CHANNELS: usize = 64;
+
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_soundio_score(
     layout: *const i32,
     count: usize,
     channels: i32,
 ) -> i32 {
-    let mut score = 50 - (count as i32 - channels).max(0);
-    if layout.is_null() || count == 0 {
+    let bounded_count = count.min(MAX_SOUNDIO_CHANNELS);
+    let mut score = 50 - (bounded_count as i32 - channels).max(0);
+    if layout.is_null() || bounded_count == 0 {
         return score;
     }
-    for &id in slice::from_raw_parts(layout, count) {
+    for &id in slice::from_raw_parts(layout, bounded_count) {
         if channels >= 2 && matches!(id, FRONT_LEFT | FRONT_RIGHT) {
             score += 2;
         }

@@ -53,6 +53,7 @@ struct PendingFrame {
 struct RenderState {
     pending: Option<PendingFrame>,
     target_size: (u32, u32),
+    target_fps: u16,
     vsync: bool,
     monitor_changed: bool,
     layout_dirty: bool,
@@ -193,6 +194,7 @@ impl VideoSurface {
             state: Mutex::new(RenderState {
                 pending: None,
                 target_size: size,
+                target_fps: 60,
                 vsync: true,
                 monitor_changed: false,
                 layout_dirty: false,
@@ -265,6 +267,12 @@ impl VideoSurface {
         VideoSurfaceHandle {
             shared: Arc::clone(&self.shared),
         }
+    }
+
+    pub fn set_target_fps(&self, fps: u16) {
+        let mut state = self.shared.lock_state();
+        state.target_fps = fps;
+        self.shared.wake.notify_one();
     }
 
     pub fn prepare(
@@ -481,6 +489,7 @@ fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
         };
         state.layout_dirty = false;
         let target_size = state.target_size;
+        let target_fps = state.target_fps;
         let vsync = state.vsync;
         let monitor_changed = std::mem::take(&mut state.monitor_changed);
         let on_presented = state.on_presented.clone();
@@ -495,6 +504,7 @@ fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
             continue;
         }
 
+        presenter.set_target_fps(target_fps);
         if monitor_changed {
             let _ = presenter.configure_color_space();
         }

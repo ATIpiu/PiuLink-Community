@@ -60,6 +60,15 @@ interface SavedComputerData {
 const STORAGE_KEY = 'saved_computers';
 /** 损坏数据备份键名（避免下一次 saveComputers 静默覆盖原始数据） */
 const CORRUPT_BACKUP_KEY = 'saved_computers_corrupt_backup';
+const MAX_SAVED_COMPUTERS = 128;
+const MAX_HOST_FIELD_LEN = 256;
+const MAX_URL_FIELD_LEN = 2048;
+const MAX_CERT_FIELD_LEN = 16384;
+
+function boundedStr(raw: Object | undefined, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  return raw.length > maxLen ? raw.substring(0, maxLen) : raw;
+}
 
 // =============================================================================
 // ComputerPersistence
@@ -219,27 +228,32 @@ export class ComputerPersistence {
         return computers;
       }
 
-      const computerList = parsed as SavedComputerData[];
-      const rawCount = computerList.length;
-      Logger.info('ComputerPersistence', `ComputerPersistence: 解析到 ${rawCount} 台电脑`);
+      const rawList = parsed as SavedComputerData[];
+      const rawCount = rawList.length;
+      if (rawCount > MAX_SAVED_COMPUTERS) {
+        Logger.warn('ComputerPersistence', `ComputerPersistence: 电脑数量 (${rawCount}) 超出上限 ${MAX_SAVED_COMPUTERS}，截断保留前 ${MAX_SAVED_COMPUTERS} 条`);
+      }
+      const computerList = rawCount > MAX_SAVED_COMPUTERS ? rawList.slice(0, MAX_SAVED_COMPUTERS) : rawList;
+      Logger.info('ComputerPersistence', `ComputerPersistence: 解析到 ${computerList.length} 台电脑`);
 
       const loadedList: ComputerInfo[] = [];
       let skippedCount = 0;
       for (const saved of computerList) {
         try {
-          if (!saved || typeof saved !== 'object' || typeof saved.uuid !== 'string' || saved.uuid.trim().length === 0) {
+          if (!saved || typeof saved !== 'object' || typeof saved.uuid !== 'string' ||
+              saved.uuid.trim().length === 0 || saved.uuid.length > MAX_HOST_FIELD_LEN) {
             skippedCount++;
-            Logger.warn('ComputerPersistence', 'ComputerPersistence: 跳过无效的电脑条目（缺少 uuid）');
+            Logger.warn('ComputerPersistence', 'ComputerPersistence: 跳过无效的电脑条目（缺少或过长 uuid）');
             continue;
           }
 
-          const safeName = typeof saved.name === 'string' ? saved.name : '';
+          const safeName = boundedStr(saved.name as Object, MAX_HOST_FIELD_LEN);
           // 解析配对状态（兼容旧格式数字字符串 "1" 和新格式 "PAIRED"）
-          const pairState = ComputerPersistence.parsePairState(saved.pairState);
+          const pairState = ComputerPersistence.parsePairState(boundedStr(saved.pairState as Object, 32));
 
           // 兼容旧数据：从地址中提取端口
           let httpPort = saved.httpPort;
-          let addressHost = typeof saved.address === 'string' ? saved.address : '';
+          let addressHost = boundedStr(saved.address as Object, MAX_HOST_FIELD_LEN);
           if (!httpPort && addressHost) {
             const parsedAddr = parseAddressAndPort(addressHost);
             if (parsedAddr.port && parsedAddr.port !== NvHttp.DEFAULT_HTTP_PORT) {
@@ -248,34 +262,40 @@ export class ComputerPersistence {
             }
           }
 
-          Logger.info('ComputerPersistence', `ComputerPersistence: 加载 ${safeName} (pairState=${pairState}, httpPort=${httpPort}, cert=${saved.serverCert ? '有' : '无'})`);
+          const safeServerCert = boundedStr(saved.serverCert as Object, MAX_CERT_FIELD_LEN);
+          Logger.info('ComputerPersistence', `ComputerPersistence: 加载 ${safeName} (pairState=${pairState}, httpPort=${httpPort}, cert=${safeServerCert ? '有' : '无'})`);
 
           // 过滤持久化中遗留的回环地址（127.x / ::1 / localhost）
-          const cleanLocalAddr = (saved.localAddress && !isLoopbackAddress(saved.localAddress))
-            ? saved.localAddress : '';
+          const rawLocalAddr = boundedStr(saved.localAddress as Object, MAX_HOST_FIELD_LEN);
+          const cleanLocalAddr = (rawLocalAddr && !isLoopbackAddress(rawLocalAddr))
+            ? rawLocalAddr : '';
           const cleanAddressHost = (addressHost && !isLoopbackAddress(addressHost))
             ? addressHost : '';
-          const cleanManualAddr = (saved.manualAddress && !isLoopbackAddress(saved.manualAddress))
-            ? saved.manualAddress : undefined;
+          const rawManualAddr = boundedStr(saved.manualAddress as Object, MAX_HOST_FIELD_LEN);
+          const cleanManualAddr = (rawManualAddr && !isLoopbackAddress(rawManualAddr))
+            ? rawManualAddr : undefined;
+          const rawIpv6 = boundedStr(saved.ipv6Address as Object, MAX_HOST_FIELD_LEN);
+          const rawPreferred = boundedStr(saved.preferredAddress as Object, MAX_HOST_FIELD_LEN);
+          const rawInvite = boundedStr(saved.inviteLink as Object, MAX_URL_FIELD_LEN);
           const computer = new ComputerInfoBuilder()
-            .setUuid(saved.uuid)
+            .setUuid(saved.uuid.trim())
             .setName(safeName)
             .setAddress(cleanAddressHost || addressHost)
             .setLocalAddress(cleanLocalAddr || cleanAddressHost)
-            .setRemoteAddress(saved.remoteAddress || '')
+            .setRemoteAddress(boundedStr(saved.remoteAddress as Object, MAX_HOST_FIELD_LEN))
             .setManualAddress(cleanManualAddr)
-            .setIpv6Address(saved.ipv6Address)
-            .setPreferredAddress(saved.preferredAddress)
-            .setMacAddress(saved.macAddress || '')
-            .setServerCert(saved.serverCert || '')
+            .setIpv6Address(rawIpv6 || undefined)
+            .setPreferredAddress(rawPreferred || undefined)
+            .setMacAddress(boundedStr(saved.macAddress as Object, 64))
+            .setServerCert(safeServerCert)
             .setState(ComputerState.UNKNOWN)
             .setPairState(pairState)
-            .setRunningGameId(saved.runningGameId || 0)
-            .setBoxArtUrl(saved.boxArtUrl || '')
+            .setRunningGameId(typeof saved.runningGameId === 'number' && Number.isFinite(saved.runningGameId) ? saved.runningGameId : 0)
+            .setBoxArtUrl(boundedStr(saved.boxArtUrl as Object, MAX_URL_FIELD_LEN))
             .setHttpPort(httpPort)
             .setHttpsPort(saved.httpsPort)
             .setCompanionPort(saved.companionPort)
-            .setInviteLink(saved.inviteLink)
+            .setInviteLink(rawInvite || undefined)
             .setLastSeenAt(saved.lastSeenAt)
             .build();
 

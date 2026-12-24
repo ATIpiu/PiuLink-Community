@@ -309,11 +309,44 @@ fn build_env_block(overrides: &[(String, String)]) -> Vec<u16> {
     block
 }
 
+fn append_win32_arg(cmd: &mut String, arg: &str) {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        cmd.push_str(arg);
+        return;
+    }
+    cmd.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    cmd.push('\\');
+                }
+                cmd.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    cmd.push('\\');
+                }
+                backslashes = 0;
+                cmd.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        cmd.push('\\');
+    }
+    cmd.push('"');
+}
+
 fn quote_command_line(exe: &Path, args: &[String]) -> Vec<u16> {
-    let mut line = format!("\"{}\"", exe.display());
+    let mut line = String::new();
+    append_win32_arg(&mut line, &exe.to_string_lossy());
     for arg in args {
         line.push(' ');
-        line.push_str(arg);
+        append_win32_arg(&mut line, arg);
     }
     line.encode_utf16().chain(Some(0)).collect()
 }
@@ -325,7 +358,6 @@ struct BrokeredChild {
 
 impl Drop for BrokeredChild {
     fn drop(&mut self) {
-        let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             TerminateJobObject(self.job.as_raw_handle(), 0);
             WaitForSingleObject(self.process.as_raw_handle(), 2_000);

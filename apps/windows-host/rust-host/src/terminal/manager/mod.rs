@@ -489,7 +489,9 @@ impl RemoteTerminalManager {
             return Ok(true);
         }
 
-        let live = live.unwrap();
+        let Some(live) = live else {
+            return Err(std::io::Error::other("terminal session missing live PTY process"));
+        };
         if let (Some(c), Some(r)) = (initial_cols, initial_rows) {
             if (10..=500).contains(&c) && (4..=500).contains(&r) {
                 live.resize(c, r);
@@ -570,11 +572,17 @@ impl RemoteTerminalManager {
     }
 
     fn write_transcript_tail(&self, id: &str, bytes: &[u8]) {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let _ = std::fs::create_dir_all(&self.history_dir);
         let target = self.transcript_path(id);
-        let tmp = self.history_dir.join(format!("{id}.log.tmp"));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .history_dir
+            .join(format!("{id}.log.tmp.{}.{}", std::process::id(), seq));
         if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &target);
+            if std::fs::rename(&tmp, &target).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 
@@ -649,9 +657,16 @@ impl RemoteTerminalManager {
             self.delete_transcript_file(&id);
         }
         if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
-            let tmp = self.history_dir.join("sessions.json.tmp");
+            static IDX_TMP_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let seq = IDX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = self
+                .history_dir
+                .join(format!("sessions.json.tmp.{}.{}", std::process::id(), seq));
             if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.sessions_index_path);
+                if std::fs::rename(&tmp, &self.sessions_index_path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
             }
         }
     }

@@ -1,7 +1,10 @@
 package com.limelight.piulink;
 
+import android.content.Context;
 import android.content.SharedPreferences;
 import android.view.KeyEvent;
+import com.limelight.LimeLog;
+import com.limelight.R;
 import com.limelight.binding.input.KeyboardTranslator;
 import com.limelight.nvstream.input.KeyboardPacket;
 import java.util.ArrayList;
@@ -23,6 +26,7 @@ public final class KeyboardCustomization {
 
     private final SharedPreferences prefs;
     private final android.util.SparseIntArray targets = new android.util.SparseIntArray();
+    private boolean corruptShortcutsResetPending;
     public KeyboardCustomization(SharedPreferences prefs) {
         this.prefs = prefs;
         for (int source : KEYS) {
@@ -145,9 +149,30 @@ public final class KeyboardCustomization {
                 byte mods = (byte) (obj.optInt("modifiers", 0) & 0x0F);
                 list.add(new CustomShortcut(id, label, code, mods));
             }
-        } catch (Exception ignored) {
+        } catch (org.json.JSONException e) {
+            LimeLog.warning("KeyboardCustomization: corrupt custom shortcuts JSON, resetting: " + e.getMessage());
+            prefs.edit()
+                    .putString(PREF_CUSTOM_SHORTCUTS + ".corrupt", raw)
+                    .remove(PREF_CUSTOM_SHORTCUTS)
+                    .apply();
+            corruptShortcutsResetPending = true;
         }
         return list;
+    }
+
+    public boolean consumeCorruptShortcutsNotice() {
+        boolean pending = corruptShortcutsResetPending;
+        corruptShortcutsResetPending = false;
+        return pending;
+    }
+
+    public void showCorruptNoticeIfNeeded(Context context) {
+        if (context != null && consumeCorruptShortcutsNotice()) {
+            android.widget.Toast.makeText(
+                    context.getApplicationContext(),
+                    R.string.keyboard_custom_shortcuts_corrupt,
+                    android.widget.Toast.LENGTH_LONG).show();
+        }
     }
 
     public void addCustomShortcut(String label, int keyCode, byte modifiers) {
@@ -179,7 +204,9 @@ public final class KeyboardCustomization {
                 obj.put("keyCode", item.keyCode);
                 obj.put("modifiers", item.modifiers & 0x0F);
                 arr.put(obj);
-            } catch (Exception ignored) {
+            } catch (org.json.JSONException e) {
+                LimeLog.warning("KeyboardCustomization.saveCustomShortcuts skipped item "
+                        + item.id + ": " + e.getMessage());
             }
         }
         prefs.edit().putString(PREF_CUSTOM_SHORTCUTS, arr.toString()).apply();

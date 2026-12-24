@@ -53,7 +53,7 @@ fn percent_encode_header(input: &str) -> String {
     out
 }
 
-fn collect_roots() -> Vec<RemoteRootEntry> {
+fn collect_roots_from_home(home: Option<&Path>) -> Vec<RemoteRootEntry> {
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
 
@@ -71,17 +71,21 @@ fn collect_roots() -> Vec<RemoteRootEntry> {
         }
     };
 
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = home {
         push_root("PiuLink 接收目录", home.join("Downloads").join("PiuLink"), "inbox");
         push_root("桌面", home.join("Desktop"), "desktop");
         push_root("下载", home.join("Downloads"), "downloads");
         push_root("文档", home.join("Documents"), "documents");
         push_root("图片", home.join("Pictures"), "pictures");
         push_root("视频", home.join("Videos"), "videos");
-        push_root("用户目录", home, "home");
     }
 
     roots
+}
+
+fn collect_roots() -> Vec<RemoteRootEntry> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    collect_roots_from_home(home.as_deref())
 }
 
 fn contains_path_segment_prefix(normalized: &str, needle: &str) -> bool {
@@ -97,6 +101,14 @@ fn contains_path_segment_prefix(normalized: &str, needle: &str) -> bool {
 }
 
 fn is_sensitive_path(path: &Path) -> bool {
+    // Reject any hidden dotfile or dot-directory segment (.ssh, .gnupg, .kube, .env, .git-credentials, etc.).
+    if path.components().any(|comp| match comp {
+        std::path::Component::Normal(seg) => seg.to_string_lossy().starts_with('.'),
+        _ => false,
+    }) {
+        return true;
+    }
+
     let mut normalized = path
         .to_string_lossy()
         .replace('\\', "/")
@@ -109,6 +121,15 @@ fn is_sensitive_path(path: &Path) -> bool {
         "/.ssh",
         "/.gnupg",
         "/.aws",
+        "/.kube",
+        "/.docker",
+        "/.netrc",
+        "/.npmrc",
+        "/.pypirc",
+        "/.git-credentials",
+        "/.config",
+        "/.local/share/keyrings",
+        "/.local/share/piulink",
         "/.config/piulink",
         "/programdata/piulink",
         "/windows/system32/config",
@@ -120,7 +141,15 @@ fn is_sensitive_path(path: &Path) -> bool {
         return true;
     }
 
-    const SENSITIVE_ROOTS: &[&str] = &["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/proc", "/sys"];
+    const SENSITIVE_ROOTS: &[&str] = &[
+        "/etc/passwd",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/proc",
+        "/sys",
+        "/dev",
+    ];
     SENSITIVE_ROOTS.iter().any(|root| {
         normalized == *root
             || (normalized.starts_with(root)
@@ -232,10 +261,28 @@ pub(super) fn handle_list<S: CompanionIo>(stream: &mut S, body: &[u8]) -> io::Re
 
     let mut entries = Vec::new();
     let mut truncated = false;
+    let allowed_roots: Vec<PathBuf> = collect_roots()
+        .into_iter()
+        .filter_map(|entry| fs::canonicalize(entry.path).ok())
+        .collect();
     for entry in read_dir.flatten() {
         if entries.len() >= MAX_LIST_ENTRIES {
             truncated = true;
             break;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if is_sensitive_path(&path) {
+            continue;
+        }
+        let Ok(canon_entry) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if is_sensitive_path(&canon_entry) || !is_path_within_roots(&canon_entry, &allowed_roots) {
+            continue;
         }
         let Ok(meta) = entry.metadata() else {
             continue;
@@ -248,9 +295,8 @@ pub(super) fn handle_list<S: CompanionIo>(stream: &mut S, body: &[u8]) -> io::Re
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let path = entry.path();
         entries.push(RemoteFileEntry {
-            name: entry.file_name().to_string_lossy().to_string(),
+            name,
             path: path.to_string_lossy().to_string(),
             is_dir,
             size,
@@ -472,5 +518,28 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_roots_excludes_bare_home_and_blocks_credential_paths() {
+        let fake_home = make_temp_dir("roots_no_home");
+        fs::create_dir_all(fake_home.join("Downloads").join("PiuLink")).unwrap();
+        fs::create_dir_all(fake_home.join("Desktop")).unwrap();
+        fs::create_dir_all(fake_home.join(".ssh")).unwrap();
+
+        let roots = collect_roots_from_home(Some(&fake_home));
+        assert!(roots.iter().all(|r| r.kind != "home"));
+        assert!(roots
+            .iter()
+            .all(|r| PathBuf::from(&r.path) != fake_home));
+        assert!(roots.iter().any(|r| r.kind == "downloads"));
+        assert!(roots.iter().any(|r| r.kind == "inbox"));
+
+        assert!(is_sensitive_path(Path::new("/home/alice/.kube/config")));
+        assert!(is_sensitive_path(Path::new("/home/alice/.netrc")));
+        assert!(is_sensitive_path(Path::new("/home/alice/.docker/config.json")));
+        assert!(is_sensitive_path(Path::new("/home/alice/Downloads/.env")));
+
+        let _ = fs::remove_dir_all(&fake_home);
     }
 }

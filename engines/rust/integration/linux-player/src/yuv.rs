@@ -176,6 +176,90 @@ pub fn yuv420p10le_to_bgrx(
     }
 }
 
+/// Converts a single SMPTE ST 2084 (PQ) normalized signal `[0.0, 1.0]` to linear luminance `[0.0, 100.0]`
+/// (normalized to 100 nits = 1.0 SDR white for fast Reinhard tone-mapping).
+#[inline]
+fn pq_eotf_to_sdr_scale(n: f32) -> f32 {
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = (2523.0 / 4096.0) * 128.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = (2413.0 / 4096.0) * 32.0;
+    const C3: f32 = (2392.0 / 4096.0) * 32.0;
+    let np = n.clamp(0.0, 1.0).powf(1.0 / M2);
+    let num = (np - C1).max(0.0);
+    let den = (C2 - C3 * np).max(1e-6);
+    let linear_01 = (num / den).powf(1.0 / M1);
+    // 10,000 nit peak -> 100 nit reference white = scale by 100.0
+    linear_01 * 100.0
+}
+
+#[inline]
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let srgb = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+/// Converts 10-bit PQ HDR YUV420P10LE (Rec.2020 limited-range) to tone-mapped sRGB BGRX32.
+#[allow(clippy::too_many_arguments)]
+pub fn yuv420p10le_hdr_to_bgrx(
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    y_stride: usize,
+    u_stride: usize,
+    v_stride: usize,
+    width: usize,
+    height: usize,
+    out_bgrx: &mut Vec<u8>,
+) {
+    out_bgrx.resize(width * height * 4, 0);
+    for row in 0..height {
+        let y_row = &y_plane[row * y_stride..];
+        let uv_row = row / 2;
+        let u_line = &u_plane[uv_row * u_stride..];
+        let v_line = &v_plane[uv_row * v_stride..];
+        let dst_row = &mut out_bgrx[row * width * 4..(row + 1) * width * 4];
+        for col in 0..width {
+            let y10 = (u16::from_le_bytes([y_row[col * 2], y_row[col * 2 + 1]]) & 0x03FF) as f32;
+            let uv_idx = (col / 2) * 2;
+            let u10 = (u16::from_le_bytes([u_line[uv_idx], u_line[uv_idx + 1]]) & 0x03FF) as f32;
+            let v10 = (u16::from_le_bytes([v_line[uv_idx], v_line[uv_idx + 1]]) & 0x03FF) as f32;
+
+            // Limited-range 10-bit Rec.2020 YCbCr -> normalized PQ R'G'B'
+            let y_n = ((y10 - 64.0) / 876.0).clamp(0.0, 1.0);
+            let cb = (u10 - 512.0) / 896.0;
+            let cr = (v10 - 512.0) / 896.0;
+            let r_pq = y_n + 1.4746 * cr;
+            let g_pq = y_n - 0.164_553 * cb - 0.571_353 * cr;
+            let b_pq = y_n + 1.8814 * cb;
+
+            // PQ EOTF -> linear Rec.2020 (SDR-relative) -> Rec.2020->709 primaries + Reinhard tone-map
+            let lr2020 = pq_eotf_to_sdr_scale(r_pq);
+            let lg2020 = pq_eotf_to_sdr_scale(g_pq);
+            let lb2020 = pq_eotf_to_sdr_scale(b_pq);
+
+            let lr709 = (1.6605 * lr2020 - 0.5876 * lg2020 - 0.0728 * lb2020).max(0.0);
+            let lg709 = (-0.1246 * lr2020 + 1.1329 * lg2020 - 0.0083 * lb2020).max(0.0);
+            let lb709 = (-0.0182 * lr2020 - 0.1006 * lg2020 + 1.1187 * lb2020).max(0.0);
+
+            let tm_r = lr709 / (1.0 + lr709);
+            let tm_g = lg709 / (1.0 + lg709);
+            let tm_b = lb709 / (1.0 + lb709);
+
+            let off = col * 4;
+            dst_row[off] = linear_to_srgb_u8(tm_b);
+            dst_row[off + 1] = linear_to_srgb_u8(tm_g);
+            dst_row[off + 2] = linear_to_srgb_u8(tm_r);
+            dst_row[off + 3] = 0xFF;
+        }
+    }
+}
+
 /// Rendered video rectangle inside a destination window after aspect-preserving fit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VideoViewportRect {
@@ -268,6 +352,82 @@ pub fn scale_bgrx_nearest(
             let soff = sx * 4;
             let doff = (off_x + dx) * 4;
             dst_row[doff..doff + 4].copy_from_slice(&src_row[soff..soff + 4]);
+        }
+    }
+}
+
+/// Bilinear aspect-preserving BGRX32 scaler for crisp text and smooth HUD/desktop resize.
+pub fn scale_bgrx_bilinear(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    out: &mut Vec<u8>,
+) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        out.clear();
+        return;
+    }
+    if src_w == dst_w && src_h == dst_h {
+        out.resize(src.len(), 0);
+        out.copy_from_slice(src);
+        return;
+    }
+    out.fill(0);
+    out.resize(dst_w * dst_h * 4, 0);
+    let vp = compute_video_viewport(src_w, src_h, dst_w, dst_h);
+    let fit_w = vp.fit_w;
+    let fit_h = vp.fit_h;
+    let off_x = vp.off_x;
+    let off_y = vp.off_y;
+
+    let max_sx = src_w - 1;
+    let max_sy = src_h - 1;
+    let x_step_fp = if fit_w > 1 && src_w > 1 {
+        ((max_sx << 8) + (fit_w - 1) / 2) / (fit_w - 1)
+    } else {
+        0
+    };
+    let y_step_fp = if fit_h > 1 && src_h > 1 {
+        ((max_sy << 8) + (fit_h - 1) / 2) / (fit_h - 1)
+    } else {
+        0
+    };
+
+    for dy in 0..fit_h {
+        let fy = (dy * y_step_fp).min(max_sy << 8);
+        let y0 = fy >> 8;
+        let y1 = (y0 + 1).min(max_sy);
+        let wy1 = (fy & 0xFF) as u32;
+        let wy0 = 256 - wy1;
+        let row0 = &src[y0 * src_w * 4..(y0 + 1) * src_w * 4];
+        let row1 = &src[y1 * src_w * 4..(y1 + 1) * src_w * 4];
+        let dst_row = &mut out[(off_y + dy) * dst_w * 4..(off_y + dy + 1) * dst_w * 4];
+
+        for dx in 0..fit_w {
+            let fx = (dx * x_step_fp).min(max_sx << 8);
+            let x0 = fx >> 8;
+            let x1 = (x0 + 1).min(max_sx);
+            let wx1 = (fx & 0xFF) as u32;
+            let wx0 = 256 - wx1;
+
+            let o00 = x0 * 4;
+            let o10 = x1 * 4;
+            let w00 = wx0 * wy0;
+            let w10 = wx1 * wy0;
+            let w01 = wx0 * wy1;
+            let w11 = wx1 * wy1;
+
+            let doff = (off_x + dx) * 4;
+            for c in 0..3 {
+                let acc = u32::from(row0[o00 + c]) * w00
+                    + u32::from(row0[o10 + c]) * w10
+                    + u32::from(row1[o00 + c]) * w01
+                    + u32::from(row1[o10 + c]) * w11;
+                dst_row[doff + c] = ((acc + 32768) >> 16) as u8;
+            }
+            dst_row[doff + 3] = 0xFF;
         }
     }
 }
@@ -949,5 +1109,36 @@ mod tests {
             normalize_pointer_to_viewport(2239, 540, pillarbox),
             (1919, 540, 1920, 1080)
         );
+    }
+
+    #[test]
+    fn hdr_pq_tonemap_produces_bright_highlight_without_clipping_black() {
+        // Dark PQ (Y=64) vs peak/bright PQ (Y=700) in neutral gray (Cb=512, Cr=512)
+        let mut y = Vec::new();
+        y.extend_from_slice(&64u16.to_le_bytes());
+        y.extend_from_slice(&700u16.to_le_bytes());
+        y.extend_from_slice(&64u16.to_le_bytes());
+        y.extend_from_slice(&700u16.to_le_bytes());
+        let u = 512u16.to_le_bytes().to_vec();
+        let v = 512u16.to_le_bytes().to_vec();
+        let mut out = Vec::new();
+        yuv420p10le_hdr_to_bgrx(&y, &u, &v, 4, 2, 2, 2, 2, &mut out);
+        assert_eq!(out[0], 0);
+        assert!(out[4] > 200, "HDR highlight should tone-map bright, got {}", out[4]);
+    }
+
+    #[test]
+    fn bilinear_scaler_interpolates_gradients_and_preserves_aspect_letterbox() {
+        let mut src = Vec::with_capacity(2 * 2 * 4);
+        // (0,0)=0, (1,0)=200, (0,1)=0, (1,1)=200
+        for _y in 0..2 {
+            src.extend_from_slice(&[0, 0, 0, 255, 200, 200, 200, 255]);
+        }
+        let mut out = Vec::new();
+        scale_bgrx_bilinear(&src, 2, 2, 4, 4, &mut out);
+        assert_eq!(out.len(), 4 * 4 * 4);
+        // Middle pixels should be smoothly interpolated around ~67 and ~133 rather than hard 0/200 steps
+        assert!(out[4] > 40 && out[4] < 90, "expected interpolated left-mid, got {}", out[4]);
+        assert!(out[8] > 110 && out[8] < 160, "expected interpolated right-mid, got {}", out[8]);
     }
 }

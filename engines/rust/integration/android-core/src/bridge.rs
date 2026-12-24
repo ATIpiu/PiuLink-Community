@@ -506,6 +506,38 @@ pub fn attach_stream_surface(env: &mut JNIEnv<'_>, surface: &jni::objects::JObje
                 NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
                 return false;
             }
+            if let Some(active) = ACTIVE_NDK_VIDEO_DECODER.lock().ok().and_then(|g| g.clone()) {
+                if active.decoder.set_output_surface(win).is_ok() {
+                    NDK_REATTACH_NEEDS_IDR.store(true, Ordering::Release);
+                    return true;
+                }
+                if let Ok(win_fb) = unsafe { NativeWindowHandle::from_surface(raw_env, raw_surface) } {
+                    if let Some(cfg) = LAST_NDK_CONFIG.lock().ok().and_then(|g| *g) {
+                        let mime = mime_from_video_format(cfg.video_format);
+                        if let Ok(mut dec) = NdkVideoDecoder::new(mime, cfg.width, cfg.height, Some(win_fb)) {
+                            if dec.start().is_ok() {
+                                let session = Arc::new(ActiveNdkSession {
+                                    decoder: Arc::new(dec),
+                                    drain_stop: Arc::new(AtomicBool::new(false)),
+                                    drain_thread: Mutex::new(None),
+                                });
+                                start_ndk_drain_thread(&session);
+                                let prev = ACTIVE_NDK_VIDEO_DECODER
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut g| g.replace(session));
+                                if let Some(old) = prev {
+                                    old.stop_drain();
+                                }
+                                NDK_VIDEO_ACTIVE.store(true, Ordering::SeqCst);
+                                NDK_REATTACH_NEEDS_IDR.store(true, Ordering::Release);
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
             if let Ok(mut guard) = PENDING_NATIVE_WINDOW.lock() {
                 *guard = Some(win);
             }

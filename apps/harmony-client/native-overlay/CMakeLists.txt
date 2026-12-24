@@ -38,6 +38,16 @@ set(LIBOPUS_ROOT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/libopus)
 set(LIBOPUS_INCLUDE_DIR ${LIBOPUS_ROOT_DIR}/include)
 set(LIBOPUS_LIBRARY ${LIBOPUS_ROOT_DIR}/${OHOS_ARCH}/libopus.a)
 
+foreach(_prebuilt_lib IN ITEMS "${OPENSSL_CRYPTO_LIBRARY}" "${OPENSSL_SSL_LIBRARY}" "${LIBOPUS_LIBRARY}")
+    if(NOT EXISTS "${_prebuilt_lib}")
+        message(FATAL_ERROR "Missing required prebuilt library for OHOS_ARCH=${OHOS_ARCH}: ${_prebuilt_lib}")
+    endif()
+    file(SIZE "${_prebuilt_lib}" _prebuilt_lib_size)
+    if(_prebuilt_lib_size EQUAL 0)
+        message(FATAL_ERROR "Prebuilt library is empty (0 bytes) for OHOS_ARCH=${OHOS_ARCH}: ${_prebuilt_lib}")
+    endif()
+endforeach()
+
 # 设置根路径
 set(NATIVERENDER_ROOT_PATH ${CMAKE_CURRENT_SOURCE_DIR})
 set(MOONLIGHT_COMMON_PATH ${NATIVERENDER_ROOT_PATH}/moonlight-common-c)

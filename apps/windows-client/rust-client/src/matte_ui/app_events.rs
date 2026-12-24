@@ -148,7 +148,21 @@ pub(super) fn handle_ui_event(
                         },
                         UiEvent::Prompt(serial, prompt, tx) => {
                             let Some(mut pending) = state.read().pending_for_current_work(serial, prompt, tx) else { return; };
-                            if pending.prompt.kind == "open_file_transfer" {
+                            if pending.prompt.kind == "toast_notice" {
+                                if let Some(reply) = pending.reply.take() {
+                                    let _ = reply.send(Answer {
+                                        id: pending.prompt.id,
+                                        decision: "accept",
+                                        password: None,
+                                        sequence: None,
+                                        text: None,
+                                        applied: true,
+                                    });
+                                }
+                                if !pending.prompt.status.is_empty() {
+                                    announce(state, pending.prompt.status.clone());
+                                }
+                            } else if pending.prompt.kind == "open_file_transfer" {
                                 if let Some(reply) = pending.reply.take() {
                                     let _ = reply.send(Answer {
                                         id: pending.prompt.id,

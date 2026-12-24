@@ -230,49 +230,81 @@ def publish_catalog_pair(root, raw_catalog, raw_sig, public_key_hex=CATALOG_SIGN
         return False, False
 
     root.mkdir(parents=True, exist_ok=True)
-    prev_sig = sig_path.read_bytes() if sig_path.is_file() else None
-    pending_sig = None
-    pending_cat = None
-    rollback_sig = None
-    sig_replaced = False
-    try:
+    pair_digest = hashlib.sha256(raw_catalog + b"\n" + raw_sig).hexdigest()[:16]
+    snapshots_dir = root / ".snapshots"
+    snapshots_dir.mkdir(parents=True, exist_ok=True)
+    snapshot = snapshots_dir / pair_digest
+    if not snapshot.exists():
+        staging = Path(tempfile.mkdtemp(prefix=".stage-", dir=snapshots_dir))
+        try:
+            (staging / "channels.json").write_bytes(raw_catalog)
+            (staging / "channels.json.sig").write_bytes(raw_sig)
+            verify_catalog_signature(
+                (staging / "channels.json").read_bytes(),
+                (staging / "channels.json.sig").read_bytes(),
+                public_key_hex,
+            )
+            os.replace(staging, snapshot)
+        finally:
+            if staging.exists():
+                for p in staging.iterdir():
+                    p.unlink(missing_ok=True)
+                staging.rmdir()
+    else:
+        verify_catalog_signature(
+            (snapshot / "channels.json").read_bytes(),
+            (snapshot / "channels.json.sig").read_bytes(),
+            public_key_hex,
+        )
+
+    active_link = root / ".active"
+    can_symlink = os.name != "nt"
+    if can_symlink:
+        tmp_active = root / f".active.tmp.{os.getpid()}"
+        tmp_active.unlink(missing_ok=True)
+        try:
+            os.symlink(f".snapshots/{pair_digest}", tmp_active)
+            # Single atomic rename swaps both channels.json and channels.json.sig together.
+            os.replace(tmp_active, active_link)
+            for name in ("channels.json", "channels.json.sig"):
+                target_link = root / name
+                desired = f".active/{name}"
+                if not target_link.is_symlink() or os.readlink(target_link) != desired:
+                    tmp_entry = root / f".{name}.link.tmp.{os.getpid()}"
+                    tmp_entry.unlink(missing_ok=True)
+                    os.symlink(desired, tmp_entry)
+                    os.replace(tmp_entry, target_link)
+        except OSError:
+            tmp_active.unlink(missing_ok=True)
+            can_symlink = False
+
+    if not can_symlink:
         pending_sig = _write_temp_file(root, raw_sig)
         pending_cat = _write_temp_file(root, raw_catalog)
+        try:
+            if sig_changed:
+                os.replace(pending_sig, sig_path)
+                pending_sig = None
+            if cat_changed:
+                os.replace(pending_cat, cat_path)
+                pending_cat = None
+        finally:
+            if pending_sig is not None:
+                pending_sig.unlink(missing_ok=True)
+            if pending_cat is not None:
+                pending_cat.unlink(missing_ok=True)
 
-        # Re-verify staged artifacts cryptographically before swapping into place.
-        staged_cat = pending_cat.read_bytes()
-        staged_sig = pending_sig.read_bytes()
-        verify_catalog_signature(staged_cat, staged_sig, public_key_hex)
-        json.loads(staged_cat)
-
-        if prev_sig is not None and sig_changed:
-            rollback_sig = _write_temp_file(root, prev_sig)
-
-        if sig_changed:
-            os.replace(pending_sig, sig_path)
-            pending_sig = None
-            sig_replaced = True
-        if cat_changed:
-            os.replace(pending_cat, cat_path)
-            pending_cat = None
-    except Exception:
-        if sig_replaced:
-            if rollback_sig is not None:
-                try:
-                    os.replace(rollback_sig, sig_path)
-                    rollback_sig = None
-                except OSError:
-                    pass
-            else:
-                sig_path.unlink(missing_ok=True)
-        raise
-    finally:
-        if pending_sig is not None:
-            pending_sig.unlink(missing_ok=True)
-        if pending_cat is not None:
-            pending_cat.unlink(missing_ok=True)
-        if rollback_sig is not None:
-            rollback_sig.unlink(missing_ok=True)
+    # Prune old snapshots while preserving the active one.
+    kept = sorted(
+        (d for d in snapshots_dir.iterdir() if d.is_dir() and not d.name.startswith(".")),
+        key=lambda d: d.stat().st_mtime,
+        reverse=True,
+    )
+    for stale in kept[3:]:
+        if stale.name != pair_digest:
+            for f in stale.iterdir():
+                f.unlink(missing_ok=True)
+            stale.rmdir()
 
     return cat_changed, sig_changed
 

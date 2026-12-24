@@ -952,3 +952,53 @@ impl AppleAppState {
             .collect();
     }
 }
+
+/// Extracts `(host_key_sha256_upper, host_uuid)` from a 2-part or 5-part PiuLink invite URL.
+pub fn extract_invite_host_pin_and_id(link: &str) -> (Option<String>, Option<String>) {
+    let trimmed = link.trim();
+    let Some((_, fragment)) = trimmed.split_once("join#").or_else(|| trimmed.split_once('#'))
+    else {
+        return (None, None);
+    };
+    let parts: Vec<&str> = fragment.splitn(5, '.').collect();
+    if parts.len() != 2 && parts.len() != 5 {
+        return (None, None);
+    }
+    let host_id = uuid::Uuid::parse_str(parts[1].trim())
+        .ok()
+        .map(|u| u.hyphenated().to_string());
+    if host_id.is_none() {
+        return (None, None);
+    }
+    let pin = if parts.len() == 5 {
+        let p = parts[2].trim();
+        (p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit())).then(|| p.to_ascii_uppercase())
+    } else {
+        None
+    };
+    (pin, host_id)
+}
+
+#[cfg(test)]
+mod invite_pin_tests {
+    use super::extract_invite_host_pin_and_id;
+
+    #[test]
+    fn extracts_host_pin_and_id_from_five_part_and_two_part_invites() {
+        let room = "0123456789abcdef".repeat(4);
+        let host_id = "11111111-2222-4333-8444-555555555555";
+        let host_key = "ab".repeat(32);
+        let secret = "cd".repeat(32);
+        let link5 = format!("https://47.93.41.226:8443/piulink/join#{room}.{host_id}.{host_key}.{secret}.");
+        let (pin, id) = extract_invite_host_pin_and_id(&link5);
+        assert_eq!(pin.as_deref(), Some("AB".repeat(32).as_str()));
+        assert_eq!(id.as_deref(), Some(host_id));
+
+        let link2 = format!("https://47.93.41.226:8443/piulink/join#{room}.{host_id}");
+        let (pin2, id2) = extract_invite_host_pin_and_id(&link2);
+        assert_eq!(pin2, None);
+        assert_eq!(id2.as_deref(), Some(host_id));
+
+        assert_eq!(extract_invite_host_pin_and_id("192.168.1.50:48989"), (None, None));
+    }
+}

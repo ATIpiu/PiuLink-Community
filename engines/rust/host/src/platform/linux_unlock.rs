@@ -109,23 +109,33 @@ struct LibSystemd {
 unsafe impl Send for LibSystemd {}
 unsafe impl Sync for LibSystemd {}
 
+struct DlGuard(*mut c_void);
+impl Drop for DlGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { libc::dlclose(self.0) };
+        }
+    }
+}
+
 fn libsystemd() -> Option<&'static LibSystemd> {
     static LIB: OnceLock<Option<LibSystemd>> = OnceLock::new();
     LIB.get_or_init(|| unsafe {
-        let handle = dlopen(c"libsystemd.so.0".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
-        if handle.is_null() {
+        let raw = dlopen(c"libsystemd.so.0".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
+        if raw.is_null() {
             return None;
         }
+        let guard = DlGuard(raw);
         macro_rules! sym {
             ($name:literal) => {{
-                let p = dlsym(handle, $name.as_ptr());
+                let p = dlsym(guard.0, $name.as_ptr());
                 if p.is_null() {
                     return None;
                 }
                 transmute(p)
             }};
         }
-        Some(LibSystemd {
+        let lib = LibSystemd {
             sd_bus_open_system: sym!(c"sd_bus_open_system"),
             sd_bus_new: sym!(c"sd_bus_new"),
             sd_bus_set_address: sym!(c"sd_bus_set_address"),
@@ -154,7 +164,9 @@ fn libsystemd() -> Option<&'static LibSystemd> {
             sd_session_get_seat: sym!(c"sd_session_get_seat"),
             sd_session_get_service: sym!(c"sd_session_get_service"),
             sd_session_get_type: sym!(c"sd_session_get_type"),
-        })
+        };
+        std::mem::forget(guard);
+        Some(lib)
     })
     .as_ref()
 }
@@ -300,7 +312,7 @@ fn gdbus_screensaver_locked() -> bool {
     ];
     for (dest, path) in SERVICES {
         let method = format!("{dest}.GetActive");
-        let Ok(out) = Command::new("gdbus")
+        let Ok(out) = Command::new("/usr/bin/gdbus")
             .args([
                 "call", "--session", "--dest", dest, "--object-path", path, "--method", &method,
             ])

@@ -129,7 +129,18 @@ impl Monitor {
                     dev
                 }
                 None => {
-                    self.preferred_sink_active.store(false, Ordering::Release);
+                    let was_active = self.preferred_sink_active.swap(false, Ordering::AcqRel);
+                    if std::env::var("PIULINK_AUDIO_STRICT_SINK")
+                        .ok()
+                        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+                    {
+                        bail!("preferred audio sink '{target}' is disconnected (strict mode)");
+                    }
+                    if was_active {
+                        eprintln!(
+                            "Audio: preferred sink '{target}' unavailable; falling back to system default render endpoint"
+                        );
+                    }
                     unsafe { self.devices.GetDefaultAudioEndpoint(eRender, eConsole)? }
                 }
             }
@@ -1252,7 +1263,10 @@ impl Loopback {
         if self.monitor.is_none() {
             self.monitor = Some(Monitor::new(self.preferred_sink.clone())?);
         }
-        let (endpoint, id) = self.monitor.as_ref().unwrap().current()?;
+        let Some(monitor) = self.monitor.as_ref() else {
+            bail!("audio endpoint monitor unavailable");
+        };
+        let (endpoint, id) = monitor.current()?;
         if self
             .capture
             .as_ref()
@@ -1285,14 +1299,15 @@ impl Loopback {
                 self.route_pending = false;
             }
             Err(error) => {
-                if !self.route_pending {
+                let first_failure = !self.route_pending;
+                if first_failure {
                     self.capture = None;
                     eprintln!(
-                        "Audio: virtual stream output could not be selected, retrying: {error:#}"
+                        "Audio: virtual stream output could not be selected, retrying with backoff: {error:#}"
                     );
                 }
                 self.route_pending = true;
-                self.retry_at = Instant::now() + RETRY_DELAY;
+                self.retry_at = Instant::now() + RETRY_DELAY.saturating_mul(2);
             }
         }
         if !self.route_pending && self.refresh_for(desired_exclude).is_err() {

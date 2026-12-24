@@ -427,6 +427,8 @@ impl DeviceAccessAuthority {
             }
         };
         let now = Instant::now();
+        // Reserve one attempt slot under the rate-limit lock BEFORE running PBKDF2 so concurrent
+        // brute-force requests share the exact burst quota without TOCTOU races.
         {
             let mut map = self
                 .failed_attempts
@@ -437,24 +439,7 @@ impl DeviceAccessAuthority {
                 if attempts.len() >= PASSWORD_RATE_LIMIT_MAX_FAILURES {
                     return Err(PasswordVerifyError::RateLimited);
                 }
-                if attempts.is_empty() {
-                    map.remove(&key);
-                }
             }
-        }
-
-        let candidate_buf = Zeroizing::new(candidate.to_string());
-        let actual = hash_password(salt, &candidate_buf);
-        let matched: bool = actual.as_bytes().ct_eq(expected.as_bytes()).into();
-
-        let mut map = self
-            .failed_attempts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if matched {
-            map.remove(&key);
-            Ok(())
-        } else {
             if !map.contains_key(&key) && map.len() >= PASSWORD_RATE_LIMIT_MAX_PEERS {
                 map.retain(|_, attempts| {
                     prune_expired_attempts(attempts, now);
@@ -470,9 +455,23 @@ impl DeviceAccessAuthority {
                     }
                 }
             }
-            let attempts = map.entry(key).or_default();
+            let attempts = map.entry(key.clone()).or_default();
             prune_expired_attempts(attempts, now);
-            attempts.push_back(Instant::now());
+            attempts.push_back(now);
+        }
+
+        let candidate_buf = Zeroizing::new(candidate.to_string());
+        let actual = hash_password(salt, &candidate_buf);
+        let matched: bool = actual.as_bytes().ct_eq(expected.as_bytes()).into();
+
+        if matched {
+            let mut map = self
+                .failed_attempts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&key);
+            Ok(())
+        } else {
             Err(PasswordVerifyError::PasswordRejected)
         }
     }

@@ -19,7 +19,7 @@ use windows::{
             Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010},
         },
         System::LibraryLoader::{
-            GetProcAddress, LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+            GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
         },
     },
 };
@@ -639,108 +639,101 @@ impl Encoder {
         let is_cqp = tuning.rate == "cqp";
 
         unsafe {
+            let req_prop = |name: &str, value: AmfVariant| -> Result<()> {
+                let res = set_prop(c, &wide(name), value);
+                ensure!(res == AMF_OK, "AMF set critical property {name} failed: {res}");
+                Ok(())
+            };
+            let warn_prop = |name: &str, value: AmfVariant| {
+                let res = set_prop(c, &wide(name), value);
+                if res != AMF_OK {
+                    eprintln!("AMF: optional property {name} returned status {res}");
+                }
+            };
             match self.codec {
                 0 => {
                     // H.264 / AVC (1:1 with Sunshine amdvce h264_amf)
-                    let _ = set_prop(c, &wide("Usage"), AmfVariant::int64(usage));
-                    let _ = set_prop(c, &wide("LowLatencyInternal"), AmfVariant::bool(true));
-                    let _ = set_prop(c, &wide("QualityPreset"), AmfVariant::int64(quality));
+                    req_prop("Usage", AmfVariant::int64(usage))?;
+                    warn_prop("LowLatencyInternal", AmfVariant::bool(true));
+                    warn_prop("QualityPreset", AmfVariant::int64(quality));
                     let profile = if tuning.coder == "cavlc" {
                         AMF_H264_PROFILE_CONSTRAINED_BASELINE
                     } else {
                         AMF_H264_PROFILE_HIGH
                     };
-                    let _ = set_prop(c, &wide("Profile"), AmfVariant::int64(profile));
-                    let _ = set_prop(
-                        c,
-                        &wide("CABACEnable"),
-                        AmfVariant::int64(amf_coder_value(&tuning.coder)),
-                    );
-                    let _ = set_prop(c, &wide("BPicturesPattern"), AmfVariant::int64(0));
-                    let _ = set_prop(c, &wide("EnablePreAnalysis"), AmfVariant::bool(false));
-                    let _ = set_prop(
-                        c,
-                        &wide("RateControlPreanalysisEnable"),
+                    req_prop("Profile", AmfVariant::int64(profile))?;
+                    warn_prop("CABACEnable", AmfVariant::int64(amf_coder_value(&tuning.coder)));
+                    warn_prop("BPicturesPattern", AmfVariant::int64(0));
+                    warn_prop("EnablePreAnalysis", AmfVariant::bool(false));
+                    warn_prop(
+                        "RateControlPreanalysisEnable",
                         AmfVariant::int64(i64::from(tuning.preanalysis)),
                     );
-                    let _ = set_prop(c, &wide("RateControlMethod"), AmfVariant::int64(rc));
+                    req_prop("RateControlMethod", AmfVariant::int64(rc))?;
                     if !is_cqp {
-                        let _ = set_prop(c, &wide("EnableVBAQ"), AmfVariant::bool(tuning.vbaq));
+                        warn_prop("EnableVBAQ", AmfVariant::bool(tuning.vbaq));
                     }
-                    let _ = set_prop(c, &wide("RateControlSkipFrameEnable"), AmfVariant::bool(false));
-                    let _ = set_prop(c, &wide("EnforceHRD"), AmfVariant::bool(tuning.enforce_hrd));
-                    let _ = set_prop(c, &wide("FillerDataEnable"), AmfVariant::bool(false));
-                    let _ = set_prop(c, &wide("QueryTimeout"), AmfVariant::int64(AMF_QUERY_TIMEOUT_MS));
-                    let _ = set_prop(c, &wide("FrameRate"), rate);
-                    let _ = set_prop(c, &wide("TargetBitrate"), AmfVariant::int64(bps));
-                    let _ = set_prop(c, &wide("PeakBitrate"), AmfVariant::int64(bps));
-                    let _ = set_prop(c, &wide("VBVBufferSize"), AmfVariant::int64(vbv));
+                    warn_prop("RateControlSkipFrameEnable", AmfVariant::bool(false));
+                    warn_prop("EnforceHRD", AmfVariant::bool(tuning.enforce_hrd));
+                    warn_prop("FillerDataEnable", AmfVariant::bool(false));
+                    warn_prop("QueryTimeout", AmfVariant::int64(AMF_QUERY_TIMEOUT_MS));
+                    req_prop("FrameRate", rate)?;
+                    req_prop("TargetBitrate", AmfVariant::int64(bps))?;
+                    warn_prop("PeakBitrate", AmfVariant::int64(bps));
+                    warn_prop("VBVBufferSize", AmfVariant::int64(vbv));
                     if let Some(max_au) = tuning.max_au_size.filter(|&v| v >= 0) {
-                        let _ = set_prop(c, &wide("MaxAUSize"), AmfVariant::int64(i64::from(max_au)));
+                        warn_prop("MaxAUSize", AmfVariant::int64(i64::from(max_au)));
                     }
                     // Native stream requests IDRs explicitly on startup/recovery; infinite GOP
                     // (0) avoids periodic 1-second blur flashes on static desktops.
-                    let _ = set_prop(c, &wide("IDRPeriod"), AmfVariant::int64(0));
-                    let _ = set_prop(c, &wide("HeaderInsertionSpacing"), AmfVariant::int64(0));
+                    warn_prop("IDRPeriod", AmfVariant::int64(0));
+                    warn_prop("HeaderInsertionSpacing", AmfVariant::int64(0));
                     if settings.refs > 0 {
-                        let _ = set_prop(
-                            c,
-                            &wide("MaxNumRefFrames"),
-                            AmfVariant::int64(i64::from(settings.refs)),
-                        );
+                        warn_prop("MaxNumRefFrames", AmfVariant::int64(i64::from(settings.refs)));
                     }
-                    let _ = set_prop(c, &wide("InputFullRangeColor"), AmfVariant::bool(full_range));
-                    let _ = set_prop(c, &wide("FullRangeColor"), AmfVariant::bool(full_range));
-                    let _ = set_prop(c, &wide("InColorProfile"), AmfVariant::int64(color_profile));
-                    let _ = set_prop(c, &wide("OutColorProfile"), AmfVariant::int64(color_profile));
-                    let _ = set_prop(
-                        c,
-                        &wide("OutColorTransferChar"),
-                        AmfVariant::int64(i64::from(settings.color.transfer)),
-                    );
-                    let _ = set_prop(
-                        c,
-                        &wide("OutColorPrimaries"),
-                        AmfVariant::int64(i64::from(settings.color.primaries)),
-                    );
+                    warn_prop("InputFullRangeColor", AmfVariant::bool(full_range));
+                    warn_prop("FullRangeColor", AmfVariant::bool(full_range));
+                    warn_prop("InColorProfile", AmfVariant::int64(color_profile));
+                    warn_prop("OutColorProfile", AmfVariant::int64(color_profile));
+                    warn_prop("OutColorTransferChar", AmfVariant::int64(i64::from(settings.color.transfer)));
+                    warn_prop("OutColorPrimaries", AmfVariant::int64(i64::from(settings.color.primaries)));
                 }
                 1 => {
                     // HEVC (1:1 with Sunshine amdvce hevc_amf)
-                    let _ = set_prop(c, &wide("HevcUsage"), AmfVariant::int64(usage));
-                    let _ = set_prop(c, &wide("LowLatencyInternal"), AmfVariant::bool(true));
-                    let _ = set_prop(c, &wide("HevcQualityPreset"), AmfVariant::int64(quality));
-                    let _ = set_prop(c, &wide("HevcBPicturesPattern"), AmfVariant::int64(0));
-                    let _ = set_prop(c, &wide("HevcEnablePreAnalysis"), AmfVariant::bool(false));
-                    let _ = set_prop(
-                        c,
-                        &wide("HevcRateControlPreAnalysisEnable"),
+                    req_prop("HevcUsage", AmfVariant::int64(usage))?;
+                    warn_prop("LowLatencyInternal", AmfVariant::bool(true));
+                    warn_prop("HevcQualityPreset", AmfVariant::int64(quality));
+                    warn_prop("HevcBPicturesPattern", AmfVariant::int64(0));
+                    warn_prop("HevcEnablePreAnalysis", AmfVariant::bool(false));
+                    warn_prop(
+                        "HevcRateControlPreAnalysisEnable",
                         AmfVariant::bool(tuning.preanalysis),
                     );
-                    let _ = set_prop(c, &wide("HevcRateControlMethod"), AmfVariant::int64(rc));
+                    req_prop("HevcRateControlMethod", AmfVariant::int64(rc))?;
                     if !is_cqp {
-                        let _ = set_prop(c, &wide("HevcEnableVBAQ"), AmfVariant::bool(tuning.vbaq));
+                        warn_prop("HevcEnableVBAQ", AmfVariant::bool(tuning.vbaq));
                     }
-                    let _ = set_prop(c, &wide("HevcRateControlSkipFrameEnable"), AmfVariant::bool(false));
-                    let _ = set_prop(c, &wide("HevcEnforceHRD"), AmfVariant::bool(tuning.enforce_hrd));
-                    let _ = set_prop(c, &wide("HevcFillerDataEnable"), AmfVariant::bool(false));
-                    let _ = set_prop(c, &wide("HevcQueryTimeout"), AmfVariant::int64(AMF_QUERY_TIMEOUT_MS));
-                    let _ = set_prop(c, &wide("HevcFrameRate"), rate);
-                    let _ = set_prop(c, &wide("HevcTargetBitrate"), AmfVariant::int64(bps));
-                    let _ = set_prop(c, &wide("HevcPeakBitrate"), AmfVariant::int64(bps));
-                    let _ = set_prop(c, &wide("HevcVBVBufferSize"), AmfVariant::int64(vbv));
+                    warn_prop("HevcRateControlSkipFrameEnable", AmfVariant::bool(false));
+                    warn_prop("HevcEnforceHRD", AmfVariant::bool(tuning.enforce_hrd));
+                    warn_prop("HevcFillerDataEnable", AmfVariant::bool(false));
+                    warn_prop("HevcQueryTimeout", AmfVariant::int64(AMF_QUERY_TIMEOUT_MS));
+                    req_prop("HevcFrameRate", rate)?;
+                    req_prop("HevcTargetBitrate", AmfVariant::int64(bps))?;
+                    warn_prop("HevcPeakBitrate", AmfVariant::int64(bps));
+                    warn_prop("HevcVBVBufferSize", AmfVariant::int64(vbv));
                     if let Some(max_au) = tuning.max_au_size.filter(|&v| v >= 0) {
-                        let _ = set_prop(c, &wide("HevcMaxAUSize"), AmfVariant::int64(i64::from(max_au)));
+                        warn_prop("HevcMaxAUSize", AmfVariant::int64(i64::from(max_au)));
                     }
                     // Native stream requests IDRs explicitly on startup/recovery; infinite GOP
                     // (0) + GOPSPerIDR=0 avoids periodic blur flashes on static desktops.
-                    let _ = set_prop(c, &wide("HevcGOPSize"), AmfVariant::int64(0));
-                    let _ = set_prop(c, &wide("HevcGOPSPerIDR"), AmfVariant::int64(0));
-                    let _ = set_prop(c, &wide("HevcHeaderInsertionMode"), AmfVariant::int64(2)); // IDR_ALIGNED
+                    warn_prop("HevcGOPSize", AmfVariant::int64(0));
+                    warn_prop("HevcGOPSPerIDR", AmfVariant::int64(0));
+                    warn_prop("HevcHeaderInsertionMode", AmfVariant::int64(2)); // IDR_ALIGNED
                     if ten_bit {
-                        let _ = set_prop(c, &wide("HevcProfile"), AmfVariant::int64(AMF_HEVC_PROFILE_MAIN_10));
-                        let _ = set_prop(c, &wide("HevcColorBitDepth"), AmfVariant::int64(AMF_COLOR_BIT_DEPTH_10));
+                        req_prop("HevcProfile", AmfVariant::int64(AMF_HEVC_PROFILE_MAIN_10))?;
+                        req_prop("HevcColorBitDepth", AmfVariant::int64(AMF_COLOR_BIT_DEPTH_10))?;
                     } else {
-                        let _ = set_prop(c, &wide("HevcProfile"), AmfVariant::int64(AMF_HEVC_PROFILE_MAIN));
+                        req_prop("HevcProfile", AmfVariant::int64(AMF_HEVC_PROFILE_MAIN))?;
                     }
                     if let Some(level) = hevc_profile_level(
                         settings.width,
@@ -748,94 +741,50 @@ impl Encoder {
                         settings.numerator,
                         settings.denominator,
                     ) {
-                        let _ = set_prop(c, &wide("HevcProfileLevel"), AmfVariant::int64(level));
+                        warn_prop("HevcProfileLevel", AmfVariant::int64(level));
                     }
                     if settings.refs > 0 {
-                        let _ = set_prop(
-                            c,
-                            &wide("HevcMaxNumRefFrames"),
-                            AmfVariant::int64(i64::from(settings.refs)),
-                        );
+                        warn_prop("HevcMaxNumRefFrames", AmfVariant::int64(i64::from(settings.refs)));
                     }
-                    let _ = set_prop(
-                        c,
-                        &wide("HevcInputFullRangeColor"),
-                        AmfVariant::bool(full_range),
-                    );
-                    let _ = set_prop(c, &wide("HevcNominalRange"), AmfVariant::bool(full_range));
-                    let _ = set_prop(c, &wide("HevcInColorProfile"), AmfVariant::int64(color_profile));
-                    let _ = set_prop(c, &wide("HevcOutColorProfile"), AmfVariant::int64(color_profile));
-                    let _ = set_prop(
-                        c,
-                        &wide("HevcOutColorTransferChar"),
-                        AmfVariant::int64(i64::from(settings.color.transfer)),
-                    );
-                    let _ = set_prop(
-                        c,
-                        &wide("HevcOutColorPrimaries"),
-                        AmfVariant::int64(i64::from(settings.color.primaries)),
-                    );
+                    warn_prop("HevcInputFullRangeColor", AmfVariant::bool(full_range));
+                    warn_prop("HevcNominalRange", AmfVariant::bool(full_range));
+                    warn_prop("HevcInColorProfile", AmfVariant::int64(color_profile));
+                    warn_prop("HevcOutColorProfile", AmfVariant::int64(color_profile));
+                    warn_prop("HevcOutColorTransferChar", AmfVariant::int64(i64::from(settings.color.transfer)));
+                    warn_prop("HevcOutColorPrimaries", AmfVariant::int64(i64::from(settings.color.primaries)));
                 }
                 2 => {
                     // AV1 (1:1 with Sunshine amdvce av1_amf)
-                    let _ = set_prop(c, &wide("Av1Usage"), AmfVariant::int64(usage));
-                    let _ = set_prop(c, &wide("Av1EncodingLatencyMode"), AmfVariant::int64(3)); // LOWEST_LATENCY
-                    let _ = set_prop(c, &wide("Av1QualityPreset"), AmfVariant::int64(quality));
-                    let _ = set_prop(c, &wide("Av1Profile"), AmfVariant::int64(AMF_AV1_PROFILE_MAIN));
-                    let _ = set_prop(c, &wide("Av1BPicturesPattern"), AmfVariant::int64(0));
-                    let _ = set_prop(c, &wide("Av1EnablePreAnalysis"), AmfVariant::bool(false));
-                    let _ = set_prop(
-                        c,
-                        &wide("Av1RateControlPreEncode"),
-                        AmfVariant::bool(tuning.preanalysis),
-                    );
-                    let _ = set_prop(c, &wide("Av1RateControlMethod"), AmfVariant::int64(rc));
-                    let _ = set_prop(c, &wide("Av1RateControlSkipFrameEnable"), AmfVariant::bool(false));
-                    let _ = set_prop(c, &wide("Av1EnforceHRD"), AmfVariant::bool(tuning.enforce_hrd));
-                    let _ = set_prop(c, &wide("Av1FillerData"), AmfVariant::bool(false));
-                    let _ = set_prop(c, &wide("Av1QueryTimeout"), AmfVariant::int64(AMF_QUERY_TIMEOUT_MS));
-                    let _ = set_prop(c, &wide("Av1FrameRate"), rate);
-                    let _ = set_prop(c, &wide("Av1TargetBitrate"), AmfVariant::int64(bps));
-                    let _ = set_prop(c, &wide("Av1PeakBitrate"), AmfVariant::int64(bps));
-                    let _ = set_prop(c, &wide("Av1VBVBufferSize"), AmfVariant::int64(vbv));
-                    let _ = set_prop(c, &wide("Av1GOPSize"), AmfVariant::int64(0));
-                    let _ = set_prop(c, &wide("Av1HeaderInsertionMode"), AmfVariant::int64(2)); // KEY_FRAME_ALIGNED
+                    req_prop("Av1Usage", AmfVariant::int64(usage))?;
+                    warn_prop("Av1EncodingLatencyMode", AmfVariant::int64(3)); // LOWEST_LATENCY
+                    warn_prop("Av1QualityPreset", AmfVariant::int64(quality));
+                    req_prop("Av1Profile", AmfVariant::int64(AMF_AV1_PROFILE_MAIN))?;
+                    warn_prop("Av1BPicturesPattern", AmfVariant::int64(0));
+                    warn_prop("Av1EnablePreAnalysis", AmfVariant::bool(false));
+                    warn_prop("Av1RateControlPreEncode", AmfVariant::bool(tuning.preanalysis));
+                    req_prop("Av1RateControlMethod", AmfVariant::int64(rc))?;
+                    warn_prop("Av1RateControlSkipFrameEnable", AmfVariant::bool(false));
+                    warn_prop("Av1EnforceHRD", AmfVariant::bool(tuning.enforce_hrd));
+                    warn_prop("Av1FillerDataEnable", AmfVariant::bool(false));
+                    warn_prop("Av1QueryTimeout", AmfVariant::int64(AMF_QUERY_TIMEOUT_MS));
+                    req_prop("Av1FrameRate", rate)?;
+                    req_prop("Av1TargetBitrate", AmfVariant::int64(bps))?;
+                    warn_prop("Av1PeakBitrate", AmfVariant::int64(bps));
+                    warn_prop("Av1VBVBufferSize", AmfVariant::int64(vbv));
+                    warn_prop("Av1GOPSize", AmfVariant::int64(0));
+                    warn_prop("Av1HeaderInsertionMode", AmfVariant::int64(2)); // KEY_FRAME_ALIGNED
                     if ten_bit {
-                        let _ = set_prop(c, &wide("Av1ColorBitDepth"), AmfVariant::int64(AMF_COLOR_BIT_DEPTH_10));
+                        req_prop("Av1ColorBitDepth", AmfVariant::int64(AMF_COLOR_BIT_DEPTH_10))?;
                     }
                     if settings.refs > 0 {
-                        let _ = set_prop(
-                            c,
-                            &wide("Av1MaxNumRefFrames"),
-                            AmfVariant::int64(i64::from(settings.refs)),
-                        );
+                        warn_prop("Av1MaxNumRefFrames", AmfVariant::int64(i64::from(settings.refs)));
                     }
-                    let _ = set_prop(
-                        c,
-                        &wide("Av1InputFullRangeColor"),
-                        AmfVariant::bool(full_range),
-                    );
-                    let _ = set_prop(c, &wide("Av1NominalRange"), AmfVariant::bool(full_range));
-                    let _ = set_prop(
-                        c,
-                        &wide("Av1InputColorProfile"),
-                        AmfVariant::int64(color_profile),
-                    );
-                    let _ = set_prop(
-                        c,
-                        &wide("Av1OutputColorProfile"),
-                        AmfVariant::int64(color_profile),
-                    );
-                    let _ = set_prop(
-                        c,
-                        &wide("Av1OutputColorTransferChar"),
-                        AmfVariant::int64(i64::from(settings.color.transfer)),
-                    );
-                    let _ = set_prop(
-                        c,
-                        &wide("Av1OutputColorPrimaries"),
-                        AmfVariant::int64(i64::from(settings.color.primaries)),
-                    );
+                    warn_prop("Av1InputFullRangeColor", AmfVariant::bool(full_range));
+                    warn_prop("Av1NominalRange", AmfVariant::bool(full_range));
+                    warn_prop("Av1InputColorProfile", AmfVariant::int64(color_profile));
+                    warn_prop("Av1OutputColorProfile", AmfVariant::int64(color_profile));
+                    warn_prop("Av1OutputColorTransferChar", AmfVariant::int64(i64::from(settings.color.transfer)));
+                    warn_prop("Av1OutputColorPrimaries", AmfVariant::int64(i64::from(settings.color.primaries)));
                 }
                 _ => {}
             }

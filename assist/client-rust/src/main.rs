@@ -99,8 +99,17 @@ struct AppState {
     tracking_mouse: bool,
 }
 
+fn assist_server_display() -> String {
+    std::env::var("PIULINK_ASSIST_SERVER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "piulink.atipiu.org".to_string())
+}
+
 impl AppState {
     fn new(hwnd: HWND, dpi: u32, hinstance: windows::Win32::Foundation::HINSTANCE) -> Self {
+        let server = assist_server_display();
         Self {
             hwnd,
             dpi,
@@ -108,7 +117,7 @@ impl AppState {
             is_admin: is_administrator(),
             conn_state: ConnectionState::Idle,
             user_consented: false,
-            status_detail: "服务器：47.93.41.226（TLS 1.3 加密通道）".to_string(),
+            status_detail: format!("服务器：{server}（TLS 1.3 加密通道）"),
             agent: AgentController::new(),
             consent_watcher: ConsentWatcher::new(hinstance, dpi),
             modal: None,
@@ -207,9 +216,10 @@ impl AppState {
         if !self.start_enabled() {
             return;
         }
+        let server = assist_server_display();
         self.conn_state = ConnectionState::Connecting;
         self.user_consented = true;
-        self.status_detail = "正在初始化临时客户端并连接 47.93.41.226...".to_string();
+        self.status_detail = format!("正在初始化临时客户端并连接 {server}...");
         self.invalidate();
 
         if let Err(err) = self.agent.start(self.hwnd) {

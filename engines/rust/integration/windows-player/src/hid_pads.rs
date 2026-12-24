@@ -4,7 +4,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -17,12 +17,17 @@ use windows_sys::Win32::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     },
-    System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE},
+    System::Threading::{
+        CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    },
     UI::Input::{
         GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RIDI_DEVICEINFO,
         RIDI_DEVICENAME, RID_DEVICE_INFO, RIM_TYPEHID,
     },
 };
+
+const HID_CANCEL_WAIT_MS: u32 = 500;
+const HID_DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[repr(C)]
 struct Overlapped {
@@ -74,29 +79,95 @@ pub(crate) struct HidPadState {
     pub axes: [i16; 4],
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HidCancelDisposition {
+    Completed,
+    TimedOut,
+}
+
+fn resolve_hid_cancel_disposition(wait_result: u32) -> HidCancelDisposition {
+    if wait_result == WAIT_OBJECT_0 {
+        HidCancelDisposition::Completed
+    } else {
+        HidCancelDisposition::TimedOut
+    }
+}
+
+struct SharedEvent(usize);
+
+impl SharedEvent {
+    fn handle(&self) -> HANDLE {
+        self.0 as HANDLE
+    }
+}
+
+impl Drop for SharedEvent {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                CloseHandle(self.0 as HANDLE);
+            }
+        }
+    }
+}
+
+fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 struct HidReader {
     state: Arc<Mutex<HidPadState>>,
     alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    stop_event: usize,
+    stop_event: Arc<SharedEvent>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for HidReader {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if self.stop_event != 0 {
-            unsafe {
-                SetEvent(self.stop_event as HANDLE);
+        unsafe {
+            SetEvent(self.stop_event.handle());
+        }
+        let (lock, cvar) = &*self.done;
+        let deadline = Instant::now() + HID_DROP_JOIN_TIMEOUT;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, wait_res) = cvar
+                .wait_timeout(finished, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            finished = guard;
+            if wait_res.timed_out() {
+                break;
             }
         }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        if self.stop_event != 0 {
-            unsafe {
-                CloseHandle(self.stop_event as HANDLE);
+        let exited = *finished;
+        drop(finished);
+        if exited {
+            if let Some(thread) = self.thread.take() {
+                if let Err(payload) = thread.join() {
+                    eprintln!(
+                        "[piulink-windows-player] HID reader thread panicked: {}",
+                        format_panic_payload(&*payload)
+                    );
+                }
             }
+        } else {
+            let _ = self.thread.take();
+            eprintln!(
+                "[piulink-windows-player] HID reader thread did not exit within {}ms; detaching",
+                HID_DROP_JOIN_TIMEOUT.as_millis()
+            );
         }
     }
 }
@@ -281,73 +352,139 @@ fn spawn_reader(path: &str, kind: SonyKind) -> Option<HidReader> {
     let state = Arc::new(Mutex::new(HidPadState::default()));
     let alive = Arc::new(AtomicBool::new(true));
     let stop = Arc::new(AtomicBool::new(false));
+    let stop_event = Arc::new(SharedEvent(stop_event as usize));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
     let raw_handle = handle as usize;
-    let raw_stop_event = stop_event as usize;
     let raw_io_event = io_event as usize;
 
     let t_state = state.clone();
     let t_alive = alive.clone();
     let t_stop = stop.clone();
+    let t_stop_event = stop_event.clone();
+    let t_done = done.clone();
     let thread = match thread::Builder::new()
         .name("piulink-hid-pad".into())
         .spawn(move || {
+            struct DoneSignal {
+                alive: Arc<AtomicBool>,
+                done: Arc<(Mutex<bool>, Condvar)>,
+            }
+            impl Drop for DoneSignal {
+                fn drop(&mut self) {
+                    self.alive.store(false, Ordering::Release);
+                    let (lock, cvar) = &*self.done;
+                    let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *finished = true;
+                    cvar.notify_all();
+                }
+            }
+            let _done_signal = DoneSignal {
+                alive: t_alive,
+                done: t_done,
+            };
             let handle = raw_handle as HANDLE;
-            let stop_event = raw_stop_event as HANDLE;
+            let stop_event = t_stop_event.handle();
             let io_event = raw_io_event as HANDLE;
-            let mut buf = [0u8; 128];
+            let buf: *mut [u8; 128] = Box::into_raw(Box::new([0u8; 128]));
+            let Ok(buf_len) = u32::try_from(128usize) else {
+                unsafe {
+                    drop(Box::from_raw(buf));
+                    CloseHandle(io_event);
+                    CloseHandle(handle);
+                }
+                return;
+            };
             while !t_stop.load(Ordering::Acquire) {
                 unsafe { ResetEvent(io_event) };
-                let mut overlapped: Overlapped = unsafe { std::mem::zeroed() };
-                overlapped.h_event = io_event;
+                let overlapped = Box::into_raw(Box::new(Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    h_event: io_event,
+                }));
                 let mut read: u32 = 0;
                 let ok = unsafe {
                     ReadFile(
                         handle,
-                        buf.as_mut_ptr(),
-                        buf.len() as u32,
+                        (*buf).as_mut_ptr(),
+                        buf_len,
                         &mut read,
-                        &mut overlapped,
+                        overlapped,
                     )
                 };
                 if ok == 0 {
                     if unsafe { GetLastError() } != ERROR_IO_PENDING {
+                        unsafe {
+                            drop(Box::from_raw(overlapped));
+                        }
                         break;
                     }
                     let wait_handles = [stop_event, io_event];
                     let wait =
                         unsafe { WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, INFINITE) };
                     if wait != WAIT_OBJECT_0 + 1 {
-                        unsafe {
-                            CancelIoEx(handle, &overlapped);
-                            let mut ignored = 0;
-                            let _ = GetOverlappedResult(handle, &overlapped, &mut ignored, 1);
+                        unsafe { CancelIoEx(handle, overlapped) };
+                        let cancel_wait =
+                            unsafe { WaitForSingleObject(io_event, HID_CANCEL_WAIT_MS) };
+                        if resolve_hid_cancel_disposition(cancel_wait)
+                            == HidCancelDisposition::Completed
+                        {
+                            unsafe {
+                                let mut ignored = 0;
+                                let _ = GetOverlappedResult(handle, overlapped, &mut ignored, 0);
+                                drop(Box::from_raw(overlapped));
+                                drop(Box::from_raw(buf));
+                                CloseHandle(io_event);
+                                CloseHandle(handle);
+                            }
+                        } else {
+                            // Hung HID driver did not acknowledge cancellation within 500ms:
+                            // intentionally keep overlapped, buf, and io_event alive so late IRP
+                            // completion cannot UAF or signal a reused event handle.
+                            unsafe {
+                                CloseHandle(handle);
+                            }
                         }
+                        return;
+                    }
+                    let completed = unsafe { GetOverlappedResult(handle, overlapped, &mut read, 0) };
+                    unsafe {
+                        drop(Box::from_raw(overlapped));
+                    }
+                    if completed == 0 {
                         break;
                     }
-                    if unsafe { GetOverlappedResult(handle, &overlapped, &mut read, 0) } == 0 {
-                        break;
+                } else {
+                    unsafe {
+                        drop(Box::from_raw(overlapped));
                     }
                 }
                 if read == 0 {
                     break;
                 }
-                if let Some(parsed) = parse_sony_report(kind, &buf[..read as usize]) {
+                let report = unsafe {
+                    std::slice::from_raw_parts(
+                        buf.cast::<u8>(),
+                        (read as usize).min(buf_len as usize),
+                    )
+                };
+                if let Some(parsed) = parse_sony_report(kind, report) {
                     if let Ok(mut guard) = t_state.lock() {
                         *guard = parsed;
                     }
                 }
             }
             unsafe {
+                drop(Box::from_raw(buf));
                 CloseHandle(io_event);
                 CloseHandle(handle);
             }
-            t_alive.store(false, Ordering::Release);
         }) {
         Ok(thread) => thread,
         Err(_) => {
             unsafe {
                 CloseHandle(io_event);
-                CloseHandle(stop_event);
                 CloseHandle(handle);
             }
             return None;
@@ -358,7 +495,8 @@ fn spawn_reader(path: &str, kind: SonyKind) -> Option<HidReader> {
         state,
         alive,
         stop,
-        stop_event: raw_stop_event,
+        stop_event,
+        done,
         thread: Some(thread),
     })
 }
@@ -548,5 +686,25 @@ mod tests {
         let basic_pad = parse_sony_report(SonyKind::DualSense, &bt_basic).unwrap();
         assert_eq!(basic_pad.buttons, 0x1000);
         assert_eq!((basic_pad.left, basic_pad.right), (50, 75));
+    }
+
+    #[test]
+    fn hid_cancel_disposition_distinguishes_signaled_completion_from_timeout() {
+        unsafe {
+            let ev = CreateEventW(null(), 1, 0, null());
+            assert!(!ev.is_null());
+            let timed_out = WaitForSingleObject(ev, 0);
+            assert_eq!(
+                resolve_hid_cancel_disposition(timed_out),
+                HidCancelDisposition::TimedOut
+            );
+            SetEvent(ev);
+            let signaled = WaitForSingleObject(ev, HID_CANCEL_WAIT_MS);
+            assert_eq!(
+                resolve_hid_cancel_disposition(signaled),
+                HidCancelDisposition::Completed
+            );
+            CloseHandle(ev);
+        }
     }
 }

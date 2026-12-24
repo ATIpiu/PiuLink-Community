@@ -13,6 +13,8 @@ pub struct ClipboardStatus {
     pub backend: String,
     pub available: bool,
     pub session_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Truncates a raw UTF-8 byte buffer to at most `max_bytes` without ever slicing
@@ -93,46 +95,86 @@ fn which_exists(bin: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-pub fn detect_clipboard_backend() -> ClipboardStatus {
-    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+pub fn resolve_clipboard_status(
+    is_wayland: bool,
+    has_x11_display: bool,
+    has_wl_clipboard: bool,
+    has_xclip: bool,
+    has_xsel: bool,
+) -> ClipboardStatus {
     let session_type = if is_wayland {
         "wayland"
-    } else if std::env::var_os("DISPLAY").is_some() {
+    } else if has_x11_display {
         "x11"
     } else {
         "headless"
     }
     .to_string();
 
-    #[cfg(unix)]
-    {
-        if is_wayland && which_exists("wl-copy") && which_exists("wl-paste") {
+    if is_wayland {
+        if has_wl_clipboard {
             return ClipboardStatus {
                 backend: "wl-clipboard".to_string(),
                 available: true,
                 session_type,
+                warning: None,
             };
         }
-        if which_exists("xclip") {
-            return ClipboardStatus {
-                backend: "xclip".to_string(),
-                available: true,
-                session_type,
-            };
-        }
-        if which_exists("xsel") {
-            return ClipboardStatus {
-                backend: "xsel".to_string(),
-                available: true,
-                session_type,
-            };
-        }
+        return ClipboardStatus {
+            backend: "none".to_string(),
+            available: false,
+            session_type,
+            warning: Some(
+                "Wayland session detected without wl-clipboard (wl-copy/wl-paste); install wl-clipboard for clipboard sync"
+                    .to_string(),
+            ),
+        };
+    }
+
+    if has_x11_display && has_xclip {
+        return ClipboardStatus {
+            backend: "xclip".to_string(),
+            available: true,
+            session_type,
+            warning: None,
+        };
+    }
+    if has_x11_display && has_xsel {
+        return ClipboardStatus {
+            backend: "xsel".to_string(),
+            available: true,
+            session_type,
+            warning: None,
+        };
     }
 
     ClipboardStatus {
         backend: "none".to_string(),
         available: false,
         session_type,
+        warning: Some(if has_x11_display {
+            "X11 session detected without xclip or xsel; install xclip or xsel for clipboard sync"
+                .to_string()
+        } else {
+            "No graphical Wayland/X11 display session detected for clipboard sync".to_string()
+        }),
+    }
+}
+
+pub fn detect_clipboard_backend() -> ClipboardStatus {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+
+    #[cfg(unix)]
+    {
+        let has_wl = which_exists("wl-copy") && which_exists("wl-paste");
+        let has_xclip = which_exists("xclip");
+        let has_xsel = which_exists("xsel");
+        resolve_clipboard_status(is_wayland, has_x11, has_wl, has_xclip, has_xsel)
+    }
+    #[cfg(not(unix))]
+    {
+        resolve_clipboard_status(is_wayland, has_x11, false, false, false)
     }
 }
 
@@ -189,7 +231,13 @@ pub fn read_clipboard_text() -> Result<String> {
             }
             Ok(truncate_utf8_bytes(&out.stdout, MAX_CLIPBOARD_BYTES))
         }
-        _ => bail!("no supported Linux clipboard utility found (install wl-clipboard, xclip, or xsel)"),
+        _ => bail!(
+            "{}",
+            status.warning.unwrap_or_else(|| {
+                "no supported Linux clipboard utility found (install wl-clipboard, xclip, or xsel)"
+                    .to_string()
+            })
+        ),
     }
 }
 
@@ -228,7 +276,13 @@ pub fn write_clipboard_text(text: &str) -> Result<()> {
     let (program, args): (&str, &[&str]) = match status.backend.as_str() {
         "xclip" => ("xclip", &["-selection", "clipboard", "-i"]),
         "xsel" => ("xsel", &["--clipboard", "--input"]),
-        _ => bail!("no supported Linux clipboard utility found (install wl-clipboard, xclip, or xsel)"),
+        _ => bail!(
+            "{}",
+            status.warning.unwrap_or_else(|| {
+                "no supported Linux clipboard utility found (install wl-clipboard, xclip, or xsel)"
+                    .to_string()
+            })
+        ),
     };
     let mut child = Command::new(program)
         .args(args)
@@ -284,5 +338,26 @@ mod tests {
         assert_eq!(normalize_wl_paste_bytes(b"hello\n", false), b"hello");
         assert_eq!(normalize_wl_paste_bytes(b"hello\n\n", false), b"hello\n");
         assert_eq!(normalize_wl_paste_bytes(b"hello", false), b"hello");
+    }
+
+    #[test]
+    fn wayland_without_wl_clipboard_does_not_fallback_to_xclip_and_warns_user() {
+        let st = resolve_clipboard_status(true, true, false, true, true);
+        assert_eq!(st.session_type, "wayland");
+        assert_eq!(st.backend, "none");
+        assert!(!st.available);
+        assert!(st
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("wl-clipboard")));
+
+        let wl_ok = resolve_clipboard_status(true, false, true, false, false);
+        assert_eq!(wl_ok.backend, "wl-clipboard");
+        assert!(wl_ok.available);
+        assert!(wl_ok.warning.is_none());
+
+        let x11_ok = resolve_clipboard_status(false, true, false, true, false);
+        assert_eq!(x11_ok.backend, "xclip");
+        assert!(x11_ok.available);
     }
 }

@@ -198,43 +198,42 @@ impl DirectPunchPacket {
         room_id.copy_from_slice(&buf[4..12]);
         let nonce = u64::from_be_bytes(buf[12..20].try_into().ok()?);
         let ver_len = buf[20] as usize;
-        let mut off = 21;
-        if buf.len() < off + ver_len + 1 {
+        let mut off = 21usize;
+        let ver_end = off.checked_add(ver_len)?;
+        let count_idx = ver_end;
+        let after_count = count_idx.checked_add(1)?;
+        if buf.len() < after_count {
             return None;
         }
-        let version = String::from_utf8_lossy(&buf[off..off + ver_len]).into_owned();
-        off += ver_len;
-        let cand_count = buf[off] as usize;
-        off += 1;
+        let version = String::from_utf8_lossy(buf.get(off..ver_end)?).into_owned();
+        off = ver_end;
+        let cand_count = *buf.get(off)? as usize;
+        off = after_count;
         let max_possible = buf.len().saturating_sub(off) / 7;
         if cand_count > max_possible {
             return None;
         }
         let mut candidates = Vec::with_capacity(cand_count);
         for _ in 0..cand_count {
-            if off >= buf.len() {
-                return None;
-            }
-            match buf[off] {
+            let family = *buf.get(off)?;
+            match family {
                 4 => {
-                    off += 1;
-                    if buf.len() < off + 6 {
-                        return None;
-                    }
-                    let ip = Ipv4Addr::new(buf[off], buf[off + 1], buf[off + 2], buf[off + 3]);
-                    let port = u16::from_be_bytes([buf[off + 4], buf[off + 5]]);
-                    off += 6;
+                    off = off.checked_add(1)?;
+                    let end = off.checked_add(6)?;
+                    let slice = buf.get(off..end)?;
+                    let ip = Ipv4Addr::new(slice[0], slice[1], slice[2], slice[3]);
+                    let port = u16::from_be_bytes([slice[4], slice[5]]);
+                    off = end;
                     candidates.push(SocketAddr::new(IpAddr::V4(ip), port));
                 }
                 6 => {
-                    off += 1;
-                    if buf.len() < off + 18 {
-                        return None;
-                    }
+                    off = off.checked_add(1)?;
+                    let end = off.checked_add(18)?;
+                    let slice = buf.get(off..end)?;
                     let mut octets = [0u8; 16];
-                    octets.copy_from_slice(&buf[off..off + 16]);
-                    let port = u16::from_be_bytes([buf[off + 16], buf[off + 17]]);
-                    off += 18;
+                    octets.copy_from_slice(&slice[..16]);
+                    let port = u16::from_be_bytes([slice[16], slice[17]]);
+                    off = end;
                     candidates.push(SocketAddr::new(IpAddr::V6(octets.into()), port));
                 }
                 _ => return None,
@@ -251,29 +250,34 @@ impl DirectPunchPacket {
     }
 }
 
-/// Sliding-window deduplicator keyed by `(source_addr, seq)`.
+/// Sliding-window deduplicator keyed by `(source_addr, seq)` with O(1) lookup.
 #[derive(Default)]
 pub struct SeqDeduper {
     cap: usize,
     ring: VecDeque<(SocketAddr, u8)>,
+    seen: std::collections::HashSet<(SocketAddr, u8)>,
 }
 
 impl SeqDeduper {
     pub fn new(cap: usize) -> Self {
+        let cap = cap.max(16);
         Self {
-            cap: cap.max(16),
-            ring: VecDeque::with_capacity(cap.max(16)),
+            cap,
+            ring: VecDeque::with_capacity(cap),
+            seen: std::collections::HashSet::with_capacity(cap),
         }
     }
 
     /// Returns `true` if `(src, seq)` has not been seen recently.
     pub fn check_and_insert(&mut self, src: SocketAddr, seq: u8) -> bool {
         let key = (src, seq);
-        if self.ring.contains(&key) {
+        if !self.seen.insert(key) {
             return false;
         }
         if self.ring.len() >= self.cap {
-            self.ring.pop_front();
+            if let Some(old) = self.ring.pop_front() {
+                self.seen.remove(&old);
+            }
         }
         self.ring.push_back(key);
         true

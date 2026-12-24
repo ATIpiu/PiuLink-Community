@@ -327,6 +327,10 @@ struct SettingsPageV2 {
   @State backgroundImageType: string = 'default';
   @State backgroundImageUrl: string = '';
   @State resumeStream: boolean = false;
+  @State showLeftFloatingBall: boolean = true;
+  @State showRightQuickDock: boolean = true;
+  @State showBottomShortcutBar: boolean = false;
+  @State floatingHandleAutoDim: boolean = true;
   @State developerMode: boolean = false;  // 开发者模式
   @State developerUnlockBusy: boolean = false;
   private devKeyActivated: boolean = false;  // 激活码已验证过
@@ -765,6 +769,10 @@ struct SettingsPageV2 {
       this.backgroundImageType = await PreferencesUtil.get<string>(SettingsKeys.BACKGROUND_IMAGE_TYPE, 'default');
       this.backgroundImageUrl = await PreferencesUtil.get<string>(SettingsKeys.BACKGROUND_IMAGE_URL, '');
       this.resumeStream = await this.loadBoolean(SettingsKeys.RESUME_STREAM, false);
+      this.showLeftFloatingBall = !(await this.loadBoolean('piulink.floatingHandle.hideLeft', false));
+      this.showRightQuickDock = !(await this.loadBoolean('piulink.floatingHandle.hideRight', false));
+      this.showBottomShortcutBar = await this.loadBoolean('piulink.bottomShortcutBar.visible', false);
+      this.floatingHandleAutoDim = await this.loadBoolean('piulink.floatingHandle.autoDim', true);
       this.developerMode = await this.loadBoolean(SettingsKeys.DEVELOPER_MODE, false);
       this.devKeyActivated = await this.loadBoolean(SettingsKeys.DEV_KEY_ACTIVATED, false);
       await DeveloperUnlockService.restorePendingDeviceCode();
@@ -2421,6 +2429,64 @@ struct SettingsPageV2 {
                 action: () => {
                   this.enableBackgroundTask = !this.enableBackgroundTask;
                   this.saveSetting(SettingsKeys.ENABLE_BACKGROUND_TASK, this.enableBackgroundTask);
+                }
+              },
+              {
+                title: '显示左侧悬浮菜单球',
+                subtitle: '串流画面左侧的菜单快捷入口（支持上下拖动）',
+                type: 'toggle',
+                value: this.showLeftFloatingBall,
+                action: () => {
+                  const next = !this.showLeftFloatingBall;
+                  if (!next && !this.showRightQuickDock) {
+                    this.showToast('请至少保留左侧悬浮球或右侧快捷栏其中一个入口', 2200);
+                    return;
+                  }
+                  this.showLeftFloatingBall = next;
+                  this.saveSetting('piulink.floatingHandle.hideLeft', !next);
+                }
+              },
+              {
+                title: '显示右侧快捷栏',
+                subtitle: '串流画面右侧的自定义功能与快捷键栏',
+                type: 'toggle',
+                value: this.showRightQuickDock,
+                action: () => {
+                  const next = !this.showRightQuickDock;
+                  if (!next && !this.showLeftFloatingBall) {
+                    this.showToast('请至少保留左侧悬浮球或右侧快捷栏其中一个入口', 2200);
+                    return;
+                  }
+                  this.showRightQuickDock = next;
+                  this.saveSetting('piulink.floatingHandle.hideRight', !next);
+                }
+              },
+              {
+                title: '显示底部快捷键栏',
+                subtitle: '串流画面底部的独立组合键与粘滞修饰键栏',
+                type: 'toggle',
+                value: this.showBottomShortcutBar,
+                action: () => {
+                  this.showBottomShortcutBar = !this.showBottomShortcutBar;
+                  this.saveSetting('piulink.bottomShortcutBar.visible', this.showBottomShortcutBar);
+                }
+              },
+              {
+                title: '悬浮控件闲置半透明',
+                subtitle: '无操作 4 秒后自动降低左右悬浮入口透明度',
+                type: 'toggle',
+                value: this.floatingHandleAutoDim,
+                action: () => {
+                  this.floatingHandleAutoDim = !this.floatingHandleAutoDim;
+                  this.saveSetting('piulink.floatingHandle.autoDim', this.floatingHandleAutoDim);
+                }
+              },
+              {
+                title: '重置串流悬浮控件',
+                subtitle: '恢复左侧悬浮球、右侧快捷栏可见性及拖拽位置',
+                type: 'action',
+                action: () => {
+                  void this.resetStreamFloatingControls();
                 }
               }
             ]
@@ -4869,6 +4935,20 @@ struct SettingsPageV2 {
   private async failDeveloperUnlockVerification(message: string): Promise<void> {
     this.developerMode = false;
     ToastQueue.show({ message: `开发者模式验证失败: ${message}`, duration: 3000 });
+  }
+
+  private async resetStreamFloatingControls(): Promise<void> {
+    this.showLeftFloatingBall = true;
+    this.showRightQuickDock = true;
+    this.floatingHandleAutoDim = true;
+    await PreferencesUtil.put('piulink.floatingHandle.hideLeft', false);
+    await PreferencesUtil.put('piulink.floatingHandle.hideRight', false);
+    await PreferencesUtil.put('piulink.floatingHandle.autoDim', true);
+    await PreferencesUtil.put('piulink.floatingHandle.leftOffsetY', 0);
+    await PreferencesUtil.put('piulink.bottomShortcutBar.offsetY', 0);
+    await PreferencesUtil.put('piulink.virtualGamepad.layout', JSON.stringify({ offsetX: 0, offsetY: 0 }));
+    SettingsBackupService.scheduleAutoSave();
+    this.showToast('已重置串流悬浮控件位置与可见性', 2000);
   }
 
   private async uploadDiagnostics(): Promise<void> {

@@ -10,7 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -51,6 +54,41 @@ type webSignal struct {
 }
 
 func (d *directory) serveWeb(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Path == prefix+"web/v1/ice" {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		if r.Method != "GET" {
+			w.WriteHeader(405)
+			return true
+		}
+		host := r.Host
+		if h, _, err := net.SplitHostPort(r.Host); err == nil && h != "" {
+			host = h
+		}
+		urls := []string{}
+		if host != "" {
+			urls = append(urls, "stun:"+host+":3478")
+		}
+		for _, extra := range extraStunServers {
+			urls = append(urls, "stun:"+extra)
+		}
+		if len(urls) == 0 {
+			urls = append(urls, "stun:piulink.atipiu.org:3478")
+		}
+		servers := []map[string]any{{"urls": urls}}
+		if turn := strings.TrimSpace(os.Getenv("PIULINK_WEB_TURN_URL")); turn != "" {
+			servers = append(servers, map[string]any{
+				"urls":       turn,
+				"username":   os.Getenv("PIULINK_WEB_TURN_USER"),
+				"credential": os.Getenv("PIULINK_WEB_TURN_PASS"),
+			})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{"iceServers": servers}); err != nil {
+			log.Printf("encode web/v1/ice response failed: %v", err)
+		}
+		return true
+	}
 	host := r.URL.Path == prefix+"web/v1/host"
 	connect := r.URL.Path == prefix+"web/v1/connect"
 	if !host && !connect && r.URL.Path != prefix+"web" && r.URL.Path != prefix+"web.js" {
@@ -106,7 +144,9 @@ func (d *directory) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 	defer func() {
 		d.Unlock()
 		if result != nil {
-			json.NewEncoder(w).Encode(result)
+			if err := json.NewEncoder(w).Encode(result); err != nil {
+				log.Printf("encode web signal response failed: %v", err)
+			}
 		}
 	}()
 	now := d.now()
@@ -125,7 +165,7 @@ func (d *directory) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 				w.WriteHeader(503)
 				return true
 			}
-			peer := r.Header.Get("X-PiuLink-Peer")
+			peer := resolvePeerIP(r)
 			count := 0
 			for _, v := range d.webRooms {
 				if v.peer == peer {

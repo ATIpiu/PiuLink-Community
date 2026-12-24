@@ -257,7 +257,7 @@ impl Host {
         let (code, body) = match (path, paired) {
             ("/piulink/auto-unlock", Some(cert)) if method_is_post => {
                 let authorized = {
-                    let _access = self.access.lock().unwrap();
+                    let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
                     let route_ok = enrollment_transport::local_route(local, remote)
                         || (local.ip().is_loopback()
                             && remote.ip().is_loopback()
@@ -314,7 +314,7 @@ impl Host {
             }
             ("/piulink/auto-unlock", None) if method_is_post => (403, String::new()),
             ("/serverinfo", paired) => {
-                let _access = self.access.lock().unwrap();
+                let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
                 let paired = args.contains_key("uniqueid")
                     && paired.is_some_and(|cert| self.admitted(cert).unwrap_or(false));
                 (200, self.server_info(local, remote, paired))
@@ -324,7 +324,7 @@ impl Host {
                 (200, "<paired>1</paired>".into())
             }
             ("/applist", Some(cert)) => {
-                let _access = self.access.lock().unwrap();
+                let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
                 if self.admitted(cert)? {
                     (200, self.application_list())
                 } else {
@@ -333,7 +333,7 @@ impl Host {
             }
             ("/appasset", Some(cert)) => {
                 let admitted = {
-                    let _access = self.access.lock().unwrap();
+                    let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
                     self.admitted(cert)?
                 };
                 if admitted {
@@ -347,7 +347,7 @@ impl Host {
                                 .flatten()
                         });
                     let still_admitted = {
-                        let _access = self.access.lock().unwrap();
+                        let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
                         self.admitted(cert)?
                     };
                     if !still_admitted {
@@ -378,7 +378,7 @@ impl Host {
             }
             ("/cancel", Some(cert)) => {
                 let (cancelled, stopping) = {
-                    let _access = self.access.lock().unwrap();
+                    let _access = self.access.lock().unwrap_or_else(|e| e.into_inner());
                     if self.admitted(cert)? {
                         match self.sessions.detach_cancel_any() {
                             Some(stopping) => (true, stopping),
@@ -450,7 +450,7 @@ impl Host {
         let rejection = |status, message: String| {
             (status, format!("<{tag}>0</{tag}>"), Some(message))
         };
-        let mut access = self.access.lock().unwrap();
+        let mut access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         if !self.admitted(cert)? {
             eprintln!("Launch rejected (403): client certificate is not admitted");
             return Ok(rejection(403, "client not authorized".into()));

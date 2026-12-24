@@ -432,7 +432,7 @@ static const char PLModMeta  = 0x08;
     if (w <= 0 || h <= 0) return;
 
     CGFloat maxOffset = MAX(0, h - safe.top - safe.bottom - 90);
-    if (_verticalOffset > maxOffset) _verticalOffset = maxOffset;
+    _verticalOffset = MAX(0, MIN(maxOffset, _verticalOffset));
 
     CGFloat barH = 40;
     CGFloat sidePad = MAX(10, MAX(safe.left, safe.right) + 8);
@@ -517,6 +517,9 @@ static const char PLModMeta  = 0x08;
         [self setNeedsLayout];
         [self layoutIfNeeded];
     } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        UIEdgeInsets safe = self.safeAreaInsets;
+        CGFloat maxOffset = MAX(0, CGRectGetHeight(self.bounds) - safe.top - safe.bottom - 90);
+        _verticalOffset = MAX(0, MIN(maxOffset, _verticalOffset));
         [NSUserDefaults.standardUserDefaults setDouble:(double)_verticalOffset forKey:PLShortcutBarOffsetYKey];
         if (self.onLayoutChanged) self.onLayoutChanged();
     }

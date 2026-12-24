@@ -47,12 +47,7 @@ impl DeviceKey {
         fs::create_dir_all(identity_dir)?;
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
             .map_err(|_| anyhow::anyhow!("generate ECDSA P-256 device key failed"))?;
-        fs::write(&key_path, pkcs8.as_ref())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-        }
+        crate::gamestream::write_private_file(&key_path, pkcs8.as_ref(), 0o600)?;
         let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
             .map_err(|_| anyhow::anyhow!("load generated ECDSA P-256 device key failed"))?;
         Ok(Self { pair })
@@ -84,6 +79,8 @@ pub struct DeviceAccessOutcome {
     pub status: String,
     pub authorized: bool,
     pub launch_permit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_cert_pem: Option<String>,
 }
 
 fn write_frame<W: Write, T: Serialize>(w: &mut W, value: &T) -> Result<()> {
@@ -151,6 +148,7 @@ pub fn exchange_device_access(
             status: "Unavailable".to_string(),
             authorized: false,
             launch_permit: None,
+            peer_cert_pem: None,
         });
     };
 
@@ -196,10 +194,16 @@ pub fn exchange_device_access(
         launch_permit: Option<String>,
     }
     let reply: Reply = read_frame(&mut tls).context("read device-access reply")?;
+    let peer_cert_pem = tls
+        .conn
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|der| crate::gamestream::der_to_pem_cert(der.as_ref()));
     let authorized = reply.status == "Authorized";
     Ok(DeviceAccessOutcome {
         status: reply.status,
         authorized,
         launch_permit: if authorized { reply.launch_permit } else { None },
+        peer_cert_pem: if authorized { peer_cert_pem } else { None },
     })
 }

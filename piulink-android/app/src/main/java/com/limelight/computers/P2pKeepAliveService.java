@@ -38,6 +38,7 @@ public final class P2pKeepAliveService extends Service {
     private static final long CHECK_PERIOD_MS = 2_000;
     private static final long NON_WIFI_RETRY_INTERVAL_MS = 60_000;
     private static final AtomicBoolean requested = new AtomicBoolean();
+    private static final AtomicBoolean disconnecting = new AtomicBoolean();
     private static final P2pTrafficBudget budget = new P2pTrafficBudget();
     private static volatile boolean appVisible;
     private static volatile P2pKeepAliveService instance;
@@ -148,7 +149,15 @@ public final class P2pKeepAliveService extends Service {
             return START_NOT_STICKY;
         }
         if (intent != null && DISCONNECT.equals(intent.getAction())) {
-            new Thread(DirectInviteTunnel::disconnectRetainedPaths, "PiuLink disconnect peers").start();
+            if (disconnecting.compareAndSet(false, true)) {
+                new Thread(() -> {
+                    try {
+                        DirectInviteTunnel.disconnectRetainedPaths();
+                    } finally {
+                        disconnecting.set(false);
+                    }
+                }, "PiuLink disconnect peers").start();
+            }
         }
         main.removeCallbacks(checkRoutes);
         checkRoutes();
@@ -209,7 +218,14 @@ public final class P2pKeepAliveService extends Service {
         instance = null;
         canMaintain = false;
         canReconnect = false;
-        if (watchingNetwork) NetHelper.connectivity(this).unregisterNetworkCallback(networks);
+        if (watchingNetwork) {
+            watchingNetwork = false;
+            try {
+                NetHelper.connectivity(this).unregisterNetworkCallback(networks);
+            } catch (IllegalArgumentException | SecurityException e) {
+                LimeLog.warning("P2pKeepAliveService unregisterNetworkCallback failed: " + e.getMessage());
+            }
+        }
         main.removeCallbacks(checkRoutes);
         maintenance.shutdownNow();
         requested.set(false);

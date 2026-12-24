@@ -35,6 +35,140 @@ export class Grant {
 }
 function isPin(text: string): boolean { return /^[0-9A-F]{64}$/.test(text); }
 async function digest(bytes: Uint8Array): Promise<string> { return CryptoUtil.bytesToHex(await CryptoUtil.sha256(bytes)).toUpperCase(); }
+
+class DerSlice {
+  tag: number;
+  start: number;
+  end: number;
+  constructor(tag: number, start: number, end: number) {
+    this.tag = tag;
+    this.start = start;
+    this.end = end;
+  }
+}
+
+class DerCursor {
+  bytes: Uint8Array;
+  pos: number;
+  limit: number;
+  constructor(bytes: Uint8Array, pos: number = 0, limit?: number) {
+    this.bytes = bytes;
+    this.pos = pos;
+    this.limit = limit !== undefined ? limit : bytes.length;
+  }
+  peekTag(): number {
+    if (this.pos >= this.limit) throw new Error('主机证书格式无效。');
+    return this.bytes[this.pos];
+  }
+  readElement(expectedTag?: number): DerSlice {
+    if (this.pos >= this.limit) throw new Error('主机证书格式无效。');
+    const tag = this.bytes[this.pos++];
+    if (expectedTag !== undefined && tag !== expectedTag) {
+      throw new Error('主机证书格式无效。');
+    }
+    if (this.pos >= this.limit) throw new Error('主机证书格式无效。');
+    const first = this.bytes[this.pos++];
+    let len = 0;
+    if ((first & 0x80) === 0) {
+      len = first;
+    } else {
+      const count = first & 0x7f;
+      if (count === 0 || count > 4 || this.pos + count > this.limit) {
+        throw new Error('主机证书格式无效。');
+      }
+      for (let i = 0; i < count; i++) {
+        len = (len * 256) + this.bytes[this.pos++];
+      }
+    }
+    const start = this.pos;
+    const end = start + len;
+    if (len < 0 || end > this.limit) {
+      throw new Error('主机证书格式无效。');
+    }
+    this.pos = end;
+    return new DerSlice(tag, start, end);
+  }
+}
+
+function parseDerTimeMs(bytes: Uint8Array, slice: DerSlice): number {
+  let raw = '';
+  for (let i = slice.start; i < slice.end; i++) {
+    raw += String.fromCharCode(bytes[i]);
+  }
+  if (slice.tag === 0x17) {
+    const m = /^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?Z$/.exec(raw);
+    if (!m) throw new Error('主机证书有效期格式无效。');
+    const yy = Number(m[1]);
+    const year = yy >= 50 ? 1900 + yy : 2000 + yy;
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = m[6] ? Number(m[6]) : 0;
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+      throw new Error('主机证书有效期数值无效。');
+    }
+    return Date.UTC(year, month - 1, day, hour, minute, second);
+  }
+  if (slice.tag === 0x18) {
+    const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\.\d+)?Z$/.exec(raw);
+    if (!m) throw new Error('主机证书有效期格式无效。');
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = Number(m[6]);
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+      throw new Error('主机证书有效期数值无效。');
+    }
+    return Date.UTC(year, month - 1, day, hour, minute, second);
+  }
+  throw new Error('主机证书有效期类型无效。');
+}
+
+export function extractRemoteCertificateDer(remote: socket.X509CertRawData | null | undefined): Uint8Array {
+  if (!remote || !remote.data || remote.data.byteLength === 0) {
+    throw new Error('主机未返回有效证书。');
+  }
+  const der = remote.encodingFormat === 1
+    ? CryptoUtil.pemToDer(StringUtil.uint8ArrayToString(remote.data))
+    : remote.data;
+  if (!der || der.byteLength === 0) {
+    throw new Error('主机证书格式无效。');
+  }
+  return der;
+}
+
+export function verifyDerCertificateValidity(der: Uint8Array, nowMs: number = Date.now()): void {
+  if (!der || der.byteLength < 16) {
+    throw new Error('主机证书长度无效。');
+  }
+  const root = new DerCursor(der);
+  const certSeq = root.readElement(0x30);
+  const certInner = new DerCursor(der, certSeq.start, certSeq.end);
+  const tbsSeq = certInner.readElement(0x30);
+  const tbs = new DerCursor(der, tbsSeq.start, tbsSeq.end);
+  if (tbs.peekTag() === 0xa0) {
+    tbs.readElement(0xa0);
+  }
+  tbs.readElement(0x02); // serialNumber
+  tbs.readElement(0x30); // signature
+  tbs.readElement(0x30); // issuer
+  const validitySeq = tbs.readElement(0x30);
+  const validity = new DerCursor(der, validitySeq.start, validitySeq.end);
+  const notBeforeSlice = validity.readElement();
+  const notAfterSlice = validity.readElement();
+  const notBeforeMs = parseDerTimeMs(der, notBeforeSlice);
+  const notAfterMs = parseDerTimeMs(der, notAfterSlice);
+  if (nowMs < notBeforeMs) {
+    throw new Error('主机证书尚未生效。');
+  }
+  if (nowMs > notAfterMs) {
+    throw new Error('主机证书已过期。');
+  }
+}
+
 async function certPin(der: Uint8Array): Promise<string> {
   const pub = CryptoUtil.extractSubjectPublicKeyInfo(der);
   if (!pub) throw new Error('主机证书无法读取。');
@@ -466,9 +600,10 @@ export class DeviceAccess {
           queue.fail();
         });
         await tls.connect({ address: addressOf(host, companionPort), secureOptions: { cert: cert, key: key }, skipRemoteValidation: true });
-        // Self-signed Host. Check the confirmed SPKI before sending any proof or password.
+        // Self-signed Host. Check the confirmed SPKI and validity before sending any proof or password.
         const remote = await tls.getRemoteCertificate();
-        const der = remote.encodingFormat === 1 ? CryptoUtil.pemToDer(StringUtil.uint8ArrayToString(remote.data)) : remote.data;
+        const der = extractRemoteCertificateDer(remote);
+        verifyDerCertificateValidity(der);
         const encodedCert = CryptoUtil.base64Encode(der);
         if (await certPin(der) !== pin || (knownCert && encodedCert !== knownCert)) throw new Error('目标电脑身份不符。');
         const challenge = JSON.parse(await queue.message(Date.now() + 8000)) as Challenge;

@@ -340,15 +340,36 @@ impl Control for Gateway {
 
     fn add(&self, mapping: Mapping, destination: Ipv4Addr, duration: u32) -> bool {
         let mut args = key(mapping);
-        write!(args, "<NewInternalPort>{}</NewInternalPort><NewInternalClient>{destination}</NewInternalClient>\
+        let escaped_description = xml_escape(&mapping.description);
+        write!(
+            args,
+            "<NewInternalPort>{}</NewInternalPort><NewInternalClient>{destination}</NewInternalClient>\
             <NewEnabled>1</NewEnabled><NewPortMappingDescription>{}</NewPortMappingDescription>\
-            <NewLeaseDuration>{duration}</NewLeaseDuration>", mapping.port, mapping.description).expect("write to string");
+            <NewLeaseDuration>{duration}</NewLeaseDuration>",
+            mapping.port, escaped_description
+        )
+        .expect("write to string");
         self.endpoint.mutate("AddPortMapping", &args)
     }
 
     fn remove(&self, mapping: Mapping) -> bool {
         self.endpoint.mutate("DeletePortMapping", &key(mapping))
     }
+}
+
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -389,5 +410,13 @@ mod tests {
         assert!(is_transient_ssdp_recv_error(&std::io::Error::from_raw_os_error(10040)));
         assert!(!is_transient_ssdp_recv_error(&std::io::Error::from(ErrorKind::TimedOut)));
         assert!(!is_transient_ssdp_recv_error(&std::io::Error::from(ErrorKind::WouldBlock)));
+    }
+
+    #[test]
+    fn xml_escape_escapes_all_soap_metacharacters() {
+        assert_eq!(
+            xml_escape("Piu<Link> & \"Game's\""),
+            "Piu&lt;Link&gt; &amp; &quot;Game&apos;s&quot;"
+        );
     }
 }

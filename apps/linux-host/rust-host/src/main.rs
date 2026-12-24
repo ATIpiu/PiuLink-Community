@@ -133,20 +133,19 @@ fn apply_access_password(
 }
 
 #[cfg(unix)]
-extern "C" fn handle_shutdown_signal(_sig: i32) {
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
 #[cfg(unix)]
 fn install_shutdown_signal_handlers() {
-    extern "C" {
-        fn signal(sig: i32, handler: usize) -> usize;
-    }
-    const SIGINT: i32 = 2;
-    const SIGTERM: i32 = 15;
     unsafe {
-        signal(SIGINT, handle_shutdown_signal as *const () as usize);
-        signal(SIGTERM, handle_shutdown_signal as *const () as usize);
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
     }
 }
 
@@ -376,14 +375,6 @@ fn spawn_stream_host(
     ]);
     if session_mode == "headless" {
         cmd.env("PIULINK_CAPTURE_SOURCE", "testsrc");
-    }
-    // If system `ffmpeg` CLI is not installed, point `PIULINK_FFMPEG` to ourselves
-    // so both video and audio workers inside `piulink-stream-host` run purely via
-    // GStreamer / libpulse-simple.so.0 + libopus.so.0 / pure-Rust H.264 fallback.
-    if std::env::var_os("PIULINK_FFMPEG").is_none() && find_binary_in_path("ffmpeg").is_none() {
-        if let Ok(self_exe) = std::env::current_exe() {
-            cmd.env("PIULINK_FFMPEG", self_exe);
-        }
     }
     let (stdout_stdio, stderr_stdio) = match open_host_log_append() {
         Some(f) => {
@@ -700,24 +691,56 @@ fn handle_install_user(bin_dir: Option<&Path>, as_json: bool) -> Result<()> {
     let exec_bin = local_bin.join("piulink-linux-host");
     let unit_path = systemd_dir.join(SYSTEMD_USER_UNIT);
     let unit_body = render_systemd_user_unit(&exec_bin);
-    std::fs::write(&unit_path, unit_body)?;
+    write_atomic_private(&unit_path, unit_body.as_bytes())?;
 
-    let reloaded = Command::new("systemctl")
+    let mut systemd_error: Option<String> = None;
+    let reloaded = match Command::new("systemctl")
         .args(["--user", "daemon-reload"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+        .output()
+    {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            systemd_error = Some(if err.is_empty() {
+                format!("systemctl --user daemon-reload exited with {}", out.status)
+            } else {
+                format!("systemctl --user daemon-reload failed: {err}")
+            });
+            false
+        }
+        Err(err) => {
+            systemd_error = Some(format!("systemctl --user daemon-reload failed: {err}"));
+            false
+        }
+    };
 
     let enabled = if reloaded {
-        Command::new("systemctl")
+        match Command::new("systemctl")
             .args(["--user", "enable", "--now", SYSTEMD_USER_UNIT])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+            .output()
+        {
+            Ok(out) if out.status.success() => true,
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                systemd_error = Some(if err.is_empty() {
+                    format!(
+                        "systemctl --user enable --now {SYSTEMD_USER_UNIT} exited with {}",
+                        out.status
+                    )
+                } else {
+                    format!("systemctl --user enable --now {SYSTEMD_USER_UNIT} failed: {err}")
+                });
+                false
+            }
+            Err(err) => {
+                systemd_error = Some(format!(
+                    "systemctl --user enable --now {SYSTEMD_USER_UNIT} failed: {err}"
+                ));
+                false
+            }
+        }
     } else {
         false
     };
@@ -728,6 +751,7 @@ fn handle_install_user(bin_dir: Option<&Path>, as_json: bool) -> Result<()> {
         "installedBinaries": installed_bins,
         "systemdReloaded": reloaded,
         "systemdEnabled": enabled,
+        "systemdError": systemd_error,
     });
     if as_json {
         print_value(&report)?;
@@ -738,6 +762,9 @@ fn handle_install_user(bin_dir: Option<&Path>, as_json: bool) -> Result<()> {
             exec_bin.display()
         );
     } else {
+        if let Some(ref err) = systemd_error {
+            eprintln!("[piulink-linux-host] {err}");
+        }
         println!(
             "Installed {} (ExecStart={} run). Run 'piulink-linux-host setup desktop|headless' and 'systemctl --user enable --now {}'.",
             unit_path.display(),
@@ -750,6 +777,9 @@ fn handle_install_user(bin_dir: Option<&Path>, as_json: bool) -> Result<()> {
 
 fn run() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().is_some_and(|arg| arg == "--internal-encoder") {
+        return internal_media::run_ffmpeg_compat(&raw_args[1..]);
+    }
     if internal_media::is_ffmpeg_compat_invocation(&raw_args) {
         return internal_media::run_ffmpeg_compat(&raw_args);
     }

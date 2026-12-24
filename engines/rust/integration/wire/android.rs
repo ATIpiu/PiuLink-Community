@@ -59,8 +59,6 @@ pub mod decode_unit;
 pub mod display_queue;
 pub mod feedback;
 pub mod client_control_route;
-#[cfg(target_os = "android")]
-#[path = "../portable/client_rtsp_enet.rs"]
 pub mod client_rtsp_enet;
 #[path = "../portable/client_sdp_offer.rs"]
 pub mod client_sdp_offer;

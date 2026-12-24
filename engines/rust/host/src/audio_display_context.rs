@@ -106,7 +106,9 @@ impl DisplayAudioContext {
 impl Journal {
     fn open() -> Result<Self> {
         let path = recovery_path()?.with_file_name("display-context.json");
-        let directory = path.parent().unwrap();
+        let directory = path
+            .parent()
+            .context("display context path has no parent directory")?;
         fs::create_dir_all(directory)?;
         let lock = fs::OpenOptions::new()
             .read(true)
@@ -140,7 +142,11 @@ impl Journal {
     }
 
     fn record(&self, record: &Recovery) -> Result<()> {
-        let mut temporary = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+        let dir = self
+            .path
+            .parent()
+            .context("display context path has no parent directory")?;
+        let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(&mut temporary, record)?;
         temporary.flush()?;
         temporary.as_file().sync_all()?;
@@ -168,7 +174,7 @@ fn retry_if_needed(generation: &str) {
         return;
     }
     let generation = generation.to_owned();
-    let mut retrying = RETRYING.lock().unwrap();
+    let mut retrying = RETRYING.lock().unwrap_or_else(|e| e.into_inner());
     if retrying.as_deref() == Some(&generation) {
         return;
     }
@@ -179,7 +185,7 @@ fn retry_if_needed(generation: &str) {
             if let Err(error) = retry_delayed(thread::sleep, || attempt(&generation)) {
                 eprintln!("Audio: display output restoration still pending: {error:#}");
             }
-            let mut retrying = RETRYING.lock().unwrap();
+            let mut retrying = RETRYING.lock().unwrap_or_else(|e| e.into_inner());
             if retrying.as_deref() == Some(&generation) {
                 *retrying = None;
             }

@@ -1,4 +1,6 @@
-use std::ffi::{c_char, CStr};
+use std::{ffi::c_char, slice};
+
+const MAX_SDP_PAYLOAD_BYTES: usize = 65536;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,23 +91,77 @@ fn parse(
     Ok(())
 }
 
-/// The payload must be a NUL-terminated RTSP body or null. The distinct
-/// output pointers must be writable for their respective C ABI types.
+unsafe fn bounded_cstr_bytes<'a>(payload: *const c_char, max_len: usize) -> Option<&'a [u8]> {
+    if payload.is_null() {
+        return Some(&[]);
+    }
+    let base = payload.cast::<u8>();
+    let mut len = 0usize;
+    while len < max_len {
+        if base.add(len).read() == 0 {
+            return Some(slice::from_raw_parts(base, len));
+        }
+        len += 1;
+    }
+    None
+}
+
+/// The payload must be a NUL-terminated RTSP body (up to 64 KiB) or null.
+/// The distinct output pointers must be writable for their respective C ABI types.
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_opus_sdp(
     payload: *const c_char,
     channels: i32,
-    normal: &mut OpusConfiguration,
-    high: &mut OpusConfiguration,
-    high_supported: &mut bool,
+    normal: *mut OpusConfiguration,
+    high: *mut OpusConfiguration,
+    high_supported: *mut bool,
 ) -> i32 {
+    let (Some(normal), Some(high), Some(high_supported)) =
+        (normal.as_mut(), high.as_mut(), high_supported.as_mut())
+    else {
+        return -4;
+    };
     *normal = OpusConfiguration::EMPTY;
     *high = OpusConfiguration::EMPTY;
     *high_supported = false;
     let bytes = if payload.is_null() || channels == 2 {
         &[]
     } else {
-        CStr::from_ptr(payload).to_bytes()
+        let Some(slice) = bounded_cstr_bytes(payload, MAX_SDP_PAYLOAD_BYTES) else {
+            return -4;
+        };
+        slice
+    };
+    parse(bytes, channels, normal, high, high_supported)
+        .err()
+        .unwrap_or(0)
+}
+
+/// Bounded explicit-length variant of `pl_client_opus_sdp`.
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_opus_sdp_n(
+    payload: *const u8,
+    payload_len: usize,
+    channels: i32,
+    normal: *mut OpusConfiguration,
+    high: *mut OpusConfiguration,
+    high_supported: *mut bool,
+) -> i32 {
+    let (Some(normal), Some(high), Some(high_supported)) =
+        (normal.as_mut(), high.as_mut(), high_supported.as_mut())
+    else {
+        return -4;
+    };
+    *normal = OpusConfiguration::EMPTY;
+    *high = OpusConfiguration::EMPTY;
+    *high_supported = false;
+    if payload_len > MAX_SDP_PAYLOAD_BYTES || (payload_len > 0 && payload.is_null()) {
+        return -4;
+    }
+    let bytes = if payload.is_null() || payload_len == 0 || channels == 2 {
+        &[]
+    } else {
+        slice::from_raw_parts(payload, payload_len)
     };
     parse(bytes, channels, normal, high, high_supported)
         .err()
@@ -115,6 +171,8 @@ pub unsafe extern "C" fn pl_client_opus_sdp(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
+    use std::ptr;
 
     fn negotiate(
         payload: &CStr,
@@ -175,5 +233,67 @@ mod tests {
         let (result, _, _, high_supported) = negotiate(c"a=fmtp:97 surround-params=642012", 6);
         assert_eq!(result, -3);
         assert!(!high_supported);
+    }
+
+    #[test]
+    fn guards_null_outputs_and_unterminated_sdp() {
+        let mut normal = OpusConfiguration::EMPTY;
+        let mut high = OpusConfiguration::EMPTY;
+        let mut high_supported = false;
+        unsafe {
+            assert_eq!(
+                pl_client_opus_sdp(c"".as_ptr(), 2, ptr::null_mut(), &mut high, &mut high_supported),
+                -4
+            );
+            assert_eq!(
+                pl_client_opus_sdp(c"".as_ptr(), 2, &mut normal, ptr::null_mut(), &mut high_supported),
+                -4
+            );
+            assert_eq!(
+                pl_client_opus_sdp(c"".as_ptr(), 2, &mut normal, &mut high, ptr::null_mut()),
+                -4
+            );
+            let unterminated = vec![b'a'; MAX_SDP_PAYLOAD_BYTES];
+            assert_eq!(
+                pl_client_opus_sdp(
+                    unterminated.as_ptr().cast(),
+                    6,
+                    &mut normal,
+                    &mut high,
+                    &mut high_supported,
+                ),
+                -4
+            );
+            let body = b"a=fmtp:97 surround-params=642012345\r\n";
+            assert_eq!(
+                pl_client_opus_sdp_n(
+                    body.as_ptr(),
+                    body.len(),
+                    6,
+                    &mut normal,
+                    &mut high,
+                    &mut high_supported,
+                ),
+                0
+            );
+            assert_eq!(&normal.mapping[..6], &[0, 1, 2, 5, 3, 4]);
+
+            // Short stack C string must not read past NUL up to 64 KiB.
+            let short = *b"a=fmtp:97 surround-params=642012345\0";
+            assert_eq!(
+                bounded_cstr_bytes(short.as_ptr().cast(), MAX_SDP_PAYLOAD_BYTES),
+                Some(&short[..short.len() - 1])
+            );
+            assert_eq!(
+                pl_client_opus_sdp(
+                    short.as_ptr().cast(),
+                    6,
+                    &mut normal,
+                    &mut high,
+                    &mut high_supported,
+                ),
+                0
+            );
+        }
     }
 }

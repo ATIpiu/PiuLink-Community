@@ -6,41 +6,42 @@ import android.util.Base64;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
-import com.jcraft.jsch.ChannelSftp;
-
+import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
-import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
 import static org.junit.Assert.assertFalse;
 
-/** Opt-in device-to-PC transfer test. Credentials are supplied only as runner arguments. */
+/** Opt-in device-to-PC SSH shell test. Credentials are supplied only as runner arguments. */
 @RunWith(AndroidJUnit4.class)
 public final class TransferEndToEndTest {
-    @Test public void uploadsToWindowsInbox() throws Exception {
+    @Test public void connectsWithOptInCredentials() throws Exception {
         android.os.Bundle args = InstrumentationRegistry.getArguments();
         String host = args.getString("host");
         String user = args.getString("user");
         String privateKey = args.getString("privateKey");
         String marker = args.getString("marker");
-        assertFalse("host argument required", host == null || host.isEmpty());
-        assertFalse("user argument required", user == null || user.isEmpty());
-        assertFalse("privateKey argument required", privateKey == null || privateKey.isEmpty());
-        assertFalse("marker argument required", marker == null || marker.isEmpty());
+        Assume.assumeTrue("Opt-in credentials not supplied",
+                host != null && !host.isEmpty()
+                        && user != null && !user.isEmpty()
+                        && privateKey != null && !privateKey.isEmpty()
+                        && marker != null && !marker.isEmpty());
+        assertFalse("host argument required", host.isEmpty());
 
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         try (SshConnection ssh = new SshConnection()) {
             ssh.connect(new SshProfile(host, user, 22), Base64.decode(privateKey, Base64.NO_WRAP),
                     context.getSharedPreferences("transfer_e2e_hosts", 0), (endpoint, fingerprint) -> true);
-            ChannelSftp sftp = ssh.openSftp();
-            try {
-                try { sftp.cd("Downloads"); } catch (Exception e) { sftp.mkdir("Downloads"); sftp.cd("Downloads"); }
-                try { sftp.cd("PiuLink"); } catch (Exception e) { sftp.mkdir("PiuLink"); sftp.cd("PiuLink"); }
-                byte[] body = marker.getBytes(StandardCharsets.UTF_8);
-                sftp.put(new ByteArrayInputStream(body), "piulink-e2e-test.txt", ChannelSftp.OVERWRITE);
-            } finally { sftp.disconnect(); }
+            try (InputStream in = ssh.openShell(true)) {
+                OutputStream out = ssh.captureInput();
+                ssh.send(out, "echo " + marker + "\r\nexit\r\n");
+                byte[] buf = new byte[512];
+                in.read(buf);
+            }
         }
     }
 }

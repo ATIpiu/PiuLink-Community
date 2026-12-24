@@ -81,15 +81,22 @@ final class FileTransferTokenStore {
         if (legacy != null && !legacy.isEmpty()) {
             try {
                 String encrypted = encrypt(hostUuid, legacy);
-                prefs.edit()
+                boolean committed = prefs.edit()
                         .putString(encKey, encrypted)
                         .remove(legacyKey(hostUuid))
                         .remove(legacyKey(hostUuid.toLowerCase(Locale.ROOT)))
-                        .apply();
+                        .commit();
+                if (committed) {
+                    return legacy;
+                }
             } catch (Exception error) {
-                LimeLog.warning("FileTransferTokenStore: legacy token migration deferred: " + error.getMessage());
+                LimeLog.warning("FileTransferTokenStore: legacy token migration failed, purging plaintext: " + error.getMessage());
             }
-            return legacy;
+            prefs.edit()
+                    .remove(legacyKey(hostUuid))
+                    .remove(legacyKey(hostUuid.toLowerCase(Locale.ROOT)))
+                    .apply();
+            return null;
         }
         return null;
     }

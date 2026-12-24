@@ -41,9 +41,12 @@ const BUFFER_FAILED: i32 = -5;
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_rtsp_tcp(
     ctx: *mut c_void,
-    ops: &Operations,
-    error: &mut i32,
+    ops: *const Operations,
+    error: *mut i32,
 ) -> i32 {
+    let (Some(ops), Some(error)) = (ops.as_ref(), error.as_mut()) else {
+        return FAILED;
+    };
     *error = -1;
     let retry_count = CONNECT_SECONDS as u32 * 1000 / RETRY_MS;
     let mut retries = 0;
@@ -67,7 +70,7 @@ pub unsafe extern "C" fn pl_client_rtsp_tcp(
     let status = if sealed.is_null() {
         FAILED
     } else {
-        let status = if length < 0 {
+        let status = if !(0..=MAX_REPLY as i32).contains(&length) {
             FAILED
         } else {
             exchange(

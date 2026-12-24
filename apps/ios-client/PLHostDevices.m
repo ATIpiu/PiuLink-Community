@@ -79,8 +79,14 @@ void PLChooseGamepad(UIViewController *owner, UIView *source, NSData *certificat
 @end
 
 @implementation PLMicWire
-static BOOL PLMicWait(dispatch_semaphore_t signal) {
-    return dispatch_semaphore_wait(signal, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+static BOOL PLMicWait(PLMicWire *wire, dispatch_semaphore_t signal) {
+    for (int i = 0; i < 20; i++) {
+        if (wire.cancelled) return NO;
+        if (dispatch_semaphore_wait(signal, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0) {
+            return !wire.cancelled;
+        }
+    }
+    return NO;
 }
 - (BOOL)open:(NSString *)address port:(uint16_t)port certificate:(NSData *)certificate {
     self.pending = [NSMutableData data];
@@ -102,7 +108,28 @@ static BOOL PLMicWait(dispatch_semaphore_t signal) {
             NSArray *certificates = chain ? CFBridgingRelease(SecTrustCopyCertificateChain(chain)) : nil;
             SecCertificateRef leaf = (__bridge SecCertificateRef)certificates.firstObject;
             NSData *actual = leaf ? CFBridgingRelease(SecCertificateCopyData(leaf)) : nil;
-            verify([actual isEqualToData:certificate]);
+            BOOL ok = [actual isEqualToData:certificate];
+            if (ok && certificates.count > 0) {
+                SecCertificateRef pinnedRef = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)certificate);
+                SecPolicyRef x509Policy = SecPolicyCreateBasicX509();
+                SecTrustRef x509Trust = NULL;
+                if (pinnedRef && x509Policy &&
+                    SecTrustCreateWithCertificates((__bridge CFArrayRef)certificates, x509Policy, &x509Trust) == errSecSuccess &&
+                    x509Trust != NULL) {
+                    SecTrustSetAnchorCertificates(x509Trust, (__bridge CFArrayRef)@[(__bridge id)pinnedRef]);
+                    SecTrustSetAnchorCertificatesOnly(x509Trust, YES);
+                    CFErrorRef trustErr = NULL;
+                    if (!SecTrustEvaluateWithError(x509Trust, &trustErr)) {
+                        Log(LOG_W, @"PLMicWire host certificate expiry/trust check failed: %@", trustErr);
+                        if (trustErr) CFRelease(trustErr);
+                        ok = NO;
+                    }
+                    CFRelease(x509Trust);
+                }
+                if (x509Policy) CFRelease(x509Policy);
+                if (pinnedRef) CFRelease(pinnedRef);
+            }
+            verify(ok);
             if (chain) CFRelease(chain);
         }, events);
     }, NW_PARAMETERS_DEFAULT_CONFIGURATION);
@@ -133,7 +160,7 @@ static BOOL PLMicWait(dispatch_semaphore_t signal) {
         self.connection = c;
         nw_connection_start(c);
     }
-    BOOL ok = PLMicWait(ready) && connected && !self.cancelled;
+    BOOL ok = PLMicWait(self, ready) && connected && !self.cancelled;
     nw_connection_set_state_changed_handler(c, nil);
     if (!ok) {
         [self cancel];
@@ -162,7 +189,7 @@ static BOOL PLMicWait(dispatch_semaphore_t signal) {
     nw_connection_send(c, bytes, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, false, ^(nw_error_t error) {
         success = error == nil; dispatch_semaphore_signal(sent);
     });
-    return PLMicWait(sent) && success;
+    return PLMicWait(self, sent) && success;
 }
 - (NSData *)chunkUntil:(dispatch_time_t)deadline {
     nw_connection_t c = self.connection;
@@ -475,8 +502,25 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
 }
 - (NSString *)hostHeader {
     if ([_address containsString:@":"]) {
-        NSString *safe = [_address stringByReplacingOccurrencesOfString:@"%" withString:@"%25"];
-        return [NSString stringWithFormat:@"[%@]:%u", safe, _port];
+        NSString *clean = [_address stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"[]"]];
+        NSRange zoneRange = [clean rangeOfString:@"%"];
+        if (zoneRange.location != NSNotFound) {
+            NSString *ipPart = [clean substringToIndex:zoneRange.location];
+            NSString *zonePart = [clean substringFromIndex:zoneRange.location + 1];
+            NSString *encodedZone = [zonePart hasPrefix:@"25"] ? zonePart :
+                ([@"%" stringByAppendingString:[zonePart stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLHostAllowedCharacterSet] ?: zonePart]);
+            if (![encodedZone hasPrefix:@"%25"]) {
+                encodedZone = [@"%25" stringByAppendingString:[zonePart stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLHostAllowedCharacterSet] ?: zonePart];
+            }
+            return [NSString stringWithFormat:@"[%@%@]:%u", ipPart, encodedZone, _port];
+        }
+        return [NSString stringWithFormat:@"[%@]:%u", clean, _port];
+    }
+    NSURLComponents *comp = [NSURLComponents new];
+    comp.host = _address;
+    comp.port = @(_port);
+    if (comp.percentEncodedHost.length) {
+        return [NSString stringWithFormat:@"%@:%u", comp.percentEncodedHost, _port];
     }
     return [NSString stringWithFormat:@"%@:%u", _address, _port];
 }

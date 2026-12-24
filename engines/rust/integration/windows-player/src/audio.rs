@@ -14,7 +14,7 @@ use std::{
 use windows::{
     core::GUID,
     Win32::{
-        Foundation::{E_FAIL, RPC_E_CHANGED_MODE},
+        Foundation::{E_FAIL, E_POINTER, RPC_E_CHANGED_MODE},
         Media::Audio::*,
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -54,8 +54,53 @@ const WASAPI_WRITE_FAILURE_BACKOFFS: [Duration; 5] = [
     Duration::from_secs(2),
     Duration::from_secs(5),
 ];
+const AUDIO_REOPEN_BACKOFFS: [Duration; 6] = [
+    Duration::from_millis(150),
+    Duration::from_millis(300),
+    Duration::from_millis(600),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+const AUDIO_DROP_JOIN_TIMEOUT: Duration = Duration::from_millis(800);
+const AUDIO_OPEN_NOTICE_COOLDOWN: Duration = Duration::from_secs(10);
 const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const DEFAULT_DEVICE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+static PENDING_AUDIO_NOTICES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+fn push_audio_notice(message: impl Into<String>) {
+    let mut queue = PENDING_AUDIO_NOTICES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if queue.len() >= 8 {
+        queue.pop_front();
+    }
+    queue.push_back(message.into());
+}
+
+pub(crate) fn take_pending_notices() -> Vec<String> {
+    let mut queue = PENDING_AUDIO_NOTICES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    queue.drain(..).collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DecodedAudio {
+    Empty,
+    Frames(usize),
+}
+
+fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
 
 /// RFC 6716 Appendix B compliant multistream Opus decoder built atop elementary
 /// `OpusDecoder` instances. (`opus-decoder 0.1.1`'s `OpusMultistreamDecoder`
@@ -115,6 +160,10 @@ impl Rfc6716MultistreamDecoder {
     #[cfg(test)]
     fn decode_float(&mut self, packet: &[u8], pcm_out: &mut [f32]) -> Result<usize, ()> {
         self.decode_float_with_fec(packet, pcm_out, false)
+            .map(|decoded| match decoded {
+                DecodedAudio::Empty => 0,
+                DecodedAudio::Frames(frames) => frames,
+            })
     }
 
     fn decode_float_with_fec(
@@ -122,15 +171,23 @@ impl Rfc6716MultistreamDecoder {
         packet: &[u8],
         pcm_out: &mut [f32],
         fec: bool,
-    ) -> Result<usize, ()> {
+    ) -> Result<DecodedAudio, ()> {
         let streams = self.decoders.len();
+        if streams == 0 {
+            return Ok(DecodedAudio::Empty);
+        }
         let fast_passthrough = streams == 1
             && ((self.channels == 2 && self.coupled == 1 && self.mapping == [0, 1])
                 || (self.channels == 1 && self.coupled == 0 && self.mapping == [0]));
         if fast_passthrough {
-            return self.decoders[0]
+            let decoded = self.decoders[0]
                 .decode_float(packet, pcm_out, fec)
-                .map_err(|_| ());
+                .map_err(|_| ())?;
+            return Ok(if decoded == 0 {
+                DecodedAudio::Empty
+            } else {
+                DecodedAudio::Frames(decoded)
+            });
         }
 
         let mut offset = 0usize;
@@ -186,7 +243,7 @@ impl Rfc6716MultistreamDecoder {
                     out_cleared = true;
                 }
             }
-            let frames = frame_size.unwrap();
+            let frames = decoded;
             let base_slot = if stream_idx < self.coupled {
                 stream_idx * 2
             } else {
@@ -206,7 +263,10 @@ impl Rfc6716MultistreamDecoder {
                 }
             }
         }
-        Ok(frame_size.unwrap_or(0))
+        match frame_size {
+            Some(0) | None => Ok(DecodedAudio::Empty),
+            Some(frames) => Ok(DecodedAudio::Frames(frames)),
+        }
     }
 }
 
@@ -708,10 +768,10 @@ impl AudioDecoder {
             return;
         }
         for _ in 0..count {
-            if let Ok(frames) = self.codec.decode_float_with_fec(&[], &mut self.samples, false) {
-                if frames > 0 {
-                    on_pcm(&self.samples[..frames * self.channels]);
-                }
+            if let Ok(DecodedAudio::Frames(frames)) =
+                self.codec.decode_float_with_fec(&[], &mut self.samples, false)
+            {
+                on_pcm(&self.samples[..frames * self.channels]);
             }
         }
     }
@@ -762,11 +822,11 @@ impl AudioDecoder {
                     .decode_float_with_fec(clear, &mut self.samples, false)
             };
 
-            let Ok(frames) = decoded else {
+            let Ok(decoded_audio) = decoded else {
                 continue;
             };
             self.started |= !clear.is_empty();
-            if frames > 0 {
+            if let DecodedAudio::Frames(frames) = decoded_audio {
                 on_pcm(&self.samples[..frames * self.channels]);
             }
         }
@@ -816,6 +876,8 @@ pub(crate) struct Audio {
     ring: Arc<Mutex<JitterRingBuffer>>,
     muted: Arc<AtomicBool>,
     stop: Arc<StopSignal>,
+    render_done: Arc<(Mutex<bool>, Condvar)>,
+    watcher_done: Arc<(Mutex<bool>, Condvar)>,
     render_thread: Option<JoinHandle<()>>,
     watcher_thread: Option<JoinHandle<()>>,
 }
@@ -837,16 +899,29 @@ impl Audio {
         let stop = Arc::new(StopSignal::new());
         let device_changed = Arc::new(AtomicBool::new(false));
         let active_device_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let render_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let watcher_done = Arc::new((Mutex::new(false), Condvar::new()));
 
         let render_ring = Arc::clone(&ring);
         let render_muted = Arc::clone(&muted);
         let render_stop = Arc::clone(&stop);
         let render_device_changed = Arc::clone(&device_changed);
         let render_active_id = Arc::clone(&active_device_id);
+        let render_done_flag = Arc::clone(&render_done);
         let render_channels = u16::from(channels);
         let render_thread = thread::Builder::new()
             .name("piulink-audio-render".into())
             .spawn(move || {
+                struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for DoneGuard {
+                    fn drop(&mut self) {
+                        let (lock, cvar) = &*self.0;
+                        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *done = true;
+                        cvar.notify_all();
+                    }
+                }
+                let _done_guard = DoneGuard(render_done_flag);
                 run_render_loop(
                     render_channels,
                     render_ring,
@@ -860,9 +935,20 @@ impl Audio {
         let watcher_stop = Arc::clone(&stop);
         let watcher_device_changed = Arc::clone(&device_changed);
         let watcher_active_id = Arc::clone(&active_device_id);
+        let watcher_done_flag = Arc::clone(&watcher_done);
         let watcher_thread = thread::Builder::new()
             .name("piulink-audio-devwatch".into())
             .spawn(move || {
+                struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for DoneGuard {
+                    fn drop(&mut self) {
+                        let (lock, cvar) = &*self.0;
+                        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *done = true;
+                        cvar.notify_all();
+                    }
+                }
+                let _done_guard = DoneGuard(watcher_done_flag);
                 run_device_watcher(watcher_stop, watcher_device_changed, watcher_active_id);
             })?;
 
@@ -871,6 +957,8 @@ impl Audio {
             ring,
             muted,
             stop,
+            render_done,
+            watcher_done,
             render_thread: Some(render_thread),
             watcher_thread: Some(watcher_thread),
         })
@@ -895,15 +983,91 @@ impl Audio {
     }
 }
 
+fn join_thread_bounded(
+    name: &str,
+    handle: Option<JoinHandle<()>>,
+    done: &(Mutex<bool>, Condvar),
+    deadline: Instant,
+) {
+    let Some(handle) = handle else {
+        return;
+    };
+    let (lock, cvar) = done;
+    let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*finished {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let (guard, wait_res) = cvar
+            .wait_timeout(finished, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        finished = guard;
+        if wait_res.timed_out() {
+            break;
+        }
+    }
+    let exited = *finished;
+    drop(finished);
+    if exited {
+        if let Err(payload) = handle.join() {
+            eprintln!(
+                "[piulink-windows-player] {name} thread panicked: {}",
+                format_panic_payload(&*payload)
+            );
+        }
+    } else {
+        eprintln!(
+            "[piulink-windows-player] {name} thread did not stop within {}ms; detaching",
+            AUDIO_DROP_JOIN_TIMEOUT.as_millis()
+        );
+    }
+}
+
 impl Drop for Audio {
     fn drop(&mut self) {
         self.stop.signal();
-        if let Some(handle) = self.render_thread.take() {
-            let _ = handle.join();
+        let deadline = Instant::now() + AUDIO_DROP_JOIN_TIMEOUT;
+        join_thread_bounded(
+            "audio-render",
+            self.render_thread.take(),
+            &self.render_done,
+            deadline,
+        );
+        join_thread_bounded(
+            "audio-devwatch",
+            self.watcher_thread.take(),
+            &self.watcher_done,
+            deadline,
+        );
+    }
+}
+
+#[derive(Debug, Default)]
+struct AudioReopenBackoff {
+    consecutive_failures: u32,
+}
+
+impl AudioReopenBackoff {
+    fn current_delay(&self) -> Duration {
+        if self.consecutive_failures == 0 {
+            return Duration::ZERO;
         }
-        if let Some(handle) = self.watcher_thread.take() {
-            let _ = handle.join();
-        }
+        let idx = (self.consecutive_failures as usize - 1).min(AUDIO_REOPEN_BACKOFFS.len() - 1);
+        AUDIO_REOPEN_BACKOFFS[idx]
+    }
+
+    fn record_failure(&mut self, now: Instant) -> Instant {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        now + self.current_delay()
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    #[cfg(test)]
+    fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
     }
 }
 
@@ -937,6 +1101,55 @@ impl WasapiWriteBackoff {
     }
 }
 
+fn format_wasapi_open_failure(err: &windows::core::Error) -> String {
+    let hr = err.code();
+    let code = hr.0 as u32;
+    let reason = if hr == AUDCLNT_E_DEVICE_IN_USE {
+        "音频设备正被其他程序独占占用"
+    } else if hr == AUDCLNT_E_UNSUPPORTED_FORMAT {
+        "音频设备不支持当前采样率或声道格式"
+    } else {
+        "未检测到可用音频输出设备或初始化失败"
+    };
+    format!("{reason}（HRESULT {code:#010x}），正在后台重试恢复")
+}
+
+fn open_output_with_notice(
+    channels: u16,
+    reopen_backoff: &mut AudioReopenBackoff,
+    last_open_notice: &mut Option<(windows::core::HRESULT, Instant)>,
+    now: Instant,
+) -> (Option<Output>, Instant) {
+    match Output::open(channels) {
+        Ok(out) => {
+            reopen_backoff.reset();
+            if out.downmix_to_stereo {
+                eprintln!(
+                    "[piulink-windows-player] WASAPI {}-channel init fell back to stereo downmix",
+                    out.input_channels
+                );
+                push_audio_notice("当前音频设备仅支持双声道，已自动下混环绕声为立体声");
+            }
+            (Some(out), now)
+        }
+        Err(err) => {
+            let hr = err.code();
+            let should_log = last_open_notice.is_none_or(|(prev_hr, at)| {
+                prev_hr != hr || now.saturating_duration_since(at) >= AUDIO_OPEN_NOTICE_COOLDOWN
+            });
+            if should_log {
+                *last_open_notice = Some((hr, now));
+                eprintln!(
+                    "[piulink-windows-player] WASAPI Output::open failed: hr={:#010x} ({err})",
+                    hr.0 as u32
+                );
+                push_audio_notice(format_wasapi_open_failure(&err));
+            }
+            (None, reopen_backoff.record_failure(now))
+        }
+    }
+}
+
 fn run_render_loop(
     channels: u16,
     ring: Arc<Mutex<JitterRingBuffer>>,
@@ -946,31 +1159,43 @@ fn run_render_loop(
     active_device_id: Arc<Mutex<Option<String>>>,
 ) {
     let ch = usize::from(channels);
-    let mut output = Output::open(channels).ok();
-    if let Ok(mut id_guard) = active_device_id.lock() {
+    let mut reopen_backoff = AudioReopenBackoff::default();
+    let mut last_open_notice: Option<(windows::core::HRESULT, Instant)> = None;
+    let (mut output, mut next_output_attempt) = open_output_with_notice(
+        channels,
+        &mut reopen_backoff,
+        &mut last_open_notice,
+        Instant::now(),
+    );
+    {
+        let mut id_guard = active_device_id.lock().unwrap_or_else(|e| e.into_inner());
         *id_guard = output.as_ref().map(|o| o.device_id.clone());
     }
-    let mut next_output_attempt = Instant::now() + Duration::from_secs(1);
     let mut write_backoff = WasapiWriteBackoff::default();
     let mut scratch = vec![0.0f32; RING_CAPACITY_FRAMES * ch];
+    let mut downmix_buf = Vec::new();
 
     while !stop.is_stopped() {
         if device_changed.swap(false, Ordering::AcqRel) {
             output = None;
+            reopen_backoff.reset();
             next_output_attempt = Instant::now();
-            if let Ok(mut id_guard) = active_device_id.lock() {
-                *id_guard = None;
-            }
+            let mut id_guard = active_device_id.lock().unwrap_or_else(|e| e.into_inner());
+            *id_guard = None;
         }
 
         let now = Instant::now();
         if output.is_none() && now >= next_output_attempt {
-            output = Output::open(channels).ok();
-            let reopen_delay = Duration::from_secs(1).max(write_backoff.current_delay());
-            next_output_attempt = now + reopen_delay;
-            if let Ok(mut id_guard) = active_device_id.lock() {
-                *id_guard = output.as_ref().map(|o| o.device_id.clone());
-            }
+            let (opened, next_attempt) = open_output_with_notice(
+                channels,
+                &mut reopen_backoff,
+                &mut last_open_notice,
+                now,
+            );
+            output = opened;
+            next_output_attempt = next_attempt;
+            let mut id_guard = active_device_id.lock().unwrap_or_else(|e| e.into_inner());
+            *id_guard = output.as_ref().map(|o| o.device_id.clone());
         }
 
         if let Some(out) = &output {
@@ -993,7 +1218,9 @@ fn run_render_loop(
                     Err(_) => PullResult::Silent,
                 };
                 match pull {
-                    PullResult::Audio => out.write(&scratch[..frames * ch])?,
+                    PullResult::Audio => {
+                        out.write_with_downmix(&scratch[..frames * ch], &mut downmix_buf)?
+                    }
                     PullResult::Silent => out.write_silent(frames as u32)?,
                 }
                 Ok(true)
@@ -1004,12 +1231,23 @@ fn run_render_loop(
                     write_backoff.record_frame_written();
                 }
                 Ok(false) => {}
-                Err(_) => {
+                Err(err) if err.code() == AUDCLNT_E_DEVICE_INVALIDATED => {
                     output = None;
-                    next_output_attempt = write_backoff.record_failure(Instant::now());
-                    if let Ok(mut id_guard) = active_device_id.lock() {
+                    reopen_backoff.reset();
+                    next_output_attempt = Instant::now();
+                    {
+                        let mut id_guard = active_device_id.lock().unwrap_or_else(|e| e.into_inner());
                         *id_guard = None;
                     }
+                    continue;
+                }
+                Err(_) => {
+                    output = None;
+                    let write_delay = write_backoff.record_failure(Instant::now());
+                    let reopen_at = reopen_backoff.record_failure(Instant::now());
+                    next_output_attempt = write_delay.max(reopen_at);
+                    let mut id_guard = active_device_id.lock().unwrap_or_else(|e| e.into_inner());
+                    *id_guard = None;
                 }
             }
         }
@@ -1036,10 +1274,10 @@ fn run_device_watcher(
 
     let mut next_check = Instant::now() + DEFAULT_DEVICE_CHECK_INTERVAL;
     while !stop.wait_timeout(DEFAULT_DEVICE_CHECK_INTERVAL) {
-        let current_id = active_device_id
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone());
+        let current_id = {
+            let guard = active_device_id.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
         let Some(current_id) = current_id else {
             next_check = Instant::now() + DEFAULT_DEVICE_CHECK_INTERVAL;
             continue;
@@ -1155,6 +1393,9 @@ impl ComGuard {
     fn init() -> windows::core::Result<Self> {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr == RPC_E_CHANGED_MODE {
+            eprintln!(
+                "[piulink-windows-player] COM already initialized on audio thread with incompatible apartment mode (RPC_E_CHANGED_MODE)"
+            );
             Ok(Self(false))
         } else {
             hr.ok().map(|()| Self(true))
@@ -1198,16 +1439,76 @@ struct Output {
     client: IAudioClient,
     render: IAudioRenderClient,
     capacity: u32,
-    channels: u16,
+    input_channels: u16,
+    output_channels: u16,
+    downmix_to_stereo: bool,
+}
+
+fn downmix_surround_to_stereo(src: &[f32], src_channels: usize, dst: &mut Vec<f32>) {
+    dst.clear();
+    if src_channels == 0 {
+        return;
+    }
+    let frames = src.len() / src_channels;
+    if frames == 0 {
+        return;
+    }
+    dst.reserve(frames * 2);
+    const CENTER_GAIN: f32 = 0.707_106_77;
+    const SURROUND_GAIN: f32 = 0.707_106_77;
+    for frame in src.chunks_exact(src_channels) {
+        let (l, r) = match src_channels {
+            1 => (frame[0], frame[0]),
+            2 => (frame[0], frame[1]),
+            6 => (
+                frame[0] + frame[2] * CENTER_GAIN + frame[4] * SURROUND_GAIN,
+                frame[1] + frame[2] * CENTER_GAIN + frame[5] * SURROUND_GAIN,
+            ),
+            8 => (
+                frame[0]
+                    + frame[2] * CENTER_GAIN
+                    + (frame[4] + frame[6]) * (SURROUND_GAIN * SURROUND_GAIN),
+                frame[1]
+                    + frame[2] * CENTER_GAIN
+                    + (frame[5] + frame[7]) * (SURROUND_GAIN * SURROUND_GAIN),
+            ),
+            _ => {
+                let mut left = frame[0];
+                let mut right = frame[1];
+                for (idx, &sample) in frame.iter().enumerate().skip(2) {
+                    if idx % 2 == 0 {
+                        left += sample * 0.5;
+                    } else {
+                        right += sample * 0.5;
+                    }
+                }
+                (left, right)
+            }
+        };
+        dst.push(sanitize_pcm_sample(l));
+        dst.push(sanitize_pcm_sample(r));
+    }
 }
 
 impl Output {
     fn open(channels: u16) -> windows::core::Result<Self> {
-        let mask = match channels { 6 => 0x3f, 8 => 0x63f, _ => 3 };
-        let block_align = channels * 4;
+        match Self::open_exact(channels, channels, false) {
+            Ok(out) => Ok(out),
+            Err(_) if channels > 2 => Self::open_exact(channels, 2, true),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_exact(
+        input_channels: u16,
+        output_channels: u16,
+        downmix_to_stereo: bool,
+    ) -> windows::core::Result<Self> {
+        let mask = match output_channels { 6 => 0x3f, 8 => 0x63f, 1 => 0x4, _ => 3 };
+        let block_align = output_channels * 4;
         let format = WAVEFORMATEXTENSIBLE {
             Format: WAVEFORMATEX {
-                wFormatTag: 0xfffe, nChannels: channels, nSamplesPerSec: RATE,
+                wFormatTag: 0xfffe, nChannels: output_channels, nSamplesPerSec: RATE,
                 nAvgBytesPerSec: RATE * u32::from(block_align),
                 nBlockAlign: block_align, wBitsPerSample: 32, cbSize: 22,
             },
@@ -1227,7 +1528,16 @@ impl Output {
             let capacity = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
-            Ok(Self { _com: com, device_id, client, render, capacity, channels })
+            Ok(Self {
+                _com: com,
+                device_id,
+                client,
+                render,
+                capacity,
+                input_channels,
+                output_channels,
+                downmix_to_stereo,
+            })
         }
     }
 
@@ -1235,18 +1545,45 @@ impl Output {
         unsafe { self.client.GetCurrentPadding() }
     }
 
-    fn write(&self, pcm: &[f32]) -> windows::core::Result<()> {
-        let channels = usize::from(self.channels);
+    fn write_with_downmix(&self, pcm: &[f32], scratch: &mut Vec<f32>) -> windows::core::Result<()> {
+        if self.downmix_to_stereo {
+            let in_ch = usize::from(self.input_channels.max(1));
+            let max_frames = ((pcm.len() / in_ch) as u32)
+                .min(self.capacity.saturating_sub(unsafe { self.client.GetCurrentPadding()? }));
+            if max_frames == 0 {
+                return Ok(());
+            }
+            downmix_surround_to_stereo(&pcm[..max_frames as usize * in_ch], in_ch, scratch);
+            self.write_interleaved_exact(scratch, 2)
+        } else {
+            self.write_interleaved_exact(pcm, usize::from(self.output_channels.max(1)))
+        }
+    }
+
+    fn write_interleaved_exact(&self, pcm: &[f32], channels: usize) -> windows::core::Result<()> {
         unsafe {
             let frames = ((pcm.len() / channels) as u32)
                 .min(self.capacity.saturating_sub(self.client.GetCurrentPadding()?));
             if frames == 0 { return Ok(()); }
             let output = self.render.GetBuffer(frames)?;
-            let count = frames as usize * channels;
-            let out_bytes = std::slice::from_raw_parts_mut(output, count * std::mem::size_of::<f32>());
+            if output.is_null() {
+                return Err(windows::core::Error::from(E_POINTER));
+            }
+            let Some(sample_count) = usize::try_from(frames)
+                .ok()
+                .and_then(|f| f.checked_mul(channels))
+            else {
+                let _ = self.render.ReleaseBuffer(0, 0);
+                return Err(windows::core::Error::from(E_FAIL));
+            };
+            let Some(byte_len) = sample_count.checked_mul(std::mem::size_of::<f32>()) else {
+                let _ = self.render.ReleaseBuffer(0, 0);
+                return Err(windows::core::Error::from(E_FAIL));
+            };
+            let out_bytes = std::slice::from_raw_parts_mut(output, byte_len);
             for (chunk, &s) in out_bytes
                 .chunks_exact_mut(std::mem::size_of::<f32>())
-                .zip(&pcm[..count])
+                .zip(&pcm[..sample_count])
             {
                 chunk.copy_from_slice(&sanitize_pcm_sample(s).to_ne_bytes());
             }
@@ -1258,7 +1595,10 @@ impl Output {
         unsafe {
             let frames = frames.min(self.capacity.saturating_sub(self.client.GetCurrentPadding()?));
             if frames == 0 { return Ok(()); }
-            let _output = self.render.GetBuffer(frames)?;
+            let output = self.render.GetBuffer(frames)?;
+            if output.is_null() {
+                return Err(windows::core::Error::from(E_POINTER));
+            }
             self.render.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
         }
     }
@@ -1724,5 +2064,46 @@ mod tests {
             backoff.record_failure(t0).duration_since(t0),
             Duration::from_millis(250)
         );
+    }
+
+    #[test]
+    fn audio_reopen_backoff_starts_at_150ms_and_resets_cleanly() {
+        let mut backoff = AudioReopenBackoff::default();
+        let t0 = Instant::now();
+        assert_eq!(backoff.consecutive_failures(), 0);
+        assert_eq!(backoff.current_delay(), Duration::ZERO);
+        let expected = [
+            Duration::from_millis(150),
+            Duration::from_millis(300),
+            Duration::from_millis(600),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ];
+        for &delay in &expected {
+            assert_eq!(backoff.record_failure(t0).duration_since(t0), delay);
+        }
+        backoff.reset();
+        assert_eq!(backoff.consecutive_failures(), 0);
+        assert_eq!(
+            backoff.record_failure(t0).duration_since(t0),
+            Duration::from_millis(150)
+        );
+    }
+
+    #[test]
+    fn surround_5_1_and_7_1_downmix_to_stereo_preserves_sanitized_channels() {
+        let mut out = Vec::new();
+        let frame_51 = [0.4f32, 0.2, 0.5, 0.9, 0.3, 0.1];
+        downmix_surround_to_stereo(&frame_51, 6, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out[0] > 0.9 && out[0] <= 1.0);
+        assert!(out[1] > 0.6 && out[1] < 0.7);
+
+        let frame_71 = [0.2f32, 0.2, 0.4, 0.0, 0.5, 0.1, 0.5, 0.1];
+        downmix_surround_to_stereo(&frame_71, 8, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out[0] > out[1]);
     }
 }

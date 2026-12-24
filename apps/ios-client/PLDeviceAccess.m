@@ -636,6 +636,12 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 return;
             }
             if (error) {
+                if ([error.domain isEqualToString:NSCocoaErrorDomain] && error.code == NSUserCancelledError) {
+                    return;
+                }
+                if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
+                    return;
+                }
                 if ([error.domain isEqualToString:PLMobileBridgeErrorDomain] &&
                     error.code == PLMobileBridgeErrorDeviceAccessUnreachable) {
                     PLConnectionFailureDetail(@"auth", @"unreachable", @"CompanionUnreachable", self.companionPort, elapsedMs, (int)error.code);
@@ -722,13 +728,24 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 return;
             }
             if (error) {
-                PLConnectionFailureDetail(@"auth", @"tls", @"PasswordVerifyFailed", self.companionPort, elapsedMs, (int)error.code);
+                if (([error.domain isEqualToString:NSCocoaErrorDomain] && error.code == NSUserCancelledError) ||
+                    ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled)) {
+                    return;
+                }
+                BOOL unreachable = [error.domain isEqualToString:PLMobileBridgeErrorDomain] &&
+                    error.code == PLMobileBridgeErrorDeviceAccessUnreachable;
+                PLConnectionFailureDetail(@"auth", unreachable ? @"unreachable" : @"tls",
+                    unreachable ? @"CompanionUnreachable" : PLAuthorizeExchangeSymbol(error),
+                    self.companionPort, elapsedMs, (int)error.code);
+                NSString *msg = unreachable
+                    ? [NSString stringWithFormat:@"无法连接主机的设备授权服务（TCP %u），请检查主机状态后重试。", (unsigned)self.companionPort]
+                    : @"密码校验未完成（网络或握手异常），请重试或等待主机确认。";
                 if (self.challenge) {
-                    [self showChallengeWithError:@"密码校验失败，请重试，或继续等待主机确认。"
+                    [self showChallengeWithError:msg
                                      waitingHost:self.approvalInFlight
                                    clearPassword:NO];
                 } else {
-                    [self fail:@"设备授权未完成。请检查主机上的授权状态后重试。"];
+                    [self fail:msg];
                 }
                 return;
             }

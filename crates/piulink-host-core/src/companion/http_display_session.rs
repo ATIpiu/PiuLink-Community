@@ -435,12 +435,25 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         ) {
                             Ok(v) => encoded_video = Some(v),
                             Err(_) => {
-                                let _ = resize_display_mode(
+                                let mut rollback_failed = false;
+                                if let Err(rb_err) = resize_display_mode(
                                     &target.windows_name,
                                     before.0,
                                     before.1,
                                     Some(before.2),
-                                );
+                                ) {
+                                    rollback_failed = true;
+                                    eprintln!(
+                                        "[piulink-host] failed to roll back display '{}' to {}x{}@{}Hz: {rb_err:#}",
+                                        target.windows_name, before.0, before.1, before.2
+                                    );
+                                    if let Some(recovery) = ctx.recovery.as_ref() {
+                                        recovery.append_diag_line(&format!(
+                                            "display_mode_rollback_failed target={} target_mode={}x{}@{}Hz err={rb_err}",
+                                            target.windows_name, before.0, before.1, before.2
+                                        ));
+                                    }
+                                }
                                 if let Some(pv) = prev_video {
                                     let _ = crate::stream_admin::live_video_mode(
                                         host_fp,
@@ -452,7 +465,10 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                 return write_json_response(
                                     reader.into_inner(),
                                     409,
-                                    &serde_json::json!({"error": "display_mode_unavailable"}),
+                                    &serde_json::json!({
+                                        "error": "display_mode_unavailable",
+                                        "rollbackFailed": rollback_failed,
+                                    }),
                                 );
                             }
                         }

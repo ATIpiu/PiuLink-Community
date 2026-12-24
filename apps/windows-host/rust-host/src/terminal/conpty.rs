@@ -4,7 +4,7 @@
 mod win {
     use anyhow::{anyhow, bail, Result};
     use std::fs::File;
-    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::path::Path;
     use std::ptr::{null, null_mut};
     use std::sync::{Arc, Condvar, Mutex};
@@ -27,13 +27,12 @@ mod win {
 
     struct ConPtyShared {
         pseudo_console: HPCON,
-        process_handle: HANDLE,
-        thread_handle: HANDLE,
+        process_handle: Option<Arc<OwnedHandle>>,
         exited: bool,
         exit_code: Option<i32>,
     }
 
-    // SAFETY: Win32 HANDLE and HPCON are process-wide kernel handles synchronized via Mutex.
+    // SAFETY: HPCON and Arc<OwnedHandle> are process-wide kernel handles synchronized via Mutex.
     unsafe impl Send for ConPtyShared {}
     unsafe impl Sync for ConPtyShared {}
 
@@ -42,6 +41,7 @@ mod win {
         shared: Arc<(Mutex<ConPtyShared>, Condvar)>,
         input_writer: Option<File>,
         output_reader: Option<File>,
+        waiter: Option<std::thread::JoinHandle<()>>,
     }
 
     fn wide_null(s: &str) -> Vec<u16> {
@@ -196,11 +196,25 @@ mod win {
             }
 
             let pid = proc_info.dwProcessId;
+            if !proc_info.hThread.is_null() {
+                unsafe {
+                    CloseHandle(proc_info.hThread);
+                }
+            }
+            let process_handle = if !proc_info.hProcess.is_null() {
+                Some(Arc::new(unsafe {
+                    OwnedHandle::from_raw_handle(proc_info.hProcess as RawHandle)
+                }))
+            } else {
+                None
+            };
+            let input_writer = unsafe { File::from_raw_handle(input_write as RawHandle) };
+            let output_reader = unsafe { File::from_raw_handle(output_read as RawHandle) };
+
             let shared = Arc::new((
                 Mutex::new(ConPtyShared {
                     pseudo_console,
-                    process_handle: proc_info.hProcess,
-                    thread_handle: proc_info.hThread,
+                    process_handle: process_handle.clone(),
                     exited: false,
                     exit_code: None,
                 }),
@@ -209,19 +223,20 @@ mod win {
 
             // Spawn waiter thread that closes HPCON on exit so output_reader gets EOF cleanly.
             let waiter_shared = shared.clone();
-            std::thread::Builder::new()
+            let waiter = match std::thread::Builder::new()
                 .name(format!("conpty-wait-{pid}"))
                 .spawn(move || {
                     let proc_handle = {
                         let guard = waiter_shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.process_handle
+                        guard.process_handle.clone()
                     };
                     let mut exit_code: i32 = -1;
-                    if !proc_handle.is_null() {
+                    if let Some(handle) = proc_handle {
+                        let raw = handle.as_raw_handle() as HANDLE;
                         unsafe {
-                            WaitForSingleObject(proc_handle, INFINITE);
+                            WaitForSingleObject(raw, INFINITE);
                             let mut raw_code = 0u32;
-                            if GetExitCodeProcess(proc_handle, &mut raw_code) != 0
+                            if GetExitCodeProcess(raw, &mut raw_code) != 0
                                 && raw_code != STILL_ACTIVE
                             {
                                 exit_code = raw_code as i32;
@@ -242,17 +257,38 @@ mod win {
                             ClosePseudoConsole(hpcon);
                         }
                     }
-                })
-                .map_err(|e| anyhow!("Failed to spawn ConPTY exit waiter: {e}"))?;
-
-            let input_writer = unsafe { File::from_raw_handle(input_write as RawHandle) };
-            let output_reader = unsafe { File::from_raw_handle(output_read as RawHandle) };
+                }) {
+                Ok(handle) => handle,
+                Err(e) => {
+                    if let Some(handle) = process_handle {
+                        unsafe {
+                            let _ = TerminateProcess(handle.as_raw_handle() as HANDLE, 1);
+                        }
+                    }
+                    let hpcon = {
+                        let mut guard = shared.0.lock().unwrap_or_else(|ex| ex.into_inner());
+                        let h = guard.pseudo_console;
+                        guard.pseudo_console = 0;
+                        guard.process_handle.take();
+                        h
+                    };
+                    if hpcon != 0 {
+                        unsafe {
+                            ClosePseudoConsole(hpcon);
+                        }
+                    }
+                    drop(input_writer);
+                    drop(output_reader);
+                    return Err(anyhow!("Failed to spawn ConPTY exit waiter: {e}"));
+                }
+            };
 
             Ok(Self {
                 pid,
                 shared,
                 input_writer: Some(input_writer),
                 output_reader: Some(output_reader),
+                waiter: Some(waiter),
             })
         }
 
@@ -281,14 +317,14 @@ mod win {
         pub fn terminate(&self) {
             let (proc_handle, hpcon) = {
                 let mut guard = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                let p = guard.process_handle;
+                let p = guard.process_handle.clone();
                 let h = guard.pseudo_console;
                 guard.pseudo_console = 0;
                 (p, h)
             };
-            if !proc_handle.is_null() {
+            if let Some(handle) = proc_handle {
                 unsafe {
-                    let _ = TerminateProcess(proc_handle, 1);
+                    let _ = TerminateProcess(handle.as_raw_handle() as HANDLE, 1);
                 }
             }
             if hpcon != 0 {
@@ -317,22 +353,34 @@ mod win {
             self.terminate();
             self.input_writer.take();
             self.output_reader.take();
+            if let Some(waiter) = self.waiter.take() {
+                let _ = waiter.join();
+            }
             let mut guard = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.thread_handle.is_null() {
-                unsafe {
-                    CloseHandle(guard.thread_handle);
-                }
-                guard.thread_handle = null_mut();
-            }
-            if !guard.process_handle.is_null() {
-                unsafe {
-                    CloseHandle(guard.process_handle);
-                }
-                guard.process_handle = null_mut();
-            }
+            guard.process_handle.take();
         }
     }
 }
 
 #[cfg(windows)]
 pub use win::ConPtyProcess;
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::ConPtyProcess;
+    use std::time::Duration;
+
+    #[test]
+    fn conpty_terminate_and_drop_closes_handles_without_race() {
+        let proc = ConPtyProcess::start("cmd.exe /c exit 0", 80, 24, None)
+            .expect("spawn short cmd under ConPTY");
+        let code = proc.wait_exit_timeout(Duration::from_secs(5));
+        assert_eq!(code, Some(0));
+        drop(proc);
+
+        let proc2 = ConPtyProcess::start("cmd.exe /c ping -n 10 127.0.0.1 >nul", 80, 24, None)
+            .expect("spawn long cmd under ConPTY");
+        proc2.terminate();
+        drop(proc2);
+    }
+}

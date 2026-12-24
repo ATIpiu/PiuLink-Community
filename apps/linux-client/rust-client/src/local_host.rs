@@ -53,6 +53,41 @@ fn open_host_log_append() -> Option<std::fs::File> {
         .ok()
 }
 
+fn resolve_host_pidfile_path() -> Option<PathBuf> {
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(runtime_dir).join("piulink").join("host.pid"));
+    }
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("state"))
+        })?;
+    Some(base.join("piulink").join("host.pid"))
+}
+
+fn write_host_pidfile(pid: u32) {
+    if let Some(path) = resolve_host_pidfile_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = piulink_client_app::write_file_atomic(&path, format!("{pid}\n").as_bytes());
+    }
+}
+
+#[cfg(unix)]
+fn is_piulink_host_pid(pid: u32) -> bool {
+    let cmdline_path = format!("/proc/{pid}/cmdline");
+    if let Ok(bytes) = std::fs::read(&cmdline_path) {
+        let text = String::from_utf8_lossy(&bytes);
+        return text.contains("piulink-linux-host");
+    }
+    false
+}
+
 /// Locates the `piulink-linux-host` binary in sibling directory, `~/.local/bin`, `/usr/bin`, or `PATH`.
 pub fn resolve_linux_host_binary() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("PIULINK_LINUX_HOST_BIN") {
@@ -262,15 +297,15 @@ pub fn start_local_host_service() -> Result<serde_json::Value> {
     };
     let (stdout_stdio, stderr_stdio) = match open_host_log_append() {
         Some(f) => {
-            let err_f = f.try_clone().ok();
+            let err_file = f.try_clone().ok().or_else(open_host_log_append);
             (
                 std::process::Stdio::from(f),
-                err_f
+                err_file
                     .map(std::process::Stdio::from)
-                    .unwrap_or_else(std::process::Stdio::null),
+                    .unwrap_or_else(std::process::Stdio::inherit),
             )
         }
-        None => (std::process::Stdio::null(), std::process::Stdio::null()),
+        None => (std::process::Stdio::inherit(), std::process::Stdio::inherit()),
     };
     let child = Command::new(&bin)
         .arg("run")
@@ -279,10 +314,12 @@ pub fn start_local_host_service() -> Result<serde_json::Value> {
         .stderr(stderr_stdio)
         .spawn()
         .with_context(|| format!("spawn {} run", bin.display()))?;
+    let pid = child.id();
+    write_host_pidfile(pid);
     Ok(serde_json::json!({
         "started": true,
         "method": "direct-spawn",
-        "pid": child.id(),
+        "pid": pid,
     }))
 }
 
@@ -292,14 +329,32 @@ pub fn stop_local_host_service() -> Result<serde_json::Value> {
         .output();
     if let Ok(o) = out {
         if o.status.success() {
+            if let Some(pidfile) = resolve_host_pidfile_path() {
+                let _ = std::fs::remove_file(pidfile);
+            }
             return Ok(serde_json::json!({ "stopped": true, "method": "systemd-user" }));
         }
     }
-    // Best-effort pkill fallback for direct-spawned host
-    let _ = Command::new("pkill")
-        .args(["-TERM", "-f", "piulink-linux-host run"])
-        .status();
-    Ok(serde_json::json!({ "stopped": true, "method": "signal" }))
+    #[cfg(unix)]
+    if let Some(pidfile) = resolve_host_pidfile_path() {
+        if let Ok(raw) = std::fs::read_to_string(&pidfile) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                if pid > 0 && is_piulink_host_pid(pid) {
+                    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+                    let _ = std::fs::remove_file(&pidfile);
+                    if rc == 0 {
+                        return Ok(serde_json::json!({
+                            "stopped": true,
+                            "method": "pidfile-sigterm",
+                            "pid": pid,
+                        }));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&pidfile);
+    }
+    Ok(serde_json::json!({ "stopped": false, "method": "none" }))
 }
 
 pub fn set_local_host_mode(mode: &str) -> Result<serde_json::Value> {

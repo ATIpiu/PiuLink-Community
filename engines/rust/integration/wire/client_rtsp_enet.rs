@@ -36,17 +36,20 @@ pub struct Operations {
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_rtsp_enet(
     context: *mut c_void,
-    ops: &Operations,
+    ops: *const Operations,
     payload: *const u8,
     payload_len: i32,
     expects_payload: bool,
     encrypted: bool,
-    socket_error: &mut i32,
+    socket_error: *mut i32,
 ) -> i32 {
+    let (Some(ops), Some(socket_error)) = (ops.as_ref(), socket_error.as_mut()) else {
+        return FAILED;
+    };
     if encrypted {
         return ENCRYPTED;
     }
-    if !payload.is_null() && payload_len < 0 {
+    if !payload.is_null() && !(0..=MAX_REPLY as i32).contains(&payload_len) {
         return FAILED;
     }
     let mut length = 0;
@@ -54,7 +57,7 @@ pub unsafe extern "C" fn pl_client_rtsp_enet(
     if header.is_null() {
         return FAILED;
     }
-    let status = if length < 0 {
+    let status = if !(0..=MAX_REPLY as i32).contains(&length) {
         FAILED
     } else {
         exchange(

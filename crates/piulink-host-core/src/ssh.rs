@@ -169,10 +169,89 @@ impl SshManager {
             out.push_str(line);
             out.push('\n');
         }
-        atomic_write(&self.authorized_keys_path, out.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let parent = self
+                .authorized_keys_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let tmp = parent.join(format!(
+                ".authorized_keys.tmp.{}.{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(out.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+            if let Err(err) = fs::rename(&tmp, &self.authorized_keys_path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+        }
         #[cfg(windows)]
-        if is_administrators_authorized_keys_path(&self.authorized_keys_path) {
-            harden_administrators_authorized_keys_acl(&self.authorized_keys_path)?;
+        {
+            if is_administrators_authorized_keys_path(&self.authorized_keys_path) {
+                use std::io::Write;
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+                };
+                let parent = self
+                    .authorized_keys_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let tmp = parent.join(format!(
+                    ".authorized_keys.tmp.{}.{}",
+                    std::process::id(),
+                    uuid::Uuid::new_v4().simple()
+                ));
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?;
+                file.write_all(out.as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                if let Err(err) = harden_administrators_authorized_keys_acl(&tmp) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+                let dst_w: Vec<u16> = self
+                    .authorized_keys_path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(Some(0))
+                    .collect();
+                if unsafe {
+                    MoveFileExW(
+                        src_w.as_ptr(),
+                        dst_w.as_ptr(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    )
+                } == 0
+                {
+                    let err = std::io::Error::last_os_error();
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err.into());
+                }
+            } else {
+                atomic_write(&self.authorized_keys_path, out.as_bytes())?;
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            atomic_write(&self.authorized_keys_path, out.as_bytes())?;
         }
         Ok(())
     }
@@ -198,13 +277,27 @@ pub fn build_icacls_hardening_args(path: &Path) -> Vec<String> {
 }
 
 #[cfg(windows)]
+fn resolve_icacls_exe() -> String {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    let sys_dir = if len > 0 && (len as usize) < buf.len() {
+        String::from_utf16_lossy(&buf[..len as usize])
+    } else {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        format!("{root}\\System32")
+    };
+    format!("{sys_dir}\\icacls.exe")
+}
+
+#[cfg(windows)]
 fn harden_administrators_authorized_keys_acl(path: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let args = build_icacls_hardening_args(path);
-    let output = Command::new("icacls")
+    let output = Command::new(resolve_icacls_exe())
         .args(&args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -250,88 +343,70 @@ pub fn default_authorized_keys_path() -> PathBuf {
 
 #[cfg(windows)]
 fn is_current_user_local_administrator() -> bool {
-    use std::ffi::c_void;
-    use std::ptr::null;
-
-    #[repr(C)]
-    struct LocalGroupUsersInfo0 {
-        lgrui0_name: *const u16,
-    }
-
-    #[link(name = "netapi32")]
-    extern "system" {
-        fn NetUserGetLocalGroups(
-            servername: *const u16,
-            username: *const u16,
-            level: u32,
-            flags: u32,
-            bufptr: *mut *mut c_void,
-            prefmaxlen: u32,
-            entriesread: *mut u32,
-            totalentries: *mut u32,
-        ) -> u32;
-        fn NetApiBufferFree(buffer: *mut c_void) -> u32;
-    }
-
-    const LG_INCLUDE_INDIRECT: u32 = 1;
-    const MAX_PREFERRED_LENGTH: u32 = u32::MAX;
-
-    let Ok(username) = std::env::var("USERNAME") else {
-        return false;
+    use std::mem::size_of;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Security::{
+        CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, TokenLinkedToken,
+        WinBuiltinAdministratorsSid, TOKEN_LINKED_TOKEN, TOKEN_QUERY,
     };
-    let account = username
-        .rsplit('\\')
-        .next()
-        .unwrap_or(&username)
-        .trim();
-    if account.is_empty() {
-        return false;
-    }
-    let wide_user: Vec<u16> = account.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut buf: *mut c_void = std::ptr::null_mut();
-    let mut entries_read: u32 = 0;
-    let mut total_entries: u32 = 0;
-    let rc = unsafe {
-        NetUserGetLocalGroups(
-            null(),
-            wide_user.as_ptr(),
-            0,
-            LG_INCLUDE_INDIRECT,
-            &mut buf,
-            MAX_PREFERRED_LENGTH,
-            &mut entries_read,
-            &mut total_entries,
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut sid_len = 68u32;
+    let mut admin_sid = vec![0u8; sid_len as usize];
+    if unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            null_mut(),
+            admin_sid.as_mut_ptr().cast(),
+            &mut sid_len,
         )
-    };
-    if rc != 0 || buf.is_null() {
+    } == 0
+    {
         return false;
     }
-    let slice = unsafe {
-        std::slice::from_raw_parts(buf as *const LocalGroupUsersInfo0, entries_read as usize)
+
+    let mut is_member: i32 = 0;
+    if unsafe { CheckTokenMembership(null_mut(), admin_sid.as_mut_ptr().cast(), &mut is_member) } != 0
+        && is_member != 0
+    {
+        return true;
+    }
+
+    let mut proc_token = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut proc_token) } == 0
+        || proc_token.is_null()
+    {
+        return false;
+    }
+    let proc_token = unsafe { OwnedHandle::from_raw_handle(proc_token) };
+    let mut linked = TOKEN_LINKED_TOKEN {
+        LinkedToken: null_mut(),
     };
-    let mut is_admin = false;
-    for item in slice {
-        if item.lgrui0_name.is_null() {
-            continue;
-        }
-        let mut len = 0usize;
-        while len < 256 && unsafe { *item.lgrui0_name.add(len) } != 0 {
-            len += 1;
-        }
-        let group = String::from_utf16_lossy(unsafe {
-            std::slice::from_raw_parts(item.lgrui0_name, len)
-        });
-        if group.eq_ignore_ascii_case("Administrators")
-            || group.eq_ignore_ascii_case("管理员")
-        {
-            is_admin = true;
-            break;
-        }
+    let mut out_len = 0u32;
+    if unsafe {
+        GetTokenInformation(
+            proc_token.as_raw_handle(),
+            TokenLinkedToken,
+            (&mut linked as *mut TOKEN_LINKED_TOKEN).cast(),
+            size_of::<TOKEN_LINKED_TOKEN>() as u32,
+            &mut out_len,
+        )
+    } == 0
+        || linked.LinkedToken.is_null()
+    {
+        return false;
     }
+    let linked_token = unsafe { OwnedHandle::from_raw_handle(linked.LinkedToken) };
+    let mut linked_member: i32 = 0;
     unsafe {
-        NetApiBufferFree(buf);
+        CheckTokenMembership(
+            linked_token.as_raw_handle(),
+            admin_sid.as_mut_ptr().cast(),
+            &mut linked_member,
+        ) != 0
+            && linked_member != 0
     }
-    is_admin
 }
 
 const OPENSSH_ENABLE_SCRIPT: &str = "try { $ErrorActionPreference='Stop'; \
@@ -479,10 +554,42 @@ fn is_valid_base64_blob(s: &str) -> bool {
     true
 }
 
+const MAX_SSH_KEY_LINE_BYTES: usize = 16_384;
+const MAX_SSH_KEY_DATA_BYTES: usize = 12_288;
+
+fn verify_ssh_wire_header(key_type: &str, key_data: &str) -> bool {
+    use base64::engine::{Config, DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    use base64::{alphabet::STANDARD, Engine as _};
+
+    if key_data.len() > MAX_SSH_KEY_DATA_BYTES {
+        return false;
+    }
+    let engine = GeneralPurpose::new(
+        &STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
+    );
+    let Ok(decoded) = engine.decode(key_data) else {
+        return false;
+    };
+    if decoded.len() < 4 {
+        return false;
+    }
+    let alg_len = u32::from_be_bytes([decoded[0], decoded[1], decoded[2], decoded[3]]) as usize;
+    if alg_len == 0 || alg_len > 64 || decoded.len() < 4 + alg_len {
+        return false;
+    }
+    std::str::from_utf8(&decoded[4..4 + alg_len]).is_ok_and(|alg| alg == key_type)
+}
+
 pub fn parse_single_key(line: &str) -> Result<SshAuthorizedKey> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         bail!("Empty or comment line is not a valid SSH public key.");
+    }
+    if trimmed.len() > MAX_SSH_KEY_LINE_BYTES {
+        bail!("SSH public key line exceeds maximum allowed length.");
     }
     if trimmed.chars().any(char::is_control) {
         bail!("SSH public key contains control characters.");
@@ -497,8 +604,8 @@ pub fn parse_single_key(line: &str) -> Result<SshAuthorizedKey> {
     let Some(key_data) = parts.next() else {
         bail!("Missing SSH key material.");
     };
-    if !is_valid_base64_blob(key_data) {
-        bail!("Invalid base64 SSH key material.");
+    if !is_valid_base64_blob(key_data) || !verify_ssh_wire_header(key_type, key_data) {
+        bail!("Invalid base64 or SSH wire header in key material.");
     }
     let comment = parts.collect::<Vec<_>>().join(" ");
     let mut raw_line = String::new();

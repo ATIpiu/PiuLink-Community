@@ -27,9 +27,10 @@ const KIND_KEEPALIVE: u8 = 3;
 const PUNCH_FRAME_LEN: usize = 8 + 1 + 1 + 8 + 16; // magic + kind + role + nonce + tag16
 
 const DEFAULT_STUN_SERVERS: &[(&str, u16)] = &[
-    ("47.93.41.226", 3478),
+    ("piulink.atipiu.org", 3478),
     ("stun.miwifi.com", 3478),
     ("stun.l.google.com", 19302),
+    ("stun.cloudflare.com", 3478),
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -95,7 +96,7 @@ fn gather_local_ipv4s() -> Vec<Ipv4Addr> {
     if !ips.is_empty() {
         return ips;
     }
-    for target in ["47.93.41.226:8443", "223.5.5.5:53", "1.1.1.1:53"] {
+    for target in ["piulink.atipiu.org:8443", "223.5.5.5:53", "1.1.1.1:53"] {
         if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0") {
             if sock.connect(target).is_ok() {
                 if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {

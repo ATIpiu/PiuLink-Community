@@ -133,11 +133,54 @@ pub struct AudioPlayoutRing {
     // Generation bumped by `clear()` / `reset_mute()` so the consumer resets its private state
     // cleanly without any data race.
     clear_gen: AtomicU64,
-    // Consumer-only resampling state (accessed exclusively by the consumer thread).
-    consumer_clear_gen: UnsafeCell<u64>,
-    frac_q16: UnsafeCell<u32>,
-    smoothed_drift: UnsafeCell<f64>,
-    prev_frame: UnsafeCell<[i16; MAX_CHANNELS]>,
+    // Exclusive consumer-side lock guarding `consumer_state` so overlapping callbacks across
+    // device switches/reconnects cannot cause data races even when `&AudioPlayoutRing` is `Sync`.
+    consumer_active: AtomicBool,
+    consumer_state: UnsafeCell<ConsumerState>,
+}
+
+struct ConsumerState {
+    clear_gen: u64,
+    frac_q16: u32,
+    smoothed_drift: f64,
+    prev_frame: [i16; MAX_CHANNELS],
+}
+
+impl Default for ConsumerState {
+    fn default() -> Self {
+        Self {
+            clear_gen: 0,
+            frac_q16: 0,
+            smoothed_drift: 0.0,
+            prev_frame: [0i16; MAX_CHANNELS],
+        }
+    }
+}
+
+struct ConsumerGuard<'a> {
+    ring: &'a AudioPlayoutRing,
+}
+
+impl<'a> ConsumerGuard<'a> {
+    fn try_acquire(ring: &'a AudioPlayoutRing) -> Option<Self> {
+        ring.consumer_active
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self { ring })
+    }
+
+    #[inline]
+    fn state_mut(&mut self) -> &mut ConsumerState {
+        // SAFETY: `consumer_active` was atomically transitioned from `false` to `true`,
+        // granting exclusive access to `consumer_state` for the lifetime of this guard.
+        unsafe { &mut *self.ring.consumer_state.get() }
+    }
+}
+
+impl Drop for ConsumerGuard<'_> {
+    fn drop(&mut self) {
+        self.ring.consumer_active.store(false, Ordering::Release);
+    }
 }
 
 unsafe impl Send for AudioPlayoutRing {}
@@ -200,10 +243,8 @@ impl AudioPlayoutRing {
             ewma_jitter_us: AtomicU64::new(0),
             started_at: Instant::now(),
             clear_gen: AtomicU64::new(0),
-            consumer_clear_gen: UnsafeCell::new(0),
-            frac_q16: UnsafeCell::new(0),
-            smoothed_drift: UnsafeCell::new(0.0),
-            prev_frame: UnsafeCell::new([0i16; MAX_CHANNELS]),
+            consumer_active: AtomicBool::new(false),
+            consumer_state: UnsafeCell::new(ConsumerState::default()),
         }
     }
 
@@ -458,23 +499,18 @@ impl AudioPlayoutRing {
     }
 
     #[inline]
-    fn reset_consumer_state(&self) {
-        unsafe {
-            *self.frac_q16.get() = 0;
-            *self.smoothed_drift.get() = 0.0;
-            *self.prev_frame.get() = [0i16; MAX_CHANNELS];
-        }
+    fn reset_consumer_state(state: &mut ConsumerState) {
+        state.frac_q16 = 0;
+        state.smoothed_drift = 0.0;
+        state.prev_frame = [0i16; MAX_CHANNELS];
     }
 
     #[inline]
-    fn sync_consumer_clear(&self) {
+    fn sync_consumer_clear(&self, state: &mut ConsumerState) {
         let gen = self.clear_gen.load(Ordering::Acquire);
-        unsafe {
-            let seen = *self.consumer_clear_gen.get();
-            if gen != seen {
-                *self.consumer_clear_gen.get() = gen;
-                self.reset_consumer_state();
-            }
+        if gen != state.clear_gen {
+            state.clear_gen = gen;
+            Self::reset_consumer_state(state);
         }
     }
 
@@ -482,7 +518,14 @@ impl AudioPlayoutRing {
     ///
     /// Never locks, allocates, calls clocks, or writes `target_cushion_samples`.
     pub fn pop_into(&self, out: &mut [i16]) {
-        self.sync_consumer_clear();
+        let Some(mut consumer) = ConsumerGuard::try_acquire(self) else {
+            // Overlapping consumer invocation during reconnect/device switch: emit silence
+            // without blocking or racing on consumer resampling state.
+            out.fill(0);
+            return;
+        };
+        let state = consumer.state_mut();
+        self.sync_consumer_clear(state);
         let ch = self.channels;
         let out_len = self.align_down(out.len());
         if out_len < out.len() {
@@ -513,17 +556,15 @@ impl AudioPlayoutRing {
             if skip > 0 {
                 crossfade_old_head = Some(head);
                 head = head.wrapping_add(skip);
-                unsafe {
-                    *self.frac_q16.get() = 0;
-                    *self.smoothed_drift.get() = 0.0;
-                }
+                state.frac_q16 = 0;
+                state.smoothed_drift = 0.0;
             }
         }
 
         let remaining = tail.wrapping_sub(head);
         if remaining == 0 {
             out.fill(0);
-            self.reset_consumer_state();
+            Self::reset_consumer_state(state);
             self.primed.store(false, Ordering::Release);
             self.underrun_seq.fetch_add(1, Ordering::Release);
             return;
@@ -554,13 +595,12 @@ impl AudioPlayoutRing {
             }
         };
 
-        let smoothed = unsafe {
-            let s = &mut *self.smoothed_drift.get();
-            *s += SMOOTH_ALPHA * (target_drift - *s);
-            if target_drift == 0.0 && s.abs() < DRIFT_SNAP_EPS {
-                *s = 0.0;
+        let smoothed = {
+            state.smoothed_drift += SMOOTH_ALPHA * (target_drift - state.smoothed_drift);
+            if target_drift == 0.0 && state.smoothed_drift.abs() < DRIFT_SNAP_EPS {
+                state.smoothed_drift = 0.0;
             }
-            *s
+            state.smoothed_drift
         };
 
         let nominal_step = (src_rate / dst_rate) * (1.0 + smoothed);
@@ -569,7 +609,7 @@ impl AudioPlayoutRing {
             .clamp(1.0, (4 * RESAMPLE_UNIT_Q16) as f64) as u32;
 
         let out_frames = out.len() / ch;
-        let cur_frac = unsafe { *self.frac_q16.get() };
+        let cur_frac = state.frac_q16;
         let to_read: usize;
 
         if step_q16 == RESAMPLE_UNIT_Q16 && cur_frac == 0 {
@@ -580,15 +620,14 @@ impl AudioPlayoutRing {
                 head = head.wrapping_add(1);
             }
             if to_read >= ch {
-                let prev = unsafe { &mut *self.prev_frame.get() };
                 for c in 0..ch {
-                    prev[c] = out[to_read - ch + c];
+                    state.prev_frame[c] = out[to_read - ch + c];
                 }
             }
         } else {
             // Phase-continuous linear micro-resampler supporting arbitrary sample rates & up to 8ch.
             let mut frac = cur_frac;
-            let prev = unsafe { &mut *self.prev_frame.get() };
+            let prev = &mut state.prev_frame;
             let mut produced_frames = 0usize;
             for f in 0..out_frames {
                 let rem_frames = tail.wrapping_sub(head) / ch;
@@ -598,7 +637,7 @@ impl AudioPlayoutRing {
                 let w1 = frac as i32;
                 let w0 = (RESAMPLE_UNIT_Q16 - frac) as i32;
                 for c in 0..ch {
-                    let cur_s = self.buf[(head + c) & self.mask].load(Ordering::Relaxed) as i32;
+                    let cur_s = self.buf[head.wrapping_add(c) & self.mask].load(Ordering::Relaxed) as i32;
                     let prev_s = prev[c] as i32;
                     out[f * ch + c] = ((prev_s * w0 + cur_s * w1) >> 16) as i16;
                 }
@@ -611,15 +650,13 @@ impl AudioPlayoutRing {
                         break;
                     }
                     for c in 0..ch {
-                        prev[c] = self.buf[(head + c) & self.mask].load(Ordering::Relaxed);
+                        prev[c] = self.buf[head.wrapping_add(c) & self.mask].load(Ordering::Relaxed);
                     }
                     head = head.wrapping_add(ch);
                 }
             }
             // Preserve fractional phase smoothly across callbacks (no hard reset to 0).
-            unsafe {
-                *self.frac_q16.get() = frac;
-            }
+            state.frac_q16 = frac;
             to_read = produced_frames * ch;
         }
 
@@ -682,7 +719,7 @@ impl AudioPlayoutRing {
             if fade_frames * ch < tail_slice.len() {
                 tail_slice[fade_frames * ch..].fill(0);
             }
-            self.reset_consumer_state();
+            Self::reset_consumer_state(state);
             self.primed.store(false, Ordering::Release);
             self.underrun_seq.fetch_add(1, Ordering::Release);
         }
@@ -774,10 +811,13 @@ mod tests {
         // Consumer MUST NOT have mutated target_cushion_samples directly (AND-4).
         assert_eq!(ring.target_cushion_samples(), initial_target);
         // Consumer MUST have cleared prev_frame residual samples (AND-11).
-        let prev = unsafe { *ring.prev_frame.get() };
+        let (prev, frac) = unsafe {
+            let s = &*ring.consumer_state.get();
+            (s.prev_frame, s.frac_q16)
+        };
         assert_eq!(prev, [0i16; MAX_CHANNELS]);
         // Consumer MUST have reset fractional phase.
-        assert_eq!(unsafe { *ring.frac_q16.get() }, 0);
+        assert_eq!(frac, 0);
 
         // Next producer push consumes underrun_seq and raises target cushion.
         ring.push(&vec![0i16; 240 * 2]);
@@ -849,7 +889,7 @@ mod tests {
 
         // First callback should move only 6% toward +0.8% (i.e. ~+0.048%).
         ring.pop_into(&mut out);
-        let d1 = unsafe { *ring.smoothed_drift.get() };
+        let d1 = unsafe { (*ring.consumer_state.get()).smoothed_drift };
         assert!(d1 > 0.0 && d1 < 0.001, "first drift step should be smooth, got {d1}");
 
         // After many callbacks with large excess, smoothed drift approaches +0.008 clamp.
@@ -857,7 +897,7 @@ mod tests {
             ring.push(&vec![1000i16; 240 * 2]);
             ring.pop_into(&mut out);
         }
-        let d_hi = unsafe { *ring.smoothed_drift.get() };
+        let d_hi = unsafe { (*ring.consumer_state.get()).smoothed_drift };
         assert!(
             d_hi > 0.007 && d_hi <= MAX_REGULAR_DRIFT + 1e-9,
             "drift should converge and clamp at +0.8%, got {d_hi}"
@@ -878,8 +918,12 @@ mod tests {
         let mut out = vec![123i16; 128 * 2];
         ring.pop_into(&mut out);
         assert!(out.iter().all(|&s| s == 0));
-        assert_eq!(unsafe { *ring.prev_frame.get() }, [0i16; MAX_CHANNELS]);
-        assert_eq!(unsafe { *ring.frac_q16.get() }, 0);
+        let (prev, frac) = unsafe {
+            let s = &*ring.consumer_state.get();
+            (s.prev_frame, s.frac_q16)
+        };
+        assert_eq!(prev, [0i16; MAX_CHANNELS]);
+        assert_eq!(frac, 0);
     }
 
     #[test]
@@ -890,5 +934,18 @@ mod tests {
         ring.pop_into_f32(&mut out);
         // After 16-frame fade-in, 16384 / 32768 == 0.5.
         assert!((out[32 * 2] - 0.5).abs() < 1e-4, "got {}", out[32 * 2]);
+    }
+
+    #[test]
+    fn overlapping_consumer_emits_silence_without_data_race() {
+        let ring = AudioPlayoutRing::with_profile(48_000, 48_000, 2, PlayoutProfile::LowLatencyWired);
+        ring.push(&vec![8_000i16; 2000 * 2]);
+        let guard = ConsumerGuard::try_acquire(&ring).expect("first consumer should acquire");
+        let mut out = vec![999i16; 64 * 2];
+        ring.pop_into(&mut out);
+        assert!(out.iter().all(|&s| s == 0));
+        drop(guard);
+        ring.pop_into(&mut out);
+        assert!(out[32 * 2] > 0);
     }
 }

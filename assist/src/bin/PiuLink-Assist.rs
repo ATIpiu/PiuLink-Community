@@ -15,17 +15,16 @@ fn errors(name: &str) -> Option<u16> {
     f.seek(SeekFrom::Start(len.saturating_sub(32768))).ok()?;
     let mut buf = Vec::new();
     f.take(32768).read_to_end(&mut buf).ok()?;
-    Some(
-        String::from_utf8_lossy(&buf)
-            .to_ascii_lowercase()
-            .lines()
-            .filter(|l| {
-                ["error", "failed", "失败", "错误"]
-                    .iter()
-                    .any(|w| l.contains(w))
-            })
-            .count() as u16,
-    )
+    let count = String::from_utf8_lossy(&buf)
+        .to_ascii_lowercase()
+        .lines()
+        .filter(|l| {
+            ["error", "failed", "失败", "错误"]
+                .iter()
+                .any(|w| l.contains(w))
+        })
+        .count();
+    Some(u16::try_from(count).unwrap_or(u16::MAX))
 }
 #[cfg(windows)]
 fn collect() -> Report {

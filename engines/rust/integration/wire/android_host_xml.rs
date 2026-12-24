@@ -164,9 +164,12 @@ pub unsafe extern "C" fn pl_android_parse_host_xml(
     out
 }
 
+/// Frees an `XmlResult` previously returned by `pl_android_parse_host_xml`.
+/// Passing a null pointer or zero length is a safe no-op; callers must not free
+/// the same `XmlResult` more than once.
 #[no_mangle]
 pub unsafe extern "C" fn pl_android_free_host_xml(result: XmlResult) {
-    if !result.bytes.is_null() {
+    if !result.bytes.is_null() && result.len > 0 {
         drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
             result.bytes,
             result.len,

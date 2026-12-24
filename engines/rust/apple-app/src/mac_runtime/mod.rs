@@ -16,10 +16,11 @@ use crate::state::AppleAppState;
 use host_ipc::HostShared;
 use std::io::Write;
 use std::process::Child;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 pub use discovery::{
     discover_lan_hosts, extract_host_from_target, format_host_port, is_self_host_address,
@@ -45,7 +46,7 @@ pub struct MacRuntime {
     pub paths: HelperPaths,
     pub(super) shared: Arc<Mutex<HostShared>>,
     pub(super) active_invitation_id: Option<String>,
-    pub(super) active_invite_secret: Option<String>,
+    pub(super) active_invite_secret: Option<Zeroizing<String>>,
     pub(super) active_p2p_owner: Option<String>,
     pub(super) active_p2p_servers: Vec<String>,
     pub(super) p2p_runner: Option<P2pRendezvousRunner>,
@@ -59,6 +60,7 @@ pub struct MacRuntime {
 
 impl MacRuntime {
     pub fn new() -> Self {
+        awdl::recover_awdl_if_stale();
         Self {
             paths: HelperPaths::locate(),
             shared: Arc::new(Mutex::new(HostShared::default())),
@@ -166,5 +168,6 @@ impl Drop for MacRuntime {
         self.cancel_background_approval();
         self.stop_stream();
         self.stop_host();
+        awdl::restore_awdl_sync_if_paused(&self.shared);
     }
 }

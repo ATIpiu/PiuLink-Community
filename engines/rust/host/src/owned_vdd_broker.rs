@@ -283,15 +283,18 @@ fn locate_phantom_mttvdd() -> Option<String> {
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn resolve_pnputil_path() -> PathBuf {
-    let system32 = env::var("SystemRoot")
-        .map(|r| PathBuf::from(r).join("System32").join("pnputil.exe"))
-        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\pnputil.exe"));
-    if system32.is_file() {
-        system32
+fn resolve_pnputil_path() -> Option<PathBuf> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    let sys_dir = if len > 0 && (len as usize) < buf.len() {
+        PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]))
     } else {
-        PathBuf::from("pnputil.exe")
-    }
+        let root = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        PathBuf::from(root).join("System32")
+    };
+    let candidate = sys_dir.join("pnputil.exe");
+    candidate.is_file().then_some(candidate)
 }
 
 fn find_driver_store_vdd_inf_in(repo_dir: &Path, want_arm64: bool) -> Option<PathBuf> {
@@ -329,21 +332,252 @@ fn find_driver_store_vdd_inf_in(repo_dir: &Path, want_arm64: bool) -> Option<Pat
     None
 }
 
-fn find_vdd_inf() -> Option<PathBuf> {
-    if let Ok(exe) = env::current_exe() {
-        for ancestor in exe.ancestors().take(4) {
-            for rel in [
-                "drivers\\display\\MttVDD.inf",
-                "display\\MttVDD.inf",
-                "MttVDD.inf",
-            ] {
-                let candidate = ancestor.join(rel);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+fn is_reparse_path(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+        || {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+            };
+            let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+            attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+}
+
+fn path_writable_by_untrusted_principal(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, EqualSid, GetAce, GetAclInformation, WinAuthenticatedUserSid,
+        WinBuiltinUsersSid, WinWorldSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID,
+    };
+
+    const WRITE_MASK: u32 = 0x4000_0000
+        | 0x1000_0000
+        | 0x0008_0000
+        | 0x0004_0000
+        | 0x0000_0002
+        | 0x0000_0004
+        | 0x0000_0100;
+
+    let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut dacl: *mut ACL = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return true;
+    }
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0 as HLOCAL) };
             }
         }
     }
+    let _sd_guard = SdGuard(sd);
+    if dacl.is_null() {
+        return true;
+    }
+    let mut untrusted_sids: Vec<Vec<u8>> = Vec::new();
+    for well_known in [WinWorldSid, WinBuiltinUsersSid, WinAuthenticatedUserSid] {
+        let mut size = 68u32;
+        let mut buf = vec![0u8; size as usize];
+        if unsafe { CreateWellKnownSid(well_known, null_mut(), buf.as_mut_ptr().cast(), &mut size) }
+            != 0
+        {
+            untrusted_sids.push(buf);
+        }
+    }
+    if untrusted_sids.is_empty() {
+        return true;
+    }
+    let mut info = ACL_SIZE_INFORMATION::default();
+    if unsafe {
+        GetAclInformation(
+            dacl.cast(),
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return true;
+    }
+    for idx in 0..info.AceCount {
+        let mut ace_ptr: *mut c_void = null_mut();
+        if unsafe { GetAce(dacl.cast(), idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            continue;
+        }
+        let header = unsafe { &*ace_ptr.cast::<ACE_HEADER>() };
+        if header.AceType == 0 {
+            let ace = unsafe { &*ace_ptr.cast::<ACCESS_ALLOWED_ACE>() };
+            if (ace.Mask & WRITE_MASK) == 0 {
+                continue;
+            }
+            let sid_ptr = (&ace.SidStart as *const u32) as PSID;
+            if untrusted_sids
+                .iter()
+                .any(|u| unsafe { EqualSid(sid_ptr, u.as_ptr().cast_mut().cast()) } != 0)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_non_reparse_ancestors(path: &Path) -> bool {
+    for ancestor in path.ancestors() {
+        if ancestor.parent().is_none() {
+            break;
+        }
+        if is_reparse_path(ancestor) {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_signed_file(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::Cryptography::{
+        CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+    };
+    use windows_sys::Win32::Security::WinTrust::{
+        WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
+        WTHelperProvDataFromStateData, WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2,
+        WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
+        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    };
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: wide.as_ptr(),
+        hFile: null_mut(),
+        pgKnownSubject: null_mut(),
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        pPolicyCallbackData: null_mut(),
+        pSIPClientData: null_mut(),
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 {
+            pFile: &mut file_info,
+        },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        hWVTStateData: null_mut(),
+        pwszURLReference: null_mut(),
+        dwProvFlags: 0,
+        dwUIContext: 0,
+        pSignatureSettings: null_mut(),
+    };
+    struct CloseGuard<'a> {
+        action: &'a mut windows_sys::core::GUID,
+        data: &'a mut WINTRUST_DATA,
+    }
+    impl Drop for CloseGuard<'_> {
+        fn drop(&mut self) {
+            if !self.data.hWVTStateData.is_null() {
+                self.data.dwStateAction = WTD_STATEACTION_CLOSE;
+                unsafe {
+                    let _ = WinVerifyTrust(
+                        null_mut(),
+                        self.action,
+                        (self.data as *mut WINTRUST_DATA).cast(),
+                    );
+                }
+                self.data.hWVTStateData = null_mut();
+            }
+        }
+    }
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let status = unsafe { WinVerifyTrust(null_mut(), &mut action, (&mut data as *mut WINTRUST_DATA).cast()) };
+    let state_data = data.hWVTStateData;
+    let _close = CloseGuard {
+        action: &mut action,
+        data: &mut data,
+    };
+    if status != 0 || state_data.is_null() {
+        return false;
+    }
+    let prov_data = unsafe { WTHelperProvDataFromStateData(state_data) };
+    if prov_data.is_null() {
+        return false;
+    }
+    let signer = unsafe { WTHelperGetProvSignerFromChain(prov_data, 0, 0, 0) };
+    if signer.is_null() {
+        return false;
+    }
+    let leaf_cert = unsafe { WTHelperGetProvCertFromChain(signer, 0) };
+    if leaf_cert.is_null() {
+        return false;
+    }
+    let p_cert = unsafe { (*leaf_cert).pCert };
+    if p_cert.is_null() {
+        return false;
+    }
+    let mut name_buf = [0u16; 256];
+    let chars = unsafe {
+        CertGetNameStringW(
+            p_cert,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            null(),
+            name_buf.as_mut_ptr(),
+            name_buf.len() as u32,
+        )
+    };
+    if chars <= 1 {
+        return false;
+    }
+    let subject = String::from_utf16_lossy(&name_buf[..(chars as usize).saturating_sub(1)]);
+    subject.contains("SignPath Foundation") || subject.contains("Microsoft")
+}
+
+fn is_trusted_vdd_package(inf_path: &Path) -> bool {
+    let Some(dir) = inf_path.parent() else {
+        return false;
+    };
+    if !inf_path.is_file() || !dir.is_dir() {
+        return false;
+    }
+    if !has_non_reparse_ancestors(inf_path) {
+        return false;
+    }
+    if path_writable_by_untrusted_principal(dir) || path_writable_by_untrusted_principal(inf_path) {
+        return false;
+    }
+    let cat = dir.join("mttvdd.cat");
+    let dll = dir.join("MttVDD.dll");
+    cat.is_file()
+        && dll.is_file()
+        && !is_reparse_path(&cat)
+        && !is_reparse_path(&dll)
+        && verify_signed_file(&dll)
+        && verify_signed_file(&cat)
+}
+
+fn find_vdd_inf() -> Option<PathBuf> {
     let repo = env::var("SystemRoot")
         .map(|r| {
             PathBuf::from(r)
@@ -352,7 +586,26 @@ fn find_vdd_inf() -> Option<PathBuf> {
                 .join("FileRepository")
         })
         .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32\DriverStore\FileRepository"));
-    find_driver_store_vdd_inf_in(&repo, cfg!(target_arch = "aarch64"))
+    if let Some(driver_store_inf) =
+        find_driver_store_vdd_inf_in(&repo, cfg!(target_arch = "aarch64"))
+    {
+        if is_trusted_vdd_package(&driver_store_inf) {
+            return Some(driver_store_inf);
+        }
+    }
+
+    // Only check the protected install folder's own bundled drivers\display directory.
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for base in [Some(exe_dir), exe_dir.parent()].into_iter().flatten() {
+                let candidate = base.join("drivers").join("display").join("MttVDD.inf");
+                if is_trusted_vdd_package(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn reenumerate_root_devnode() {
@@ -371,7 +624,12 @@ fn rebuild_vdd_from_driver_store(stale_instance_id: &str) -> bool {
         );
         return false;
     };
-    let pnputil = resolve_pnputil_path();
+    let Some(pnputil) = resolve_pnputil_path() else {
+        eprintln!(
+            "PiuLink owned_vdd_broker: pnputil.exe not found in System32; cannot rebuild {stale_instance_id}"
+        );
+        return false;
+    };
     let inf_str = inf.to_string_lossy().into_owned();
     eprintln!(
         "PiuLink owned_vdd_broker: attempting 1167/phantom rebuild for {stale_instance_id} using {inf_str}"

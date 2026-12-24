@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -22,7 +23,7 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
-    TerminateProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, INFINITE, PROCESS_INFORMATION,
+    TerminateProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, PROCESS_INFORMATION,
     STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_HIDE, WM_APP};
@@ -123,13 +124,36 @@ fn create_admin_only_dir(path: &Path) -> Result<(), String> {
 }
 
 fn create_protected_session_dir() -> Result<PathBuf, String> {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     let program_data = std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
     let root = program_data.join("PiuLinkAssist");
-    if !root.exists() {
-        // Ignore AlreadyExists race; leaf directory creation below is strictly exclusive.
-        let _ = create_admin_only_dir(&root);
+    match fs::symlink_metadata(&root) {
+        Ok(meta) => {
+            if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(format!(
+                    "受保护根目录 {} 不是有效目录或存在重解析点",
+                    root.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(err_msg) = create_admin_only_dir(&root) {
+                match fs::symlink_metadata(&root) {
+                    Ok(meta)
+                        if meta.is_dir()
+                            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0 => {}
+                    _ => return Err(err_msg),
+                }
+            }
+        }
+        Err(e) => {
+            return Err(format!(
+                "无法检查受保护根目录 {}：{e}",
+                root.display()
+            ));
+        }
     }
     let mut rnd = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut rnd);
@@ -141,6 +165,151 @@ fn create_protected_session_dir() -> Result<PathBuf, String> {
     let session_dir = root.join(format!("session-{hex}"));
     create_admin_only_dir(&session_dir)?;
     Ok(session_dir)
+}
+
+#[link(name = "iphlpapi")]
+extern "system" {
+    fn GetExtendedTcpTable(
+        pTcpTable: *mut u8,
+        pdwSize: *mut u32,
+        bOrder: i32,
+        ulAf: u32,
+        TableClass: u32,
+        Reserved: u32,
+    ) -> u32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MibTcpRowOwnerPid {
+    dw_state: u32,
+    dw_local_addr: u32,
+    dw_local_port: u32,
+    dw_remote_addr: u32,
+    dw_remote_port: u32,
+    dw_owning_pid: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MibTcp6RowOwnerPid {
+    uc_local_addr: [u8; 16],
+    dw_local_scope_id: u32,
+    dw_local_port: u32,
+    uc_remote_addr: [u8; 16],
+    dw_remote_scope_id: u32,
+    dw_remote_port: u32,
+    dw_state: u32,
+    dw_owning_pid: u32,
+}
+
+fn has_established_remote_tcp(pid: u32) -> bool {
+    const AF_INET_VAL: u32 = 2;
+    const AF_INET6_VAL: u32 = 23;
+    const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
+    const MIB_TCP_STATE_ESTAB: u32 = 5;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    if pid == 0 {
+        return false;
+    }
+
+    // Check IPv4 table
+    let mut size: u32 = 0;
+    let rc = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET_VAL,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if (rc == 0 || rc == ERROR_INSUFFICIENT_BUFFER) && size >= 4 {
+        let mut buf = vec![0u8; size as usize + 64];
+        let mut buf_len = buf.len() as u32;
+        if unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr(),
+                &mut buf_len,
+                0,
+                AF_INET_VAL,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        } == 0
+        {
+            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let row_sz = size_of::<MibTcpRowOwnerPid>();
+            let avail = (buf_len as usize).saturating_sub(4) / row_sz;
+            for i in 0..count.min(avail) {
+                let row = unsafe {
+                    std::ptr::read_unaligned(
+                        buf.as_ptr().add(4 + i * row_sz) as *const MibTcpRowOwnerPid,
+                    )
+                };
+                if row.dw_owning_pid == pid
+                    && row.dw_state == MIB_TCP_STATE_ESTAB
+                    && row.dw_remote_addr != 0
+                    && row.dw_remote_addr != u32::from_be(0x7f00_0001)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Check IPv6 table
+    let mut size6: u32 = 0;
+    let rc6 = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size6,
+            0,
+            AF_INET6_VAL,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if (rc6 == 0 || rc6 == ERROR_INSUFFICIENT_BUFFER) && size6 >= 4 {
+        let mut buf = vec![0u8; size6 as usize + 128];
+        let mut buf_len = buf.len() as u32;
+        if unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr(),
+                &mut buf_len,
+                0,
+                AF_INET6_VAL,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        } == 0
+        {
+            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let row_sz = size_of::<MibTcp6RowOwnerPid>();
+            let avail = (buf_len as usize).saturating_sub(4) / row_sz;
+            for i in 0..count.min(avail) {
+                let row = unsafe {
+                    std::ptr::read_unaligned(
+                        buf.as_ptr().add(4 + i * row_sz) as *const MibTcp6RowOwnerPid,
+                    )
+                };
+                let is_zero = row.uc_remote_addr == [0u8; 16];
+                let is_loopback =
+                    row.uc_remote_addr == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+                if row.dw_owning_pid == pid
+                    && row.dw_state == MIB_TCP_STATE_ESTAB
+                    && !is_zero
+                    && !is_loopback
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
 }
 
 pub struct AgentController {
@@ -190,18 +359,25 @@ impl AgentController {
             return Err(format!("无法写入临时协助组件：{e}"));
         }
 
-        let job = unsafe { CreateJobObjectW(None, None) }.ok();
-        if let Some(job_handle) = job {
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let job = unsafe { CreateJobObjectW(None, None) }.map_err(|e| {
+            let _ = fs::remove_dir_all(&temp_dir);
+            format!("无法创建进程作业对象：{e}")
+        })?;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Err(e) = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &limits as *const _ as *const _,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        } {
             unsafe {
-                let _ = SetInformationJobObject(
-                    job_handle,
-                    JobObjectExtendedLimitInformation,
-                    &limits as *const _ as *const _,
-                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                );
+                let _ = CloseHandle(job);
             }
+            let _ = fs::remove_dir_all(&temp_dir);
+            return Err(format!("无法配置作业对象清理策略：{e}"));
         }
 
         let cmd_str = format!("\"{}\" connect", agent_path.display());
@@ -230,10 +406,8 @@ impl AgentController {
         };
 
         if let Err(e) = launch_res {
-            if let Some(job_handle) = job {
-                unsafe {
-                    let _ = CloseHandle(job_handle);
-                }
+            unsafe {
+                let _ = CloseHandle(job);
             }
             let _ = fs::remove_dir_all(&temp_dir);
             return Err(format!("无法启动底层协助通道：{e}"));
@@ -241,9 +415,16 @@ impl AgentController {
 
         unsafe {
             let _ = CloseHandle(pi.hThread);
-            if let Some(job_handle) = job {
-                let _ = AssignProcessToJobObject(job_handle, pi.hProcess);
+        }
+        if let Err(e) = unsafe { AssignProcessToJobObject(job, pi.hProcess) } {
+            unsafe {
+                let _ = TerminateProcess(pi.hProcess, 1);
+                let _ = WaitForSingleObject(pi.hProcess, 2000);
+                let _ = CloseHandle(pi.hProcess);
+                let _ = CloseHandle(job);
             }
+            let _ = fs::remove_dir_all(&temp_dir);
+            return Err(format!("无法将协助子进程绑定至作业对象：{e}"));
         }
 
         let mut monitor_handle = HANDLE::default();
@@ -260,34 +441,54 @@ impl AgentController {
             .is_ok()
         };
 
+        let local_svc = match LocalAssistService::start(&temp_dir) {
+            Ok(svc) => svc,
+            Err(e) => {
+                if dup_ok {
+                    unsafe {
+                        let _ = CloseHandle(monitor_handle);
+                    }
+                }
+                unsafe {
+                    let _ = TerminateProcess(pi.hProcess, 1);
+                    let _ = WaitForSingleObject(pi.hProcess, 2000);
+                    let _ = CloseHandle(pi.hProcess);
+                    let _ = CloseHandle(job);
+                }
+                let _ = fs::remove_dir_all(&temp_dir);
+                return Err(format!("无法启动本地 P2P 协助服务：{e}"));
+            }
+        };
+
         self.temp_dir = Some(temp_dir.clone());
         self.child_process = Some(pi.hProcess);
         self.child_pid = Some(pi.dwProcessId);
-        self.job_object = job;
-        self.local_service = match LocalAssistService::start(&temp_dir) {
-            Ok(svc) => Some(svc),
-            Err(e) => {
-                eprintln!("[assist] local P2P assist service failed to start: {e}");
-                None
-            }
-        };
+        self.job_object = Some(job);
+        self.local_service = Some(local_svc);
 
         if dup_ok {
             let hwnd_raw = hwnd.0 as isize;
             let mon_raw = monitor_handle.0 as isize;
+            let child_pid = pi.dwProcessId;
             thread::spawn(move || {
                 let h = HANDLE(mon_raw as *mut _);
                 let target_hwnd = HWND(hwnd_raw as *mut _);
-                let wait_first = unsafe { WaitForSingleObject(h, 3500) };
-                if wait_first == WAIT_TIMEOUT {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(target_hwnd),
-                            WM_APP_CONNECTED,
-                            WPARAM(gen as usize),
-                            LPARAM(0),
-                        );
-                        let _ = WaitForSingleObject(h, INFINITE);
+                let mut connected_announced = false;
+                loop {
+                    let wait_rc = unsafe { WaitForSingleObject(h, 300) };
+                    if wait_rc != WAIT_TIMEOUT {
+                        break;
+                    }
+                    if !connected_announced && has_established_remote_tcp(child_pid) {
+                        connected_announced = true;
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target_hwnd),
+                                WM_APP_CONNECTED,
+                                WPARAM(gen as usize),
+                                LPARAM(0),
+                            );
+                        }
                     }
                 }
                 let mut exit_code = 0u32;

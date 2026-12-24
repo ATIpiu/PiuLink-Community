@@ -132,8 +132,8 @@ struct PLWindowHandle {
     int32_t ev_tail;
     int32_t width;
     int32_t height;
-    int32_t video_width;
-    int32_t video_height;
+    _Atomic int32_t video_width;
+    _Atomic int32_t video_height;
     int32_t cursor_shape;
     bool desktop_mouse_mode;
     bool mouse_captured;
@@ -149,6 +149,7 @@ struct PLWindowHandle {
     bool has_sleep_assertion;
     _Atomic bool present_pending;
     _Atomic(CVPixelBufferRef) pending_pb;
+    uint64_t resize_debounce_gen;
 };
 
 static void pl_push_event(PLWindowHandle *h, PLWindowEvent ev) {
@@ -212,18 +213,25 @@ static void pl_layout_hud(PLPlayerView *view) {
     if (!self.owner || !self.owner->view) return;
     NSRect bounds = self.owner->view.bounds;
     NSRect backing = [self.owner->view convertRectToBacking:bounds];
-    int32_t phys_w = (int32_t)llround(backing.size.width);
-    int32_t phys_h = (int32_t)llround(backing.size.height);
-    if (phys_w <= 0) phys_w = (int32_t)bounds.size.width;
-    if (phys_h <= 0) phys_h = (int32_t)bounds.size.height;
+    int32_t phys_w = ((int32_t)llround(backing.size.width)) & ~1;
+    int32_t phys_h = ((int32_t)llround(backing.size.height)) & ~1;
+    if (phys_w <= 0) phys_w = ((int32_t)bounds.size.width) & ~1;
+    if (phys_h <= 0) phys_h = ((int32_t)bounds.size.height) & ~1;
     self.owner->width = phys_w;
     self.owner->height = phys_h;
     pl_layout_hud(self.owner->view);
     if (self.owner->view.barController) {
         [self.owner->view.barController layoutInBounds:bounds];
     }
-    PLWindowEvent ev = { PL_EV_RESIZED, phys_w, phys_h, self.owner->fullscreen ? 1 : 0, 0 };
-    pl_push_event(self.owner, ev);
+    PLWindowHandle *owner = self.owner;
+    uint64_t gen = ++owner->resize_debounce_gen;
+    BOOL isFullscreen = owner->fullscreen;
+    PLPlayerView *view = owner->view;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        if (!view.owner || view.owner != owner || owner->resize_debounce_gen != gen) return;
+        PLWindowEvent ev = { PL_EV_RESIZED, phys_w, phys_h, isFullscreen ? 1 : 0, 0 };
+        pl_push_event(owner, ev);
+    });
 }
 
 - (void)windowDidEnterFullScreen:(NSNotification *)notification {
@@ -960,8 +968,10 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
     NSRect b = self.bounds;
     double bw = b.size.width > 1.0 ? b.size.width : 1.0;
     double bh = b.size.height > 1.0 ? b.size.height : 1.0;
-    double vw = (self.owner && self.owner->video_width > 0) ? (double)self.owner->video_width : bw;
-    double vh = (self.owner && self.owner->video_height > 0) ? (double)self.owner->video_height : bh;
+    int32_t raw_vw = self.owner ? atomic_load_explicit(&self.owner->video_width, memory_order_acquire) : 0;
+    int32_t raw_vh = self.owner ? atomic_load_explicit(&self.owner->video_height, memory_order_acquire) : 0;
+    double vw = raw_vw > 0 ? (double)raw_vw : bw;
+    double vh = raw_vh > 0 ? (double)raw_vh : bh;
     double scale = fmin(bw / vw, bh / vh);
     double rw = vw * scale;
     double rh = vh * scale;
@@ -1003,8 +1013,10 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
         if (nx > 1.0) nx = 1.0;
         if (ny < 0.0) ny = 0.0;
         if (ny > 1.0) ny = 1.0;
-        int32_t ref_w = self.owner->video_width > 0 ? self.owner->video_width : (int32_t)vr.size.width;
-        int32_t ref_h = self.owner->video_height > 0 ? self.owner->video_height : (int32_t)vr.size.height;
+        int32_t loaded_vw = atomic_load_explicit(&self.owner->video_width, memory_order_acquire);
+        int32_t loaded_vh = atomic_load_explicit(&self.owner->video_height, memory_order_acquire);
+        int32_t ref_w = loaded_vw > 0 ? loaded_vw : (int32_t)vr.size.width;
+        int32_t ref_h = loaded_vh > 0 ? loaded_vh : (int32_t)vr.size.height;
         int32_t x = (int32_t)llround(nx * (double)(ref_w - 1));
         int32_t y = (int32_t)llround(ny * (double)(ref_h - 1));
         PLWindowEvent ev = { PL_EV_MOUSE_ABS, x, y, ref_w, ref_h };
@@ -1105,8 +1117,8 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         pthread_mutex_init(&h->lock, NULL);
         h->width = width > 0 ? width : 1280;
         h->height = height > 0 ? height : 720;
-        h->video_width = h->width;
-        h->video_height = h->height;
+        atomic_init(&h->video_width, h->width);
+        atomic_init(&h->video_height, h->height);
         h->cursor_shape = 0;
         h->desktop_mouse_mode = desktop_mouse;
         h->mouse_captured = !desktop_mouse;
@@ -1121,7 +1133,7 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
                                                     styleMask:style
                                                       backing:NSBackingStoreBuffered
                                                         defer:NO];
-        NSString *title = title_utf8 ? [NSString stringWithUTF8String:title_utf8] : @"PiuLink";
+        NSString *title = title_utf8 ? ([NSString stringWithUTF8String:title_utf8] ?: @"PiuLink") : @"PiuLink";
         [win setTitle:title];
         [win setAcceptsMouseMovedEvents:YES];
         [win setBackgroundColor:[NSColor blackColor]];
@@ -1233,8 +1245,8 @@ void pl_window_present_pixelbuffer(PLWindowHandle *h, CVPixelBufferRef pb) {
     int32_t pw = (int32_t)CVPixelBufferGetWidth(pb);
     int32_t ph = (int32_t)CVPixelBufferGetHeight(pb);
     if (pw > 0 && ph > 0) {
-        h->video_width = pw;
-        h->video_height = ph;
+        atomic_store_explicit(&h->video_width, pw, memory_order_release);
+        atomic_store_explicit(&h->video_height, ph, memory_order_release);
     }
     // CVID-5: Coalesce pending main-queue presentations so main-thread stalls
     // keep only the newest frame instead of exhausting the CVPixelBuffer pool.
@@ -1390,7 +1402,7 @@ void pl_window_show_toast(PLWindowHandle *h, const char *text_utf8, double durat
 
 void pl_window_set_status(PLWindowHandle *h, const char *text_utf8) {
     if (!h || !h->view || !h->view.barController) return;
-    NSString *str = text_utf8 ? [NSString stringWithUTF8String:text_utf8] : @"";
+    NSString *str = (text_utf8 ? [NSString stringWithUTF8String:text_utf8] : nil) ?: @"";
     PLStreamBarController *bar = h->view.barController;
     dispatch_async(dispatch_get_main_queue(), ^{
         [bar setStatusText:str];
@@ -1614,9 +1626,14 @@ static OSStatus pl_audio_render_callback(void *inRefCon,
         return noErr;
     }
     uint32_t channels = h ? h->channels : 2;
-    uint32_t max_samples = buf->mDataByteSize / (uint32_t)sizeof(int16_t);
-    uint32_t req_samples = inNumberFrames * channels;
-    uint32_t sample_count = (req_samples <= max_samples) ? req_samples : max_samples;
+    if (channels == 0 || channels > 8) {
+        channels = 2;
+    }
+    size_t max_samples_sz = (size_t)buf->mDataByteSize / sizeof(int16_t);
+    size_t req_samples_sz = (size_t)inNumberFrames * (size_t)channels;
+    size_t sample_count_sz = (req_samples_sz <= max_samples_sz) ? req_samples_sz : max_samples_sz;
+    uint32_t sample_count = (sample_count_sz <= (size_t)UINT32_MAX) ? (uint32_t)sample_count_sz : UINT32_MAX;
+    uint32_t max_samples = (max_samples_sz <= (size_t)UINT32_MAX) ? (uint32_t)max_samples_sz : UINT32_MAX;
     if (h && h->pull_cb && sample_count > 0) {
         h->pull_cb(h->pull_ctx, (int16_t *)buf->mData, sample_count);
         if (sample_count < max_samples) {

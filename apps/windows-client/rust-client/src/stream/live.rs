@@ -265,7 +265,7 @@ impl<'a> Coordinator<'a> {
             deadline,
             Some(cancel),
         )?;
-        display::check_status(response.status)?;
+        display::check_response(&response)?;
         display::parse(&response.body)
     }
 

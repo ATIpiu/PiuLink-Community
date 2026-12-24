@@ -102,6 +102,8 @@ pub struct GitHubReleaseAsset {
     pub browser_download_url: String,
     #[serde(default)]
     pub size: u64,
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +131,8 @@ pub struct UpdateCheckMetadata {
     pub release_url: String,
     pub installer_asset_name: Option<String>,
     pub installer_download_url: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub checksums_download_url: Option<String>,
     pub notes_preview: String,
 }
 
@@ -146,8 +150,8 @@ pub fn evaluate_github_release(
     preferred_asset_hint: &str,
 ) -> Result<UpdateCheckMetadata> {
     let payload: GitHubReleasePayload = serde_json::from_str(release_json)?;
-    if !payload.html_url.is_empty() && !is_https_url(&payload.html_url) {
-        bail!("Release URL must use https://.");
+    if !payload.html_url.is_empty() && !is_official_github_url(&payload.html_url, false) {
+        bail!("Release URL must point to an official GitHub domain over https://.");
     }
     let update_available = is_newer_version(current_version, &payload.tag_name)?;
     let hint_lower = preferred_asset_hint.to_ascii_lowercase();
@@ -166,9 +170,28 @@ pub fn evaluate_github_release(
             })
         });
 
+    let checksums_asset = payload
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"));
+    if let Some(sums) = checksums_asset {
+        if !is_official_github_url(&sums.browser_download_url, true) {
+            bail!("Checksums asset URL must point to an official PiuLink release domain over https://.");
+        }
+    }
+
+    let expected_sha256 = matched_asset.and_then(|asset| {
+        asset.digest.as_deref().and_then(|raw| {
+            let trimmed = raw.trim();
+            let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+            (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| hex.to_ascii_lowercase())
+        })
+    });
+
     if let Some(asset) = matched_asset {
-        if !is_https_url(&asset.browser_download_url) {
-            bail!("Installer download URL must use https://.");
+        if !is_official_github_url(&asset.browser_download_url, true) {
+            bail!("Installer download URL must point to an official PiuLink release domain over https://.");
         }
     }
 
@@ -186,15 +209,101 @@ pub fn evaluate_github_release(
         release_url: payload.html_url,
         installer_asset_name: matched_asset.map(|a| a.name.clone()),
         installer_download_url: matched_asset.map(|a| a.browser_download_url.clone()),
+        expected_sha256,
+        checksums_download_url: checksums_asset.map(|a| a.browser_download_url.clone()),
         notes_preview,
     })
 }
 
-fn is_https_url(url: &str) -> bool {
+/// Parses a `SHA256SUMS.txt` manifest line for the given asset filename.
+pub fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+    let target = asset_name.trim();
+    if target.is_empty() {
+        return None;
+    }
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        let Some((digest, file_part)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let digest = digest.trim();
+        let file = file_part.trim().trim_start_matches('*');
+        if file.eq_ignore_ascii_case(target)
+            && digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(digest.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Verifies downloaded installer bytes against `UpdateCheckMetadata` / `SHA256SUMS.txt`.
+pub fn verify_update_payload(
+    meta: &UpdateCheckMetadata,
+    bytes: &[u8],
+    sha256sums_text: Option<&str>,
+) -> Result<()> {
+    let expected = meta.expected_sha256.clone().or_else(|| {
+        let asset = meta.installer_asset_name.as_deref()?;
+        sha256sums_text.and_then(|txt| parse_sha256sums_for_asset(txt, asset))
+    });
+    let Some(expected_hex) = expected else {
+        bail!("Missing trusted SHA-256 digest for release installer verification.");
+    };
+    verify_payload_sha256(bytes, &expected_hex)
+}
+
+pub fn verify_payload_sha256(bytes: &[u8], expected_hex: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let expected = expected_hex.trim();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Invalid SHA-256 digest format.");
+    }
+    let actual_bytes = Sha256::digest(bytes);
+    let mut actual_hex = String::with_capacity(64);
+    for b in actual_bytes {
+        actual_hex.push_str(&format!("{b:02x}"));
+    }
+    if !actual_hex.eq_ignore_ascii_case(expected) {
+        bail!("SHA-256 checksum mismatch: expected {expected}, got {actual_hex}.");
+    }
+    Ok(())
+}
+
+fn is_official_github_url(url: &str, allow_cdn: bool) -> bool {
     let trimmed = url.trim();
-    trimmed.len() > "https://".len()
-        && trimmed[..8].eq_ignore_ascii_case("https://")
-        && !trimmed.chars().any(char::is_control)
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if host == "github.com" {
+        let lower_path = raw_path.to_ascii_lowercase();
+        let Some(tail) = lower_path.strip_prefix("/atipiu/piulink") else {
+            return false;
+        };
+        return tail.is_empty()
+            || tail.starts_with('/')
+            || tail.starts_with('?')
+            || tail.starts_with('#');
+    }
+    allow_cdn
+        && matches!(
+            host.as_str(),
+            "objects.githubusercontent.com"
+                | "release-assets.githubusercontent.com"
+                | "github-releases.githubusercontent.com"
+        )
 }
 
 #[cfg(test)]
@@ -219,12 +328,12 @@ mod tests {
             "assets": [
                 {
                     "name": "PiuLink-0.15.0-windows-arm64.exe",
-                    "browser_download_url": "https://example.invalid/arm64.exe",
+                    "browser_download_url": "https://github.com/atipiu/PiuLink/releases/download/v0.15.0/arm64.exe",
                     "size": 1024
                 },
                 {
                     "name": "PiuLink-0.15.0-windows-x64.exe",
-                    "browser_download_url": "https://example.invalid/x64.exe",
+                    "browser_download_url": "https://objects.githubusercontent.com/atipiu/x64.exe",
                     "size": 2048
                 }
             ]
@@ -238,7 +347,7 @@ mod tests {
         );
         assert_eq!(
             meta.installer_download_url.as_deref(),
-            Some("https://example.invalid/x64.exe")
+            Some("https://objects.githubusercontent.com/atipiu/x64.exe")
         );
 
         // SemVer 2.0 numeric pre-release ordering: beta.2 < beta.11 and numeric < non-numeric
@@ -247,23 +356,51 @@ mod tests {
         assert!(is_newer_version("1.0.0-alpha.1", "1.0.0-alpha.beta").unwrap());
         assert!(is_newer_version("1.0.0-alpha", "1.0.0-alpha.1").unwrap());
 
-        // Reject insecure http:// release or asset URLs
+        // Reject insecure or non-official release/asset URLs
         let insecure_release = r#"{
             "tag_name": "v0.15.0",
-            "html_url": "http://example.invalid/release",
+            "html_url": "http://github.com/atipiu/PiuLink/releases/tag/v0.15.0",
             "assets": []
         }"#;
         assert!(evaluate_github_release("0.14.0", insecure_release, "x64").is_err());
 
-        let insecure_asset = r#"{
+        let untrusted_asset = r#"{
             "tag_name": "v0.15.0",
-            "html_url": "https://example.invalid/release",
+            "html_url": "https://github.com/atipiu/PiuLink/releases/tag/v0.15.0",
             "assets": [{
                 "name": "PiuLink-0.15.0-windows-x64.exe",
-                "browser_download_url": "http://example.invalid/x64.exe",
+                "browser_download_url": "https://evil.example/x64.exe",
                 "size": 1024
             }]
         }"#;
-        assert!(evaluate_github_release("0.14.0", insecure_asset, "windows-x64").is_err());
+        assert!(evaluate_github_release("0.14.0", untrusted_asset, "windows-x64").is_err());
+
+        // Reject arbitrary attacker-controlled github.com repositories and prefix lookalikes
+        for bad_repo in [
+            "https://github.com/attacker/PiuLink/releases/tag/v0.15.0",
+            "https://github.com/atipiu/PiuLink-evil/releases/tag/v0.15.0",
+        ] {
+            let payload = format!(
+                r#"{{"tag_name":"v0.15.0","html_url":"{bad_repo}","assets":[]}}"#
+            );
+            assert!(evaluate_github_release("0.14.0", &payload, "x64").is_err());
+        }
+
+        // Propagate and enforce SHA-256 verification via asset digest or SHA256SUMS.txt
+        let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *PiuLink-0.15.0-windows-x64.exe\n";
+        assert!(verify_update_payload(&meta, b"abc", Some(sums)).is_ok());
+        assert!(verify_update_payload(&meta, b"tampered", Some(sums)).is_err());
+        assert!(verify_update_payload(&meta, b"abc", None).is_err());
+
+        assert!(verify_payload_sha256(
+            b"abc",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
+        .is_ok());
+        assert!(verify_payload_sha256(
+            b"abc",
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        )
+        .is_err());
     }
 }

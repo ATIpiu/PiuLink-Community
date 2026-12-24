@@ -12,6 +12,7 @@ import java.util.Collections;
 
 import com.limelight.utils.NetHelper;
 import com.limelight.computers.ComputerManagerService;
+import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvHTTP;
@@ -105,7 +106,8 @@ public class AddComputerManually extends ThemedActivity {
         } catch (Exception e) {
             // Catch all exceptions because some broken Android devices
             // will throw an NPE from inside getNetworkInterfaces().
-            e.printStackTrace();
+            LimeLog.warning("AddComputerManually.isAddressLocalInterface failed: "
+                    + e.getClass().getSimpleName() + ": " + e.getMessage());
             return false;
         }
     }
@@ -168,7 +170,7 @@ public class AddComputerManually extends ThemedActivity {
         URI parsed = com.limelight.computers.HostInvite.parseUri(raw.trim());
         if (parsed == null && !punch) parsed = parseRawUserInputToUri(raw);
         if (parsed == null) {
-            showAddressError(raw.trim().isEmpty() ? R.string.connect_input_empty : R.string.connect_input_invalid);
+            showAddressError(invalidAddressErrorRes(raw));
             hostText.requestFocus();
             return;
         }
@@ -448,7 +450,8 @@ public class AddComputerManually extends ThemedActivity {
                 String uuid = com.limelight.computers.HostInvite.deviceId(address.toString());
                 String saved = com.limelight.piulink.access.DeviceAccessFlow.pinnedKey(this, uuid);
                 if (saved != null && !saved.isEmpty()) return saved;
-            } catch (IllegalArgumentException ignored) {
+            } catch (IllegalArgumentException invalid) {
+                LimeLog.warning("AddComputerManually ignored invalid host invite id: " + invalid.getMessage());
             }
         }
         if (expectedHostId != null && !expectedHostId.isEmpty()) {
@@ -457,12 +460,34 @@ public class AddComputerManually extends ThemedActivity {
         return null;
     }
 
+    private static int invalidAddressErrorRes(String raw) {
+        String trimmed = raw == null ? "" : raw.trim().replace('：', ':');
+        if (trimmed.isEmpty()) {
+            return R.string.connect_input_empty;
+        }
+        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+            int firstColon = trimmed.indexOf(':');
+            int lastColon = trimmed.lastIndexOf(':');
+            if (firstColon != -1 && firstColon != lastColon && !trimmed.startsWith("[") && trimmed.contains("]")) {
+                return R.string.connect_input_ipv6_invalid;
+            }
+            if (trimmed.startsWith("[") && !trimmed.contains("]")) {
+                return R.string.connect_input_ipv6_invalid;
+            }
+            if (trimmed.endsWith(":")) {
+                return R.string.connect_input_port_invalid;
+            }
+        }
+        return R.string.connect_input_invalid;
+    }
+
     private String resolveHostLabel(ComputerManagerService.ComputerManagerBinder binder, URI address, String expectedHostId) {
         String uuid = expectedHostId;
         if ((uuid == null || uuid.isEmpty()) && address != null && "https".equals(address.getScheme())) {
             try {
                 uuid = com.limelight.computers.HostInvite.deviceId(address.toString());
-            } catch (IllegalArgumentException ignored) {
+            } catch (IllegalArgumentException invalid) {
+                LimeLog.warning("AddComputerManually ignored invalid host label URI: " + invalid.getMessage());
             }
         }
         if (binder != null && uuid != null && !uuid.isEmpty()) {

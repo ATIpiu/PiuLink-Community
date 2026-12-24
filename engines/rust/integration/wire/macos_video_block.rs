@@ -57,8 +57,11 @@ impl Block {
         let mut shards = vec![vec![0; PAYLOAD_START + capacity]; (count + parity) as usize];
         for (index, packet) in shards[..sources].iter_mut().enumerate() {
             let (header, payload) = packet[CRYPTO_HEADER_SIZE..].split_at_mut(PACKET_HEADER_SIZE);
+            let header_arr: &mut [u8; PACKET_HEADER_SIZE] = header
+                .try_into()
+                .map_err(|_| io::Error::other("invalid source packet header slice"))?;
             pl_video_source(
-                header.try_into().unwrap(),
+                header_arr,
                 self.sequence,
                 index as u32,
                 count,
@@ -93,8 +96,12 @@ impl Block {
         }
         for (index, packet) in shards.iter_mut().enumerate() {
             let (prefix, body) = packet.split_at_mut(CRYPTO_HEADER_SIZE);
+            let shard_hdr: &mut [u8; PACKET_HEADER_SIZE] = body
+                .get_mut(..PACKET_HEADER_SIZE)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| io::Error::other("invalid shard packet header slice"))?;
             pl_video_shard(
-                (&mut body[..PACKET_HEADER_SIZE]).try_into().unwrap(),
+                shard_hdr,
                 self.sequence,
                 index as u32,
                 self.timestamp,
@@ -104,8 +111,11 @@ impl Block {
                 self.index,
                 self.last_index,
             );
-            if !cipher.seal(self.frame, prefix.try_into().unwrap(), body) {
-                return Err(io::Error::other("video seal failed"));
+            let crypto_hdr: &mut [u8; CRYPTO_HEADER_SIZE] = prefix
+                .try_into()
+                .map_err(|_| io::Error::other("invalid crypto header slice"))?;
+            if !cipher.seal(self.frame, crypto_hdr, body) {
+                return Err(io::Error::other("video block cipher seal stage failed"));
             }
         }
         Ok(shards)

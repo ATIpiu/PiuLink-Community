@@ -268,7 +268,7 @@ fn publish_target<E>(
     target: InputTarget,
     publish: impl FnOnce() -> Result<bool, E>,
 ) -> Result<bool, E> {
-    let mut selected = selected.lock().unwrap();
+    let mut selected = selected.lock().unwrap_or_else(|e| e.into_inner());
     let published = publish()?;
     if published {
         *selected = target;
@@ -285,18 +285,21 @@ where
 {
     let mut input: Option<(InputTarget, I)> = None;
     move |packet| {
-        let target = selected.lock().unwrap();
+        let target = *selected.lock().unwrap_or_else(|e| e.into_inner());
         if input
             .as_ref()
-            .is_none_or(|(current, _)| *current != *target)
+            .is_none_or(|(current, _)| *current != target)
         {
             // Drop the former sink first so it releases any held keys/buttons at
             // their original location before using the replacement coordinate map.
             drop(input.take());
-            input = Some((*target, connect(*target)));
+            input = Some((target, connect(target)));
         }
-        let (_, receiver) = input.as_mut().unwrap();
-        receiver(packet)
+        if let Some((_, receiver)) = input.as_mut() {
+            receiver(packet)
+        } else {
+            Ok(false)
+        }
     }
 }
 
@@ -577,11 +580,15 @@ fn serve(
     let mut next_server_sequence: Option<u32> = Some(0);
     let mut last_cursor_shape_poll = Instant::now();
     let mut last_sent_cursor_shape: Option<u32> = None;
-    let mut take_server_seq = || -> io::Result<u32> {
-        let seq = next_server_sequence
-            .ok_or_else(|| io::Error::new(ErrorKind::BrokenPipe, "control sequence exhausted"))?;
+    let mut record_buf = Vec::with_capacity(RECORD_MAX);
+    let mut sequence_exhausted = false;
+    let mut take_server_seq = |exhausted: &mut bool| -> Option<u32> {
+        let Some(seq) = next_server_sequence else {
+            *exhausted = true;
+            return None;
+        };
         next_server_sequence = seq.checked_add(1);
-        Ok(seq)
+        Some(seq)
     };
     while !signals.stopped.load(Ordering::Acquire) {
         let connected = signals.connected.load(Ordering::Acquire);
@@ -611,13 +618,18 @@ fn serve(
                     last_cursor_shape_poll = Instant::now();
                     let shape = unsafe { pl_macos_current_cursor_shape() };
                     if last_sent_cursor_shape != Some(shape) {
-                        if let Ok(seq) = take_server_seq() {
+                        if let Some(seq) = take_server_seq(&mut sequence_exhausted) {
                             if let Ok(ack) = piulink_ack_record(key, seq, 5, shape) {
                                 if host.peer_mut(peer).send(0, &Packet::reliable(ack.as_slice())).is_ok() {
                                     host.flush();
                                     last_sent_cursor_shape = Some(shape);
                                 }
                             }
+                        } else if sequence_exhausted {
+                            eprintln!("ENet control server sequence exhausted; gracefully closing session for reconnect");
+                            host.peer_mut(peer).disconnect_later(0);
+                            host.flush();
+                            break;
                         }
                     }
                 }
@@ -659,8 +671,9 @@ fn serve(
                     || migrating.is_some_and(|(candidate, _)| candidate == peer) =>
             {
                 let is_migration = migrating.is_some_and(|(candidate, _)| candidate == peer);
-                let mut record = packet.data().to_vec();
-                if let Some((sequence, kind, body)) = authenticate(key, &mut record, &mut received)
+                record_buf.clear();
+                record_buf.extend_from_slice(packet.data());
+                if let Some((sequence, kind, body)) = authenticate(key, &mut record_buf, &mut received)
                 {
                     if is_migration {
                         if let Some((old_peer, _)) = selected.replace((peer, Instant::now())) {
@@ -671,14 +684,20 @@ fn serve(
                         migrating = None;
                     }
                     if !connected && signals.hdr.load(Ordering::Relaxed) {
-                        let seq = take_server_seq()?;
-                        host.peer_mut(peer)
-                            .send(
-                                0,
-                                &Packet::reliable(hdr_record(key, seq)?.as_slice()),
-                            )
-                            .map_err(|err| io::Error::new(ErrorKind::ConnectionAborted, err))?;
-                        host.flush();
+                        if let Some(seq) = take_server_seq(&mut sequence_exhausted) {
+                            host.peer_mut(peer)
+                                .send(
+                                    0,
+                                    &Packet::reliable(hdr_record(key, seq)?.as_slice()),
+                                )
+                                .map_err(|err| io::Error::new(ErrorKind::ConnectionAborted, err))?;
+                            host.flush();
+                        } else {
+                            eprintln!("ENet control sequence exhausted before HDR ack; disconnecting gracefully");
+                            host.peer_mut(peer).disconnect_later(0);
+                            host.flush();
+                            break;
+                        }
                     }
                     match kind {
                         INPUT_DATA => {
@@ -695,12 +714,18 @@ fn serve(
                             let val = u32::from_le_bytes(body[4..8].try_into().unwrap());
                             eprintln!("PiuLink control ext: op={op} val={val}");
                             if let Some(ack_val) = handle_piulink_ext(op, val, signals) {
-                                let seq = take_server_seq()?;
-                                let ack = piulink_ack_record(key, seq, op, ack_val)?;
-                                host.peer_mut(peer)
-                                    .send(0, &Packet::reliable(ack.as_slice()))
-                                    .map_err(|err| io::Error::new(ErrorKind::ConnectionAborted, err))?;
-                                host.flush();
+                                if let Some(seq) = take_server_seq(&mut sequence_exhausted) {
+                                    let ack = piulink_ack_record(key, seq, op, ack_val)?;
+                                    host.peer_mut(peer)
+                                        .send(0, &Packet::reliable(ack.as_slice()))
+                                        .map_err(|err| io::Error::new(ErrorKind::ConnectionAborted, err))?;
+                                    host.flush();
+                                } else {
+                                    eprintln!("ENet control sequence exhausted on ext ack; disconnecting gracefully");
+                                    host.peer_mut(peer).disconnect_later(0);
+                                    host.flush();
+                                    break;
+                                }
                             }
                         }
                         _ => {}
@@ -708,7 +733,14 @@ fn serve(
                     signals.connected.store(true, Ordering::Release);
                 }
             }
-            None => wait_socket_readable(&host.socket().0, 1),
+            None => {
+                let poll_ms = if signals.cursor_hidden.load(Ordering::Acquire) {
+                    10
+                } else {
+                    25
+                };
+                wait_socket_readable(&host.socket().0, poll_ms);
+            }
             _ => {}
         }
     }

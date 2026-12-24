@@ -62,7 +62,7 @@ impl FileTransferStore {
             fs::create_dir_all(parent)?;
         }
         let raw = serde_json::to_string_pretty(self)?;
-        fs::write(path, raw)?;
+        piulink_client_app::write_file_atomic(path, raw.as_bytes())?;
         Ok(())
     }
 
@@ -80,7 +80,10 @@ impl FileTransferStore {
             .and_then(|n| n.to_str())
             .unwrap_or("file")
             .to_string();
-        let sha256 = compute_file_sha256(local_path).ok();
+        let sha256 = Some(
+            compute_file_sha256(local_path)
+                .with_context(|| format!("read/hash local file {}", local_path.display()))?,
+        );
         let item = TransferItem {
             id: Uuid::new_v4().to_string(),
             host_uuid: host_uuid.to_string(),
@@ -125,8 +128,11 @@ impl FileTransferStore {
         remote_name: &str,
         local_path: &Path,
         size_bytes: u64,
-    ) -> TransferItem {
-        let sha256 = compute_file_sha256(local_path).ok();
+    ) -> Result<TransferItem> {
+        let sha256 = Some(
+            compute_file_sha256(local_path)
+                .with_context(|| format!("read/hash local file {}", local_path.display()))?,
+        );
         let item = TransferItem {
             id: Uuid::new_v4().to_string(),
             host_uuid: host_uuid.to_string(),
@@ -140,7 +146,7 @@ impl FileTransferStore {
             error: None,
         };
         self.items.push(item.clone());
-        item
+        Ok(item)
     }
 
     pub fn cancel(&mut self, id: &str) -> bool {
@@ -189,4 +195,33 @@ pub fn default_download_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     home.join("Downloads").join("PiuLink")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enqueue_send_rejects_missing_or_directory_and_hashes_regular_file() {
+        let dir = std::env::temp_dir().join(format!("piulink-files-test-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        fs::write(&file, b"hello").unwrap();
+
+        let mut store = FileTransferStore::default();
+        let item = store.enqueue_send("host-1", &file).unwrap();
+        assert!(item.sha256.is_some());
+        assert_eq!(item.size_bytes, 5);
+
+        let missing = dir.join("missing.txt");
+        assert!(store.enqueue_send("host-1", &missing).is_err());
+        assert!(store.enqueue_send("host-1", &dir).is_err());
+
+        let store_path = dir.join("files.json");
+        store.save(&store_path).unwrap();
+        let reloaded = FileTransferStore::load(&store_path).unwrap();
+        assert_eq!(reloaded.items.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

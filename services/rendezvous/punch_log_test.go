@@ -105,6 +105,7 @@ func openTestCall(t *testing.T, s *punchState, d *directory, room, cert, callID,
 		Signature: "SENSITIVE_SIGNATURE_SECRET_VALUE",
 	})
 	req := httptest.NewRequest("POST", prefix+"v2/open", bytes.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:12345"
 	if clientIP != "" {
 		req.Header.Set("X-PiuLink-Peer", clientIP)
 	}
@@ -126,6 +127,7 @@ func pollHostTicket(t *testing.T, s *punchState, d *directory, owner, hostID, ce
 	t.Helper()
 	body, _ := json.Marshal(map[string]string{"hostId": hostID, "cert": cert})
 	req := httptest.NewRequest("POST", prefix+"v2/host", bytes.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:12345"
 	if hostIP != "" {
 		req.Header.Set("X-PiuLink-Peer", hostIP)
 	}
@@ -147,6 +149,7 @@ func sendV3Signal(t *testing.T, s *punchState, d *directory, ticket, callID, pee
 	t.Helper()
 	body, _ := json.Marshal(map[string]any{"id": callID, "payload": payload})
 	req := httptest.NewRequest("POST", prefix+"v3/signal", bytes.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:12345"
 	if peerIP != "" {
 		req.Header.Set("X-PiuLink-Peer", peerIP)
 	}
@@ -319,6 +322,7 @@ func TestPunchAuditV2CompletedSkipped(t *testing.T) {
 		t.Helper()
 		b, _ := json.Marshal(map[string]any{"id": callID, "info": info})
 		r := httptest.NewRequest("POST", prefix+"v2/exchange", bytes.NewReader(b))
+		r.RemoteAddr = "127.0.0.1:12345"
 		r.Header.Set("X-PiuLink-Peer", "203.0.113.55")
 		w := httptest.NewRecorder()
 		s.serve(w, r, ticket, d)

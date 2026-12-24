@@ -850,8 +850,8 @@ class MoonBridgeClass {
   // PiuLink P2P Tunnel (静态链接 piulink-tunnel)
   // ==========================================================================
 
-  tunnelStartJson(configJson: string): number {
-    return nativeLib.tunnelStartJson(configJson) as number;
+  tunnelStartJson(configJson: string): Promise<number> {
+    return Promise.resolve(nativeLib.tunnelStartJson(configJson) as Promise<number> | number);
   }
 
   tunnelStartInvite(inviteUrl: string, localPort: number = 0): Promise<number> {
@@ -891,7 +891,14 @@ class MoonBridgeClass {
   }
 
   tunnelStop(handle: number): void {
-    nativeLib.tunnelStop(handle);
+    const pending = nativeLib.tunnelStop(handle) as Promise<void> | undefined;
+    if (pending && typeof pending.catch === 'function') {
+      pending.catch(() => {});
+    }
+  }
+
+  tunnelStopAsync(handle: number): Promise<void> {
+    return Promise.resolve(nativeLib.tunnelStop(handle) as Promise<void> | undefined).then(() => {});
   }
 
   mobileSendFile(

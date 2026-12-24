@@ -1,18 +1,23 @@
 use crate::decode::{Aperture, Codec, PixelFormat};
 use std::{
     ptr, slice,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 use windows::{
-    core::{Error, Interface, Result},
+    core::{Error, Interface, Result, HRESULT},
     Win32::{
-        Foundation::{E_UNEXPECTED, HMODULE},
+        Foundation::{E_UNEXPECTED, HMODULE, HWND, LUID},
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
             Direct3D11::*,
             Dxgi::{
-                Common::DXGI_FORMAT, CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1,
-                DXGI_ADAPTER_FLAG_SOFTWARE,
+                Common::DXGI_FORMAT, CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice,
+                IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_HUNG,
+                DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+                DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_ERROR_WAS_STILL_DRAWING,
             },
         },
         Media::MediaFoundation::{
@@ -24,6 +29,101 @@ use windows::{
 };
 
 const GPU_POOL_MAX_SLOTS: usize = 8;
+const GPU_POOL_HARD_CAP: usize = 16;
+
+static SHARED_DEVICE_EPOCH: AtomicU64 = AtomicU64::new(1);
+static PREFERRED_ADAPTER_LUID: Mutex<Option<(i32, u32)>> = Mutex::new(None);
+
+pub(crate) fn shared_device_epoch() -> u64 {
+    SHARED_DEVICE_EPOCH.load(Ordering::Acquire)
+}
+
+pub(crate) fn is_device_lost_error(hr: HRESULT) -> bool {
+    matches!(
+        hr,
+        DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+pub(crate) fn is_gpu_pool_busy_error(hr: HRESULT) -> bool {
+    hr == DXGI_ERROR_WAS_STILL_DRAWING
+}
+
+pub(crate) fn set_preferred_monitor_for_window(window: HWND) {
+    if window.0.is_null() {
+        return;
+    }
+    let monitor = unsafe {
+        windows_sys::Win32::Graphics::Gdi::MonitorFromWindow(
+            window.0 as _,
+            windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+        )
+    };
+    if monitor.is_null() {
+        return;
+    }
+    if let Some(luid) = find_adapter_luid_for_monitor(monitor as usize) {
+        let mut slot = PREFERRED_ADAPTER_LUID
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let changed = *slot != Some(luid);
+        *slot = Some(luid);
+        drop(slot);
+        if changed {
+            if let Ok(mut shared) = shared_device_slot().lock() {
+                let cached_luid = shared.as_ref().and_then(|e| adapter_luid_of_device(&e.device));
+                if cached_luid != Some(luid) {
+                    *shared = None;
+                    SHARED_DEVICE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+}
+
+fn find_adapter_luid_for_monitor(target_monitor: usize) -> Option<(i32, u32)> {
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let mut index = 0;
+        while let Ok(adapter1) = factory.EnumAdapters1(index) {
+            index += 1;
+            let Ok(desc) = adapter1.GetDesc1() else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let mut out_idx = 0;
+            while let Ok(output) = adapter1.EnumOutputs(out_idx) {
+                out_idx += 1;
+                if let Ok(out_desc) = output.GetDesc() {
+                    if out_desc.Monitor.0 as usize == target_monitor {
+                        return Some((desc.AdapterLuid.LowPart as i32, desc.AdapterLuid.HighPart as u32))
+                            .map(|_| (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn adapter_luid_of_device(device: &ID3D11Device) -> Option<(i32, u32)> {
+    unsafe {
+        let dxgi: IDXGIDevice = device.cast().ok()?;
+        let adapter: IDXGIAdapter = dxgi.GetAdapter().ok()?;
+        let adapter1: IDXGIAdapter1 = adapter.cast().ok()?;
+        let desc = adapter1.GetDesc1().ok()?;
+        Some((desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart))
+    }
+}
+
+fn luid_key(luid: LUID) -> (i32, u32) {
+    (luid.HighPart, luid.LowPart)
+}
 
 /// A decoded NV12/P010 video frame resident in GPU VRAM.
 ///
@@ -71,6 +171,8 @@ struct GpuPoolSlot {
 struct SharedDeviceEntry {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    context_lock: Option<Arc<Mutex<()>>>,
+    epoch: u64,
 }
 
 unsafe impl Send for SharedDeviceEntry {}
@@ -82,42 +184,102 @@ fn shared_device_slot() -> &'static Mutex<Option<SharedDeviceEntry>> {
 }
 
 pub(crate) fn clear_shared_device_if(device: &ID3D11Device) {
-    if let Ok(mut guard) = shared_device_slot().lock() {
-        if guard
-            .as_ref()
-            .is_some_and(|entry| entry.device.as_raw() == device.as_raw())
-        {
-            *guard = None;
-        }
+    let mut guard = shared_device_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard
+        .as_ref()
+        .is_some_and(|entry| entry.device.as_raw() == device.as_raw())
+    {
+        *guard = None;
+        SHARED_DEVICE_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
 }
 
-fn get_cached_shared_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
-    let mut guard = shared_device_slot().lock().ok()?;
+pub(crate) fn check_and_clear_device_lost(device: &ID3D11Device, hr: HRESULT) -> bool {
+    let removed = unsafe { device.GetDeviceRemovedReason().is_err() };
+    if removed || is_device_lost_error(hr) {
+        clear_shared_device_if(device);
+        true
+    } else {
+        false
+    }
+}
+
+fn get_cached_shared_device_entry() -> Option<(ID3D11Device, ID3D11DeviceContext, Option<Arc<Mutex<()>>>, u64)> {
+    let mut guard = shared_device_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let healthy = guard
         .as_ref()
         .is_some_and(|e| unsafe { e.device.GetDeviceRemovedReason().is_ok() });
     if !healthy {
-        *guard = None;
+        if guard.is_some() {
+            *guard = None;
+            SHARED_DEVICE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
         return None;
     }
-    guard
-        .as_ref()
-        .map(|e| (e.device.clone(), e.context.clone()))
+    guard.as_ref().map(|e| {
+        (
+            e.device.clone(),
+            e.context.clone(),
+            e.context_lock.clone(),
+            e.epoch,
+        )
+    })
 }
 
-fn cache_shared_device(device: &ID3D11Device, context: &ID3D11DeviceContext) {
-    if let Ok(mut guard) = shared_device_slot().lock() {
-        *guard = Some(SharedDeviceEntry {
-            device: device.clone(),
-            context: context.clone(),
-        });
+fn get_cached_shared_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+    get_cached_shared_device_entry().map(|(d, c, _, _)| (d, c))
+}
+
+fn cache_shared_device(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    context_lock: Option<Arc<Mutex<()>>>,
+) -> u64 {
+    let mut guard = shared_device_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        if existing.device.as_raw() == device.as_raw() {
+            return existing.epoch;
+        }
+    }
+    let epoch = SHARED_DEVICE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    *guard = Some(SharedDeviceEntry {
+        device: device.clone(),
+        context: context.clone(),
+        context_lock,
+        epoch,
+    });
+    epoch
+}
+
+pub(crate) fn wrap_direct_gpu_frame(
+    device: ID3D11Device,
+    texture: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    token: Arc<()>,
+) -> GpuFrame {
+    GpuFrame {
+        device,
+        texture,
+        width,
+        height,
+        format,
+        _token: token,
     }
 }
 
 pub(crate) struct D3dVideo {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    context_lock: Option<Arc<Mutex<()>>>,
+    device_epoch: u64,
     _manager: IMFDXGIDeviceManager,
     readback: Option<Readback>,
     gpu_pool: Vec<GpuPoolSlot>,
@@ -134,7 +296,7 @@ unsafe fn create_d3d11_device(
     adapter: Option<&IDXGIAdapter>,
     driver_type: D3D_DRIVER_TYPE,
     flags: D3D11_CREATE_DEVICE_FLAG,
-) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+) -> Result<(ID3D11Device, ID3D11DeviceContext, Option<Arc<Mutex<()>>>)> {
     let mut device = None;
     let mut context = None;
     D3D11CreateDevice(
@@ -150,16 +312,29 @@ unsafe fn create_d3d11_device(
     )?;
     let device = device.ok_or_else(|| Error::from(E_UNEXPECTED))?;
     let context = context.ok_or_else(|| Error::from(E_UNEXPECTED))?;
-    let _ = context
-        .cast::<ID3D11Multithread>()?
-        .SetMultithreadProtected(true);
-    Ok((device, context))
+    let multithread_ok = context.cast::<ID3D11Multithread>().is_ok_and(|mt| {
+        let _ = mt.SetMultithreadProtected(true);
+        mt.GetMultithreadProtected().as_bool()
+    });
+    let context_lock = if multithread_ok {
+        None
+    } else {
+        eprintln!(
+            "[piulink-windows-player] ID3D11Multithread unavailable or disabled; using application mutex fallback"
+        );
+        Some(Arc::new(Mutex::new(())))
+    };
+    Ok((device, context, context_lock))
 }
 
 unsafe fn hardware_devices(
     flags: D3D11_CREATE_DEVICE_FLAG,
-) -> Result<Vec<(ID3D11Device, ID3D11DeviceContext)>> {
-    let mut devices = Vec::new();
+) -> Result<Vec<(ID3D11Device, ID3D11DeviceContext, Option<Arc<Mutex<()>>>)>> {
+    let preferred_luid = *PREFERRED_ADAPTER_LUID
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut preferred_devices = Vec::new();
+    let mut other_devices = Vec::new();
     let mut last_err = None;
     if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
         let mut index = 0;
@@ -175,36 +350,50 @@ unsafe fn hardware_devices(
                 continue;
             };
             match create_d3d11_device(Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN, flags) {
-                Ok(pair) => devices.push(pair),
+                Ok(triple) => {
+                    if preferred_luid == Some(luid_key(desc.AdapterLuid)) {
+                        preferred_devices.push(triple);
+                    } else {
+                        other_devices.push(triple);
+                    }
+                }
                 Err(err) => last_err = Some(err),
             }
         }
     }
-    if devices.is_empty() {
+    preferred_devices.extend(other_devices);
+    if preferred_devices.is_empty() {
         match create_d3d11_device(None, D3D_DRIVER_TYPE_HARDWARE, flags) {
-            Ok(pair) => devices.push(pair),
+            Ok(triple) => preferred_devices.push(triple),
             Err(err) => return Err(last_err.unwrap_or(err)),
         }
     }
-    Ok(devices)
+    Ok(preferred_devices)
+}
+
+pub(crate) unsafe fn hardware_device_with_lock(
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> Result<(ID3D11Device, ID3D11DeviceContext, Option<Arc<Mutex<()>>>)> {
+    if flags.0 == 0 || flags == D3D11_CREATE_DEVICE_BGRA_SUPPORT {
+        if let Some((device, context, lock, _)) = get_cached_shared_device_entry() {
+            return Ok((device, context, lock));
+        }
+    }
+    let triple = hardware_devices(flags)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::from(E_UNEXPECTED))?;
+    if flags.0 == 0 || flags == D3D11_CREATE_DEVICE_BGRA_SUPPORT {
+        cache_shared_device(&triple.0, &triple.1, triple.2.clone());
+    }
+    Ok(triple)
 }
 
 pub(crate) unsafe fn hardware_device(
     flags: D3D11_CREATE_DEVICE_FLAG,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
-    if flags.0 == 0 || flags == D3D11_CREATE_DEVICE_BGRA_SUPPORT {
-        if let Some(cached) = get_cached_shared_device() {
-            return Ok(cached);
-        }
-    }
-    let pair = hardware_devices(flags)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| Error::from(E_UNEXPECTED))?;
-    if flags.0 == 0 || flags == D3D11_CREATE_DEVICE_BGRA_SUPPORT {
-        cache_shared_device(&pair.0, &pair.1);
-    }
-    Ok(pair)
+    let (device, context, _) = hardware_device_with_lock(flags)?;
+    Ok((device, context))
 }
 
 impl D3dVideo {
@@ -263,21 +452,22 @@ impl D3dVideo {
                         .is_ok_and(|count| count > 0)
             })
         };
-        let selected = get_cached_shared_device()
-            .filter(|(device, _)| supports_profile(device))
+        let selected = get_cached_shared_device_entry()
+            .filter(|(device, _, _, _)| supports_profile(device))
+            .map(|(d, c, lock, _)| (d, c, lock))
             .or_else(|| {
                 hardware_devices(D3D11_CREATE_DEVICE_FLAG(0))
                     .ok()?
                     .into_iter()
-                    .find(|(device, _)| supports_profile(device))
+                    .find(|(device, _, _)| supports_profile(device))
             });
-        let Some((device, context)) = selected else {
+        let Some((device, context, context_lock)) = selected else {
             return Err(Error::new(
                 MF_E_UNSUPPORTED_D3D_TYPE,
                 "Active graphics adapter has no compatible D3D11 decoder profile",
             ));
         };
-        cache_shared_device(&device, &context);
+        let device_epoch = cache_shared_device(&device, &context, context_lock.clone());
 
         let mut token = 0;
         let mut manager = None;
@@ -288,11 +478,17 @@ impl D3dVideo {
         Ok(Self {
             device,
             context,
+            context_lock,
+            device_epoch,
             _manager: manager,
             readback: None,
             gpu_pool: Vec::new(),
             pixel,
         })
+    }
+
+    pub(crate) fn shared_device_epoch_mismatch(&self) -> bool {
+        self.device_epoch != shared_device_epoch()
     }
 
     pub(crate) unsafe fn copy_gpu_frame(
@@ -329,7 +525,9 @@ impl D3dVideo {
             .position(|slot| Arc::strong_count(&slot.token) == 1)
         {
             idx
-        } else if self.gpu_pool.len() < GPU_POOL_MAX_SLOTS {
+        } else if self.gpu_pool.len() < GPU_POOL_MAX_SLOTS
+            || self.gpu_pool.len() < GPU_POOL_HARD_CAP
+        {
             let mut dst = None;
             let tex_desc = D3D11_TEXTURE2D_DESC {
                 Width: aperture.width,
@@ -343,7 +541,10 @@ impl D3dVideo {
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
-            self.device.CreateTexture2D(&tex_desc, None, Some(&mut dst))?;
+            if let Err(err) = self.device.CreateTexture2D(&tex_desc, None, Some(&mut dst)) {
+                check_and_clear_device_lost(&self.device, err.code());
+                return Err(err);
+            }
             let dst = dst.ok_or_else(|| Error::from(E_UNEXPECTED))?;
             self.gpu_pool.push(GpuPoolSlot {
                 texture: dst,
@@ -354,7 +555,7 @@ impl D3dVideo {
             });
             self.gpu_pool.len() - 1
         } else {
-            return Err(Error::from(MF_E_UNSUPPORTED_D3D_TYPE));
+            return Err(Error::from(DXGI_ERROR_WAS_STILL_DRAWING));
         };
 
         let slot = &self.gpu_pool[slot_idx];
@@ -366,17 +567,27 @@ impl D3dVideo {
             bottom: aperture.y + aperture.height,
             back: 1,
         };
-        self.context.CopySubresourceRegion(
-            &slot.texture,
-            0,
-            0,
-            0,
-            0,
-            &texture,
-            index,
-            Some(&src_box),
-        );
-        self.context.Flush();
+        {
+            let _ctx_guard = self
+                .context_lock
+                .as_ref()
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            self.context.CopySubresourceRegion(
+                &slot.texture,
+                0,
+                0,
+                0,
+                0,
+                &texture,
+                index,
+                Some(&src_box),
+            );
+            self.context.Flush();
+        }
+        if let Err(err) = self.device.GetDeviceRemovedReason() {
+            clear_shared_device_if(&self.device);
+            return Err(err);
+        }
         Ok(GpuFrame {
             device: self.device.clone(),
             texture: slot.texture.clone(),
@@ -437,11 +648,20 @@ impl D3dVideo {
             .as_ref()
             .ok_or_else(|| Error::from(E_UNEXPECTED))?
             .texture;
+        let _ctx_guard = self
+            .context_lock
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         self.context
             .CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, index, None);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        self.context
-            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        if let Err(err) = self
+            .context
+            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        {
+            check_and_clear_device_lost(&self.device, err.code());
+            return Err(err);
+        }
         let bytes_per_sample = self.pixel.bytes_per_sample();
         let min_pitch = desc.Width.checked_mul(bytes_per_sample);
         let pitch = usize::try_from(mapped.RowPitch).ok();
@@ -478,5 +698,13 @@ mod tests {
             visible_area.copy_420(&surface, 8, 6, 1),
             [18, 19, 20, 21, 26, 27, 28, 29, 58, 59, 60, 61]
         );
+    }
+
+    #[test]
+    fn gpu_pool_busy_error_is_distinct_from_unsupported_format() {
+        assert!(is_gpu_pool_busy_error(DXGI_ERROR_WAS_STILL_DRAWING));
+        assert!(!is_gpu_pool_busy_error(MF_E_UNSUPPORTED_D3D_TYPE));
+        assert!(is_device_lost_error(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(is_device_lost_error(DXGI_ERROR_DEVICE_RESET));
     }
 }

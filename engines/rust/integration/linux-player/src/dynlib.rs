@@ -58,11 +58,12 @@ impl DynLib {
 
     #[cfg(unix)]
     pub unsafe fn symbol<T: Copy>(&self, sym: &str) -> Result<T, String> {
-        assert_eq!(
-            std::mem::size_of::<T>(),
-            std::mem::size_of::<*mut c_void>(),
-            "symbol target must be a function or data pointer"
-        );
+        if std::mem::size_of::<T>() != std::mem::size_of::<*mut c_void>() {
+            return Err(format!(
+                "invalid symbol pointer type size ({}) for '{sym}'",
+                std::mem::size_of::<T>()
+            ));
+        }
         let csym = CString::new(sym).map_err(|_| format!("invalid symbol name: {sym}"))?;
         let ptr = libc::dlsym(self.handle, csym.as_ptr());
         if ptr.is_null() {

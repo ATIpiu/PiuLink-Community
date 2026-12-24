@@ -30,8 +30,10 @@ struct device_lease {
     std::vector<platf::audio::default_endpoint> old_defaults;
     std::set<std::wstring> old_endpoints;
     std::mutex lock;
+    std::mutex io_lock;
     std::condition_variable wake;
     bool stopping{};
+    bool attached{};
     std::thread watcher;
     bool alive() const { return transport && transport->status().state==virtual_usb::transport_state::attached; }
     bool restore() { return platf::audio::restore_default_endpoints(old_defaults,{L"PiuLink USB Microphone"},&old_endpoints); }
@@ -58,11 +60,15 @@ struct device_lease {
         { std::lock_guard guard(lock); stopping=true; }
         wake.notify_all();
         if (watcher.joinable()) watcher.join();
-        if (microphone && !old_defaults.empty()) try { restore(); } catch (...) {}
-        transport.reset();
+        {
+            std::lock_guard guard(io_lock);
+            if (attached && microphone && !old_defaults.empty()) try { restore(); } catch (...) {}
+            transport.reset();
+        }
     }
 };
 }
+uint32_t piulink_usb_abi_version() { return PIULINK_USB_ABI_VERSION; }
 uint32_t piulink_usb_probe() {
     try { return piulink::controller_available() ? 3u : 0u; } catch (...) { return 0; }
 }
@@ -90,35 +96,60 @@ void *piulink_usb_open(uint32_t kind,uint32_t slot) {
         platf::usbip_bus_address address{id,"/sys/devices/piulink/"+id,2,kind==1 ? 1u : 2u+slot};
         lease->transport=std::make_unique<platf::usbip_device_transport>(address);
         if (!lease->transport->attach(*lease->model,8s)) return nullptr;
+        lease->attached = true;
         if (lease->microphone) lease->watch();
         return lease.release();
     } catch (...) { return nullptr; }
 }
 int32_t piulink_usb_alive(void *p) {
-    try { return p && static_cast<device_lease*>(p)->alive(); } catch (...) { return 0; }
+    if (!p) return 0;
+    auto *lease = static_cast<device_lease*>(p);
+    try {
+        std::lock_guard guard(lease->io_lock);
+        return lease->attached && lease->alive();
+    } catch (...) { return 0; }
 }
 int32_t piulink_usb_pcm_requested(void *p) {
-    auto lease=static_cast<device_lease*>(p);
-    try { return piulink_usb_alive(p) && lease->microphone && lease->microphone->stats().capturing; } catch (...) { return 0; }
+    if (!p) return 0;
+    auto *lease = static_cast<device_lease*>(p);
+    try {
+        std::lock_guard guard(lease->io_lock);
+        return lease->attached && lease->alive() && lease->microphone && lease->microphone->stats().capturing;
+    } catch (...) { return 0; }
 }
 int32_t piulink_usb_pcm(void *p,const int16_t *samples,uint32_t frames) {
-    auto lease=static_cast<device_lease*>(p);
-    try { return samples && piulink_usb_alive(p) && lease->microphone && lease->microphone->accept_pcm(samples,frames); } catch (...) { return 0; }
+    if (!p || !samples) return 0;
+    auto *lease = static_cast<device_lease*>(p);
+    try {
+        std::lock_guard guard(lease->io_lock);
+        return lease->attached && lease->alive() && lease->microphone && lease->microphone->accept_pcm(samples,frames);
+    } catch (...) { return 0; }
 }
 int32_t piulink_usb_pad(void *p,uint32_t buttons,uint8_t lt,uint8_t rt,int16_t lx,int16_t ly,int16_t rx,int16_t ry) {
-    auto lease=static_cast<device_lease*>(p);
-    if(!piulink_usb_alive(p) || !lease->pad) return 0;
-    try { lease->pad->pad(buttons,lt,rt,lx,ly,rx,ry); return 1; } catch (...) { return 0; }
+    if (!p) return 0;
+    auto *lease = static_cast<device_lease*>(p);
+    try {
+        std::lock_guard guard(lease->io_lock);
+        if (!lease->attached || !lease->alive() || !lease->pad) return 0;
+        lease->pad->pad(buttons,lt,rt,lx,ly,rx,ry);
+        return 1;
+    } catch (...) { return 0; }
 }
 int32_t piulink_usb_feedback(void *p,uint8_t out[5]) {
-    auto lease=static_cast<device_lease*>(p);
-    try { return out && piulink_usb_alive(p) && lease->pad && lease->pad->feedback(out); } catch (...) { return 0; }
+    if (!p || !out) return 0;
+    auto *lease = static_cast<device_lease*>(p);
+    try {
+        std::lock_guard guard(lease->io_lock);
+        return lease->attached && lease->alive() && lease->pad && lease->pad->feedback(out);
+    } catch (...) { return 0; }
 }
 namespace {
 template<typename Function> int32_t with_pad(void *p, Function call) {
+    if (!p) return 0;
     auto *lease = static_cast<device_lease*>(p);
     try {
-        return lease && lease->pad && lease->alive() && call(*lease->pad);
+        std::lock_guard guard(lease->io_lock);
+        return lease->attached && lease->pad && lease->alive() && call(*lease->pad);
     } catch (...) { return 0; }
 }
 }

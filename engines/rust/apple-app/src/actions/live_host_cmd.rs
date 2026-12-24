@@ -111,7 +111,7 @@ impl AppleAppController {
     ) -> DispatchResult {
         let target_fps = fps.unwrap_or(self.state.live_stream.current_fps.max(30));
         #[cfg(target_os = "macos")]
-        if self.mac_rt.is_some() {
+        if let Some(rt) = self.mac_rt.as_ref() {
             let selected_dev = self.selected_device().cloned();
             let action_payload = if self.state.live_stream.virtual_desktop_resizable {
                 let mut obj = json!({
@@ -132,7 +132,7 @@ impl AppleAppController {
                     "fps": target_fps,
                 })
             };
-            let call_res = self.mac_rt.as_ref().unwrap().call_session_display(
+            let call_res = rt.call_session_display(
                 selected_dev.as_ref(),
                 self.state.live_stream.session_id.as_deref(),
                 action_payload,
@@ -469,9 +469,9 @@ impl AppleAppController {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 #[cfg(target_os = "macos")]
-                if self.mac_rt.is_some() {
+                if let Some(rt) = self.mac_rt.as_ref() {
                     let selected_dev = self.selected_device().cloned();
-                    let call_res = self.mac_rt.as_ref().unwrap().call_session_display(
+                    let call_res = rt.call_session_display(
                         selected_dev.as_ref(),
                         self.state.live_stream.session_id.as_deref(),
                         json!({ "action": "capture", "key": key }),

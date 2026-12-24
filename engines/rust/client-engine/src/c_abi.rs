@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, c_void, CStr},
+    ffi::{c_char, c_void},
     slice,
     sync::Arc,
 };
@@ -80,9 +80,18 @@ impl AudioSink for CAudioSink {
 
 struct CPlatformBridge(PlClientCallbacks);
 
+const MAX_CSTR_BYTES: usize = 64 * 1024;
+const MAX_UTF8_BYTES: usize = 64 * 1024;
+
+#[inline]
+fn ffi_guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
 struct TermState {
     handles: Vec<std::thread::JoinHandle<()>>,
     active_threads: Vec<std::thread::ThreadId>,
+    draining: bool,
 }
 
 static ACTIVE_C_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -91,6 +100,7 @@ static TERMINATION_STATE: (std::sync::Mutex<TermState>, std::sync::Condvar) = (
     std::sync::Mutex::new(TermState {
         handles: Vec::new(),
         active_threads: Vec::new(),
+        draining: false,
     }),
     std::sync::Condvar::new(),
 );
@@ -102,8 +112,35 @@ fn drain_termination_threads() {
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Never block inside a `pl-c-term` termination callback thread waiting on
+        // sibling termination callbacks (which could also call `stop()` -> deadlock).
+        if st.active_threads.contains(&current_id) {
+            return;
+        }
+        while st.draining {
+            st = TERMINATION_STATE
+                .1
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
+            if st.active_threads.contains(&current_id) {
+                return;
+            }
+        }
+        st.draining = true;
         std::mem::take(&mut st.handles)
     };
+    struct DrainGuard;
+    impl Drop for DrainGuard {
+        fn drop(&mut self) {
+            let mut st = TERMINATION_STATE
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.draining = false;
+            TERMINATION_STATE.1.notify_all();
+        }
+    }
+    let _drain_guard = DrainGuard;
     for h in handles {
         if h.thread().id() != current_id {
             let _ = h.join();
@@ -172,7 +209,9 @@ impl ClientPlatformBridge for CPlatformBridge {
                     && SESSION_GENERATION.load(std::sync::atomic::Ordering::Acquire) == gen
                 {
                     if let Some(f) = func {
-                        f(ctx_addr as *mut c_void, error_code);
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            f(ctx_addr as *mut c_void, error_code);
+                        }));
                     }
                 }
             });
@@ -287,10 +326,17 @@ pub struct PlClientStartConfig {
 
 unsafe fn opt_cstr(ptr: *const c_char) -> Option<String> {
     if ptr.is_null() {
-        None
-    } else {
-        CStr::from_ptr(ptr).to_str().ok().map(str::to_owned)
+        return None;
     }
+    let mut len = 0usize;
+    while len < MAX_CSTR_BYTES {
+        if *ptr.add(len) == 0 {
+            let bytes = slice::from_raw_parts(ptr as *const u8, len);
+            return std::str::from_utf8(bytes).ok().map(str::to_owned);
+        }
+        len += 1;
+    }
+    None
 }
 
 #[no_mangle]
@@ -299,8 +345,10 @@ pub unsafe extern "C" fn pl_client_engine_direct_lan_route(
     http_port: u16,
     https_port: u16,
 ) -> bool {
-    opt_cstr(address)
-        .is_some_and(|address| crate::rtsp::direct_lan_route(&address, http_port, https_port))
+    ffi_guard(false, || {
+        opt_cstr(address)
+            .is_some_and(|address| crate::rtsp::direct_lan_route(&address, http_port, https_port))
+    })
 }
 
 #[no_mangle]
@@ -310,18 +358,23 @@ pub unsafe extern "C" fn pl_client_engine_verified_lan_route(
     https_port: u16,
     rtsp_session_url: *const c_char,
 ) -> bool {
-    let (Some(address), Some(session_url)) = (opt_cstr(address), opt_cstr(rtsp_session_url)) else {
-        return false;
-    };
-    crate::rtsp::verified_lan_route(&address, http_port, https_port, &session_url)
+    ffi_guard(false, || {
+        let (Some(address), Some(session_url)) = (opt_cstr(address), opt_cstr(rtsp_session_url))
+        else {
+            return false;
+        };
+        crate::rtsp::verified_lan_route(&address, http_port, https_port, &session_url)
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_engine_register_callbacks(callbacks: *const PlClientCallbacks) -> bool {
-    if callbacks.is_null() {
-        return false;
-    }
-    register_platform_bridge(Arc::new(CPlatformBridge(*callbacks)))
+    ffi_guard(false, || {
+        if callbacks.is_null() {
+            return false;
+        }
+        register_platform_bridge(Arc::new(CPlatformBridge(*callbacks)))
+    })
 }
 
 #[no_mangle]
@@ -333,127 +386,151 @@ pub unsafe extern "C" fn pl_client_engine_start(cfg: *const PlClientStartConfig)
 pub unsafe extern "C" fn pl_client_engine_start_with_bitrate(
     cfg: *const PlClientStartConfig, tuning: i32,
 ) -> i32 {
-    if cfg.is_null() {
-        return -1;
-    }
-    let c = &*cfg;
-    let Some(address) = opt_cstr(c.address) else {
-        return -1;
-    };
-    let Some(app_version) = opt_cstr(c.app_version) else {
-        return -1;
-    };
-    session::start_connection_with_bitrate_hook(
-        StartParams {
-            address,
-            app_version,
-            rtsp_session_url: opt_cstr(c.rtsp_session_url),
-            server_codec_modes: c.server_codec_modes,
-            width: c.width,
-            height: c.height,
-            fps: c.fps,
-            bitrate_kbps: c.bitrate_kbps,
-            packet_size: c.packet_size,
-            streaming_remotely: c.streaming_remotely,
-            audio_configuration: c.audio_configuration,
-            supported_video_formats: c.supported_video_formats,
-            client_refresh_rate_x100: c.client_refresh_rate_x100,
-            ri_aes_key: c.ri_aes_key,
-            ri_key_id: c.ri_key_id,
-            video_capabilities: c.video_capabilities,
-            color_space: c.color_space,
-            color_range: c.color_range,
-        },
-        (0..=2).contains(&tuning).then_some(tuning),
-        |active| {
-            if active {
-                drain_termination_threads();
-                SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                ACTIVE_C_SESSION.store(true, std::sync::atomic::Ordering::Release);
-            } else {
-                ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
-                SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                drain_termination_threads();
-            }
-        },
-    )
+    ffi_guard(-1, || {
+        if cfg.is_null() {
+            return -1;
+        }
+        let c = &*cfg;
+        let Some(address) = opt_cstr(c.address) else {
+            return -1;
+        };
+        let Some(app_version) = opt_cstr(c.app_version) else {
+            return -1;
+        };
+        session::start_connection_with_bitrate_hook(
+            StartParams {
+                address,
+                app_version,
+                rtsp_session_url: opt_cstr(c.rtsp_session_url),
+                server_codec_modes: c.server_codec_modes,
+                width: c.width,
+                height: c.height,
+                fps: c.fps,
+                bitrate_kbps: c.bitrate_kbps,
+                packet_size: c.packet_size,
+                streaming_remotely: c.streaming_remotely,
+                audio_configuration: c.audio_configuration,
+                supported_video_formats: c.supported_video_formats,
+                client_refresh_rate_x100: c.client_refresh_rate_x100,
+                ri_aes_key: c.ri_aes_key,
+                ri_key_id: c.ri_key_id,
+                video_capabilities: c.video_capabilities,
+                color_space: c.color_space,
+                color_range: c.color_range,
+            },
+            (0..=2).contains(&tuning).then_some(tuning),
+            |active| {
+                if active {
+                    drain_termination_threads();
+                    SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    ACTIVE_C_SESSION.store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
+                    SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    drain_termination_threads();
+                }
+            },
+        )
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_stop() {
-    ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
-    SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    session::stop_connection();
-    ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
-    drain_termination_threads();
+    ffi_guard((), || {
+        ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
+        SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        session::stop_connection();
+        ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
+        drain_termination_threads();
+    });
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_interrupt() {
-    session::interrupt_connection();
+    ffi_guard((), session::interrupt_connection);
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_request_idr() {
-    session::request_idr();
+    ffi_guard((), session::request_idr);
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_send_piulink_control(op: i32, value: i32) -> i32 {
-    session::send_piulink_control(op, value)
+    ffi_guard(-1, || session::send_piulink_control(op, value))
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_get_piulink_ack(op: i32) -> i32 {
-    session::get_piulink_ack(op)
+    ffi_guard(-1, || session::get_piulink_ack(op))
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_estimated_rtt() -> i64 {
-    session::estimated_rtt_info()
+    ffi_guard(-1, session::estimated_rtt_info)
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_send_mouse_move(dx: i16, dy: i16) {
-    session::send_mouse_move(dx, dy);
+    ffi_guard((), || session::send_mouse_move(dx, dy));
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_send_mouse_position(x: i16, y: i16, ref_w: i16, ref_h: i16) {
-    session::send_mouse_position(x, y, ref_w, ref_h);
+    ffi_guard((), || session::send_mouse_position(x, y, ref_w, ref_h));
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_send_mouse_button(event: u8, button: u8) {
-    session::send_mouse_button(event as i8, button as i8);
+    ffi_guard((), || {
+        if !matches!(event, 0x07 | 0x08) || !(1..=5).contains(&button) {
+            return;
+        }
+        if let (Ok(ev), Ok(btn)) = (i8::try_from(event), i8::try_from(button)) {
+            session::send_mouse_button(ev, btn);
+        }
+    });
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_send_keyboard(code: i16, action: u8, modifiers: u8, flags: u8) {
-    session::send_keyboard_input(code, action as i8, modifiers as i8, flags as i8);
+    ffi_guard((), || {
+        if !matches!(action, 0x03 | 0x04) || modifiers > 0x1f || flags > i8::MAX as u8 {
+            return;
+        }
+        if let (Ok(act), Ok(mods), Ok(fl)) = (
+            i8::try_from(action),
+            i8::try_from(modifiers),
+            i8::try_from(flags),
+        ) {
+            session::send_keyboard_input(code, act, mods, fl);
+        }
+    });
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_send_scroll(clicks: i16) {
-    session::send_high_res_scroll(clicks);
+    ffi_guard((), || session::send_high_res_scroll(clicks));
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_send_hscroll(clicks: i16) {
-    session::send_high_res_hscroll(clicks);
+    ffi_guard((), || session::send_high_res_hscroll(clicks));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_engine_send_utf8(text: *const u8, len: usize) {
-    if text.is_null() || len == 0 {
-        return;
-    }
-    session::send_utf8_text(slice::from_raw_parts(text, len));
+    ffi_guard((), || {
+        if text.is_null() || len == 0 || len > MAX_UTF8_BYTES || len > isize::MAX as usize {
+            return;
+        }
+        session::send_utf8_text(slice::from_raw_parts(text, len));
+    });
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_host_feature_flags() -> u32 {
-    session::host_feature_flags()
+    ffi_guard(0, session::host_feature_flags)
 }
 
 #[no_mangle]
@@ -467,7 +544,9 @@ pub extern "C" fn pl_client_engine_send_touch(
     minor: f32,
     rotation: u16,
 ) -> i32 {
-    session::send_touch_event(event, pointer, x, y, pressure, major, minor, rotation)
+    ffi_guard(-1, || {
+        session::send_touch_event(event, pointer, x, y, pressure, major, minor, rotation)
+    })
 }
 
 #[no_mangle]
@@ -483,7 +562,9 @@ pub extern "C" fn pl_client_engine_send_pen(
     rotation: u16,
     tilt: u8,
 ) -> i32 {
-    session::send_pen_event(event, tool, buttons, x, y, pressure, major, minor, rotation, tilt)
+    ffi_guard(-1, || {
+        session::send_pen_event(event, tool, buttons, x, y, pressure, major, minor, rotation, tilt)
+    })
 }
 
 #[no_mangle]
@@ -494,7 +575,9 @@ pub extern "C" fn pl_client_engine_send_controller_arrival(
     buttons: u32,
     capabilities: u16,
 ) -> i32 {
-    session::send_controller_arrival(slot, active_mask, controller_type, buttons, capabilities)
+    ffi_guard(-1, || {
+        session::send_controller_arrival(slot, active_mask, controller_type, buttons, capabilities)
+    })
 }
 
 #[no_mangle]
@@ -503,7 +586,9 @@ pub extern "C" fn pl_client_engine_send_controller_battery(
     battery_state: u8,
     battery_percentage: u8,
 ) -> i32 {
-    session::send_controller_battery(slot, battery_state, battery_percentage)
+    ffi_guard(-1, || {
+        session::send_controller_battery(slot, battery_state, battery_percentage)
+    })
 }
 
 #[no_mangle]
@@ -514,7 +599,9 @@ pub extern "C" fn pl_client_engine_send_controller_motion(
     y: f32,
     z: f32,
 ) -> i32 {
-    session::send_controller_motion(slot, motion_type, x, y, z)
+    ffi_guard(-1, || {
+        session::send_controller_motion(slot, motion_type, x, y, z)
+    })
 }
 
 #[no_mangle]
@@ -526,7 +613,9 @@ pub extern "C" fn pl_client_engine_send_controller_touch(
     y: f32,
     pressure: f32,
 ) -> i32 {
-    session::send_controller_touch(slot, event, pointer, x, y, pressure)
+    ffi_guard(-1, || {
+        session::send_controller_touch(slot, event, pointer, x, y, pressure)
+    })
 }
 
 #[no_mangle]
@@ -541,7 +630,9 @@ pub extern "C" fn pl_client_engine_send_multi_controller(
     rx: i16,
     ry: i16,
 ) {
-    session::send_multi_controller(slot, active_mask, buttons, lt, rt, lx, ly, rx, ry);
+    ffi_guard((), || {
+        session::send_multi_controller(slot, active_mask, buttons, lt, rt, lx, ly, rx, ry);
+    });
 }
 
 #[cfg(test)]
@@ -683,5 +774,61 @@ mod tests {
             Some((2, crate::net_utils::STAGE_PLATFORM_INIT))
         );
         pl_client_engine_stop();
+    }
+
+    #[test]
+    fn ffi_guard_contains_panics_and_send_utf8_rejects_oversized_lengths() {
+        let guarded = ffi_guard(-7, || panic!("simulated panic across FFI"));
+        assert_eq!(guarded, -7);
+
+        let sample = b"hello";
+        unsafe {
+            // Exceeding MAX_UTF8_BYTES / isize::MAX must return safely without reading out of bounds.
+            pl_client_engine_send_utf8(sample.as_ptr(), MAX_UTF8_BYTES + 1);
+            pl_client_engine_send_utf8(sample.as_ptr(), usize::MAX);
+            pl_client_engine_send_utf8(std::ptr::null(), 5);
+        }
+        // Invalid mouse/keyboard enums (>= 128 or unknown) must not panic or wrap negative.
+        pl_client_engine_send_mouse_button(0xff, 0xff);
+        pl_client_engine_send_keyboard(65, 0xff, 0xff, 0xff);
+    }
+
+    #[test]
+    fn concurrent_termination_callbacks_reentering_stop_do_not_deadlock() {
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (done_tx, done_rx) = mpsc::channel();
+        for _ in 0..2 {
+            let b = Arc::clone(&barrier);
+            let tx = done_tx.clone();
+            let handle = thread::Builder::new()
+                .name("pl-c-term-test".into())
+                .spawn(move || {
+                    struct Guard(std::thread::ThreadId);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            let mut st = TERMINATION_STATE
+                                .0
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            st.active_threads.retain(|&id| id != self.0);
+                            TERMINATION_STATE.1.notify_all();
+                        }
+                    }
+                    let _guard = Guard(std::thread::current().id());
+                    b.wait();
+                    drain_termination_threads();
+                    let _ = tx.send(());
+                })
+                .unwrap();
+            let mut st = TERMINATION_STATE
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.active_threads.push(handle.thread().id());
+            st.handles.push(handle);
+        }
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        drain_termination_threads();
     }
 }

@@ -1,9 +1,10 @@
 import socket from '@ohos.net.socket';
 import { fileIo } from '@kit.CoreFileKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { CryptoUtil } from '../utils/CryptoUtil';
 import { HttpClient } from '../utils/HttpClient';
 import { StringUtil } from '../utils/StringUtil';
-import { connectTcp, Inbox } from './DeviceAccess';
+import { connectTcp, extractRemoteCertificateDer, Inbox, verifyDerCertificateValidity } from './DeviceAccess';
 import { MicrophoneCapturer, MicrophoneDataCallback } from './microphone/MicrophoneCapturer';
 
 export class MicrophoneLease {
@@ -79,16 +80,46 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
     if (this.closed) throw new Error('麦克风已关闭');
   }
 
+  private static normalizeCert(raw: string): string {
+    return (raw || '')
+      .replace(/-----BEGIN CERTIFICATE-----/g, '')
+      .replace(/-----END CERTIFICATE-----/g, '')
+      .replace(/\s+/g, '');
+  }
+
+  private static classifyStartError(err: Object): string {
+    const msg = err instanceof Error ? (err.message || '') : String(err || '');
+    const lower = msg.toLowerCase();
+    if (msg.includes('证书') || lower.includes('cert') || lower.includes('tls') || lower.includes('ssl')) {
+      return msg || '主机证书校验或 TLS 握手失败。';
+    }
+    if (lower.includes('timeout') || msg.includes('超时')) {
+      return msg || '连接主机麦克风超时。';
+    }
+    if (msg.includes('权限') || lower.includes('permission')) {
+      return msg || '麦克风录音权限未获准。';
+    }
+    return msg || '麦克风连接失败。';
+  }
+
   async start(lease: MicrophoneLease, permission: () => Promise<boolean>): Promise<boolean> {
+    let tlsErrorDetail = '';
     try {
+      const pinnedCert = UsbCompanionMicrophone.normalizeCert(lease.certificate);
+      if (!pinnedCert) {
+        throw new Error('缺少主机钉扎证书，无法建立安全的虚拟麦克风连接。');
+      }
       const host = lease.host.includes(':') ? '[' + lease.host + ']' : lease.host;
       const authority = host + ':' + lease.port;
       const certPath = lease.files + '/client_cert.pem', keyPath = lease.files + '/client_key.pem';
+      if (!fileIo.accessSync(certPath) || !fileIo.accessSync(keyPath)) {
+        throw new Error('缺少客户端配对证书或私钥，无法建立虚拟麦克风连接。');
+      }
       const reply = await HttpClient.postWithClientCert('https://' + authority + '/v1/displays/input-status',
         JSON.stringify({sessionId:lease.session,action:'virtualMicrophoneUse',capabilitiesOnly:true}),
-        certPath,keyPath,{pinnedCert:lease.certificate,headers:{'Content-Type':'application/json'},connectTimeout:4000,transferTimeout:5000});
+        certPath,keyPath,{pinnedCert:pinnedCert,headers:{'Content-Type':'application/json'},connectTimeout:4000,transferTimeout:5000});
       this.ensureOpen();
-      if (reply.statusCode !== 200) throw new Error('当前会话无法查询主机麦克风。');
+      if (reply.statusCode !== 200) throw new Error(`当前会话无法查询主机麦克风 (HTTP ${reply.statusCode})。`);
       const info = JSON.parse(reply.body) as InputStatus;
       const backends = Array.isArray(info.backends)
         ? info.backends.map((b: string) => b.trim().toLowerCase()).filter((b: string) => b.length > 0)
@@ -106,13 +137,20 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
       const tls = socket.constructTLSSocketInstance(tcp);
       this.tls = tls;
       tls.on('message',(info: socket.SocketMessageInfo) => this.inbox.append(info.message));
-      tls.on('close',() => this.inbox.fail()); tls.on('error',() => this.inbox.fail());
+      tls.on('close',() => this.inbox.fail());
+      tls.on('error',(err: BusinessError) => {
+        if (err && (err.message || err.code !== undefined)) {
+          tlsErrorDetail = `TLS 连接错误 (${err.code ?? 'unknown'}): ${err.message || '握手失败'}`;
+        }
+        this.inbox.fail();
+      });
       await tls.connect({address:{address:lease.host,port:lease.port,family:lease.host.includes(':') ? 2 : 1},
         secureOptions:{cert:fileIo.readTextSync(certPath),key:fileIo.readTextSync(keyPath)}, skipRemoteValidation:true,timeout:5000});
       this.ensureOpen();
       const remote = await tls.getRemoteCertificate();
-      const der = remote.encodingFormat === 1 ? CryptoUtil.pemToDer(StringUtil.uint8ArrayToString(remote.data)) : remote.data;
-      if (CryptoUtil.base64Encode(der) !== lease.certificate) throw new Error('主机证书与配对记录不符。');
+      const der = extractRemoteCertificateDer(remote);
+      verifyDerCertificateValidity(der);
+      if (CryptoUtil.base64Encode(der) !== pinnedCert) throw new Error('主机证书与配对记录不符。');
       this.ensureOpen();
       const backendHeader = preferredBackend
         ? '\r\nX-PiuLink-Microphone-Backend: ' + preferredBackend
@@ -123,7 +161,12 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
       const until = Date.now()+25000;
       let head = '';
       while (!head.endsWith('\r\n\r\n')) {
-        const part = await this.inbox.take(1,until);
+        let part: Uint8Array;
+        try {
+          part = await this.inbox.take(1,until);
+        } catch (readErr) {
+          throw new Error(tlsErrorDetail || ((readErr as Error).message || '读取主机麦克风回执失败。'));
+        }
         if (head.length >= 8192 || (part[0] < 32 && part[0] !== 13 && part[0] !== 10) || part[0] > 126)
           throw new Error('主机的麦克风回执无效。');
         head += String.fromCharCode(part[0]);
@@ -146,7 +189,10 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
       this.monitor();
       return true;
     } catch (error) {
-      if (!this.closed) this.stop((error as Error).message || '麦克风连接失败。');
+      const reason = tlsErrorDetail && !(error instanceof Error && error.message && error.message.includes('证书'))
+        ? tlsErrorDetail
+        : UsbCompanionMicrophone.classifyStartError(error as Object);
+      if (!this.closed) this.stop(reason);
       return false;
     }
   }

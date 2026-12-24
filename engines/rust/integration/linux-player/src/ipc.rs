@@ -42,6 +42,50 @@ pub fn encode_dropped_files_event(paths: &[String], drop_nx: f32, drop_ny: f32) 
     Some(line)
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplaySelectPayload {
+    pub display_index: i32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplaySelectIpcMessage {
+    pub protocol_version: u8,
+    pub select_display: DisplaySelectPayload,
+}
+
+pub fn encode_display_select_event(display_index: i32) -> Option<Vec<u8>> {
+    let msg = DisplaySelectIpcMessage {
+        protocol_version: 1,
+        select_display: DisplaySelectPayload { display_index },
+    };
+    let mut line = serde_json::to_vec(&msg).ok()?;
+    line.push(b'\n');
+    Some(line)
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlErrorIpcMessage<'a> {
+    pub protocol_version: u8,
+    pub error: &'a str,
+    pub command: &'a str,
+    pub detail: &'a str,
+}
+
+pub fn encode_control_error_event(command: &str, detail: &str) -> Option<Vec<u8>> {
+    let msg = ControlErrorIpcMessage {
+        protocol_version: 1,
+        error: "control_failed",
+        command,
+        detail,
+    };
+    let mut line = serde_json::to_vec(&msg).ok()?;
+    line.push(b'\n');
+    Some(line)
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlMessage {
@@ -110,15 +154,59 @@ pub fn parse_control_line(line: &[u8]) -> Option<IpcCommand> {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+const MAX_IPC_LINE_BYTES: usize = 65_536;
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn process_ipc_chunk(
+    pending: &mut Vec<u8>,
+    discarding_oversize: &mut bool,
+    chunk: &[u8],
+    out: &mut Vec<IpcCommand>,
+) {
+    let mut slice = chunk;
+    if *discarding_oversize {
+        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            *discarding_oversize = false;
+            slice = &slice[nl + 1..];
+        } else {
+            return;
+        }
+    }
+    if pending.len() + slice.len() > MAX_IPC_LINE_BYTES {
+        pending.clear();
+        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            *discarding_oversize = false;
+            slice = &slice[nl + 1..];
+            if slice.len() > MAX_IPC_LINE_BYTES {
+                *discarding_oversize = true;
+                return;
+            }
+        } else {
+            *discarding_oversize = true;
+            return;
+        }
+    }
+    pending.extend_from_slice(slice);
+    while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+        let line: Vec<u8> = pending.drain(..=pos).collect();
+        if let Some(cmd) = parse_control_line(&line) {
+            out.push(cmd);
+        }
+    }
+}
+
 #[cfg(unix)]
 mod unix_ipc {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{ErrorKind, Read, Write};
     use std::os::unix::net::UnixStream;
 
     pub struct IpcBridge {
         stream: UnixStream,
         pending: Vec<u8>,
+        discarding_oversize_line: bool,
+        closed: bool,
     }
 
     impl IpcBridge {
@@ -128,42 +216,94 @@ mod unix_ipc {
             Ok(Self {
                 stream,
                 pending: Vec::new(),
+                discarding_oversize_line: false,
+                closed: false,
             })
         }
 
+        fn write_all_checked(&mut self, bytes: &[u8]) -> bool {
+            if self.closed {
+                return false;
+            }
+            match self.stream.write_all(bytes) {
+                Ok(()) => true,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::BrokenPipe
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::NotConnected
+                            | ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    self.closed = true;
+                    false
+                }
+                Err(_) => false,
+            }
+        }
+
         pub fn send_telemetry(&mut self, msg: &TelemetryMessage) {
+            if self.closed {
+                return;
+            }
             if let Ok(mut line) = serde_json::to_vec(msg) {
                 line.push(b'\n');
-                let _ = self.stream.write_all(&line);
+                let _ = self.write_all_checked(&line);
             }
         }
 
         pub fn send_dropped_files(&mut self, paths: &[String], drop_nx: f32, drop_ny: f32) -> bool {
             if let Some(line) = encode_dropped_files_event(paths, drop_nx, drop_ny) {
-                return self.stream.write_all(&line).is_ok();
+                return self.write_all_checked(&line);
             }
             false
         }
 
+        pub fn send_display_select(&mut self, display_index: i32) -> bool {
+            if let Some(line) = encode_display_select_event(display_index) {
+                return self.write_all_checked(&line);
+            }
+            false
+        }
+
+        pub fn send_control_error(&mut self, command: &str, detail: &str) -> bool {
+            if let Some(line) = encode_control_error_event(command, detail) {
+                return self.write_all_checked(&line);
+            }
+            false
+        }
+
+        pub fn is_closed(&self) -> bool {
+            self.closed
+        }
+
         pub fn poll_commands(&mut self) -> Vec<IpcCommand> {
+            if self.closed {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
             let mut buf = [0u8; 2048];
             loop {
                 match self.stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if self.pending.len() + n <= 65_536 {
-                            self.pending.extend_from_slice(&buf[..n]);
-                        }
+                    Ok(0) => {
+                        self.closed = true;
+                        break;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
-                }
-            }
-            let mut out = Vec::new();
-            while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = self.pending.drain(..=pos).collect();
-                if let Some(cmd) = parse_control_line(&line) {
-                    out.push(cmd);
+                    Ok(n) => {
+                        process_ipc_chunk(
+                            &mut self.pending,
+                            &mut self.discarding_oversize_line,
+                            &buf[..n],
+                            &mut out,
+                        );
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        self.closed = true;
+                        break;
+                    }
                 }
             }
             out
@@ -189,6 +329,18 @@ mod unix_ipc {
 
         pub fn send_dropped_files(&mut self, _paths: &[String], _drop_nx: f32, _drop_ny: f32) -> bool {
             false
+        }
+
+        pub fn send_display_select(&mut self, _display_index: i32) -> bool {
+            false
+        }
+
+        pub fn send_control_error(&mut self, _command: &str, _detail: &str) -> bool {
+            false
+        }
+
+        pub fn is_closed(&self) -> bool {
+            true
         }
 
         pub fn poll_commands(&mut self) -> Vec<IpcCommand> {
@@ -263,5 +415,22 @@ mod tests {
         let val: serde_json::Value = serde_json::from_slice(&line).expect("valid json");
         assert_eq!(val["protocolVersion"], 1);
         assert_eq!(val["sendDroppedFiles"]["paths"][0], "/tmp/report.pdf");
+    }
+
+    #[test]
+    fn oversize_ipc_line_resyncs_at_next_newline() {
+        let mut pending = Vec::new();
+        let mut discarding = false;
+        let mut out = Vec::new();
+        let huge = vec![b'x'; MAX_IPC_LINE_BYTES + 128];
+        process_ipc_chunk(&mut pending, &mut discarding, &huge, &mut out);
+        assert!(discarding);
+        assert!(pending.is_empty());
+        assert!(out.is_empty());
+
+        let tail = b"garbage_rest\n{\"protocolVersion\":1,\"command\":\"toggleStats\"}\n";
+        process_ipc_chunk(&mut pending, &mut discarding, tail, &mut out);
+        assert!(!discarding);
+        assert_eq!(out, vec![IpcCommand::ToggleStats]);
     }
 }

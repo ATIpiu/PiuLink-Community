@@ -15,13 +15,14 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    mpsc, Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::{
@@ -96,8 +97,13 @@ struct ServerState {
     players: PlayerManager,
     active_p2p_tunnels: Mutex<HashMap<String, p2p_tunnel::P2pTunnelHandle>>,
     file_queue: Arc<FileQueueWorker>,
+    picker_tokens: Mutex<HashMap<String, PathBuf>>,
     smoke_ack: Arc<Mutex<Option<SmokeAck>>>,
     on_smoke_ack: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+}
+
+fn ct_token_eq(provided: &str, expected: &str) -> bool {
+    provided.len() == expected.len() && bool::from(provided.as_bytes().ct_eq(expected.as_bytes()))
 }
 
 fn trigger_file_queue_drainer(paths: ClientPaths, worker: Arc<FileQueueWorker>) {
@@ -156,17 +162,18 @@ fn trigger_file_queue_drainer(paths: ClientPaths, worker: Arc<FileQueueWorker>) 
 
             let upload_res: Result<u64> = (|| {
                 let reg = load_registry(&paths)?;
-                let (host, companion_port) = if let Some(rec) = reg.get_by_uuid(&item.host_uuid) {
-                    let h = rec
-                        .preferred_address()
-                        .ok_or_else(|| anyhow::anyhow!("host '{}' has no address", rec.name))?;
-                    (
-                        h.to_string(),
-                        rec.companion_port.unwrap_or(DEFAULT_COMPANION_PORT),
-                    )
-                } else {
-                    (item.host_uuid.clone(), DEFAULT_COMPANION_PORT)
-                };
+                let rec = reg
+                    .get_by_uuid(&item.host_uuid)
+                    .or_else(|| reg.get_by_address(&item.host_uuid))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("host '{}' not found or not paired", item.host_uuid)
+                    })?;
+                let host = rec
+                    .preferred_address()
+                    .ok_or_else(|| anyhow::anyhow!("host '{}' has no address", rec.name))?
+                    .to_string();
+                let companion_port = rec.companion_port.unwrap_or(DEFAULT_COMPANION_PORT);
+                let pinned_fp = crate::require_pinned_host_fp(rec)?;
                 if local_host::is_self_host_address(&host) {
                     anyhow::bail!("不能连接本机作为远程主机。");
                 }
@@ -175,6 +182,7 @@ fn trigger_file_queue_drainer(paths: ClientPaths, worker: Arc<FileQueueWorker>) 
                     &host,
                     companion_port,
                     &identity,
+                    pinned_fp,
                     &PathBuf::from(&item.local_path),
                     Duration::from_secs(60),
                 )?;
@@ -260,43 +268,69 @@ pub fn start_ipc_server_with_options(
     let smoke_ack = Arc::new(Mutex::new(None));
     let on_smoke_ack: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> = Arc::new(Mutex::new(None));
 
+    let file_queue = Arc::new(FileQueueWorker::default());
     let players = PlayerManager::new();
     let drop_paths = paths.clone();
+    let drop_queue = Arc::clone(&file_queue);
     players.set_drop_handler(Arc::new(move |ev| {
-        let host = ev
+        let Ok(reg) = load_registry(&drop_paths) else {
+            return;
+        };
+        let rec = ev
             .host_uuid
             .as_deref()
-            .and_then(|uuid| {
-                load_registry(&drop_paths)
-                    .ok()
-                    .and_then(|reg| reg.get_by_uuid(uuid).and_then(|r| r.preferred_address().map(str::to_owned)))
-            })
-            .unwrap_or_else(|| {
+            .and_then(|uuid| reg.get_by_uuid(uuid))
+            .or_else(|| {
                 let raw = ev.endpoint.trim();
-                raw.rsplit_once(':')
+                let bare = raw
+                    .rsplit_once(':')
                     .filter(|(_, port)| port.parse::<u16>().is_ok())
-                    .map(|(h, _)| h.trim_matches(['[', ']']).to_owned())
-                    .unwrap_or_else(|| raw.to_owned())
+                    .map(|(h, _)| h.trim_matches(['[', ']']))
+                    .unwrap_or(raw);
+                reg.get_by_address(bare)
             });
+        let Some(rec) = rec else {
+            crate::append_client_log(&format!(
+                "drop-upload[{}] rejected: no paired host record for {}",
+                ev.session_id, ev.endpoint
+            ));
+            return;
+        };
+        let Some(host) = rec.preferred_address().map(str::to_owned) else {
+            return;
+        };
         if host.is_empty() || local_host::is_self_host_address(&host) {
             return;
         }
+        let Ok(pinned_fp) = crate::require_pinned_host_fp(rec) else {
+            crate::append_client_log(&format!(
+                "drop-upload[{}] rejected: host '{}' lacks pinned TLS certificate",
+                ev.session_id, rec.name
+            ));
+            return;
+        };
+        let companion_port = rec.companion_port.unwrap_or(DEFAULT_COMPANION_PORT);
         let Ok(identity) = gamestream::ClientIdentity::load_or_create(&drop_paths.identity_dir()) else {
             return;
         };
-        let host_uuid = ev.host_uuid.unwrap_or_else(|| host.clone());
+        let host_uuid = rec.uuid.clone();
         for raw_path in ev.paths {
             let local_path = PathBuf::from(&raw_path);
-            let mut store = files::FileTransferStore::load(&drop_paths.files_file()).unwrap_or_default();
-            let item_id = store.enqueue_send(&host_uuid, &local_path).ok().map(|item| {
-                store.mark_in_progress(&item.id);
-                let _ = store.save(&drop_paths.files_file());
-                item.id
-            });
+            let item_id = {
+                let _guard = drop_queue.store_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut store =
+                    files::FileTransferStore::load(&drop_paths.files_file()).unwrap_or_default();
+                store.enqueue_send(&host_uuid, &local_path).ok().map(|item| {
+                    store.mark_in_progress(&item.id);
+                    let _ = store.save(&drop_paths.files_file());
+                    item.id
+                })
+            };
             match companion::upload_dropped_transfer_file(
                 &host,
-                DEFAULT_COMPANION_PORT,
+                companion_port,
                 &identity,
+                pinned_fp,
                 &local_path,
                 ev.drop_nx,
                 ev.drop_ny,
@@ -304,6 +338,9 @@ pub fn start_ipc_server_with_options(
             ) {
                 Ok(uploaded) => {
                     if let Some(id) = item_id {
+                        let _guard = drop_queue.store_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut store =
+                            files::FileTransferStore::load(&drop_paths.files_file()).unwrap_or_default();
                         store.mark_completed(&id, uploaded.size_bytes);
                         let _ = store.save(&drop_paths.files_file());
                     }
@@ -314,6 +351,9 @@ pub fn start_ipc_server_with_options(
                 }
                 Err(err) => {
                     if let Some(id) = item_id {
+                        let _guard = drop_queue.store_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut store =
+                            files::FileTransferStore::load(&drop_paths.files_file()).unwrap_or_default();
                         store.mark_failed(&id, err.to_string());
                         let _ = store.save(&drop_paths.files_file());
                     }
@@ -327,7 +367,59 @@ pub fn start_ipc_server_with_options(
         }
     }));
 
-    let file_queue = Arc::new(FileQueueWorker::default());
+    let display_paths = paths.clone();
+    players.set_display_select_handler(Arc::new(move |ev| {
+        let Ok(reg) = load_registry(&display_paths) else {
+            return;
+        };
+        let rec = ev
+            .host_uuid
+            .as_deref()
+            .and_then(|uuid| reg.get_by_uuid(uuid))
+            .or_else(|| {
+                let raw = ev.endpoint.trim();
+                let bare = raw
+                    .rsplit_once(':')
+                    .filter(|(_, port)| port.parse::<u16>().is_ok())
+                    .map(|(h, _)| h.trim_matches(['[', ']']))
+                    .unwrap_or(raw);
+                reg.get_by_address(bare)
+            });
+        let Some(rec) = rec else {
+            return;
+        };
+        let Some(host) = rec.preferred_address() else {
+            return;
+        };
+        if local_host::is_self_host_address(host) {
+            return;
+        }
+        let Ok(pinned_fp) = crate::require_pinned_host_fp(rec) else {
+            return;
+        };
+        let Ok(identity) = gamestream::ClientIdentity::load_or_create(&display_paths.identity_dir()) else {
+            return;
+        };
+        let Ok(dev_key) = crate::device_access::DeviceKey::load_or_create(&display_paths.identity_dir()) else {
+            return;
+        };
+        let companion_port = rec.companion_port.unwrap_or(DEFAULT_COMPANION_PORT);
+        if let Err(err) = companion::select_host_display_by_index(
+            host,
+            companion_port,
+            &identity,
+            pinned_fp,
+            &dev_key,
+            ev.display_index,
+            Duration::from_secs(8),
+        ) {
+            crate::append_client_log(&format!(
+                "display-select[{}] idx={} failed: {err}",
+                ev.session_id, ev.display_index
+            ));
+        }
+    }));
+
     let state = Arc::new(ServerState {
         paths: paths.clone(),
         token: token.clone(),
@@ -336,22 +428,50 @@ pub fn start_ipc_server_with_options(
         players,
         active_p2p_tunnels: Mutex::new(HashMap::new()),
         file_queue: file_queue.clone(),
+        picker_tokens: Mutex::new(HashMap::new()),
         smoke_ack: smoke_ack.clone(),
         on_smoke_ack: on_smoke_ack.clone(),
     });
-    if files::FileTransferStore::load(&paths.files_file())
-        .ok()
-        .is_some_and(|s| {
-            s.items.iter().any(|i| {
-                i.direction == files::TransferDirection::Send
-                    && i.state == files::TransferState::Queued
+    if {
+        let _guard = file_queue.store_lock.lock().unwrap_or_else(|e| e.into_inner());
+        files::FileTransferStore::load(&paths.files_file())
+            .ok()
+            .is_some_and(|s| {
+                s.items.iter().any(|i| {
+                    i.direction == files::TransferDirection::Send
+                        && i.state == files::TransferState::Queued
+                })
             })
-        })
-    {
+    } {
         trigger_file_queue_drainer(paths, file_queue);
     }
     let shutdown_clone = shutdown.clone();
     let url = format!("http://127.0.0.1:{port}/?token={token}");
+
+    const IPC_WORKERS: usize = 12;
+    const IPC_QUEUE_CAP: usize = 64;
+    let (conn_tx, conn_rx) = mpsc::sync_channel::<TcpStream>(IPC_QUEUE_CAP);
+    let shared_rx = Arc::new(Mutex::new(conn_rx));
+    let mut workers = Vec::with_capacity(IPC_WORKERS);
+    for idx in 0..IPC_WORKERS {
+        let rx_clone = Arc::clone(&shared_rx);
+        let st_clone = Arc::clone(&state);
+        if let Ok(w) = thread::Builder::new()
+            .name(format!("piulink-ipc-worker-{idx}"))
+            .spawn(move || loop {
+                let next_stream = {
+                    let guard = rx_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.recv()
+                };
+                let Ok(stream) = next_stream else {
+                    break;
+                };
+                let _ = handle_connection(stream, &st_clone);
+            })
+        {
+            workers.push(w);
+        }
+    }
 
     let handle = thread::spawn(move || {
         for incoming in listener.incoming() {
@@ -365,10 +485,15 @@ pub fn start_ipc_server_with_options(
                 }
                 continue;
             };
-            let st = state.clone();
-            thread::spawn(move || {
-                let _ = handle_connection(stream, &st);
-            });
+            if let Err(mpsc::TrySendError::Full(mut s) | mpsc::TrySendError::Disconnected(mut s)) =
+                conn_tx.try_send(stream)
+            {
+                let _ = write_http(&mut s, 503, "text/plain", b"IPC server busy");
+            }
+        }
+        drop(conn_tx);
+        for w in workers {
+            let _ = w.join();
         }
     });
 
@@ -381,6 +506,60 @@ pub fn start_ipc_server_with_options(
         on_smoke_ack,
         thread: Some(handle),
     })
+}
+
+fn parse_http_headers(header_text: &str) -> Result<(&str, &str, usize, Option<String>), (u16, &'static [u8])> {
+    let mut lines = header_text.lines();
+    let req_line = lines.next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let target = parts.next().unwrap_or("/");
+    let version = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/1.") || parts.next().is_some() {
+        return Err((400, b"Malformed HTTP request line"));
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut x_token: Option<String> = None;
+    let mut bearer_token: Option<String> = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err((400, b"Malformed HTTP header"));
+        };
+        let kl = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if kl == "transfer-encoding" {
+            return Err((400, b"Transfer-Encoding not supported"));
+        } else if kl == "content-length" {
+            if content_length.is_some() {
+                return Err((400, b"Duplicate Content-Length header"));
+            }
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err((400, b"Invalid Content-Length header"));
+            }
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| (400u16, b"Invalid Content-Length header".as_slice()))?;
+            if parsed > 2 * 1024 * 1024 {
+                return Err((413, b"Body too large"));
+            }
+            content_length = Some(parsed);
+        } else if kl == "x-piulink-token" {
+            x_token = Some(val.to_string());
+        } else if kl == "authorization" {
+            if let Some(tok) = val
+                .strip_prefix("Bearer ")
+                .or_else(|| val.strip_prefix("bearer "))
+            {
+                bearer_token = Some(tok.trim().to_string());
+            }
+        }
+    }
+
+    Ok((method, target, content_length.unwrap_or(0), bearer_token.or(x_token)))
 }
 
 fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
@@ -407,35 +586,20 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     }
 
     let header_text = String::from_utf8_lossy(&buf[..header_end]);
-    let mut lines = header_text.lines();
-    let req_line = lines.next().unwrap_or("");
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let target = parts.next().unwrap_or("/");
-
-    let mut content_length: usize = 0;
-    let mut header_token: Option<String> = None;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if kl == "content-length" {
-                content_length = val.parse().unwrap_or(0);
-            } else if kl == "x-piulink-token" {
-                header_token = Some(val.to_string());
-            }
+    let (method, target, content_length, header_token) = match parse_http_headers(&header_text) {
+        Ok(parsed) => parsed,
+        Err((status, msg)) => {
+            write_http(&mut stream, status, "text/plain", msg)?;
+            return Ok(());
         }
-    }
+    };
 
     let mut body = buf[header_end + 4..].to_vec();
-    if content_length > 2 * 1024 * 1024 {
-        write_http(&mut stream, 413, "text/plain", b"Body too large")?;
-        return Ok(());
-    }
     while body.len() < content_length {
         let n = stream.read(&mut chunk)?;
         if n == 0 {
-            break;
+            write_http(&mut stream, 400, "text/plain", b"Truncated HTTP request body")?;
+            return Ok(());
         }
         body.extend_from_slice(&chunk[..n]);
     }
@@ -444,14 +608,18 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let query_token = query.split('&').find_map(|kv| kv.strip_prefix("token="));
 
-    // Static assets (index requires query token; theme.css is public on loopback)
+    // Static assets (index requires header or launch query token with constant-time verify)
     if method == "GET" && path == "/theme.css" {
         let css = ui_assets::app_stylesheet();
         write_http(&mut stream, 200, "text/css; charset=utf-8", css.as_bytes())?;
         return Ok(());
     }
     if method == "GET" && path == "/" {
-        if query_token != Some(state.token.as_str()) {
+        let authed = header_token
+            .as_deref()
+            .is_some_and(|t| ct_token_eq(t, &state.token))
+            || query_token.is_some_and(|t| ct_token_eq(t, &state.token));
+        if !authed {
             write_http(&mut stream, 403, "text/plain", b"Forbidden")?;
             return Ok(());
         }
@@ -468,7 +636,10 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     }
 
     if let Some(api_path) = path.strip_prefix("/api/") {
-        if header_token.as_deref() != Some(state.token.as_str()) {
+        if !header_token
+            .as_deref()
+            .is_some_and(|t| ct_token_eq(t, &state.token))
+        {
             write_json(&mut stream, 403, &json!({ "error": "unauthorized IPC token" }))?;
             return Ok(());
         }
@@ -511,27 +682,8 @@ fn resolve_transfer_target(
     state: &ServerState,
     body: &Value,
     query: &str,
-) -> Result<(String, String, u16)> {
-    let companion_port =
-        parse_valid_port(body.get("companionPort"), "companionPort")?.unwrap_or(DEFAULT_COMPANION_PORT);
-
-    if let Some(direct_host) = body
-        .get("host")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if local_host::is_self_host_address(direct_host) {
-            anyhow::bail!("不能连接本机作为远程主机。");
-        }
-        let uuid = body
-            .get("hostUuid")
-            .and_then(Value::as_str)
-            .unwrap_or(direct_host)
-            .to_string();
-        return Ok((uuid, direct_host.to_string(), companion_port));
-    }
-
+) -> Result<(String, String, u16, [u8; 32])> {
+    let reg = load_registry(&state.paths)?;
     let query_uuid = query
         .split('&')
         .find_map(|kv| kv.strip_prefix("hostUuid="))
@@ -543,10 +695,17 @@ fn resolve_transfer_target(
         .filter(|s| !s.is_empty())
         .or(query_uuid);
 
-    let reg = load_registry(&state.paths)?;
     let rec = if let Some(uuid) = host_uuid {
         reg.get_by_uuid(uuid)
             .ok_or_else(|| anyhow::anyhow!("host '{uuid}' not found"))?
+    } else if let Some(direct_host) = body
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        reg.get_by_address(direct_host)
+            .ok_or_else(|| anyhow::anyhow!("host '{direct_host}' is not paired/saved"))?
     } else {
         reg.list()
             .into_iter()
@@ -559,7 +718,11 @@ fn resolve_transfer_target(
     if local_host::is_self_host_address(host) {
         anyhow::bail!("不能连接本机作为远程主机。");
     }
-    Ok((rec.uuid.clone(), host.to_string(), companion_port))
+    let pinned_fp = crate::require_pinned_host_fp(rec)?;
+    let companion_port = parse_valid_port(body.get("companionPort"), "companionPort")?
+        .or(rec.companion_port)
+        .unwrap_or(DEFAULT_COMPANION_PORT);
+    Ok((rec.uuid.clone(), host.to_string(), companion_port, pinned_fp))
 }
 
 fn dispatch_api(
@@ -911,6 +1074,7 @@ fn dispatch_api(
                 .get_by_uuid(uuid)
                 .ok_or_else(|| anyhow::anyhow!("host '{uuid}' not found"))?;
             crate::guard_app_list_fetch(rec)?;
+            let pinned_fp = crate::require_pinned_host_fp(rec)?;
             let host = rec
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("host has no address"))?;
@@ -918,16 +1082,12 @@ fn dispatch_api(
                 anyhow::bail!("不能连接本机作为远程主机。");
             }
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
-            let pinned_fp = rec
-                .server_cert_pem
-                .as_deref()
-                .and_then(gamestream::cert_pem_fingerprint_bytes);
             let apps = gamestream::fetch_app_list(
                 host,
                 rec.http_port,
                 rec.https_port,
                 &identity,
-                pinned_fp,
+                Some(pinned_fp),
                 Duration::from_secs(5),
             )?;
             Ok(json!({ "apps": apps }))
@@ -938,23 +1098,28 @@ fn dispatch_api(
             let rec = reg
                 .get_by_uuid(uuid)
                 .ok_or_else(|| anyhow::anyhow!("host '{uuid}' not found"))?;
+            let pinned_fp = crate::require_pinned_host_fp(rec)?;
             let host = rec
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("host has no address"))?;
             if local_host::is_self_host_address(host) {
                 anyhow::bail!("不能连接本机作为远程主机。");
             }
+            let companion_port = rec.companion_port.unwrap_or(DEFAULT_COMPANION_PORT);
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
-            let inv = companion::fetch_companion_displays_mtls(
+            let inv = companion::fetch_companion_displays_http_mtls(
                 host,
-                DEFAULT_COMPANION_PORT,
+                companion_port,
                 &identity,
+                pinned_fp,
                 Duration::from_secs(5),
             )
             .or_else(|_| {
-                companion::fetch_companion_displays(
+                companion::fetch_companion_displays_mtls(
                     host,
-                    DEFAULT_COMPANION_PORT,
+                    companion_port,
+                    &identity,
+                    pinned_fp,
                     Duration::from_secs(5),
                 )
             })?;
@@ -968,6 +1133,7 @@ fn dispatch_api(
             let rec = reg
                 .get_by_uuid(uuid)
                 .ok_or_else(|| anyhow::anyhow!("host '{uuid}' not found"))?;
+            let pinned_fp = crate::require_pinned_host_fp(rec)?;
             let host = rec
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("host has no address"))?;
@@ -981,10 +1147,6 @@ fn dispatch_api(
                 .smart_super_screen
                 .unwrap_or(ui_prefs.smart_super_screen);
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
-            let pinned_fp = rec
-                .server_cert_pem
-                .as_deref()
-                .and_then(gamestream::cert_pem_fingerprint_bytes);
             let companion_port = rec.companion_port.unwrap_or(DEFAULT_COMPANION_PORT);
             let prepared_id =
                 crate::device_access::DeviceKey::load_or_create(&state.paths.identity_dir())
@@ -994,6 +1156,7 @@ fn dispatch_api(
                             host,
                             companion_port,
                             &identity,
+                            pinned_fp,
                             &dev_key,
                             prefs.preferred_display_id.as_deref(),
                             smart_super_screen,
@@ -1019,7 +1182,7 @@ fn dispatch_api(
                 &prefs,
                 live_client_size,
                 &identity,
-                pinned_fp,
+                Some(pinned_fp),
                 prepared_id.as_deref(),
                 Duration::from_secs(8),
             )?;
@@ -1253,23 +1416,55 @@ fn dispatch_api(
             }
             Ok(json!({ "id": id, "removed": removed }))
         }
-        "ssh/exec" => {
+        "ssh/probe-host-key" => {
             let id = body["id"].as_str().unwrap_or("");
-            let cmd = body["command"].as_str().unwrap_or("");
             let store = ssh::SshStore::load(&state.paths.ssh_file())?;
             let prof = store
                 .get(id)
                 .ok_or_else(|| anyhow::anyhow!("SSH profile '{id}' not found"))?;
-            let res = ssh::run_ssh_command(prof, cmd)?;
+            let info = ssh::probe_ssh_host_key(&prof.host, prof.port)?;
+            Ok(serde_json::to_value(info)?)
+        }
+        "ssh/trust-host-key" => {
+            let id = body["id"].as_str().unwrap_or("");
+            let fp = body["fingerprint"].as_str().unwrap_or("");
+            let mut store = ssh::SshStore::load(&state.paths.ssh_file())?;
+            let prof = store
+                .get_mut(id)
+                .ok_or_else(|| anyhow::anyhow!("SSH profile '{id}' not found"))?;
+            let info = ssh::confirm_and_pin_host_key(
+                prof,
+                &state.paths.ssh_known_hosts_file(),
+                fp,
+            )?;
+            store.save(&state.paths.ssh_file())?;
+            Ok(serde_json::to_value(info)?)
+        }
+        "ssh/exec" => {
+            let id = body["id"].as_str().unwrap_or("");
+            let action = body.get("action").and_then(Value::as_str);
+            let raw_cmd = body.get("command").and_then(Value::as_str).unwrap_or("");
+            let store = ssh::SshStore::load(&state.paths.ssh_file())?;
+            let prof = store
+                .get(id)
+                .ok_or_else(|| anyhow::anyhow!("SSH profile '{id}' not found"))?;
+            let effective_cmd = resolve_ipc_ssh_command(prof, action, raw_cmd)?;
+            let res = ssh::run_ssh_command_pinned(
+                prof,
+                &effective_cmd,
+                &state.paths.ssh_known_hosts_file(),
+            )?;
             Ok(serde_json::to_value(res)?)
         }
         "files/roots" => {
-            let (host_uuid, host, companion_port) = resolve_transfer_target(state, body, query)?;
+            let (host_uuid, host, companion_port, pinned_fp) =
+                resolve_transfer_target(state, body, query)?;
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
             let roots = companion::fetch_transfer_roots(
                 &host,
                 companion_port,
                 &identity,
+                pinned_fp,
                 Duration::from_secs(10),
             )?;
             Ok(json!({
@@ -1279,6 +1474,11 @@ fn dispatch_api(
             }))
         }
         "files/queue" => {
+            let _guard = state
+                .file_queue
+                .store_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let store = files::FileTransferStore::load(&state.paths.files_file())?;
             Ok(serde_json::to_value(store)?)
         }
@@ -1291,7 +1491,7 @@ fn dispatch_api(
                     .is_some_and(|p| !p.is_empty())
             {
                 let remote_path = body["path"].as_str().unwrap_or("").trim();
-                let (host_uuid, host, companion_port) =
+                let (host_uuid, host, companion_port, pinned_fp) =
                     resolve_transfer_target(state, body, query)?;
                 let identity =
                     gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
@@ -1299,6 +1499,7 @@ fn dispatch_api(
                     &host,
                     companion_port,
                     &identity,
+                    pinned_fp,
                     remote_path,
                     Duration::from_secs(10),
                 )?;
@@ -1311,8 +1512,28 @@ fn dispatch_api(
                     "truncated": listed.truncated,
                 }));
             }
+            let _guard = state
+                .file_queue
+                .store_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let store = files::FileTransferStore::load(&state.paths.files_file())?;
             Ok(serde_json::to_value(store)?)
+        }
+        "files/pick" => {
+            let picked = pick_local_upload_file_os_dialog()?;
+            let token = Uuid::new_v4().to_string();
+            if let Ok(mut map) = state.picker_tokens.lock() {
+                if map.len() > 128 {
+                    map.clear();
+                }
+                map.insert(token.clone(), picked.clone());
+            }
+            Ok(json!({
+                "ok": true,
+                "pathToken": token,
+                "localPath": picked.to_string_lossy().to_string(),
+            }))
         }
         "files/download" => {
             let remote_path = body
@@ -1322,33 +1543,41 @@ fn dispatch_api(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("remotePath is required"))?;
-            let (host_uuid, host, companion_port) = resolve_transfer_target(state, body, query)?;
-            let dest_dir = body
-                .get("destDir")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(files::default_download_dir);
+            let (host_uuid, host, companion_port, pinned_fp) =
+                resolve_transfer_target(state, body, query)?;
+            let dest_dir = resolve_safe_download_dest_dir(
+                body.get("destDir").and_then(Value::as_str),
+            )?;
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
             let downloaded = companion::download_transfer_file(
                 &host,
                 companion_port,
                 &identity,
+                pinned_fp,
                 remote_path,
                 &dest_dir,
                 Duration::from_secs(15),
             )?;
-            let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
-            let item = store.record_receive(
-                &host_uuid,
-                &downloaded.file_name,
-                &PathBuf::from(&downloaded.local_path),
-                downloaded.size_bytes,
-            );
-            if let Err(err) = store.save(&state.paths.files_file()) {
-                crate::append_client_log(&format!("[WARN] files/download store save failed: {err}"));
-            }
+            let item = {
+                let _guard = state
+                    .file_queue
+                    .store_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
+                let item = store.record_receive(
+                    &host_uuid,
+                    &downloaded.file_name,
+                    &PathBuf::from(&downloaded.local_path),
+                    downloaded.size_bytes,
+                )?;
+                if let Err(err) = store.save(&state.paths.files_file()) {
+                    crate::append_client_log(&format!(
+                        "[WARN] files/download store save failed: {err}"
+                    ));
+                }
+                item
+            };
             Ok(json!({
                 "ok": true,
                 "download": downloaded,
@@ -1362,34 +1591,61 @@ fn dispatch_api(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("localPath is required"))?;
-            let local_path = PathBuf::from(local_path_str);
-            let (host_uuid, host, companion_port) = resolve_transfer_target(state, body, query)?;
+            let path_token = body.get("pathToken").and_then(Value::as_str);
+            let local_path = validate_ipc_upload_path(
+                &PathBuf::from(local_path_str),
+                path_token,
+                &state.picker_tokens,
+            )?;
+            let (host_uuid, host, companion_port, pinned_fp) =
+                resolve_transfer_target(state, body, query)?;
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
-            let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
-            let item = store.enqueue_send(&host_uuid, &local_path)?;
-            store.mark_in_progress(&item.id);
-            if let Err(err) = store.save(&state.paths.files_file()) {
-                crate::append_client_log(&format!("[WARN] files/upload store save failed: {err}"));
-            }
+            let item = {
+                let _guard = state
+                    .file_queue
+                    .store_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
+                let item = store.enqueue_send(&host_uuid, &local_path)?;
+                store.mark_in_progress(&item.id);
+                if let Err(err) = store.save(&state.paths.files_file()) {
+                    crate::append_client_log(&format!(
+                        "[WARN] files/upload store save failed: {err}"
+                    ));
+                }
+                item
+            };
 
             match companion::upload_transfer_file(
                 &host,
                 companion_port,
                 &identity,
+                pinned_fp,
                 &local_path,
                 Duration::from_secs(15),
             ) {
                 Ok(uploaded) => {
-                    store.mark_completed(&item.id, uploaded.size_bytes);
-                    if let Err(err) = store.save(&state.paths.files_file()) {
-                        crate::append_client_log(&format!("[WARN] files/upload completion save failed: {err}"));
-                    }
-                    let updated = store
-                        .items
-                        .iter()
-                        .find(|i| i.id == item.id)
-                        .cloned()
-                        .unwrap_or(item);
+                    let updated = {
+                        let _guard = state
+                            .file_queue
+                            .store_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
+                        store.mark_completed(&item.id, uploaded.size_bytes);
+                        if let Err(err) = store.save(&state.paths.files_file()) {
+                            crate::append_client_log(&format!(
+                                "[WARN] files/upload completion save failed: {err}"
+                            ));
+                        }
+                        store
+                            .items
+                            .iter()
+                            .find(|i| i.id == item.id)
+                            .cloned()
+                            .unwrap_or(item)
+                    };
                     Ok(json!({
                         "ok": true,
                         "upload": uploaded,
@@ -1397,9 +1653,19 @@ fn dispatch_api(
                     }))
                 }
                 Err(err) => {
-                    store.mark_failed(&item.id, err.to_string());
-                    if let Err(save_err) = store.save(&state.paths.files_file()) {
-                        crate::append_client_log(&format!("[WARN] files/upload failure save failed: {save_err}"));
+                    let _guard = state
+                        .file_queue
+                        .store_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Ok(mut store) = files::FileTransferStore::load(&state.paths.files_file())
+                    {
+                        store.mark_failed(&item.id, err.to_string());
+                        if let Err(save_err) = store.save(&state.paths.files_file()) {
+                            crate::append_client_log(&format!(
+                                "[WARN] files/upload failure save failed: {save_err}"
+                            ));
+                        }
                     }
                     Err(err)
                 }
@@ -1431,36 +1697,72 @@ fn dispatch_api(
                 .and_then(Value::as_f64)
                 .map(|v| (v as f32).clamp(0.0, 1.0))
                 .unwrap_or(-1.0);
-            let (host_uuid, host, companion_port) = resolve_transfer_target(state, body, query)?;
+            let (host_uuid, host, companion_port, pinned_fp) =
+                resolve_transfer_target(state, body, query)?;
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
-            let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
             let mut uploads = Vec::new();
-            for local_path in paths {
-                let item = store.enqueue_send(&host_uuid, &local_path)?;
-                store.mark_in_progress(&item.id);
-                if let Err(err) = store.save(&state.paths.files_file()) {
-                    crate::append_client_log(&format!("[WARN] files/drop-upload store save failed: {err}"));
-                }
+            for raw_local_path in paths {
+                let local_path =
+                    validate_ipc_upload_path(&raw_local_path, None, &state.picker_tokens)?;
+                let item = {
+                    let _guard = state
+                        .file_queue
+                        .store_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mut store = files::FileTransferStore::load(&state.paths.files_file())?;
+                    let item = store.enqueue_send(&host_uuid, &local_path)?;
+                    store.mark_in_progress(&item.id);
+                    if let Err(err) = store.save(&state.paths.files_file()) {
+                        crate::append_client_log(&format!(
+                            "[WARN] files/drop-upload store save failed: {err}"
+                        ));
+                    }
+                    item
+                };
                 match companion::upload_dropped_transfer_file(
                     &host,
                     companion_port,
                     &identity,
+                    pinned_fp,
                     &local_path,
                     drop_nx,
                     drop_ny,
                     Duration::from_secs(15),
                 ) {
                     Ok(uploaded) => {
-                        store.mark_completed(&item.id, uploaded.size_bytes);
-                        if let Err(err) = store.save(&state.paths.files_file()) {
-                            crate::append_client_log(&format!("[WARN] files/drop-upload completion save failed: {err}"));
+                        let _guard = state
+                            .file_queue
+                            .store_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Ok(mut store) =
+                            files::FileTransferStore::load(&state.paths.files_file())
+                        {
+                            store.mark_completed(&item.id, uploaded.size_bytes);
+                            if let Err(err) = store.save(&state.paths.files_file()) {
+                                crate::append_client_log(&format!(
+                                    "[WARN] files/drop-upload completion save failed: {err}"
+                                ));
+                            }
                         }
                         uploads.push(uploaded);
                     }
                     Err(err) => {
-                        store.mark_failed(&item.id, err.to_string());
-                        if let Err(save_err) = store.save(&state.paths.files_file()) {
-                            crate::append_client_log(&format!("[WARN] files/drop-upload failure save failed: {save_err}"));
+                        let _guard = state
+                            .file_queue
+                            .store_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Ok(mut store) =
+                            files::FileTransferStore::load(&state.paths.files_file())
+                        {
+                            store.mark_failed(&item.id, err.to_string());
+                            if let Err(save_err) = store.save(&state.paths.files_file()) {
+                                crate::append_client_log(&format!(
+                                    "[WARN] files/drop-upload failure save failed: {save_err}"
+                                ));
+                            }
                         }
                         return Err(err);
                     }
@@ -1473,7 +1775,13 @@ fn dispatch_api(
         }
         "files/enqueue" => {
             let host_uuid = body["hostUuid"].as_str().unwrap_or("");
-            let local_path = PathBuf::from(body["localPath"].as_str().unwrap_or(""));
+            let local_path_raw = PathBuf::from(body["localPath"].as_str().unwrap_or(""));
+            let path_token = body.get("pathToken").and_then(Value::as_str);
+            let local_path = validate_ipc_upload_path(
+                &local_path_raw,
+                path_token,
+                &state.picker_tokens,
+            )?;
             let item = {
                 let _guard = state
                     .file_queue
@@ -1701,6 +2009,247 @@ fn write_notices_state_atomic(path: &std::path::Path, saved: &Value) -> Result<(
     Ok(())
 }
 
+fn safe_ssh_ops_command(action_or_cmd: &str) -> Option<&'static str> {
+    match action_or_cmd.trim() {
+        "systemInfo" | "uname" | "uname -a" => Some("uname -a"),
+        "hostname" => Some("hostname"),
+        "uptime" => Some("uptime"),
+        "diskUsage" | "df" | "df -h" => Some("df -h"),
+        "memory" | "free" | "free -h" => Some("free -h"),
+        "serviceStatus" | "systemctl --user status piulink-host.service" => {
+            Some("systemctl --user status piulink-host.service")
+        }
+        "listDir" | "ls -la" => Some("ls -la"),
+        _ => None,
+    }
+}
+
+fn confirm_ssh_command_os_dialog(profile: &ssh::SshProfile, command: &str) -> Result<()> {
+    let prompt = format!(
+        "Allow executing remote SSH command on {}@{}:{}?\n\nCommand:\n{}",
+        profile.username, profile.host, profile.port, command
+    );
+    if let Ok(status) = std::process::Command::new("zenity")
+        .args(["--question", "--title=PiuLink SSH Confirmation", "--no-markup", "--text", &prompt])
+        .status()
+    {
+        if status.success() {
+            return Ok(());
+        }
+        anyhow::bail!("SSH command rejected by user confirmation dialog");
+    }
+    if let Ok(status) = std::process::Command::new("kdialog")
+        .args(["--title", "PiuLink SSH Confirmation", "--yesno", &prompt])
+        .status()
+    {
+        if status.success() {
+            return Ok(());
+        }
+        anyhow::bail!("SSH command rejected by user confirmation dialog");
+    }
+    anyhow::bail!("arbitrary SSH commands over IPC require a native OS confirmation dialog (zenity or kdialog) or a predefined safe ops action")
+}
+
+fn resolve_ipc_ssh_command(
+    profile: &ssh::SshProfile,
+    action: Option<&str>,
+    raw_cmd: &str,
+) -> Result<String> {
+    if let Some(act) = action.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(fixed) = safe_ssh_ops_command(act) {
+            return Ok(fixed.to_string());
+        }
+        anyhow::bail!("unknown safe SSH ops action '{act}'");
+    }
+    let trimmed = raw_cmd.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        anyhow::bail!("SSH command must be non-empty and free of NUL bytes");
+    }
+    if let Some(fixed) = safe_ssh_ops_command(trimmed) {
+        return Ok(fixed.to_string());
+    }
+    confirm_ssh_command_os_dialog(profile, trimmed)?;
+    Ok(trimmed.to_string())
+}
+
+fn is_sensitive_client_path(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp {
+            if let Some(s) = seg.to_str() {
+                if s.starts_with('.') {
+                    return true;
+                }
+            }
+        }
+    }
+    const SENSITIVE_PREFIXES: &[&str] = &[
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/etc/ssh",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/root",
+    ];
+    if SENSITIVE_PREFIXES.iter().any(|p| {
+        normalized == *p || normalized.starts_with(&format!("{p}/"))
+    }) {
+        return true;
+    }
+    const SENSITIVE_SEGMENTS: &[&str] = &[
+        "/.ssh",
+        "/.gnupg",
+        "/.aws",
+        "/.kube",
+        "/.docker",
+        "/.git-credentials",
+        "/.netrc",
+        "/.npmrc",
+        "/.pypirc",
+        "/.local/share/keyrings",
+        "/.config/piulink",
+        "/.config/google-chrome",
+        "/.config/chromium",
+        "/.mozilla",
+        "/.bashrc",
+        "/.bash_profile",
+        "/.bash_history",
+        "/.zshrc",
+        "/.zsh_history",
+        "/.profile",
+    ];
+    SENSITIVE_SEGMENTS.iter().any(|s| normalized.contains(s))
+}
+
+fn safe_client_upload_roots() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    else {
+        return Vec::new();
+    };
+    ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Public"]
+        .into_iter()
+        .map(|sub| home.join(sub))
+        .filter(|p| p.is_dir())
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect()
+}
+
+fn resolve_safe_download_dest_dir(requested: Option<&str>) -> Result<PathBuf> {
+    let default_dir = files::default_download_dir();
+    std::fs::create_dir_all(&default_dir)?;
+    let canonical_default = std::fs::canonicalize(&default_dir)?;
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(canonical_default);
+    };
+    let req_path = PathBuf::from(raw);
+    if !req_path.is_absolute() || is_sensitive_client_path(&req_path) {
+        anyhow::bail!("destDir must be inside default download directory {}", canonical_default.display());
+    }
+    if req_path.exists() {
+        let meta = std::fs::symlink_metadata(&req_path)?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("destDir must not be a symlink");
+        }
+        let canon = std::fs::canonicalize(&req_path)?;
+        if !canon.starts_with(&canonical_default) {
+            anyhow::bail!("destDir must stay inside {}", canonical_default.display());
+        }
+        return Ok(canon);
+    }
+    if let Some(parent) = req_path.parent() {
+        if parent.exists() {
+            let canon_parent = std::fs::canonicalize(parent)?;
+            if canon_parent.starts_with(&canonical_default) {
+                if let Some(name) = req_path.file_name() {
+                    if !name.to_string_lossy().starts_with('.') {
+                        return Ok(canon_parent.join(name));
+                    }
+                }
+            }
+        }
+    }
+    anyhow::bail!("destDir must stay inside {}", canonical_default.display());
+}
+
+fn validate_ipc_upload_path(
+    raw_path: &Path,
+    path_token: Option<&str>,
+    picker_tokens: &Mutex<HashMap<String, PathBuf>>,
+) -> Result<PathBuf> {
+    if let Some(tok) = path_token.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(mut map) = picker_tokens.lock() {
+            if let Some(approved_path) = map.remove(tok) {
+                if is_sensitive_client_path(&approved_path) {
+                    anyhow::bail!("refusing to upload sensitive path");
+                }
+                let meta = std::fs::symlink_metadata(&approved_path)?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    anyhow::bail!("selected path is not a regular file");
+                }
+                return Ok(approved_path);
+            }
+        }
+        anyhow::bail!("invalid or expired upload pathToken");
+    }
+    if !raw_path.is_absolute() || is_sensitive_client_path(raw_path) {
+        anyhow::bail!(
+            "upload path '{}' is outside allowed shared directories or points to a sensitive path; use native file picker",
+            raw_path.display()
+        );
+    }
+    let meta = std::fs::symlink_metadata(raw_path)
+        .with_context(|| format!("stat upload file {}", raw_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        anyhow::bail!("upload path must be a regular non-symlink file");
+    }
+    let canon = std::fs::canonicalize(raw_path)?;
+    if is_sensitive_client_path(&canon) {
+        anyhow::bail!("refusing to upload sensitive path");
+    }
+    let allowed_roots = safe_client_upload_roots();
+    if !allowed_roots.iter().any(|r| canon.starts_with(r)) {
+        anyhow::bail!(
+            "upload path must be inside Desktop/Documents/Downloads/Pictures/Videos/Public or selected via native file picker"
+        );
+    }
+    Ok(canon)
+}
+
+fn pick_local_upload_file_os_dialog() -> Result<PathBuf> {
+    if let Ok(out) = std::process::Command::new("zenity")
+        .args(["--file-selection", "--title=Select File to Upload"])
+        .output()
+    {
+        if out.status.success() {
+            let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+        anyhow::bail!("file picker cancelled");
+    }
+    if let Ok(out) = std::process::Command::new("kdialog")
+        .args(["--getopenfilename", "."])
+        .output()
+    {
+        if out.status.success() {
+            let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+        anyhow::bail!("file picker cancelled");
+    }
+    anyhow::bail!("native file picker requires zenity or kdialog")
+}
+
 fn write_json(stream: &mut TcpStream, status: u16, val: &Value) -> Result<()> {
     let body = serde_json::to_vec(val)?;
     write_http(stream, status, "application/json; charset=utf-8", &body)
@@ -1714,10 +2263,11 @@ fn write_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u
         404 => "Not Found",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -1865,6 +2415,7 @@ mod tests {
             players: PlayerManager::new(),
             active_p2p_tunnels: Mutex::new(HashMap::new()),
             file_queue: Arc::new(FileQueueWorker::default()),
+            picker_tokens: Mutex::new(HashMap::new()),
             smoke_ack: Arc::new(Mutex::new(None)),
             on_smoke_ack: Arc::new(Mutex::new(None)),
         };
@@ -1947,5 +2498,58 @@ mod tests {
         assert_eq!(b.lock_on_disconnect, Some(true));
 
         let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn http_header_parser_rejects_duplicate_content_length_and_chunked_encoding() {
+        assert!(parse_http_headers(
+            "POST /api/hosts HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n"
+        )
+        .is_err());
+        assert!(parse_http_headers(
+            "POST /api/hosts HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n"
+        )
+        .is_err());
+        assert!(parse_http_headers(
+            "POST /api/hosts HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n"
+        )
+        .is_err());
+        let ok = parse_http_headers(
+            "POST /api/hosts HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok123\r\nContent-Length: 5\r\n"
+        )
+        .unwrap();
+        assert_eq!(ok.2, 5);
+        assert_eq!(ok.3.as_deref(), Some("tok123"));
+    }
+
+    #[test]
+    fn ipc_ssh_and_file_security_boundaries_reject_arbitrary_exec_and_sensitive_paths() {
+        let prof = ssh::SshProfile {
+            id: "1".into(),
+            name: "s".into(),
+            host: "10.0.0.5".into(),
+            port: 22,
+            username: "u".into(),
+            identity_file: None,
+            host_key_fingerprint: None,
+        };
+        assert_eq!(
+            resolve_ipc_ssh_command(&prof, Some("systemInfo"), "").unwrap(),
+            "uname -a"
+        );
+        assert!(resolve_ipc_ssh_command(&prof, Some("rmRf"), "").is_err());
+        assert!(is_sensitive_client_path(Path::new("/home/alice/.ssh/id_ed25519")));
+        assert!(is_sensitive_client_path(Path::new("/home/alice/.kube/config")));
+        assert!(is_sensitive_client_path(Path::new("/etc/shadow")));
+        assert!(resolve_safe_download_dest_dir(Some("/etc")).is_err());
+        assert!(resolve_safe_download_dest_dir(None).is_ok());
+
+        let tokens = Mutex::new(HashMap::new());
+        assert!(validate_ipc_upload_path(
+            Path::new("/etc/shadow"),
+            None,
+            &tokens
+        )
+        .is_err());
     }
 }

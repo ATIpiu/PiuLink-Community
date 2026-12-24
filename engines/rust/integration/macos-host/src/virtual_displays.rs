@@ -481,6 +481,18 @@ fn create(
         .and_then(|id| id.parse::<u32>().ok())
         .filter(|id| *id != 0)
         .ok_or(ErrorKind::InvalidData)?;
+    if let Some(stdout) = helper.stdout.as_mut() {
+        let mut extra = [0u8; 1];
+        loop {
+            match stdout.read(&mut extra) {
+                Ok(0) => return Err(ErrorKind::BrokenPipe.into()),
+                Ok(_) => return Err(ErrorKind::InvalidData.into()),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
     if helper.child.try_wait()?.is_some() {
         return Err(ErrorKind::BrokenPipe.into());
     }
