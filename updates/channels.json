@@ -1,11 +1,12 @@
 {
   "android-client": {
-    "version": "0.7.3",
-    "tag": "v0.7.3",
-    "name": "PiuLink-v0.7.3-android-universal.apk",
-    "bytes": 17452425,
-    "sha256": "c8a538eec14d53e45f9bf0f29329b4fcc81a4228afb923662a751f541f59bf07",
-    "mapSha256": "847824d8ad96f822514cbba8423049b572b1d39fe4f56ecbad6cfe6bad76ee0e"
+    "version": "0.7.4",
+    "tag": "v0.7.4",
+    "name": "PiuLink-v0.7.4-android-universal.apk",
+    "bytes": 17562473,
+    "sha256": "14430897675ffd4d5fc72857bbaff8eaf3cf1dba3a820e9c19f8ecbf61cdc827",
+    "mapSha256": "83ea5fad74dd0db505a0750b00fee392d90665b8cfe605a899055c37e1780412",
+    "minCompatibleProtocolVersion": "0.7.0"
   },
   "android-arm64": {
     "version": "0.7.3",
@@ -16,12 +17,13 @@
     "mapSha256": "178b0328cf863f7d781f5bce319cdbba58cc029a0d9af97f423c590a12b0f734"
   },
   "mac-arm64": {
-    "version": "0.7.3",
-    "tag": "v0.7.3",
-    "name": "PiuLink-v0.7.3-macos-arm64-unsigned.zip",
-    "bytes": 8468646,
-    "sha256": "5fbc69786b5a5bcffc47d20d05c554176f727452dd71d67d963fc1594da463e6",
-    "mapSha256": "bd109c08c857fe98343296401742afff5ee536cb36d0b2e52b7919a1dac80646"
+    "version": "0.7.4",
+    "tag": "v0.7.4",
+    "name": "PiuLink-v0.7.4-macos-arm64-unsigned.zip",
+    "bytes": 8581869,
+    "sha256": "0fc17bdcccd27004dc6eaa5ff3463a4262ac30acf56326f7dd60dbe0603ff108",
+    "mapSha256": "c44239fba8585fdc66bdfb58216809ee088adc5c29c9e78baf2f718cde97b85f",
+    "minCompatibleProtocolVersion": "0.7.0"
   },
   "mac-x64": {
     "version": "0.7.3",
@@ -112,12 +114,13 @@
     "mapSha256": "90117e54067a5102c2fd358ff2c853270f0d1f0ba092e8ae952e4026a8b50027"
   },
   "linux-suite": {
-    "version": "0.7.3",
-    "tag": "v0.7.3",
-    "name": "PiuLink-v0.7.3-linux-amd64.deb",
-    "bytes": 3388264,
-    "sha256": "914df6833ab6f71ce8c1262b90a52152f3c5839ed64ca7dc23d7a02de676c857",
-    "mapSha256": "8a14ed2972c5a00469e9c3c5d2fca8e1064751c3e63da3da484dc7b2ea8e6b5e"
+    "version": "0.7.4",
+    "tag": "v0.7.4",
+    "name": "PiuLink-v0.7.4-linux-amd64.deb",
+    "bytes": 3442224,
+    "sha256": "4864f4d784b7a4fe2b2533a7cfa80ccd932521ed8316c7505bb2425b287d1544",
+    "mapSha256": "a4b0c1f44de7c3fc573fc5fc6dc70c72a8a8efb939aafd15fabc3aa1b78537b7",
+    "minCompatibleProtocolVersion": "0.7.0"
   },
   "win-assist": {
     "version": "0.7.2",
@@ -144,27 +147,30 @@
     "mapSha256": "7dbaaea5b8c1e7345c377d35c37b878daa055a5655d9cb6c0f5ccb140f783184"
   },
   "win-suite": {
-    "version": "0.7.3",
-    "tag": "v0.7.3",
-    "name": "PiuLink-v0.7.3-win-x64.exe",
-    "bytes": 20109791,
-    "sha256": "65f1bb95998d5594f7a63fee2447410258665e319c7fcd370f8d96ed213511a6",
-    "mapSha256": "810a60c4c0861b5121c4189de9398a52efcf7bc55f6530c099a6a17c773ce15f"
+    "version": "0.7.4",
+    "tag": "v0.7.4",
+    "name": "PiuLink-v0.7.4-win-x64.exe",
+    "bytes": 20197235,
+    "sha256": "984bdb647ea4a7f781b1b96f6df08546813a295b9733bcce9fb606c42c076599",
+    "mapSha256": "9519d09db129b452b35d2c5cf1704aac548c52bfb6eafbdc1eac4631ed760dff",
+    "minCompatibleProtocolVersion": "0.7.0"
   },
   "win-host": {
-    "version": "0.7.3",
-    "tag": "v0.7.3",
-    "name": "PiuLink-v0.7.3-win-x64.exe",
-    "bytes": 20109791,
-    "sha256": "65f1bb95998d5594f7a63fee2447410258665e319c7fcd370f8d96ed213511a6",
-    "mapSha256": "810a60c4c0861b5121c4189de9398a52efcf7bc55f6530c099a6a17c773ce15f"
+    "version": "0.7.4",
+    "tag": "v0.7.4",
+    "name": "PiuLink-v0.7.4-win-x64.exe",
+    "bytes": 20197235,
+    "sha256": "984bdb647ea4a7f781b1b96f6df08546813a295b9733bcce9fb606c42c076599",
+    "mapSha256": "9519d09db129b452b35d2c5cf1704aac548c52bfb6eafbdc1eac4631ed760dff",
+    "minCompatibleProtocolVersion": "0.7.0"
   },
   "win-client": {
-    "version": "0.7.3",
-    "tag": "v0.7.3",
-    "name": "PiuLink-v0.7.3-win-x64.exe",
-    "bytes": 20109791,
-    "sha256": "65f1bb95998d5594f7a63fee2447410258665e319c7fcd370f8d96ed213511a6",
-    "mapSha256": "810a60c4c0861b5121c4189de9398a52efcf7bc55f6530c099a6a17c773ce15f"
+    "version": "0.7.4",
+    "tag": "v0.7.4",
+    "name": "PiuLink-v0.7.4-win-x64.exe",
+    "bytes": 20197235,
+    "sha256": "984bdb647ea4a7f781b1b96f6df08546813a295b9733bcce9fb606c42c076599",
+    "mapSha256": "9519d09db129b452b35d2c5cf1704aac548c52bfb6eafbdc1eac4631ed760dff",
+    "minCompatibleProtocolVersion": "0.7.0"
   }
 }
