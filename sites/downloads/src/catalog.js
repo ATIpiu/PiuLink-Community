@@ -22,7 +22,7 @@ export const platforms = [
         version: "0.7.5",
         arch: "x64",
         format: "EXE",
-        bytes: 20200693,
+        bytes: 20208809,
         url: published("v0.7.5", "PiuLink-v0.7.5-win-x64.exe"),
       },
       {
@@ -50,7 +50,7 @@ export const platforms = [
         version: "0.7.5",
         arch: "通用",
         format: "APK",
-        bytes: 17562481,
+        bytes: 17564005,
         url: published("v0.7.5", "PiuLink-v0.7.5-android-universal.apk"),
       },
       {
@@ -61,7 +61,7 @@ export const platforms = [
         version: "0.7.5",
         arch: "ARM64",
         format: "APK",
-        bytes: 6610608,
+        bytes: 6614936,
         url: published("v0.7.5", "PiuLink-v0.7.5-android-arm64-v8a.apk"),
       },
     ],
@@ -72,9 +72,9 @@ export const platforms = [
     packages: [
       {
         id: "mac-arm64", title: "Apple Silicon 整合版", role: "client",
-        description: "100% 纯 Rust 架构（主被控一体），内置 VideoToolbox 原生硬解播放器与直连工具（8.18 MiB）。",
-        version: "0.7.5", arch: "ARM64", format: "ZIP", bytes: 8582399,
-        sha256: "a5271f17c1724209abada9475b149fbe84382e2557b3262a444f77e7ae679631",
+        description: "100% 纯 Rust 架构（主被控一体），内置 VideoToolbox 原生硬解播放器与直连工具（8.19 MiB）。",
+        version: "0.7.5", arch: "ARM64", format: "ZIP", bytes: 8583550,
+        sha256: "d82728436c067596b9572093d456dada7a8939c03c9ba5ab398309dc2ba3a415",
         url: published("v0.7.5", "PiuLink-v0.7.5-macos-arm64-unsigned.zip"),
       },
       {
@@ -147,7 +147,7 @@ export const platforms = [
         version: "0.7.5",
         arch: "x64",
         format: "DEB",
-        bytes: 3426396,
+        bytes: 3427724,
         url: published("v0.7.5", "PiuLink-v0.7.5-linux-amd64.deb"),
       },
       {
