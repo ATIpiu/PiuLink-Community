@@ -108,10 +108,73 @@ impl State {
     pub(super) fn sync_remote_cursor(&self) {
         let hide_remote =
             self.absolute.get() && !self.controls.cursor_hidden.load(Ordering::Relaxed);
+        if hide_remote {
+            if !self
+                .controls
+                .remote_cursor_hidden_acked
+                .load(Ordering::Acquire)
+                && self
+                    .controls
+                    .remote_cursor_hide_sent_ms
+                    .load(Ordering::Acquire)
+                    == 0
+            {
+                let now_ms = super::state::monotonic_now_ms().max(1);
+                self.controls
+                    .remote_cursor_hide_sent_ms
+                    .store(now_ms, Ordering::Release);
+                self.controls
+                    .remote_cursor_hide_retries
+                    .store(0, Ordering::Release);
+            }
+        } else {
+            self.controls
+                .remote_cursor_hide_sent_ms
+                .store(0, Ordering::Release);
+            self.controls
+                .remote_cursor_hide_retries
+                .store(0, Ordering::Release);
+        }
         self.enqueue(Input::Extension {
             operation: 4,
             value: u32::from(hide_remote),
         });
+    }
+
+    pub(super) fn should_wait_for_remote_cursor_ack(&self) -> bool {
+        if self
+            .controls
+            .remote_cursor_hidden_acked
+            .load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let sent_ms = self
+            .controls
+            .remote_cursor_hide_sent_ms
+            .load(Ordering::Acquire);
+        let retries = self
+            .controls
+            .remote_cursor_hide_retries
+            .load(Ordering::Acquire);
+        match super::state::cursor_ack_wait_decision(
+            sent_ms,
+            retries,
+            super::state::monotonic_now_ms(),
+        ) {
+            super::state::CursorAckWaitDecision::Wait => true,
+            super::state::CursorAckWaitDecision::Retry => {
+                self.controls
+                    .remote_cursor_hide_retries
+                    .store(retries.saturating_add(1), Ordering::Release);
+                self.enqueue(Input::Extension {
+                    operation: 4,
+                    value: 1,
+                });
+                true
+            }
+            super::state::CursorAckWaitDecision::FallbackShow => false,
+        }
     }
 
     pub(super) unsafe fn set_mouse_mode(&self, window: HWND, absolute: bool) {

@@ -3,6 +3,7 @@ package com.limelight.piulink.transfer;
 import android.content.Context;
 import android.net.Network;
 import android.os.Build;
+import android.provider.Settings;
 import org.json.JSONObject;
 import com.limelight.LimeLog;
 import com.limelight.computers.ComputerDatabaseManager;
@@ -152,7 +153,17 @@ public final class FileTransferClient implements AutoCloseable {
                     .getSharedPreferences("file_transfer_identity", Context.MODE_PRIVATE);
             String id = saved.getString("id", null);
             if (id == null || id.isEmpty()) {
-                id = "android-" + java.util.UUID.randomUUID();
+                if (FileTransferTokenStore.hasAnyToken(context)) {
+                    String androidId = Settings.Secure.getString(
+                            context.getContentResolver(), Settings.Secure.ANDROID_ID);
+                    String cleanId = androidId == null ? "" : androidId.replaceAll("[^A-Za-z0-9_-]", "");
+                    if (!cleanId.isEmpty()) {
+                        id = "android-" + cleanId;
+                    }
+                }
+                if (id == null || id.isEmpty()) {
+                    id = "android-" + java.util.UUID.randomUUID();
+                }
                 saved.edit().putString("id", id).apply();
             }
             cachedDeviceId = id;

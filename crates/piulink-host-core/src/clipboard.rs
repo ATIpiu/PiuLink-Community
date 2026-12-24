@@ -139,7 +139,7 @@ fn get_windows_clipboard_text() -> Result<Option<String>> {
             return Ok(None);
         }
         let byte_size = GlobalSize(handle);
-        let max_units = (byte_size / std::mem::size_of::<u16>()).min(MAX_CLIPBOARD_TEXT_BYTES);
+        let max_units = (byte_size / std::mem::size_of::<u16>()).min(MAX_CLIPBOARD_TEXT_BYTES / 2);
         if max_units == 0 {
             return Ok(None);
         }
@@ -154,7 +154,14 @@ fn get_windows_clipboard_text() -> Result<Option<String>> {
             len += 1;
         }
         let slice = std::slice::from_raw_parts(ptr, len);
-        let text = String::from_utf16_lossy(bounded_utf16_prefix(slice));
+        let mut text = String::from_utf16_lossy(bounded_utf16_prefix(slice));
+        if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+            let mut end = MAX_CLIPBOARD_TEXT_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
         Ok(Some(text))
     }
 }

@@ -106,6 +106,7 @@ pub(super) struct Hooks {
     pub(super) rate: BitrateController,
     pub(super) rate_started: Instant,
     pub(super) rate_sampled: Instant,
+    pub(super) pending_cursor_hide_resend: bool,
 }
 
 impl PlaybackHooks for Hooks {
@@ -223,6 +224,10 @@ impl PlaybackHooks for Hooks {
                 .controls
                 .file_transfer_intent
                 .swap(false, Ordering::AcqRel);
+            let switch_codec = self
+                .controls
+                .codec_switch_intent
+                .swap(0, Ordering::AcqRel);
             let auto_fit = self
                 .controls
                 .auto_fit_intent
@@ -250,6 +255,14 @@ impl PlaybackHooks for Hooks {
                 if let Err(err) = pipe.request_open_file_transfer() {
                     eprintln!("WARN: open file transfer IPC request failed: {err}");
                     stream_bar::push_hot_apply_toast("打开文件传输窗口失败");
+                    pipe_failed = true;
+                }
+            }
+            if switch_codec != 0 {
+                let codec = crate::stream_panel::codec_label(switch_codec.saturating_sub(1));
+                if let Err(err) = pipe.request_switch_codec(codec) {
+                    eprintln!("WARN: switch codec IPC request failed: {err}");
+                    stream_bar::push_hot_apply_toast(format!("切换编解码器至 {codec} 失败"));
                     pipe_failed = true;
                 }
             }
@@ -336,6 +349,18 @@ impl PlaybackHooks for Hooks {
                 _ => return Some(input),
             }
         }
+        if self.pending_cursor_hide_resend {
+            self.pending_cursor_hide_resend = false;
+            if !self.controls.remote_cursor_hidden_acked.load(Ordering::Acquire)
+                && self.controls.remote_cursor_hide_sent_ms.load(Ordering::Acquire) != 0
+                && !self.controls.cursor_hidden.load(Ordering::Relaxed)
+            {
+                return Some(Input::Extension {
+                    operation: 4,
+                    value: 1,
+                });
+            }
+        }
         self.publish_rate();
         self.rate.poll(self.rate_time()).or_else(|| {
             let allow_input = !self.controls.view_only.load(Ordering::Relaxed);
@@ -371,8 +396,24 @@ impl PlaybackHooks for Hooks {
             self.controls
                 .rate_supported
                 .store(value & 1 != 0, Ordering::Release);
+            if value & 4 != 0
+                && !self.controls.remote_cursor_hidden_acked.load(Ordering::Acquire)
+                && self.controls.remote_cursor_hide_sent_ms.load(Ordering::Acquire) != 0
+                && !self.controls.cursor_hidden.load(Ordering::Relaxed)
+            {
+                self.pending_cursor_hide_resend = true;
+            }
         } else if operation == 4 {
             let acked = value == 1;
+            if acked {
+                self.pending_cursor_hide_resend = false;
+                self.controls
+                    .remote_cursor_hide_sent_ms
+                    .store(0, Ordering::Release);
+                self.controls
+                    .remote_cursor_hide_retries
+                    .store(0, Ordering::Release);
+            }
             let prev = self
                 .controls
                 .remote_cursor_hidden_acked

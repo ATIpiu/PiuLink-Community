@@ -182,13 +182,14 @@ public final class VirtualKeyItem {
             return null;
         }
         String label = obj.optString("label", "");
-        if (TYPE_MOUSE_DRAG.equals(type) && "左键拖".equals(label)) {
+        boolean hasCustomFlag = obj.has("customLabel");
+        boolean customLabel = obj.optBoolean("customLabel", false);
+        if (!hasCustomFlag && TYPE_MOUSE_DRAG.equals(type) && "左键拖".equals(label)) {
             // Keep older saved layouts in sync with the shorter drag-key caption;
             // the button itself now draws the left-mouse glyph instead of text.
             label = "左键";
         }
-        boolean customLabel = obj.optBoolean("customLabel", false);
-        if (!obj.has("customLabel")) {
+        if (!hasCustomFlag) {
             customLabel = hasLegacyCustomLabel(type, mouseButtonOf(obj), label);
         }
         int vk = obj.optInt("vk", 0);

@@ -492,6 +492,7 @@
             [self plShowPrivacyScreenForHost:host source:_plMatteWeb];
             return;
         }
+        [_plMatteWeb toast:@"当前主机不支持隔离隐私桌面，已切换为普通桌面连接。"];
     }
     [self hostClicked:host view:_plMatteWeb];
 }

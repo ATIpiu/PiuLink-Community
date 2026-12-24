@@ -152,6 +152,11 @@ pub struct VideoBackend {
     current: extern "C" fn() -> u32,
     queue: extern "C" fn(*mut u8, i32, *mut u8) -> bool,
 }
+/// Receives authenticated video packets from `fd` into the backend queue.
+///
+/// Video transport encryption is mandatory: `key` must point to a 16-byte
+/// AES-128-GCM key. Passing a null `key` is rejected with `-1` to prevent
+/// silent downgrade to unencrypted video streams.
 #[no_mangle]
 pub unsafe extern "C" fn pl_receive_video(
     fd: i32,

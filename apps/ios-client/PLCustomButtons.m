@@ -40,6 +40,7 @@ static const char PLCBModMeta  = 0x08;
 
 + (nullable instancetype)fromDictionary:(NSDictionary *)dict {
     if (![dict isKindOfClass:NSDictionary.class]) return nil;
+    if (![dict[@"keyCode"] isKindOfClass:NSNumber.class]) return nil;
     NSInteger keyCode = [dict[@"keyCode"] integerValue];
     if (keyCode <= 0) return nil;
     PLCustomScreenButton *btn = [PLCustomScreenButton new];
@@ -752,10 +753,15 @@ static const char PLCBModMeta  = 0x08;
         if (error && !*error) *error = [NSError errorWithDomain:@"PiuLink.CustomButtons" code:2 userInfo:@{NSLocalizedDescriptionKey: @"按键数据必须为数组"}];
         return NO;
     }
-    NSMutableArray<PLCustomScreenButton *> *next = [NSMutableArray array];
-    for (id obj in (NSArray *)parsed) {
+    NSArray *rawItems = (NSArray *)parsed;
+    NSMutableArray<PLCustomScreenButton *> *next = [NSMutableArray arrayWithCapacity:rawItems.count];
+    for (id obj in rawItems) {
         PLCustomScreenButton *btn = [PLCustomScreenButton fromDictionary:obj];
-        if (btn) [next addObject:btn];
+        if (!btn) {
+            if (error) *error = [NSError errorWithDomain:@"PiuLink.CustomButtons" code:3 userInfo:@{NSLocalizedDescriptionKey: @"包含无效或不兼容的按键定义"}];
+            return NO;
+        }
+        [next addObject:btn];
     }
     [self releaseAllKeys];
     _models = next;

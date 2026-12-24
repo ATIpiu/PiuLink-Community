@@ -109,6 +109,13 @@ impl Bridge {
         self.send(serde_json::json!({ "protocolVersion": 1, "openFileTransfer": true }))
     }
 
+    pub fn request_switch_codec(&mut self, codec: &str) -> io::Result<()> {
+        self.send(serde_json::json!({
+            "protocolVersion": 1,
+            "switchVideoCodec": codec,
+        }))
+    }
+
     pub fn request_auto_fit_stream(
         &mut self,
         width: u32,

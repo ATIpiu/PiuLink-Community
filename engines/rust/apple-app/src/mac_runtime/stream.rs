@@ -911,7 +911,42 @@ fn resolve_device_pin_context(
         }
     }
 
+    if host_pin.is_none() {
+        host_pin = lookup_stream_pinned_host(host_id.as_deref(), resolved_target);
+    }
+
     (host_pin, host_id)
+}
+
+fn lookup_stream_pinned_host(host_id: Option<&str>, resolved_target: Option<&str>) -> Option<String> {
+    let path = app_support_dir().join("pinned_hosts.json");
+    let raw = fs::read_to_string(&path).ok()?;
+    let map: std::collections::BTreeMap<String, String> = serde_json::from_str(&raw).ok()?;
+    let normalize = |pin: &str| {
+        let t = pin.trim();
+        (t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())).then(|| t.to_ascii_uppercase())
+    };
+    if let Some(id) = host_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let key = format!("id:{}", id.to_ascii_lowercase());
+        if let Some(pin) = map.get(&key).and_then(|v| normalize(v)) {
+            return Some(pin);
+        }
+    }
+    if let Some(target) = resolved_target {
+        let bare = extract_host_from_target(target)
+            .trim()
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase();
+        if !bare.is_empty()
+            && bare != "localhost"
+            && bare.parse::<std::net::IpAddr>().map_or(true, |ip| !ip.is_loopback())
+        {
+            if let Some(pin) = map.get(&bare).and_then(|v| normalize(v)) {
+                return Some(pin);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

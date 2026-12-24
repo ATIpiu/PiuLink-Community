@@ -287,6 +287,7 @@ pub fn run() -> io::Result<()> {
             ),
             rate_started: Instant::now(),
             rate_sampled: Instant::now(),
+            pending_cursor_hide_resend: false,
         };
         let _ = state.input.send(Input::Extension {
             operation: 0,

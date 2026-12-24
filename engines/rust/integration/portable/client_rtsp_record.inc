@@ -2,6 +2,7 @@ extern uint8_t *pl_client_rtsp_seal(const uint8_t *, size_t, uint32_t *,
                                    const uint8_t *, int32_t, int32_t *,
                                    void *(*)(size_t), void (*)(void *));
 extern int32_t pl_client_rtsp_open(const uint8_t *, size_t, uint8_t *, int32_t);
+extern void pl_client_rtsp_open_reset(void);
 
 static char *sealRtspMessage(PRTSP_MESSAGE request, int *messageLen) {
     int plaintextLen = 0;

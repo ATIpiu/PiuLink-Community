@@ -181,6 +181,10 @@ impl State {
             ceiling_kbps: state.ceiling_kbps,
             requested_kbps: state.requested_kbps,
             auto_active: state.auto_active,
+            active_codec: controls.active_codec,
+            hevc_supported: controls.hevc_supported,
+            av1_supported: controls.av1_supported,
+            can_switch_codec: controls.can_switch_codec,
             display_status: stream_bar::pl_client_stream_display_status(),
             display_items: stream_bar::display_items_snapshot(),
             status_summary,
@@ -341,6 +345,23 @@ impl State {
                 } else {
                     controls.file_transfer_intent.store(true, Ordering::Release);
                     stream_bar::push_hot_apply_toast("正在打开文件传输窗口…");
+                }
+            }
+            crate::stream_panel::SET_VIDEO_CODEC => {
+                let code = action.value.clamp(0, 2) as u8;
+                let label = crate::stream_panel::codec_label(code);
+                let supported = match code {
+                    crate::stream_panel::CODEC_HEVC => controls.hevc_supported,
+                    crate::stream_panel::CODEC_AV1 => controls.av1_supported,
+                    _ => true,
+                };
+                if !controls.can_switch_codec {
+                    stream_bar::push_hot_apply_toast("独立播放模式不支持热切换编解码器");
+                } else if !supported {
+                    stream_bar::push_hot_apply_toast(format!("当前主机不支持 {label}"));
+                } else if code != controls.active_codec {
+                    controls.codec_switch_intent.store(code + 1, Ordering::Release);
+                    stream_bar::push_hot_apply_toast(format!("正在切换至 {label} 并自动重连…"));
                 }
             }
             stream_bar::TOGGLE_LOCK_ON_DISCONNECT => {

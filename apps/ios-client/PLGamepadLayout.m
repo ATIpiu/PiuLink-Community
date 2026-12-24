@@ -203,6 +203,26 @@ static const char PLGamepadBaseBoundsKey = 0;
     return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
 }
 
++ (BOOL)isValidKeysPresetData:(NSString *)data {
+    NSData *raw = [data dataUsingEncoding:NSUTF8StringEncoding];
+    if (!raw) return NO;
+    id parsed = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+    if (![parsed isKindOfClass:NSArray.class]) return NO;
+    for (id obj in (NSArray *)parsed) {
+        if (![obj isKindOfClass:NSDictionary.class]) return NO;
+        NSDictionary *dict = (NSDictionary *)obj;
+        if (![dict[@"keyCode"] isKindOfClass:NSNumber.class] || [dict[@"keyCode"] integerValue] <= 0) {
+            return NO;
+        }
+        if (![dict[@"centerX"] isKindOfClass:NSNumber.class] ||
+            ![dict[@"centerY"] isKindOfClass:NSNumber.class] ||
+            ![dict[@"size"] isKindOfClass:NSNumber.class]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
 + (NSArray<PLVirtualControlPresetRecord *> *)importPresetsFromJSONString:(NSString *)jsonString
                                                                  forKind:(PLVirtualControlKind)kind
                                                                    error:(NSError * _Nullable * _Nullable)error {
@@ -243,6 +263,9 @@ static const char PLGamepadBaseBoundsKey = 0;
         NSString *data = [item[@"data"] isKindOfClass:NSString.class] ? item[@"data"] : nil;
         if (name.length == 0 || data.length == 0) continue;
         if (kind == PLVirtualControlKindGamepad && ![PLGamepadLayoutConfig fromJSONString:data]) {
+            continue;
+        }
+        if (kind == PLVirtualControlKindKeys && ![self isValidKeysPresetData:data]) {
             continue;
         }
         PLVirtualControlPresetRecord *rec = [self addOrUpdatePresetWithName:name data:data forKind:kind];

@@ -430,6 +430,7 @@ pub fn request_device_access(
     identity: &AndroidIdentity,
     device_name: &str,
     password: Option<&str>,
+    expected_server_cert_der: &[u8],
 ) -> Result<AccessStatus> {
     let payload = serde_json::json!({
         "clientCertPem": String::from_utf8_lossy(&identity.cert_pem),
@@ -448,7 +449,7 @@ pub fn request_device_access(
         Some(&body),
         Some("application/json"),
         identity,
-        None,
+        Some(expected_server_cert_der),
     )?;
 
     let cert_b64 = peer_cert

@@ -39,6 +39,19 @@ pub const SET_HUD_MODE: i32 = 19;
 #[allow(dead_code)]
 pub const OPEN_LEGACY_QUALITY_MENU: i32 = 20;
 pub const SET_MOUSE_MODE: i32 = 21;
+pub const SET_VIDEO_CODEC: i32 = 22;
+
+pub const CODEC_H264: u8 = 0;
+pub const CODEC_HEVC: u8 = 1;
+pub const CODEC_AV1: u8 = 2;
+
+pub fn codec_label(code: u8) -> &'static str {
+    match code {
+        CODEC_HEVC => "HEVC",
+        CODEC_AV1 => "AV1",
+        _ => "H.264",
+    }
+}
 
 const BG_PANEL: u32 = rgb(20, 29, 36);
 const BG_CARD: u32 = rgb(28, 41, 50);
@@ -77,6 +90,10 @@ pub struct PanelSnapshot {
     pub ceiling_kbps: i32,
     pub requested_kbps: i32,
     pub auto_active: bool,
+    pub active_codec: u8, // 0=H.264, 1=HEVC, 2=AV1
+    pub hevc_supported: bool,
+    pub av1_supported: bool,
+    pub can_switch_codec: bool,
     pub display_status: i32,
     pub display_items: Vec<stream_bar::DisplayItem>,
     pub status_summary: String,
@@ -128,6 +145,7 @@ pub enum PanelItem {
     SizeEdge(i32),
     FrameRate(i32),
     BitrateChoice(i32),
+    VideoCodec(u8),
     RefreshDisplays,
     Minimize,
     Disconnect,
@@ -216,6 +234,10 @@ impl PanelItem {
                 kind: stream_bar::BITRATE,
                 value: kbps,
             },
+            Self::VideoCodec(code) => MenuAction {
+                kind: SET_VIDEO_CODEC,
+                value: i32::from(code),
+            },
             Self::RefreshDisplays => MenuAction {
                 kind: stream_bar::DISPLAY_MODE,
                 value: stream_bar::REFRESH_DISPLAY_MENU,
@@ -258,6 +280,14 @@ impl PanelLayout {
     }
 
     pub fn is_item_disabled(snap: &PanelSnapshot, item: PanelItem) -> bool {
+        if let PanelItem::VideoCodec(code) = item {
+            let supported = match code {
+                CODEC_HEVC => snap.hevc_supported,
+                CODEC_AV1 => snap.av1_supported,
+                _ => true,
+            };
+            return !snap.can_switch_codec || !supported;
+        }
         snap.display_status == stream_bar::DISPLAY_PENDING
             && matches!(
                 item,
@@ -497,6 +527,33 @@ impl PanelLayout {
                 }
                 y += q_row_h + s(10);
             }
+            if snap.can_switch_codec {
+                section_labels.push((rect(pad, y, inner_w, s(18)), "编解码器（切换自动重连）".to_string()));
+                y += s(20);
+                const CODECS: [u8; 3] = [CODEC_H264, CODEC_HEVC, CODEC_AV1];
+                let c_w = (inner_w - q_gap * (CODECS.len() as i32 - 1)) / CODECS.len() as i32;
+                for (idx, code) in CODECS.iter().enumerate() {
+                    slots.push(HitSlot {
+                        item: PanelItem::VideoCodec(*code),
+                        bounds: rect(pad + idx as i32 * (c_w + q_gap), y, c_w, q_row_h),
+                    });
+                }
+                y += q_row_h + s(10);
+            }
+        } else if snap.can_switch_codec {
+            let q_gap = s(5);
+            let q_row_h = s(26);
+            section_labels.push((rect(pad, y, inner_w, s(18)), "编解码器（切换自动重连）".to_string()));
+            y += s(20);
+            const CODECS: [u8; 3] = [CODEC_H264, CODEC_HEVC, CODEC_AV1];
+            let c_w = (inner_w - q_gap * (CODECS.len() as i32 - 1)) / CODECS.len() as i32;
+            for (idx, code) in CODECS.iter().enumerate() {
+                slots.push(HitSlot {
+                    item: PanelItem::VideoCodec(*code),
+                    bounds: rect(pad + idx as i32 * (c_w + q_gap), y, c_w, q_row_h),
+                });
+            }
+            y += q_row_h + s(10);
         }
 
         // Footer: Minimize + Disconnect
@@ -719,6 +776,21 @@ impl PanelLayout {
             }
             let rows = (choices.len() as i32 + cols - 1) / cols;
             y += rows * row_h + (rows - 1) * gap + s(12);
+        }
+
+        // Section 5: Video Codec (triggers seamless client reconfigure)
+        if snap.can_switch_codec {
+            section_labels.push((rect(pad, y, inner_w, s(18)), "编解码器（切换自动重连）".to_string()));
+            y += s(22);
+            const CODECS: [u8; 3] = [CODEC_H264, CODEC_HEVC, CODEC_AV1];
+            let cell_w = (inner_w - gap * (CODECS.len() as i32 - 1)) / CODECS.len() as i32;
+            for (idx, code) in CODECS.iter().enumerate() {
+                slots.push(HitSlot {
+                    item: PanelItem::VideoCodec(*code),
+                    bounds: rect(pad + idx as i32 * (cell_w + gap), y, cell_w, row_h),
+                });
+            }
+            y += row_h + s(12);
         }
 
         // Footer: Refresh + Status
@@ -962,6 +1034,9 @@ pub unsafe fn show_stream_panel(
     match panel_state.selected.get() {
         Some(PanelItem::MouseDesktop) if panel_state.snap.desktop_mouse => MenuAction::default(),
         Some(PanelItem::MouseLocked) if !panel_state.snap.desktop_mouse => MenuAction::default(),
+        Some(PanelItem::VideoCodec(code)) if code == panel_state.snap.active_codec => {
+            MenuAction::default()
+        }
         Some(item) => item.to_action(),
         None => MenuAction::default(),
     }
@@ -1005,7 +1080,17 @@ unsafe extern "system" fn panel_wndproc(
             let hit = state.layout.borrow().hit(x, y);
             if let Some(item) = hit {
                 if PanelLayout::is_item_disabled(&state.snap, item) {
-                    stream_bar::push_hot_apply_toast("正在应用上一项显示设置，请稍候…");
+                    match item {
+                        PanelItem::VideoCodec(code) => {
+                            let msg = if !state.snap.can_switch_codec {
+                                "独立播放模式不支持热切换编解码器".to_string()
+                            } else {
+                                format!("当前主机不支持 {}", codec_label(code))
+                            };
+                            stream_bar::push_hot_apply_toast(msg);
+                        }
+                        _ => stream_bar::push_hot_apply_toast("正在应用上一项显示设置，请稍候…"),
+                    }
                     InvalidateRect(hwnd, null(), 0);
                     return 0;
                 }
@@ -1198,6 +1283,39 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
                         val => format!("{}M", val / 1000),
                     };
                     text(dc, r, state.small_font, &label, if active { ACCENT } else { FG }, DT_CENTER);
+                }
+                PanelItem::VideoCodec(code) => {
+                    let active = snap.active_codec == code;
+                    let bg = if disabled {
+                        BG_MINI_SCREEN
+                    } else if active {
+                        rgb(24, 44, 54)
+                    } else if is_hover {
+                        BG_CARD_HOVER
+                    } else {
+                        BG_CARD
+                    };
+                    let rim = if disabled {
+                        BORDER
+                    } else if active || is_hover {
+                        ACCENT
+                    } else {
+                        BORDER
+                    };
+                    rounded(dc, r, s(8), bg, Some(rim));
+                    let fg = if disabled {
+                        MUTED
+                    } else if active {
+                        ACCENT
+                    } else {
+                        FG
+                    };
+                    let label = if active {
+                        format!("● {}", codec_label(code))
+                    } else {
+                        codec_label(code).to_string()
+                    };
+                    text(dc, r, state.small_font, &label, fg, DT_CENTER);
                 }
                 PanelItem::RefreshDisplays => {
                     if display_pending {
@@ -1482,6 +1600,40 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
                 };
                 text(dc, r, state.small_font, &label, if active { ACCENT } else { FG }, DT_CENTER);
             }
+            PanelItem::VideoCodec(code) => {
+                let disabled = PanelLayout::is_item_disabled(snap, slot.item);
+                let active = snap.active_codec == code;
+                let bg = if disabled {
+                    BG_MINI_SCREEN
+                } else if active {
+                    rgb(24, 44, 54)
+                } else if is_hover {
+                    BG_CARD_HOVER
+                } else {
+                    BG_CARD
+                };
+                let rim = if disabled {
+                    BORDER
+                } else if active || is_hover {
+                    ACCENT
+                } else {
+                    BORDER
+                };
+                rounded(dc, r, s(8), bg, Some(rim));
+                let fg = if disabled {
+                    MUTED
+                } else if active {
+                    ACCENT
+                } else {
+                    FG
+                };
+                let label = if active {
+                    format!("● {}", codec_label(code))
+                } else {
+                    codec_label(code).to_string()
+                };
+                text(dc, r, state.small_font, &label, fg, DT_CENTER);
+            }
             PanelItem::Minimize => {
                 paint_action_pill(dc, state, r, "最小化", is_hover);
             }
@@ -1680,6 +1832,10 @@ mod tests {
             ceiling_kbps: 100_000,
             requested_kbps: 0,
             auto_active: true,
+            active_codec: CODEC_HEVC,
+            hevc_supported: true,
+            av1_supported: false,
+            can_switch_codec: true,
             display_status: 0,
             display_items: vec![],
             status_summary: "2560x1440 · 120Hz".into(),
@@ -1715,6 +1871,43 @@ mod tests {
                 value: 2
             }
         );
+        assert!(layout
+            .slots
+            .iter()
+            .any(|slot| slot.item == PanelItem::VideoCodec(CODEC_H264)));
+        assert!(layout
+            .slots
+            .iter()
+            .any(|slot| slot.item == PanelItem::VideoCodec(CODEC_HEVC)));
+        assert!(layout
+            .slots
+            .iter()
+            .any(|slot| slot.item == PanelItem::VideoCodec(CODEC_AV1)));
+        assert!(!PanelLayout::is_item_disabled(&snap, PanelItem::VideoCodec(CODEC_HEVC)));
+        assert!(PanelLayout::is_item_disabled(&snap, PanelItem::VideoCodec(CODEC_AV1)));
+        assert_eq!(
+            PanelItem::VideoCodec(CODEC_HEVC).to_action(),
+            MenuAction {
+                kind: SET_VIDEO_CODEC,
+                value: i32::from(CODEC_HEVC),
+            }
+        );
+        let quality = PanelLayout::build_for_view(96, &snap, PanelView::Quality);
+        assert!(quality
+            .slots
+            .iter()
+            .any(|slot| slot.item == PanelItem::VideoCodec(CODEC_HEVC)));
+        let mut standalone = snap.clone();
+        standalone.can_switch_codec = false;
+        let standalone_layout = PanelLayout::build(96, &standalone);
+        assert!(!standalone_layout
+            .slots
+            .iter()
+            .any(|slot| matches!(slot.item, PanelItem::VideoCodec(_))));
+        assert!(PanelLayout::is_item_disabled(
+            &standalone,
+            PanelItem::VideoCodec(CODEC_H264)
+        ));
     }
 
     #[test]
@@ -1762,6 +1955,10 @@ mod tests {
             ceiling_kbps: 50_000,
             requested_kbps: 0,
             auto_active: true,
+            active_codec: CODEC_H264,
+            hevc_supported: true,
+            av1_supported: true,
+            can_switch_codec: true,
             display_status: stream_bar::DISPLAY_PENDING,
             display_items,
             status_summary: "1920x1080 · 60Hz".into(),

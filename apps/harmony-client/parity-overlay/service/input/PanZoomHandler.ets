@@ -62,6 +62,8 @@ export class PanZoomHandler {
   // 平移追踪（双指移动）
   private lastPanX: number = 0;
   private lastPanY: number = 0;
+  private wasTwoFingerPinch: boolean = false;
+  private activePanPointerId: number = -1;
 
   // 触摸点追踪
   private pointers: Map<number, PointXY> = new Map();
@@ -105,6 +107,8 @@ export class PanZoomHandler {
     this.translateY = 0;
     this.pointers.clear();
     this.initialPinchDistance = 0;
+    this.wasTwoFingerPinch = false;
+    this.activePanPointerId = -1;
     this.notifyStateChanged();
   }
 
@@ -119,6 +123,8 @@ export class PanZoomHandler {
     this.initialTranslateY = this.translateY;
     this.lastPanX = 0;
     this.lastPanY = 0;
+    this.wasTwoFingerPinch = false;
+    this.activePanPointerId = -1;
   }
 
   /**
@@ -163,6 +169,8 @@ export class PanZoomHandler {
 
     // 双指手势
     if (touches.length === 2) {
+      this.wasTwoFingerPinch = true;
+      this.activePanPointerId = -1;
       const p1: PointXY = { x: touches[0].x, y: touches[0].y };
       const p2: PointXY = { x: touches[1].x, y: touches[1].y };
       const currentDistance = this.distance(p1.x, p1.y, p2.x, p2.y);
@@ -212,7 +220,12 @@ export class PanZoomHandler {
     } else if (touches.length === 1 && this.isZoomed()) {
       // 单指平移（仅在已缩放时）
       const touch = touches[0];
-      if (changedTouches[0]?.type === TouchType.Down) {
+      if (changedTouches[0]?.type === TouchType.Down ||
+          this.wasTwoFingerPinch ||
+          this.activePanPointerId !== touch.id) {
+        this.wasTwoFingerPinch = false;
+        this.initialPinchDistance = 0;
+        this.activePanPointerId = touch.id;
         this.lastPanX = touch.x;
         this.lastPanY = touch.y;
       } else if (changedTouches[0]?.type === TouchType.Move) {
@@ -226,6 +239,9 @@ export class PanZoomHandler {
         this.constrainToBounds();
         this.notifyStateChanged();
       }
+    } else {
+      this.wasTwoFingerPinch = false;
+      this.activePanPointerId = -1;
     }
 
     // 手指全部抬起时重置 pinch 状态

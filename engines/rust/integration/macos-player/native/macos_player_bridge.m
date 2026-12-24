@@ -2088,6 +2088,7 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
 
     uint8_t *avcc_buf = NULL;
     size_t avcc_len = 0;
+    bool is_keyframe = false;
 
     if (dec->codec == PL_CODEC_AV1) {
         // Extract OBU_SEQUENCE_HEADER (type=1) from AV1 bitstream for av1C configOBUs if present.
@@ -2110,6 +2111,7 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
             }
             if (obu_size > len - p) break;
             if (obu_type == 1) {
+                is_keyframe = true;
                 size_t total_obu = (p + obu_size) - obu_start;
                 if (pl_replace_buf(&dec->sps, &dec->sps_len, data + obu_start, total_obu)) {
                     pl_vt_reset_session(dec);
@@ -2130,7 +2132,6 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
 
         size_t pos = 0;
         size_t sc_len = 0;
-        bool is_keyframe = false;
         size_t first = pl_find_start_code(data, len, 0, &sc_len);
         if (first < len) {
             pos = first + sc_len;
@@ -2184,22 +2185,6 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
             memcpy(avcc_buf + 4, data, len);
             avcc_len = 4 + len;
         }
-        if (avcc_len > 0) {
-            OSStatus prev_async_err = atomic_exchange_explicit(&dec->async_error_status, noErr, memory_order_acq_rel);
-            if (prev_async_err != noErr) {
-                if (prev_async_err == kVTInvalidSessionErr || prev_async_err == kVTVideoDecoderMalfunctionErr) {
-                    pl_vt_reset_session(dec);
-                }
-                if (!is_keyframe) {
-                    free(avcc_buf);
-                    fprintf(stderr, "PiuLinkStream: VideoToolbox async decode failed (codec=%d st=%d), requesting IDR\n",
-                            dec->codec, (int)prev_async_err);
-                    return (int32_t)prev_async_err;
-                }
-                fprintf(stderr, "PiuLinkStream: VideoToolbox recovering from async err %d on incoming keyframe (codec=%d)\n",
-                        (int)prev_async_err, dec->codec);
-            }
-        }
     }
 
     if (avcc_len == 0) {
@@ -2208,6 +2193,21 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
             *out_decoded_total = atomic_load_explicit(&dec->decoded_frames, memory_order_acquire);
         }
         return 0;
+    }
+
+    OSStatus prev_async_err = atomic_exchange_explicit(&dec->async_error_status, noErr, memory_order_acq_rel);
+    if (prev_async_err != noErr) {
+        if (prev_async_err == kVTInvalidSessionErr || prev_async_err == kVTVideoDecoderMalfunctionErr) {
+            pl_vt_reset_session(dec);
+        }
+        if (!is_keyframe) {
+            free(avcc_buf);
+            fprintf(stderr, "PiuLinkStream: VideoToolbox async decode failed (codec=%d st=%d), requesting IDR\n",
+                    dec->codec, (int)prev_async_err);
+            return (int32_t)prev_async_err;
+        }
+        fprintf(stderr, "PiuLinkStream: VideoToolbox recovering from async err %d on incoming keyframe (codec=%d)\n",
+                (int)prev_async_err, dec->codec);
     }
 
     if (!pl_vt_ensure_session(dec)) {

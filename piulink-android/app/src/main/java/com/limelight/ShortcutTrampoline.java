@@ -122,18 +122,19 @@ public class ShortcutTrampoline extends ThemedActivity {
     }
 
     protected boolean validateInput(String uuidString, String appIdString, String nameString) {
-        // Require a non-empty valid UUID so untrusted external callers cannot probe/wake arbitrary names.
-        if (uuidString == null || uuidString.isEmpty()) {
-            Dialog.displayDialog(ShortcutTrampoline.this,
-                    R.string.conn_error_title,
-                    getResources().getString(R.string.scut_invalid_uuid),
-                    true);
-            return false;
-        }
-
-        try {
-            UUID.fromString(uuidString);
-        } catch (IllegalArgumentException ex) {
+        // Validate PC UUID/Name. Legacy name-only shortcuts remain allowed only behind the
+        // explicit confirmation dialog in onCreate() (they never carry a valid HMAC token).
+        if (uuidString != null && !uuidString.isEmpty()) {
+            try {
+                UUID.fromString(uuidString);
+            } catch (IllegalArgumentException ex) {
+                Dialog.displayDialog(ShortcutTrampoline.this,
+                        R.string.conn_error_title,
+                        getResources().getString(R.string.scut_invalid_uuid),
+                        true);
+                return false;
+            }
+        } else if (nameString == null || nameString.isEmpty()) {
             Dialog.displayDialog(ShortcutTrampoline.this,
                     R.string.conn_error_title,
                     getResources().getString(R.string.scut_invalid_uuid),

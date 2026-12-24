@@ -72,6 +72,17 @@ impl<'a> ControlSocket<'a> {
             .is_some_and(|seen| now.duration_since(*seen) < MIGRATED_PEER_TTL)
     }
 
+    fn refresh_migrated_peer_if_stale(&mut self, peer: SocketAddr, now: Instant) {
+        const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+        if self
+            .migrated_peers
+            .get(&peer)
+            .is_some_and(|seen| now.duration_since(*seen) >= REFRESH_INTERVAL)
+        {
+            self.prune_and_insert_migrated_peer(peer, now);
+        }
+    }
+
     fn register_token(&mut self, token: u32) {
         self.allowed_tokens.insert(token);
     }
@@ -189,6 +200,9 @@ impl Socket for ControlSocket<'_> {
         if !self.registered.contains_key(&addr) && !migrated {
             return Ok(packet.len());
         }
+        if migrated {
+            self.refresh_migrated_peer_if_stale(peer, now);
+        }
         let verify = (self.clients.contains_key(&addr) || migrated) && verification(packet);
         let mut tag = verify.then(|| {
             self.tags.entry(peer).or_insert_with(|| PeerQos {
@@ -233,9 +247,10 @@ impl Socket for ControlSocket<'_> {
                 Ok((size, peer)) => {
                     let addr = HostAddress::from(peer).with_port(0);
                     let now = Instant::now();
-                    if !self.registered.contains_key(&addr) && !self.is_migrated_peer(&peer, now)
-                    {
-                        if extract_enet_connect_data(&buffer[..size])
+                    if !self.registered.contains_key(&addr) {
+                        if self.is_migrated_peer(&peer, now) {
+                            self.refresh_migrated_peer_if_stale(peer, now);
+                        } else if extract_enet_connect_data(&buffer[..size])
                             .is_some_and(|token| self.allowed_tokens.contains(&token))
                         {
                             self.prune_and_insert_migrated_peer(peer, now);

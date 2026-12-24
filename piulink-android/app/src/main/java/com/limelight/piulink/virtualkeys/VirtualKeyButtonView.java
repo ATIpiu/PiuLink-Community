@@ -143,6 +143,8 @@ public final class VirtualKeyButtonView extends View {
                 if (pressed) {
                     sendAction(false);
                 }
+            } else if (isAcceleratingBackspace()) {
+                // Accelerating Backspace sends balanced down+up pulses on press and each repeat.
             } else if (!item.toggle && pressed) {
                 sendAction(false);
             } else if (item.toggle && latched) {
@@ -566,11 +568,16 @@ public final class VirtualKeyButtonView extends View {
                 if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
                     scrollGesture.reset();
                 } else if (isMouseDrag()) {
+                    if (mouseDragGesture.update(pointerCoordX(event, index), pointerCoordY(event, index))) {
+                        dispatcher.sendMouseMove(mouseDragGesture.getDeltaX(), mouseDragGesture.getDeltaY());
+                    }
                     mouseDragGesture.reset();
                     dragVisualTracked = false;
                     if (pressed) {
                         sendAction(false);
                     }
+                } else if (isAcceleratingBackspace()) {
+                    // Accelerating Backspace already sent balanced down+up pulses.
                 } else if (!item.toggle && pressed && !VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
                     sendAction(false);
                 }
@@ -593,6 +600,8 @@ public final class VirtualKeyButtonView extends View {
                     if (pressed) {
                         sendAction(false);
                     }
+                } else if (isAcceleratingBackspace()) {
+                    // Accelerating Backspace already sent balanced down+up pulses.
                 } else if (!item.toggle && pressed && !VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
                     sendAction(false);
                 }

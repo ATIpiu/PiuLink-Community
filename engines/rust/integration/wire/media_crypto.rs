@@ -107,8 +107,15 @@ pub fn control_packet(
     seq: u32,
     wire: &mut [u8],
 ) -> bool {
-    if !modern || !(28..=65539).contains(&wire.len()) {
+    if !(28..=65539).contains(&wire.len()) {
         return false;
+    }
+    if !modern {
+        // Legacy pre-7.1.431 GFE control encryption (16-byte nonce) is disabled by default;
+        // require explicit opt-in via PIULINK_ALLOW_LEGACY_CONTROL matching pair_client.rs.
+        if std::env::var_os("PIULINK_ALLOW_LEGACY_CONTROL").is_none() {
+            return false;
+        }
     }
     let length = (wire.len() - 4) as u16;
     let (hdr, body) = wire.split_at_mut(24);
@@ -128,11 +135,30 @@ pub fn control_packet(
     if encrypt && !valid_payload(body) {
         return false;
     }
-    let mut nonce = [0; 12];
-    nonce[..4].copy_from_slice(&seq.to_le_bytes());
-    nonce[10] = if host { b'H' } else { b'C' };
-    nonce[11] = b'C';
-    let sealed = crypt_control_modern(key, (&nonce).into(), body, &mut hdr[8..], encrypt);
+    let sealed = if modern {
+        let mut nonce = [0; 12];
+        nonce[..4].copy_from_slice(&seq.to_le_bytes());
+        nonce[10] = if host { b'H' } else { b'C' };
+        nonce[11] = b'C';
+        crypt_control_modern(key, (&nonce).into(), body, &mut hdr[8..], encrypt)
+    } else {
+        use aes_gcm::{aead::generic_array::typenum::U16, AesGcm};
+        let mut nonce = [0; 16];
+        nonce[0] = seq as u8;
+        let Ok(aes) = AesGcm::<aes::Aes128, U16>::new_from_slice(key) else {
+            return false;
+        };
+        if encrypt {
+            let Ok(result) = aes.encrypt_in_place_detached((&nonce).into(), b"", body) else {
+                return false;
+            };
+            hdr[8..].copy_from_slice(&result);
+            true
+        } else {
+            aes.decrypt_in_place_detached((&nonce).into(), b"", body, Tag::from_slice(&hdr[8..]))
+                .is_ok()
+        }
+    };
     if !sealed {
         return false;
     }

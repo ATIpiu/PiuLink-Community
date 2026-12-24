@@ -240,7 +240,7 @@ def build_via_dpkg_deb(bin_dir: Path, out_dir: Path, version: str, arch: str, li
         write_text(
             prerm,
             "#!/bin/sh\nset -e\n"
-            "if [ \"$1\" = \"remove\" ] || [ \"$1\" = \"upgrade\" ]; then\n"
+            "if [ \"$1\" = \"remove\" ] || [ \"$1\" = \"deconfigure\" ]; then\n"
             "  stop_user() {\n"
             "    u=\"$1\"; uid=\"$2\"\n"
             "    [ -n \"$u\" ] && [ -n \"$uid\" ] && [ -d \"/run/user/$uid\" ] && command -v systemctl >/dev/null 2>&1 || return 0\n"

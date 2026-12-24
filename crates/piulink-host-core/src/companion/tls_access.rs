@@ -9,6 +9,11 @@ use std::io::{ErrorKind, Read};
 use std::net::{IpAddr, TcpStream};
 use std::time::{Duration, Instant};
 
+const P256_SPKI_PREFIX: &[u8] = &[
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+    0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
 fn verify_optional_nonce_proof(
     proof: &serde_json::Value,
     peer_cert: &[u8],
@@ -35,43 +40,45 @@ fn verify_optional_nonce_proof(
     };
     let v1_msg = format!("piulink-device-access-v1\n{host_fp}\n{nonce}\n{peer_fp}");
     let algs = rustls::crypto::ring::default_provider()
-        .signature_verification_algorithms
-        .all;
-    // Prefer the device-access ECDSA P-256 public key sent in `proof.key` (matches Android/macOS/Linux clients).
+        .signature_verification_algorithms;
+    // Clients use a dedicated ECDSA P-256 DeviceAccessKey (separate from the mTLS streaming cert).
+    // Strictly validate canonical DER SPKI encoding and bind the signature to the exact v1
+    // transcript (host_fp + nonce + mTLS peer_fp) using ECDSA_NISTP256_SHA256 only.
     if let Some(key_b64) = proof
         .get("key")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Ok(pub_spki) = base64::engine::general_purpose::STANDARD.decode(key_b64) {
-            if pub_spki.len() >= 65 {
-                let point = &pub_spki[pub_spki.len() - 65..];
-                if point[0] == 0x04
-                    && algs.iter().any(|alg| {
-                        alg.verify_signature(point, v1_msg.as_bytes(), &sig_bytes)
-                            .is_ok()
-                            || alg
-                                .verify_signature(point, nonce.as_bytes(), &sig_bytes)
-                                .is_ok()
-                    })
-                {
-                    return true;
-                }
-            }
+        let Ok(pub_spki) = base64::engine::general_purpose::STANDARD.decode(key_b64) else {
+            return false;
+        };
+        if pub_spki.len() != P256_SPKI_PREFIX.len() + 65
+            || !pub_spki.starts_with(P256_SPKI_PREFIX)
+        {
+            return false;
         }
+        let point = &pub_spki[P256_SPKI_PREFIX.len()..];
+        if point[0] != 0x04 {
+            return false;
+        }
+        return algs
+            .mapping
+            .iter()
+            .find(|(scheme, _)| *scheme == rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
+            .is_some_and(|(_, p256_algs)| {
+                p256_algs
+                    .iter()
+                    .any(|alg| alg.verify_signature(point, v1_msg.as_bytes(), &sig_bytes).is_ok())
+            });
     }
     let Ok((_, cert)) = x509_parser::parse_x509_certificate(peer_cert) else {
         return false;
     };
     let spki_key = cert.tbs_certificate.subject_pki.subject_public_key.data.as_ref();
-    algs.iter().any(|alg| {
-        alg.verify_signature(spki_key, v1_msg.as_bytes(), &sig_bytes)
-            .is_ok()
-            || alg
-                .verify_signature(spki_key, nonce.as_bytes(), &sig_bytes)
-                .is_ok()
-    })
+    algs.all
+        .iter()
+        .any(|alg| alg.verify_signature(spki_key, v1_msg.as_bytes(), &sig_bytes).is_ok())
 }
 
 pub(super) fn handle_device_access_tls(

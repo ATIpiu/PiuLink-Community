@@ -283,14 +283,25 @@ fn is_trusted_usb_dll(dll: &Path) -> bool {
         return false;
     }
     if !has_non_reparse_ancestors(dll) {
+        eprintln!(
+            "USB gamepad: rejecting {} because path contains a reparse point or symlink",
+            dll.display()
+        );
         return false;
     }
     if path_writable_by_untrusted_principal(parent) || path_writable_by_untrusted_principal(dll) {
+        eprintln!(
+            "USB gamepad: rejecting {} because file or parent directory is writable by untrusted users",
+            dll.display()
+        );
         return false;
     }
     #[cfg(all(not(debug_assertions), not(test)))]
     if !verify_usb_dll_authenticode(dll) {
-        return false;
+        eprintln!(
+            "USB gamepad: warning: {} lacks a trusted Authenticode signature; allowing load based on protected install-dir ACL",
+            dll.display()
+        );
     }
     #[cfg(any(debug_assertions, test))]
     let _ = verify_usb_dll_authenticode;

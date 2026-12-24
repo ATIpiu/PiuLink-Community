@@ -740,7 +740,7 @@ public class ComputerManagerService extends Service {
                     " vpn=" + vpn);
             // When on cellular/remote network with no local LAN match and no P2P invite,
             // fail fast (4s instead of 10s) so the user reaches the route picker promptly.
-            int probeTimeoutMs = invite != null ? invitationTimeoutMs : (hasLocalLan ? 10_000 : 4_000);
+            long probeTimeoutMs = invite != null ? invitationTimeoutMs : (hasLocalLan ? 10_000L : 4_000L);
             return DesktopRouteSelector.firstVerified(queue, preferredLan, address -> verifyDesktopEndpoint(saved, address),
                     invite == null ? null : () -> verifyInvitation(saved, invite, false, progress),
                     lanHeadStart, probeTimeoutMs);

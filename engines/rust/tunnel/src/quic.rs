@@ -506,7 +506,7 @@ impl ServerCertVerifier for Fingerprint {
             return Err(Error::InvalidCertificate(CertificateError::Other(
                 rustls::OtherError(Arc::new(ClockSkewError {
                     direction: "not valid yet",
-                    skew_secs: not_before - now_secs,
+                    skew_secs: not_before.saturating_sub(now_secs),
                 })),
             )));
         }
@@ -514,7 +514,7 @@ impl ServerCertVerifier for Fingerprint {
             return Err(Error::InvalidCertificate(CertificateError::Other(
                 rustls::OtherError(Arc::new(ClockSkewError {
                     direction: "expired",
-                    skew_secs: now_secs - not_after,
+                    skew_secs: now_secs.saturating_sub(not_after),
                 })),
             )));
         }

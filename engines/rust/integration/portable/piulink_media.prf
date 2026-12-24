@@ -73,7 +73,7 @@ equals(TEMPLATE, app):equals(project_leaf, app.pro) {
         QMAKE_LFLAGS += /EXPORT:pl_client_pair
         QMAKE_LFLAGS += /EXPORT:pl_client_headless_route /EXPORT:pl_client_headless_event
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_tcp
-        QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_seal /EXPORT:pl_client_rtsp_open
+        QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_seal /EXPORT:pl_client_rtsp_open /EXPORT:pl_client_rtsp_open_reset
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_handshake /EXPORT:pl_client_rtsp_video_format
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_description /EXPORT:pl_client_rtsp_setup_metadata
         QMAKE_LFLAGS += /EXPORT:pl_client_rtsp_enet

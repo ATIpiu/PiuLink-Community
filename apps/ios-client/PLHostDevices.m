@@ -507,12 +507,12 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
         if (zoneRange.location != NSNotFound) {
             NSString *ipPart = [clean substringToIndex:zoneRange.location];
             NSString *zonePart = [clean substringFromIndex:zoneRange.location + 1];
-            NSString *encodedZone = [zonePart hasPrefix:@"25"] ? zonePart :
-                ([@"%" stringByAppendingString:[zonePart stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLHostAllowedCharacterSet] ?: zonePart]);
-            if (![encodedZone hasPrefix:@"%25"]) {
-                encodedZone = [@"%25" stringByAppendingString:[zonePart stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLHostAllowedCharacterSet] ?: zonePart];
-            }
-            return [NSString stringWithFormat:@"[%@%@]:%u", ipPart, encodedZone, _port];
+            NSString *rawZone = ([zonePart hasPrefix:@"25"] && zonePart.length > 2)
+                ? [zonePart substringFromIndex:2]
+                : zonePart;
+            NSString *decodedZone = [rawZone stringByRemovingPercentEncoding] ?: rawZone;
+            NSString *encodedZone = [decodedZone stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLHostAllowedCharacterSet] ?: decodedZone;
+            return [NSString stringWithFormat:@"[%@%%25%@]:%u", ipPart, encodedZone, _port];
         }
         return [NSString stringWithFormat:@"[%@]:%u", clean, _port];
     }

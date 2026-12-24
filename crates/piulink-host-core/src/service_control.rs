@@ -1119,6 +1119,30 @@ fn snapshot_process_map() -> std::collections::HashMap<u32, String> {
 }
 
 #[cfg(windows)]
+fn ipv4_serves_loopback(local_addr_be: u32) -> Option<u8> {
+    let ip = std::net::Ipv4Addr::from(u32::from_be(local_addr_be));
+    if ip == std::net::Ipv4Addr::LOCALHOST {
+        Some(3) // exact 127.0.0.1 match
+    } else if ip.is_unspecified() {
+        Some(2) // 0.0.0.0 wildcard
+    } else {
+        None // ignore unrelated NIC or P2P tunnel loopback aliases (e.g. 127.141.x.y)
+    }
+}
+
+#[cfg(windows)]
+fn ipv6_serves_ipv4_loopback(local_addr: [u8; 16]) -> Option<u8> {
+    let ip = std::net::Ipv6Addr::from(local_addr);
+    if ip.is_unspecified() {
+        Some(1) // [::] dual-stack wildcard
+    } else if ip.to_ipv4_mapped() == Some(std::net::Ipv4Addr::LOCALHOST) {
+        Some(3) // ::ffff:127.0.0.1
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
 fn find_tcp_listener_pid(port: u16) -> Option<u32> {
     use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -1127,7 +1151,9 @@ fn find_tcp_listener_pid(port: u16) -> Option<u32> {
     };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
-    // Check IPv4 listeners first.
+    let mut best: Option<(u8, u32)> = None;
+
+    // Check IPv4 listeners that actually serve 127.0.0.1 (skip P2P tunnel aliases like 127.141.x.y).
     unsafe {
         let mut size: u32 = 0;
         let rc = GetExtendedTcpTable(
@@ -1168,7 +1194,11 @@ fn find_tcp_listener_pid(port: u16) -> Option<u32> {
                         for row in rows {
                             let local_port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
                             if local_port == port && row.dwOwningPid != 0 {
-                                return Some(row.dwOwningPid);
+                                if let Some(rank) = ipv4_serves_loopback(row.dwLocalAddr) {
+                                    if best.is_none_or(|(b, _)| rank > b) {
+                                        best = Some((rank, row.dwOwningPid));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1177,7 +1207,7 @@ fn find_tcp_listener_pid(port: u16) -> Option<u32> {
         }
     }
 
-    // Fallback to IPv6 / dual-stack listeners.
+    // Also inspect IPv6 / dual-stack listeners (e.g. [::]:48989).
     unsafe {
         let mut size: u32 = 0;
         let rc = GetExtendedTcpTable(
@@ -1218,7 +1248,11 @@ fn find_tcp_listener_pid(port: u16) -> Option<u32> {
                         for row in rows {
                             let local_port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
                             if local_port == port && row.dwOwningPid != 0 {
-                                return Some(row.dwOwningPid);
+                                if let Some(rank) = ipv6_serves_ipv4_loopback(row.ucLocalAddr) {
+                                    if best.is_none_or(|(b, _)| rank > b) {
+                                        best = Some((rank, row.dwOwningPid));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1227,7 +1261,7 @@ fn find_tcp_listener_pid(port: u16) -> Option<u32> {
         }
     }
 
-    None
+    best.map(|(_, pid)| pid)
 }
 
 #[cfg(test)]

@@ -1064,12 +1064,27 @@ impl AndroidAppEngine {
                 let host = pc
                     .preferred_address()
                     .ok_or_else(|| anyhow::anyhow!("no host address"))?;
+                let expected_cert = params
+                    .get("serverCertDerB64")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|b64| {
+                        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok()
+                    })
+                    .or_else(|| pc.server_cert_der())
+                    .filter(|d| !d.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "pinned server certificate is required for requestDeviceAccess"
+                        )
+                    })?;
                 let status = gamestream::request_device_access(
                     host,
                     pc.companion_port,
                     &self.identity,
                     device_name,
                     password,
+                    &expected_cert,
                 )?;
                 if status.approved {
                     let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());

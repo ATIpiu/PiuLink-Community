@@ -656,12 +656,19 @@ pub(super) struct Controls {
     pub(super) last_hud_log_ms: AtomicU64,
     pub(super) cursor_hidden: AtomicBool,
     pub(super) remote_cursor_hidden_acked: AtomicBool,
+    pub(super) remote_cursor_hide_sent_ms: AtomicU64,
+    pub(super) remote_cursor_hide_retries: AtomicU8,
     pub(super) remote_cursor_shape: AtomicU32,
     pub(super) fps_milli: AtomicI32,
     pub(super) focused: AtomicBool,
     pub(super) microphone: Option<Mutex<MicrophoneStatus>>,
     pub(super) microphone_intent: AtomicI32,
     pub(super) file_transfer_intent: AtomicBool,
+    pub(super) codec_switch_intent: AtomicU8, // 0=none, 1=H.264, 2=HEVC, 3=AV1
+    pub(super) can_switch_codec: bool,
+    pub(super) active_codec: u8, // 0=H.264, 1=HEVC, 2=AV1
+    pub(super) hevc_supported: bool,
+    pub(super) av1_supported: bool,
     pub(super) auto_fit_intent: Mutex<Option<piulink_client_app::AutoFitTarget>>,
     pub(super) pending_drops: Mutex<VecDeque<DroppedFilesEvent>>,
     pub(super) virtual_file_drag: bool,
@@ -768,6 +775,43 @@ pub(super) fn detect_macos_host(
         || app_version.is_some_and(|v| v.to_ascii_lowercase().contains("mac"))
 }
 
+pub(super) const REMOTE_CURSOR_ACK_RETRY_MS: u64 = 400;
+pub(super) const REMOTE_CURSOR_ACK_GRACE_MS: u64 = 1_500;
+pub(super) const REMOTE_CURSOR_ACK_MAX_RETRIES: u8 = 2;
+
+pub(super) fn monotonic_now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CursorAckWaitDecision {
+    Wait,
+    Retry,
+    FallbackShow,
+}
+
+/// Evaluates whether local cursor should remain hidden while awaiting host `0x55a1 op=4` ack.
+pub(super) fn cursor_ack_wait_decision(
+    sent_ms: u64,
+    retries: u8,
+    now_ms: u64,
+) -> CursorAckWaitDecision {
+    if sent_ms == 0 {
+        return CursorAckWaitDecision::FallbackShow;
+    }
+    let elapsed = now_ms.saturating_sub(sent_ms);
+    if elapsed >= REMOTE_CURSOR_ACK_GRACE_MS {
+        CursorAckWaitDecision::FallbackShow
+    } else if retries < REMOTE_CURSOR_ACK_MAX_RETRIES
+        && elapsed >= REMOTE_CURSOR_ACK_RETRY_MS.saturating_mul(u64::from(retries) + 1)
+    {
+        CursorAckWaitDecision::Retry
+    } else {
+        CursorAckWaitDecision::Wait
+    }
+}
+
 pub(super) fn new_state(
     config: &Config,
     input: mpsc::Sender<Input>,
@@ -807,6 +851,29 @@ pub(super) fn new_state(
         config.gfe_version.as_deref(),
         config.app_version.as_deref(),
     );
+    let hevc_hw = piulink_windows_player::Decoder::supports_hardware(
+        piulink_windows_player::Codec::Hevc,
+        config.width,
+        config.height,
+        config.fps,
+    );
+    let active_codec = match super::config::resolve_video_codec(
+        &config.codec,
+        config.server_codec_modes,
+        config.hdr,
+        config.enable_yuv444,
+        hevc_hw,
+    ) {
+        Ok(piulink_windows_player::Codec::Hevc) => crate::stream_panel::CODEC_HEVC,
+        Ok(piulink_windows_player::Codec::Av1) => crate::stream_panel::CODEC_AV1,
+        _ => crate::stream_panel::CODEC_H264,
+    };
+    let hevc_supported = config
+        .server_codec_modes
+        .is_none_or(|modes| modes & 0x0100 != 0);
+    let av1_supported = config
+        .server_codec_modes
+        .is_none_or(|modes| modes & 0x010000 != 0);
     let controls = Arc::new(Controls {
         live_display: std::env::var_os("PIULINK_SESSION_DISPLAY_CONTROL")
             .is_some_and(|value| value == "1"),
@@ -831,6 +898,8 @@ pub(super) fn new_state(
         last_hud_log_ms: AtomicU64::new(0),
         cursor_hidden: AtomicBool::new(false),
         remote_cursor_hidden_acked: AtomicBool::new(false),
+        remote_cursor_hide_sent_ms: AtomicU64::new(0),
+        remote_cursor_hide_retries: AtomicU8::new(0),
         remote_cursor_shape: AtomicU32::new(0),
         fps_milli: AtomicI32::new(0),
         focused: AtomicBool::new(false),
@@ -840,6 +909,11 @@ pub(super) fn new_state(
         .then(Mutex::default),
         microphone_intent: AtomicI32::new(0),
         file_transfer_intent: AtomicBool::new(false),
+        codec_switch_intent: AtomicU8::new(0),
+        can_switch_codec: has_bridge,
+        active_codec,
+        hevc_supported,
+        av1_supported,
         auto_fit_intent: Mutex::new(None),
         pending_drops: Mutex::new(VecDeque::new()),
         virtual_file_drag: !std::env::var_os("PIULINK_VIRTUAL_FILE_DRAG")

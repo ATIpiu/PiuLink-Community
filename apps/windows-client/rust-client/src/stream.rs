@@ -224,6 +224,23 @@ impl PromptBridge<'_> {
         );
     }
 
+    fn notify_switch_codec(&self, host: &str, codec: &str) {
+        let id = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let (response, _inbox) = mpsc::channel();
+        (self.send)(
+            Prompt {
+                id,
+                kind: "switch_video_codec".into(),
+                host: host.into(),
+                fingerprint: String::new(),
+                status: codec.into(),
+                sequence: None,
+                text: None,
+            },
+            response,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn ask(
         &self,
@@ -531,6 +548,16 @@ fn run_stream(
     );
     let released = lease.finish();
     if matches!(outcome, Ok(PlaybackEnd::FallbackH264)) {
+        if let Err(err) = released {
+            log_session_failure(
+                cancel,
+                &session_id,
+                started,
+                "connect.control",
+                format!("lease_finish_before_h264: {err}"),
+            );
+            return Err("切换 H.264 重连前未能确认主机释放旧显示会话，请重试。".into());
+        }
         let mut h264_settings = request.settings.clone();
         h264_settings.video_codec = "H.264".into();
         h264_settings.enable_hdr = false;
@@ -970,6 +997,11 @@ fn control(
                     if message.open_file_transfer {
                         prompts.notify("open_file_transfer", lease.host.host_id());
                     }
+                    if let Some(ref requested_codec) = message.switch_video_codec {
+                        if let Some(codec) = normalize_switch_codec(requested_codec) {
+                            prompts.notify_switch_codec(lease.host.host_id(), codec);
+                        }
+                    }
                     if let Some(dropped) = message.send_dropped_files {
                         let paths: Vec<std::path::PathBuf> = dropped
                             .paths
@@ -1085,9 +1117,20 @@ struct Telemetry {
     #[serde(default)]
     open_file_transfer: bool,
     #[serde(default)]
+    switch_video_codec: Option<String>,
+    #[serde(default)]
     auto_fit_stream: Option<AutoFitStreamRequest>,
     #[serde(default)]
     send_dropped_files: Option<DroppedFilesTelemetry>,
+}
+
+fn normalize_switch_codec(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "h.264" | "h264" | "avc" => Some("H.264"),
+        "hevc" | "h265" | "h.265" => Some("HEVC"),
+        "av1" => Some("AV1"),
+        _ => None,
+    }
 }
 
 fn cancelled(cancel: &AtomicBool) -> Result<(), String> {

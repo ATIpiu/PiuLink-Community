@@ -190,6 +190,9 @@ fn init_crash_log() {
         FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         OPEN_ALWAYS,
     ) {
+        if is_system_or_elevated_admin() {
+            let _ = harden_file_admin_system_only(&path);
+        }
         use std::os::windows::io::IntoRawHandle;
         let raw = file.into_raw_handle();
         let prev = CRASH_LOG_HANDLE.swap(raw, Ordering::AcqRel);
@@ -445,6 +448,10 @@ fn write_prelogin_profile_if_changed(record: &Path, content: &str) -> io::Result
     use std::io::Write;
     file.write_all(content.as_bytes())?;
     file.flush()?;
+    drop(file);
+    if is_system_or_elevated_admin() {
+        let _ = harden_file_admin_system_only(record);
+    }
     Ok(true)
 }
 
@@ -586,29 +593,8 @@ fn ensure_safe_dir_chain(base: &Path, leaf: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn harden_dir_admin_system_only(path: &Path) -> io::Result<()> {
-    const READ_CONTROL: u32 = 0x0002_0000;
-    const WRITE_DAC: u32 = 0x0004_0000;
-    let w = wide(path.as_os_str());
-    let handle = unsafe {
-        CreateFileW(
-            w.as_ptr(),
-            FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
-    verify_handle_not_reparse_dir(owned.as_raw_handle())?;
-
-    // SYSTEM + Builtin Administrators full control, protected from untrusted ProgramData inheritance.
-    let sddl = wide(OsStr::new("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
+fn apply_protected_sddl(handle: HANDLE, sddl_str: &str) -> io::Result<()> {
+    let sddl = wide(OsStr::new(sddl_str));
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     checked(unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -636,7 +622,7 @@ fn harden_dir_admin_system_only(path: &Path) -> io::Result<()> {
     })?;
     let status = unsafe {
         SetSecurityInfo(
-            owned.as_raw_handle(),
+            handle,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             null_mut(),
@@ -649,6 +635,67 @@ fn harden_dir_admin_system_only(path: &Path) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn harden_dir_sddl(path: &Path, sddl_str: &str) -> io::Result<()> {
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    let w = wide(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    verify_handle_not_reparse_dir(owned.as_raw_handle())?;
+    apply_protected_sddl(owned.as_raw_handle(), sddl_str)
+}
+
+#[cfg(windows)]
+fn harden_dir_admin_system_only(path: &Path) -> io::Result<()> {
+    // SYSTEM + Builtin Administrators full control, protected from untrusted ProgramData inheritance.
+    harden_dir_sddl(path, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+}
+
+#[cfg(windows)]
+fn harden_file_admin_system_only(path: &Path) -> io::Result<()> {
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    let w = wide(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    checked(unsafe { GetFileInformationByHandle(owned.as_raw_handle(), &mut info) })?;
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing reparse point or directory target",
+        ));
+    }
+    apply_protected_sddl(owned.as_raw_handle(), "D:P(A;;FA;;;SY)(A;;FA;;;BA)")
 }
 
 #[cfg(windows)]
@@ -675,7 +722,11 @@ fn is_system_or_elevated_admin() -> bool {
 fn ensure_programdata_piulink_dir(program_data: &Path, piulink_dir: &Path) -> io::Result<()> {
     ensure_safe_dir_chain(program_data, piulink_dir)?;
     if is_system_or_elevated_admin() {
-        harden_dir_admin_system_only(piulink_dir)?;
+        // Keep shared %ProgramData%\PiuLink readable/traversable for non-admin user processes
+        // (e.g. owned-vdd-lease.marker, host-settings.json), while denying write/delete.
+        // Service-private files and subdirectories (logs\, prelogin-profile.txt, service-crash.log)
+        // are hardened individually as SYSTEM + Administrators only.
+        harden_dir_sddl(piulink_dir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)")?;
     }
     Ok(())
 }
@@ -837,6 +888,16 @@ fn open_prelogin_stream_host_log() -> Option<std::fs::File> {
         return None;
     }
     let dir = piulink_dir.join("logs");
+    if let Err(err) = ensure_safe_dir_chain(&base, &dir) {
+        eprintln!("Service: refusing unsafe prelogin log directory {}: {err}", dir.display());
+        return None;
+    }
+    if is_system_or_elevated_admin() {
+        if let Err(err) = harden_dir_admin_system_only(&dir) {
+            eprintln!("Service: failed to harden {}: {err}", dir.display());
+            return None;
+        }
+    }
     prepare_and_open_log_file(&base, &dir, "prelogin-host.log", "prelogin-host.log.1")
 }
 

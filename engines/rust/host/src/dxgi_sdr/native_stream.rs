@@ -930,9 +930,10 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
         eprintln!("Static low-Hz mode: default (~10 Hz idle keepalive)");
     }
     const MAX_RESIZE_RETRIES: u8 = 3;
+    const MAX_RESIZE_COOLDOWNS: u8 = 3;
     const RESIZE_COOLDOWN: Duration = Duration::from_secs(5);
     let mut resize_retry_state: Option<((u32, u32), u8)> = None;
-    let mut resize_cooldown_until: Option<((u32, u32), Instant)> = None;
+    let mut resize_cooldown_until: Option<((u32, u32), Instant, u8)> = None;
     loop {
         let (is_local_dup, expected_size) = match &stream_input {
             StreamInput::Local(local, _, _) if local.is_duplication() => (true, local.expected_size),
@@ -1068,15 +1069,28 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                                 let (texture, slice) = next.texture()?;
                                 if let Some((raw_w, raw_h)) = src.take_pending_resize() {
                                     let now = Instant::now();
-                                    if let Some((cd_size, until)) = resize_cooldown_until {
-                                        if cd_size == (raw_w, raw_h) && now < until {
-                                            src.restore_pending_resize((raw_w, raw_h));
-                                            converter.render(&texture, slice)?;
-                                            local.lost_since = None;
-                                            continue;
+                                    let mut cooldown_cycles = 0u8;
+                                    let skip_resize = if let Some((cd_size, until, cycles)) = resize_cooldown_until {
+                                        if cd_size == (raw_w, raw_h) {
+                                            if cycles >= MAX_RESIZE_COOLDOWNS {
+                                                // Permanently degraded for this size to prevent infinite retry loops.
+                                                true
+                                            } else if now < until {
+                                                src.restore_pending_resize((raw_w, raw_h));
+                                                true
+                                            } else {
+                                                cooldown_cycles = cycles;
+                                                resize_cooldown_until = None;
+                                                false
+                                            }
+                                        } else {
+                                            resize_cooldown_until = None;
+                                            false
                                         }
-                                        resize_cooldown_until = None;
-                                    }
+                                    } else {
+                                        false
+                                    };
+                                    if !skip_resize {
                                     let step = if settings.codec == 2 { 8 } else { 2 };
                                     let new_w = ((raw_w / step) * step).clamp(64, 8192);
                                     let new_h = ((raw_h / step) * step).clamp(64, 8192);
@@ -1163,15 +1177,29 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                                             resize_retry_state = Some(((raw_w, raw_h), attempt));
                                             src.restore_pending_resize((raw_w, raw_h));
                                         } else {
-                                            eprintln!(
-                                                "PLRESIZE_DEGRADED {new_w} {new_h} cooldown={}s after {attempt} attempts: {reason}",
-                                                RESIZE_COOLDOWN.as_secs()
-                                            );
-                                            resize_retry_state = None;
-                                            resize_cooldown_until =
-                                                Some(((raw_w, raw_h), Instant::now() + RESIZE_COOLDOWN));
-                                            src.restore_pending_resize((raw_w, raw_h));
+                                            let next_cycles = cooldown_cycles.saturating_add(1);
+                                            if next_cycles >= MAX_RESIZE_COOLDOWNS {
+                                                eprintln!(
+                                                    "PLRESIZE_DISABLED {new_w} {new_h} after {next_cycles} cooldown cycles ({attempt} attempts): {reason}"
+                                                );
+                                                resize_retry_state = None;
+                                                resize_cooldown_until =
+                                                    Some(((raw_w, raw_h), Instant::now(), next_cycles));
+                                            } else {
+                                                eprintln!(
+                                                    "PLRESIZE_DEGRADED {new_w} {new_h} cooldown={}s cycle={next_cycles}/{MAX_RESIZE_COOLDOWNS} after {attempt} attempts: {reason}",
+                                                    RESIZE_COOLDOWN.as_secs()
+                                                );
+                                                resize_retry_state = None;
+                                                resize_cooldown_until = Some((
+                                                    (raw_w, raw_h),
+                                                    Instant::now() + RESIZE_COOLDOWN,
+                                                    next_cycles,
+                                                ));
+                                                src.restore_pending_resize((raw_w, raw_h));
+                                            }
                                         }
+                                    }
                                     }
                                 }
                                 converter.render(&texture, slice)?;

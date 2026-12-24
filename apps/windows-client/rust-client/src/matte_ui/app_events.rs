@@ -162,6 +162,57 @@ pub(super) fn handle_ui_event(
                                 if !pending.prompt.status.is_empty() {
                                     announce(state, pending.prompt.status.clone());
                                 }
+                            } else if pending.prompt.kind == "switch_video_codec" {
+                                if let Some(reply) = pending.reply.take() {
+                                    let _ = reply.send(Answer {
+                                        id: pending.prompt.id,
+                                        decision: "accept",
+                                        password: None,
+                                        sequence: None,
+                                        text: None,
+                                        applied: true,
+                                    });
+                                }
+                                let next_codec = pending.prompt.status.clone();
+                                let switched = {
+                                    let mut s = state.write();
+                                    let target = s
+                                        .live_streams
+                                        .iter()
+                                        .find(|e| e.serial == serial)
+                                        .map(|e| e.dest.target.clone())
+                                        .or_else(|| {
+                                            s.active_stream_dest
+                                                .as_ref()
+                                                .map(|d| d.target.clone())
+                                        });
+                                    if let Some(ref t) = target {
+                                        if s.devices.iter().any(|d| d.target() == t)
+                                            && s.selected_id != *t
+                                        {
+                                            s.selected_id = t.clone();
+                                            s.sync_draft_from_selected();
+                                        }
+                                    }
+                                    if s.can_reconfigure_active_stream() {
+                                        s.draft_settings.video_codec = next_codec.clone();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if switched {
+                                    announce(
+                                        state,
+                                        format!("正在切换编解码器至 {next_codec} 并自动重连…"),
+                                    );
+                                    apply_active_stream_reconfigure(state);
+                                } else {
+                                    announce(
+                                        state,
+                                        format!("当前无法切换编解码器至 {next_codec}，请稍后再试。"),
+                                    );
+                                }
                             } else if pending.prompt.kind == "open_file_transfer" {
                                 if let Some(reply) = pending.reply.take() {
                                     let _ = reply.send(Answer {

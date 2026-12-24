@@ -5809,6 +5809,9 @@ PerformanceOverlayView performanceOverlayView;
                 zOrderAnchor,
                 currentHostUuid(),
                 new com.limelight.piulink.virtualkeys.VirtualKeyInputDispatcher.Sink() {
+                    private double virtualMouseDragRemX;
+                    private double virtualMouseDragRemY;
+
                     @Override
                     public void sendKeyboard(short keyWithPrefix, byte direction, byte modifiers) {
                         if (connected && conn != null) {
@@ -5823,6 +5826,10 @@ PerformanceOverlayView performanceOverlayView;
                                 onLocalMouseButton(button);
                                 conn.sendMouseButtonDown(button);
                             } else {
+                                if (button == com.limelight.nvstream.input.MouseButtonPacket.BUTTON_LEFT) {
+                                    virtualMouseDragRemX = 0.0;
+                                    virtualMouseDragRemY = 0.0;
+                                }
                                 conn.sendMouseButtonUp(button);
                             }
                         }
@@ -5831,7 +5838,24 @@ PerformanceOverlayView performanceOverlayView;
                     @Override
                     public void sendMouseMove(int deltaX, int deltaY) {
                         if (connected && conn != null) {
-                            moveTouchPointer(deltaX, deltaY);
+                            double viewW = streamView != null && streamView.getWidth() > 0
+                                    ? streamView.getWidth() : REFERENCE_HORIZ_RES;
+                            double viewH = streamView != null && streamView.getHeight() > 0
+                                    ? streamView.getHeight() : REFERENCE_VERT_RES;
+                            double speed = prefConfig != null
+                                    ? Math.max(0.2, Math.min(3.0, prefConfig.touchpadSpeedPercent / 100.0))
+                                    : 1.0;
+                            double exactX = deltaX * (REFERENCE_HORIZ_RES / viewW) * speed + virtualMouseDragRemX;
+                            double exactY = deltaY * (REFERENCE_VERT_RES / viewH) * speed + virtualMouseDragRemY;
+                            long roundedX = Math.round(exactX);
+                            long roundedY = Math.round(exactY);
+                            virtualMouseDragRemX = exactX - roundedX;
+                            virtualMouseDragRemY = exactY - roundedY;
+                            int scaledX = (int) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, roundedX));
+                            int scaledY = (int) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, roundedY));
+                            if (scaledX != 0 || scaledY != 0) {
+                                moveTouchPointer(scaledX, scaledY);
+                            }
                         }
                     }
 

@@ -456,7 +456,7 @@ pub fn stage_deb_tree(opts: &PackageDebOptions, stage_root: &Path) -> Result<Sta
         concat!(
             "#!/bin/sh\n",
             "set -e\n",
-            "if [ \"$1\" = \"remove\" ] || [ \"$1\" = \"upgrade\" ]; then\n",
+            "if [ \"$1\" = \"remove\" ] || [ \"$1\" = \"deconfigure\" ]; then\n",
             "  stop_user() {\n",
             "    u=\"$1\"; uid=\"$2\"\n",
             "    [ -n \"$u\" ] && [ -n \"$uid\" ] && [ -d \"/run/user/$uid\" ] && command -v systemctl >/dev/null 2>&1 || return 0\n",

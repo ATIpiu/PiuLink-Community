@@ -36,7 +36,7 @@ public final class FileReceiveService extends Service {
             new java.util.concurrent.atomic.AtomicInteger(49000);
     private static final int MAX_CONCURRENT_CLIENTS = 8;
     private static final int MAX_CONCURRENT_PER_IP = 2;
-    private static final int AUTH_HEADER_TIMEOUT_MS = 2000;
+    private static final int AUTH_HEADER_TIMEOUT_MS = 10_000;
     private static final long MIN_FREE_SPACE_HEADROOM_BYTES = 100L * 1024L * 1024L;
     public static void start(Context context) {
         // A paired streaming identity is enough to request a transfer token.

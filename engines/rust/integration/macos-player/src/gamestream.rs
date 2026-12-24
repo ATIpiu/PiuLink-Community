@@ -256,9 +256,16 @@ fn resolve_host_pin_from(
         if let Some(existing) = lookup_pinned_host_from(path, key)? {
             return Ok(existing);
         }
+        // Fallback: migrate/read pin saved by apple-app in sibling device_pins.json.
+        if let Some(raw_id) = key.strip_prefix("id:") {
+            let legacy_path = path.with_file_name("device_pins.json");
+            if let Some(existing) = lookup_pinned_host_from(&legacy_path, raw_id)? {
+                return Ok(existing);
+            }
+        }
     }
     Err(anyhow::anyhow!(
-        "no pinned TLS fingerprint for host {host}; pair/authorize first or pass --host-pin / PIULINK_HOST_PIN"
+        "no pinned TLS fingerprint for host {host}; re-authorize this host in PiuLink (one-tap) or pass --host-pin / PIULINK_HOST_PIN"
     ))
 }
 
@@ -1441,6 +1448,30 @@ mod pinned_verifier_tests {
         assert!(
             resolve_host_pin_from(&store, "192.168.1.50", Some("192.168.1.50"), Some(&pin_b))
                 .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_host_pin_falls_back_to_sibling_device_pins_json() {
+        let tmp = std::env::temp_dir().join(format!("piulink-pin-fallback-{}", uuid::Uuid::new_v4()));
+        let _ = fs::create_dir_all(&tmp);
+        let store = tmp.join("pinned_hosts.json");
+        let legacy = tmp.join("device_pins.json");
+        let host_id = "11111111-2222-4333-8444-555555555555";
+        let pin_a = "c".repeat(64);
+
+        let err = resolve_host_pin_from(&store, "192.168.1.50", Some(&format!("id:{host_id}")), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("re-authorize this host in PiuLink (one-tap)"));
+
+        fs::write(&legacy, format!("{{\"{host_id}\": \"{pin_a}\"}}")).unwrap();
+        assert_eq!(
+            resolve_host_pin_from(&store, "192.168.1.50", Some(&format!("id:{host_id}")), None)
+                .unwrap(),
+            pin_a.to_ascii_uppercase()
         );
 
         let _ = fs::remove_dir_all(&tmp);

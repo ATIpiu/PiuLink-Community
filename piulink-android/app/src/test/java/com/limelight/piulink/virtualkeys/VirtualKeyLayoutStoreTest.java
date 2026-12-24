@@ -201,6 +201,27 @@ public class VirtualKeyLayoutStoreTest {
     }
 
     @Test
+    public void explicitCustomMouseDragLabelIsNotOverwrittenByLegacyMigration() throws Exception {
+        JSONObject explicit = new JSONObject();
+        explicit.put("id", "custom-drag");
+        explicit.put("type", VirtualKeyItem.TYPE_MOUSE_DRAG);
+        explicit.put("label", "左键拖");
+        explicit.put("customLabel", true);
+        explicit.put("mouseButton", 1);
+        explicit.put("xPercent", 0.5);
+        explicit.put("yPercent", 0.5);
+        explicit.put("sizeDp", 84);
+
+        VirtualKeyItem restored = VirtualKeyItem.fromJson(explicit);
+
+        assertTrue(restored != null);
+        assertEquals("左键拖", restored.label);
+        assertTrue(restored.customLabel);
+        assertTrue(restored.hasCustomLabel());
+        assertEquals(VirtualKeyItem.TYPE_MOUSE_DRAG, restored.type);
+    }
+
+    @Test
     public void customMouseLabelRoundTripsAndTakesPrecedence() throws Exception {
         VirtualKeyItem mouse = new VirtualKeyItem("custom_lmb", VirtualKeyItem.TYPE_MOUSE_BUTTON,
                 "左键", 0, (byte) 0, (byte) 1, (byte) 0, 0.5f, 0.5f, 54f, false);

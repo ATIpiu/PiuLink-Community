@@ -256,15 +256,44 @@ pub fn apply_display_selection(
             .iter()
             .find(|d| d.device_id == target.device_id || d.windows_name == target.windows_name)
         {
-            if cur.width != target.width || cur.height != target.height {
+            if cur.width != target.width
+                || cur.height != target.height
+                || (target.refresh_rate > 0 && cur.refresh_rate != target.refresh_rate)
+            {
                 let hz = (target.refresh_rate > 0).then_some(target.refresh_rate);
-                let _ = apply_win32_display_mode(
+                match apply_win32_display_mode(
                     &cur.windows_name,
                     target.width,
                     target.height,
                     hz,
                     false,
-                );
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        eprintln!(
+                            "WARN: post-isolation display mode recovery declined for {} ({}x{}@{:?}Hz, current {}x{}@{}Hz)",
+                            cur.windows_name,
+                            target.width,
+                            target.height,
+                            hz,
+                            cur.width,
+                            cur.height,
+                            cur.refresh_rate
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "WARN: post-isolation display mode recovery failed for {} ({}x{}@{:?}Hz, current {}x{}@{}Hz): {err}",
+                            cur.windows_name,
+                            target.width,
+                            target.height,
+                            hz,
+                            cur.width,
+                            cur.height,
+                            cur.refresh_rate
+                        );
+                    }
+                }
             }
         }
     }

@@ -765,7 +765,7 @@ impl Encoder {
                     req_prop("Av1RateControlMethod", AmfVariant::int64(rc))?;
                     warn_prop("Av1RateControlSkipFrameEnable", AmfVariant::bool(false));
                     warn_prop("Av1EnforceHRD", AmfVariant::bool(tuning.enforce_hrd));
-                    warn_prop("Av1FillerDataEnable", AmfVariant::bool(false));
+                    warn_prop("Av1FillerData", AmfVariant::bool(false));
                     warn_prop("Av1QueryTimeout", AmfVariant::int64(AMF_QUERY_TIMEOUT_MS));
                     req_prop("Av1FrameRate", rate)?;
                     req_prop("Av1TargetBitrate", AmfVariant::int64(bps))?;

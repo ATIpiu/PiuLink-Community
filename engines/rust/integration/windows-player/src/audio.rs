@@ -1150,6 +1150,26 @@ fn open_output_with_notice(
     }
 }
 
+const AUDIO_DEVICE_INVALIDATED_RAPID_WINDOW: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+struct DeviceInvalidatedTracker {
+    last_at: Option<Instant>,
+}
+
+impl DeviceInvalidatedTracker {
+    /// Allows an immediate retry only for the first invalidation outside the rapid window.
+    /// Repeat invalidations within `AUDIO_DEVICE_INVALIDATED_RAPID_WINDOW` back off and sleep
+    /// so a flapping audio device cannot spin the render thread at 100% CPU.
+    fn should_retry_immediately(&mut self, now: Instant) -> bool {
+        let is_rapid = self.last_at.is_some_and(|prev| {
+            now.saturating_duration_since(prev) <= AUDIO_DEVICE_INVALIDATED_RAPID_WINDOW
+        });
+        self.last_at = Some(now);
+        !is_rapid
+    }
+}
+
 fn run_render_loop(
     channels: u16,
     ring: Arc<Mutex<JitterRingBuffer>>,
@@ -1160,6 +1180,7 @@ fn run_render_loop(
 ) {
     let ch = usize::from(channels);
     let mut reopen_backoff = AudioReopenBackoff::default();
+    let mut invalidated_tracker = DeviceInvalidatedTracker::default();
     let mut last_open_notice: Option<(windows::core::HRESULT, Instant)> = None;
     let (mut output, mut next_output_attempt) = open_output_with_notice(
         channels,
@@ -1232,14 +1253,18 @@ fn run_render_loop(
                 }
                 Ok(false) => {}
                 Err(err) if err.code() == AUDCLNT_E_DEVICE_INVALIDATED => {
+                    let now = Instant::now();
                     output = None;
-                    reopen_backoff.reset();
-                    next_output_attempt = Instant::now();
                     {
                         let mut id_guard = active_device_id.lock().unwrap_or_else(|e| e.into_inner());
                         *id_guard = None;
                     }
-                    continue;
+                    if invalidated_tracker.should_retry_immediately(now) {
+                        reopen_backoff.reset();
+                        next_output_attempt = now;
+                        continue;
+                    }
+                    next_output_attempt = reopen_backoff.record_failure(now);
                 }
                 Err(_) => {
                     output = None;
@@ -2105,5 +2130,15 @@ mod tests {
         downmix_surround_to_stereo(&frame_71, 8, &mut out);
         assert_eq!(out.len(), 2);
         assert!(out[0] > out[1]);
+    }
+
+    #[test]
+    fn device_invalidated_tracker_retries_immediately_once_then_backs_off() {
+        let mut tracker = DeviceInvalidatedTracker::default();
+        let t0 = Instant::now();
+        assert!(tracker.should_retry_immediately(t0));
+        assert!(!tracker.should_retry_immediately(t0 + Duration::from_millis(50)));
+        assert!(!tracker.should_retry_immediately(t0 + Duration::from_secs(1)));
+        assert!(tracker.should_retry_immediately(t0 + Duration::from_secs(4)));
     }
 }

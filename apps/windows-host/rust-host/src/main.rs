@@ -1309,21 +1309,32 @@ fn wait_for_prelogin_handoff_event() {
     }
     if !stop_handle.is_null() {
         let handles = [handle, stop_handle];
-        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, MAX_HANDOFF_WAIT_MS) };
-        if wait == WAIT_FAILED {
-            let err = std::io::Error::last_os_error();
-            eprintln!("[piulink-host] WaitForMultipleObjects on prelogin handoff failed: {err}");
-        } else if wait == WAIT_TIMEOUT {
-            eprintln!("[piulink-host] prelogin handoff timed out after 30m; exiting");
+        loop {
+            let wait =
+                unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, MAX_HANDOFF_WAIT_MS) };
+            if wait == WAIT_TIMEOUT {
+                continue;
+            }
+            if wait == WAIT_FAILED {
+                let err = std::io::Error::last_os_error();
+                eprintln!("[piulink-host] WaitForMultipleObjects on prelogin handoff failed: {err}");
+            }
+            break;
         }
         unsafe { CloseHandle(stop_handle) };
     } else {
-        let wait = unsafe { WaitForSingleObject(handle, MAX_HANDOFF_WAIT_MS) };
-        if wait == WAIT_FAILED {
-            let err = std::io::Error::last_os_error();
-            eprintln!("[piulink-host] WaitForSingleObject on prelogin handoff event failed: {err}");
-        } else if wait == WAIT_TIMEOUT {
-            eprintln!("[piulink-host] prelogin handoff timed out after 30m; exiting");
+        loop {
+            let wait = unsafe { WaitForSingleObject(handle, MAX_HANDOFF_WAIT_MS) };
+            if wait == WAIT_TIMEOUT {
+                continue;
+            }
+            if wait == WAIT_FAILED {
+                let err = std::io::Error::last_os_error();
+                eprintln!(
+                    "[piulink-host] WaitForSingleObject on prelogin handoff event failed: {err}"
+                );
+            }
+            break;
         }
     }
     unsafe { CloseHandle(handle) };

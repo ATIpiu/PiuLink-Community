@@ -322,6 +322,7 @@ def rtsp_handshake(text):
     rtspClientVersion = version;
     AudioEncryptionEnabled = false;
     encryptedRtspEnabled = serverInfo->rtspSessionUrl && strstr(serverInfo->rtspSessionUrl, "rtspenc://");
+    pl_client_rtsp_open_reset();
     if (preferSessionUrl) {
 """ + target + """}
 

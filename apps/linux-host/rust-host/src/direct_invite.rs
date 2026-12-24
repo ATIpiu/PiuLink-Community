@@ -383,9 +383,25 @@ pub fn resolve_direct_binary(paths: &XdgPaths) -> PathBuf {
     installed
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+fn is_trusted_unix_mode(uid: u32, gid: u32, mode: u32, euid: u32, egid: u32) -> bool {
+    if uid != 0 && uid != euid {
+        return false;
+    }
+    if (mode & 0o002) != 0 {
+        return false;
+    }
+    if (mode & 0o020) != 0 {
+        // Allow group-write only for the current user's own private group (e.g. Ubuntu/Debian umask 0002).
+        return uid == euid && gid == egid;
+    }
+    true
+}
+
 /// Verifies that a resolved `piulink-direct` sidecar executable is an absolute path,
 /// exists as a regular file, and on Unix is owned by root or the effective UID with
-/// non-group/world-writable permissions on both binary and parent directory.
+/// no world-writable permissions (and no group-writable permissions outside the caller's
+/// own user-private group) on both binary and parent directory.
 pub fn verify_trusted_direct_binary(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err(format!(
@@ -405,19 +421,15 @@ pub fn verify_trusted_direct_binary(path: &Path) -> Result<PathBuf, String> {
     {
         use std::os::unix::fs::MetadataExt;
         let euid = unsafe { libc::geteuid() };
+        let egid = unsafe { libc::getegid() };
         let meta = std::fs::metadata(&canonical)
             .map_err(|err| format!("stat direct binary {}: {err}", canonical.display()))?;
         let uid = meta.uid();
+        let gid = meta.gid();
         let mode = meta.mode();
-        if uid != 0 && uid != euid {
+        if !is_trusted_unix_mode(uid, gid, mode, euid, egid) {
             return Err(format!(
-                "untrusted direct binary owner uid={uid} (expected 0 or {euid}): {}",
-                canonical.display()
-            ));
-        }
-        if (mode & 0o022) != 0 {
-            return Err(format!(
-                "refusing group/world-writable direct binary mode={mode:o}: {}",
+                "untrusted direct binary owner/mode uid={uid} gid={gid} mode={mode:o} (expected euid={euid}/root): {}",
                 canonical.display()
             ));
         }
@@ -425,10 +437,11 @@ pub fn verify_trusted_direct_binary(path: &Path) -> Result<PathBuf, String> {
             let pmeta = std::fs::metadata(parent)
                 .map_err(|err| format!("stat direct binary dir {}: {err}", parent.display()))?;
             let puid = pmeta.uid();
+            let pgid = pmeta.gid();
             let pmode = pmeta.mode();
-            if (puid != 0 && puid != euid) || (pmode & 0o022) != 0 {
+            if !is_trusted_unix_mode(puid, pgid, pmode, euid, egid) {
                 return Err(format!(
-                    "untrusted direct binary directory {}: uid={puid} mode={pmode:o}",
+                    "untrusted direct binary directory {}: uid={puid} gid={pgid} mode={pmode:o}",
                     parent.display()
                 ));
             }
@@ -1565,5 +1578,21 @@ mod tests {
         assert!(verify_trusted_direct_binary(Path::new("piulink-direct")).is_err());
         let missing = std::env::temp_dir().join("piulink_missing_direct_bin_12345");
         assert!(verify_trusted_direct_binary(&missing).is_err());
+    }
+
+    #[test]
+    fn trusted_unix_mode_allows_user_private_group_and_blocks_world_or_foreign_write() {
+        // User-owned, private group (Ubuntu/Debian default umask 0002 -> 0775 / 0664)
+        assert!(is_trusted_unix_mode(1000, 1000, 0o40775, 1000, 1000));
+        assert!(is_trusted_unix_mode(1000, 1000, 0o100755, 1000, 1000));
+        // Root-owned non-writable
+        assert!(is_trusted_unix_mode(0, 0, 0o40755, 1000, 1000));
+        // Reject world-writable even if user-owned
+        assert!(!is_trusted_unix_mode(1000, 1000, 0o40777, 1000, 1000));
+        // Reject group-writable when group != egid (e.g. root:staff or shared group)
+        assert!(!is_trusted_unix_mode(0, 50, 0o40775, 1000, 1000));
+        assert!(!is_trusted_unix_mode(1000, 2000, 0o40775, 1000, 1000));
+        // Reject foreign owner
+        assert!(!is_trusted_unix_mode(2000, 2000, 0o40755, 1000, 1000));
     }
 }

@@ -176,32 +176,56 @@ pub fn yuv420p10le_to_bgrx(
     }
 }
 
-/// Converts a single SMPTE ST 2084 (PQ) normalized signal `[0.0, 1.0]` to linear luminance `[0.0, 100.0]`
-/// (normalized to 100 nits = 1.0 SDR white for fast Reinhard tone-mapping).
-#[inline]
-fn pq_eotf_to_sdr_scale(n: f32) -> f32 {
-    const M1: f32 = 2610.0 / 16384.0;
-    const M2: f32 = (2523.0 / 4096.0) * 128.0;
-    const C1: f32 = 3424.0 / 4096.0;
-    const C2: f32 = (2413.0 / 4096.0) * 32.0;
-    const C3: f32 = (2392.0 / 4096.0) * 32.0;
-    let np = n.clamp(0.0, 1.0).powf(1.0 / M2);
-    let num = (np - C1).max(0.0);
-    let den = (C2 - C3 * np).max(1e-6);
-    let linear_01 = (num / den).powf(1.0 / M1);
-    // 10,000 nit peak -> 100 nit reference white = scale by 100.0
-    linear_01 * 100.0
+/// Precomputed 1024-entry SMPTE ST 2084 (PQ) EOTF LUT mapping normalized `[0.0, 1.0]`
+/// to linear luminance `[0.0, 100.0]` (100 nits = 1.0 SDR reference white).
+fn pq_eotf_lut() -> &'static [f32; 1024] {
+    static LUT: std::sync::OnceLock<[f32; 1024]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        const M1: f32 = 2610.0 / 16384.0;
+        const M2: f32 = (2523.0 / 4096.0) * 128.0;
+        const C1: f32 = 3424.0 / 4096.0;
+        const C2: f32 = (2413.0 / 4096.0) * 32.0;
+        const C3: f32 = (2392.0 / 4096.0) * 32.0;
+        let mut table = [0.0f32; 1024];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let n = i as f32 / 1023.0;
+            let np = n.powf(1.0 / M2);
+            let num = (np - C1).max(0.0);
+            let den = (C2 - C3 * np).max(1e-6);
+            *slot = (num / den).powf(1.0 / M1) * 100.0;
+        }
+        table
+    })
+}
+
+/// Precomputed 1024-entry linear-to-sRGB LUT mapping normalized `[0.0, 1.0]` to `u8`.
+fn linear_to_srgb_lut() -> &'static [u8; 1024] {
+    static LUT: std::sync::OnceLock<[u8; 1024]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0u8; 1024];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let c = i as f32 / 1023.0;
+            let srgb = if c <= 0.003_130_8 {
+                c * 12.92
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            };
+            *slot = (srgb * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+        table
+    })
 }
 
 #[inline]
-fn linear_to_srgb_u8(v: f32) -> u8 {
-    let c = v.clamp(0.0, 1.0);
-    let srgb = if c <= 0.003_130_8 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    };
-    (srgb * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+fn pq_eotf_to_sdr_scale(n: f32, lut: &[f32; 1024]) -> f32 {
+    let idx = (n.clamp(0.0, 1.0) * 1023.0 + 0.5) as usize;
+    lut[idx.min(1023)]
+}
+
+#[inline]
+fn linear_to_srgb_u8(v: f32, lut: &[u8; 1024]) -> u8 {
+    let idx = (v.clamp(0.0, 1.0) * 1023.0 + 0.5) as usize;
+    lut[idx.min(1023)]
 }
 
 /// Converts 10-bit PQ HDR YUV420P10LE (Rec.2020 limited-range) to tone-mapped sRGB BGRX32.
@@ -217,6 +241,8 @@ pub fn yuv420p10le_hdr_to_bgrx(
     height: usize,
     out_bgrx: &mut Vec<u8>,
 ) {
+    let pq_lut = pq_eotf_lut();
+    let srgb_lut = linear_to_srgb_lut();
     out_bgrx.resize(width * height * 4, 0);
     for row in 0..height {
         let y_row = &y_plane[row * y_stride..];
@@ -239,9 +265,9 @@ pub fn yuv420p10le_hdr_to_bgrx(
             let b_pq = y_n + 1.8814 * cb;
 
             // PQ EOTF -> linear Rec.2020 (SDR-relative) -> Rec.2020->709 primaries + Reinhard tone-map
-            let lr2020 = pq_eotf_to_sdr_scale(r_pq);
-            let lg2020 = pq_eotf_to_sdr_scale(g_pq);
-            let lb2020 = pq_eotf_to_sdr_scale(b_pq);
+            let lr2020 = pq_eotf_to_sdr_scale(r_pq, pq_lut);
+            let lg2020 = pq_eotf_to_sdr_scale(g_pq, pq_lut);
+            let lb2020 = pq_eotf_to_sdr_scale(b_pq, pq_lut);
 
             let lr709 = (1.6605 * lr2020 - 0.5876 * lg2020 - 0.0728 * lb2020).max(0.0);
             let lg709 = (-0.1246 * lr2020 + 1.1329 * lg2020 - 0.0083 * lb2020).max(0.0);
@@ -252,9 +278,9 @@ pub fn yuv420p10le_hdr_to_bgrx(
             let tm_b = lb709 / (1.0 + lb709);
 
             let off = col * 4;
-            dst_row[off] = linear_to_srgb_u8(tm_b);
-            dst_row[off + 1] = linear_to_srgb_u8(tm_g);
-            dst_row[off + 2] = linear_to_srgb_u8(tm_r);
+            dst_row[off] = linear_to_srgb_u8(tm_b, srgb_lut);
+            dst_row[off + 1] = linear_to_srgb_u8(tm_g, srgb_lut);
+            dst_row[off + 2] = linear_to_srgb_u8(tm_r, srgb_lut);
             dst_row[off + 3] = 0xFF;
         }
     }

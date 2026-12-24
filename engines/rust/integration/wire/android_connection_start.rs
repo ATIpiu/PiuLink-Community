@@ -95,9 +95,15 @@ unsafe fn bounded_c_bytes<'a>(ptr: *const c_char, max_len: usize) -> Option<&'a 
     if ptr.is_null() {
         return None;
     }
-    let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), max_len);
-    let len = bytes.iter().position(|&b| b == 0)?;
-    Some(&bytes[..len])
+    let base = ptr.cast::<u8>();
+    let mut len = 0usize;
+    while len < max_len {
+        if base.add(len).read() == 0 {
+            return Some(std::slice::from_raw_parts(base, len));
+        }
+        len += 1;
+    }
+    None
 }
 
 unsafe fn start(context: *mut c_void, request: &Request, ops: &Ops) -> i32 {

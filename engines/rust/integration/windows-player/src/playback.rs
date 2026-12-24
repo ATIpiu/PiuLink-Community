@@ -29,9 +29,9 @@ const PENDING_HDR_TIMEOUT: Duration = Duration::from_millis(1500);
 const PENDING_HDR_MAX_FRAMES: usize = 90;
 const RATE_SAMPLE: Duration = Duration::from_secs(1);
 const HDR_STATUS: u16 = 0x010e;
-// Hold short P2P network bursts (3-6 frames arriving together) without dropping
-// an interframe and triggering a full 1s GOP stall waiting for the next IDR.
-const DECODE_QUEUE_CAPACITY: usize = 8;
+// Hold short P2P network bursts without dropping an interframe and triggering
+// a full GOP stall waiting for the next IDR.
+const DECODE_QUEUE_CAPACITY: usize = 16;
 const NO_DECODED_FRAME_MS: u64 = u64::MAX;
 const OVERLOAD_DROP_WINDOW: Duration = Duration::from_secs(5);
 const OVERLOAD_DROP_THRESHOLD: usize = 2;
@@ -39,10 +39,10 @@ const OVERLOAD_CONSECUTIVE_SAMPLES: u32 = 2;
 const DECODE_BOTTLENECK_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const OVERLOAD_LOW_LOSS_PERCENT: f32 = 1.0;
 const OVERLOAD_IDR_COOLDOWN_STEPS: [Duration; 4] = [
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(3),
+    Duration::from_millis(250),
+    Duration::from_millis(400),
+    Duration::from_millis(600),
+    Duration::from_millis(800),
 ];
 
 #[derive(Debug)]
@@ -129,7 +129,9 @@ impl DecodeOverloadState {
             self.over_budget_samples = self.over_budget_samples.saturating_add(1);
         } else {
             self.over_budget_samples = 0;
-            if self.recent_drops.is_empty() {
+            if self.recent_drops.is_empty()
+                || (measured_low_loss && decode_ms.is_some_and(|ms| ms <= self.frame_budget_ms))
+            {
                 self.backoff_level = 0;
             }
         }
@@ -861,8 +863,9 @@ pub fn play(
                     }
                     let retry_interval = overload.retry_idr_interval(now);
                     if needs_idr && last_idr.elapsed() >= retry_interval {
+                        trace_playback_event("decode.need_keyframe", "retry_idr");
                         let _ = video_tx.send(VideoEvent::NeedKeyframe);
-                        last_idr = Instant::now();
+                        last_idr = now;
                     }
                     match (pending_frame, receiver.pending_frame_number()) {
                         (Some((num, since)), Some(cur)) if num == cur => {
@@ -1006,6 +1009,7 @@ pub fn play(
 
             let mut sent_control = false;
             let mut handled_video_event = false;
+            let mut latest_decoded: Option<(DecodedFrames, bool)> = None;
             loop {
                 let next_event = match pending_video_event.take() {
                     Some(event) => Ok(event),
@@ -1040,12 +1044,12 @@ pub fn play(
                                 log_pending_hdr_timeout(&pending_hdr);
                             }
                             if let Some(pending) = released {
-                                if pending.present(hooks, true)? {
-                                    control.mark_video_decoded();
-                                }
+                                latest_decoded = Some((pending, true));
                             }
-                        } else if frames.present(hooks, pending_hdr.is_released(host_hdr))? {
-                            control.mark_video_decoded();
+                        } else {
+                            // Drop stale queued frames immediately so GpuFrame pool tokens
+                            // are returned before the decoder falls back to CPU readback.
+                            latest_decoded = Some((frames, hdr_pending));
                         }
                     }
                     Ok(VideoEvent::Sample { mut sample }) => {
@@ -1060,6 +1064,11 @@ pub fn play(
                     Ok(VideoEvent::Fatal(err)) => return Err(err),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                }
+            }
+            if let Some((frames, _hdr_pending)) = latest_decoded {
+                if frames.present(hooks, pending_hdr.is_released(host_hdr))? {
+                    control.mark_video_decoded();
                 }
             }
 
@@ -1190,6 +1199,7 @@ fn drain_receive_events(
                         next_event = receiver.pop_ready();
                     }
                     EnqueueDecode::DroppedNeedKeyframe => {
+                        let was_needing_idr = *needs_idr;
                         *needs_idr = true;
                         let now = Instant::now();
                         overload.record_queue_drop(now);
@@ -1207,7 +1217,15 @@ fn drain_receive_events(
                             &promoted,
                             Some(ReceiveEvent::Frame(u)) if u.keyframe
                         );
-                        if !promoted_is_idr && last_idr.elapsed() >= cooldown {
+                        // On a fresh false -> true transition, request a keyframe after
+                        // IDR_DEBOUNCE so we never silently stall for the full overload
+                        // backoff window without asking the host for an IDR.
+                        let min_interval = if was_needing_idr {
+                            cooldown
+                        } else {
+                            IDR_DEBOUNCE
+                        };
+                        if !promoted_is_idr && last_idr.elapsed() >= min_interval {
                             trace_playback_event("decode.need_keyframe", "decode_queue_full");
                             let _ = video_tx.send(VideoEvent::NeedKeyframe);
                             *last_idr = now;

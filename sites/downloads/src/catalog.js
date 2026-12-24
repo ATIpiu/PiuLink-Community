@@ -74,7 +74,7 @@ export const platforms = [
         id: "mac-arm64", title: "Apple Silicon 整合版", role: "client",
         description: "100% 纯 Rust 架构（主被控一体），内置 VideoToolbox 原生硬解播放器与直连工具（8.18 MiB）。",
         version: "0.7.5", arch: "ARM64", format: "ZIP", bytes: 8582399,
-        sha256: "5fbc69786b5a5bcffc47d20d05c554176f727452dd71d67d963fc1594da463e6",
+        sha256: "a5271f17c1724209abada9475b149fbe84382e2557b3262a444f77e7ae679631",
         url: published("v0.7.5", "PiuLink-v0.7.5-macos-arm64-unsigned.zip"),
       },
       {
