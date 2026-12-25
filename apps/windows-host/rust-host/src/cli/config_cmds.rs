@@ -69,6 +69,60 @@ pub(super) fn redact_invite_link(link: &str) -> String {
     }
 }
 
+pub(super) fn format_invite_link_for_output(
+    link: Option<&str>,
+    reveal: bool,
+) -> (Option<String>, bool) {
+    let shown = link.map(|l| {
+        if reveal {
+            l.to_string()
+        } else {
+            redact_invite_link(l)
+        }
+    });
+    (shown, link.is_some() && !reveal)
+}
+
+pub(super) fn build_invite_mutation_json(
+    action: &str,
+    enabled: bool,
+    invitation_presentations: u64,
+    link: Option<&str>,
+    reveal: bool,
+) -> serde_json::Value {
+    let (shown_link, link_redacted) = format_invite_link_for_output(link, reveal);
+    serde_json::json!({
+        "ok": true,
+        "action": action,
+        "enabled": enabled,
+        "invitationPresentations": invitation_presentations,
+        "linkRedacted": link_redacted,
+        "link": shown_link,
+    })
+}
+
+pub(super) fn format_invite_mutation_text(
+    action: &str,
+    enabled: bool,
+    link: Option<&str>,
+    reveal: bool,
+) -> String {
+    if action == "disable" {
+        "Invite disabled.".to_string()
+    } else if let Some(link) = link {
+        if reveal {
+            link.to_string()
+        } else {
+            format!(
+                "{} (redacted; pass --reveal to show full link)",
+                redact_invite_link(link)
+            )
+        }
+    } else {
+        format!("Invite enabled: {enabled}")
+    }
+}
+
 
 pub(super) fn cmd_prefs(args: &mut Vec<String>, as_json: bool, pipe_name: &str, config: &HostConfig) -> Result<u8> {
     let sub = args
@@ -332,20 +386,19 @@ pub(super) fn cmd_invite(args: &mut Vec<String>, as_json: bool, pipe_name: &str,
                 if as_json {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "ok": true,
-                            "action": sub,
-                            "enabled": st.enabled,
-                            "invitationPresentations": st.invitation_presentations,
-                            "link": st.link,
-                        }))?
+                        serde_json::to_string_pretty(&build_invite_mutation_json(
+                            &sub,
+                            st.enabled,
+                            st.invitation_presentations,
+                            st.link.as_deref(),
+                            reveal,
+                        ))?
                     );
-                } else if sub == "disable" {
-                    println!("Invite disabled.");
-                } else if let Some(link) = &st.link {
-                    println!("{link}");
                 } else {
-                    println!("Invite enabled: {}", st.enabled);
+                    println!(
+                        "{}",
+                        format_invite_mutation_text(&sub, st.enabled, st.link.as_deref(), reveal)
+                    );
                 }
                 Ok(0)
             }

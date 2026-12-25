@@ -194,9 +194,6 @@ pub(crate) fn run_with_skip(skip: usize) -> ExitCode {
 }
 
 fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
-    if args.first().is_some_and(|first| first == "--json") {
-        return Err(Error::Usage(USAGE.into()));
-    }
     let mut command: Vec<_> = args.iter().map(String::as_str).collect();
     let before_len = command.len();
     command.retain(|&arg| arg != "--json");

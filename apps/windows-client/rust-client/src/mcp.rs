@@ -425,6 +425,13 @@ pub(crate) fn handle_rpc_request(req: &Value, cancel: &AtomicBool) -> Option<Val
         return Some(jsonrpc_err(Value::Null, -32600, "Invalid Request: expected JSON object"));
     };
     let id = obj.get("id").cloned();
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(jsonrpc_err(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: 'jsonrpc' must be \"2.0\"",
+        ));
+    }
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
         return id.map(|req_id| jsonrpc_err(req_id, -32600, "Invalid Request: missing 'method'"));
     };
@@ -701,5 +708,29 @@ mod tests {
         let mut reader = Cursor::new(overlong_header.into_bytes());
         let err = read_mcp_message(&mut reader).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn handle_rpc_request_rejects_missing_or_invalid_jsonrpc_version() {
+        let cancel = AtomicBool::new(false);
+
+        let missing = handle_rpc_request(&json!({ "id": 1, "method": "ping" }), &cancel)
+            .expect("missing jsonrpc must return Invalid Request");
+        assert_eq!(missing["id"], 1);
+        assert_eq!(missing["error"]["code"], -32600);
+
+        let wrong_ver = handle_rpc_request(
+            &json!({ "jsonrpc": "1.0", "id": "req-2", "method": "ping" }),
+            &cancel,
+        )
+        .expect("wrong jsonrpc version must return Invalid Request");
+        assert_eq!(wrong_ver["id"], "req-2");
+        assert_eq!(wrong_ver["error"]["code"], -32600);
+
+        let non_string_no_id =
+            handle_rpc_request(&json!({ "jsonrpc": 2, "method": "ping" }), &cancel)
+                .expect("non-string jsonrpc must return Invalid Request");
+        assert_eq!(non_string_no_id["id"], Value::Null);
+        assert_eq!(non_string_no_id["error"]["code"], -32600);
     }
 }

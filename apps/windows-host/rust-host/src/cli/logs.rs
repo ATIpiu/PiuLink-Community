@@ -163,30 +163,97 @@ pub(crate) fn build_logs_entries(
     let sources = collect_host_log_sources(config, explicit_data_dir, source_filter);
     let mut entries: Vec<serde_json::Value> = Vec::new();
     for (source_label, path) in sources {
-        if let Ok(tail_lines) = read_tail_lines(&path, max_lines) {
-            for line in tail_lines {
-                let lvl = classify_host_log_level(&line, &source_label);
-                let keep = match level_filter {
-                    "error" => lvl == "error",
-                    "warn" | "warning" => lvl == "error" || lvl == "warn",
-                    _ => true,
-                };
-                if keep {
-                    entries.push(serde_json::json!({
-                        "source": source_label,
-                        "level": lvl,
-                        "line": line,
-                    }));
+        let filtered_lines = match read_tail_lines_filtered(&path, max_lines, |line| {
+            let lvl = classify_host_log_level(line, &source_label);
+            matches_level_filter(lvl, level_filter)
+        }) {
+            Ok(lines) => lines,
+            Err(err) => {
+                if err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|io_err| io_err.kind() == io::ErrorKind::NotFound)
+                {
+                    continue;
                 }
+                return Err(format!(
+                    "Failed to read host log '{source_label}' ({}): {err}",
+                    path.display()
+                ));
             }
+        };
+        for line in filtered_lines {
+            let lvl = classify_host_log_level(&line, &source_label);
+            entries.push(serde_json::json!({
+                "source": source_label,
+                "level": lvl,
+                "line": line,
+            }));
         }
     }
     Ok(entries)
 }
 
+fn matches_level_filter(level: &str, level_filter: &str) -> bool {
+    match level_filter {
+        "error" => level == "error",
+        "warn" | "warning" => level == "error" || level == "warn",
+        _ => true,
+    }
+}
+
+fn explicit_log_level_tag(line: &str) -> Option<&'static str> {
+    let mut rest = line.trim_start();
+    // Strip optional leading bracketed timestamp like `[2026-12-25 10:00:01] `
+    if let Some(after_open) = rest.strip_prefix('[') {
+        if let Some((inside, after_close)) = after_open.split_once(']') {
+            let trimmed_inside = inside.trim();
+            let looks_like_timestamp = trimmed_inside
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit());
+            if looks_like_timestamp {
+                rest = after_close.trim_start();
+            }
+        }
+    } else if rest.len() >= 10
+        && rest.as_bytes()[0].is_ascii_digit()
+        && rest.as_bytes().get(4) == Some(&b'-')
+        && rest.as_bytes().get(7) == Some(&b'-')
+    {
+        // Strip optional ISO-style timestamp (`2026-12-25T10:00:01Z ` or `2026-12-25 10:00:01 `)
+        if let Some((_, after_date)) = rest.split_once(char::is_whitespace) {
+            let after_date = after_date.trim_start();
+            if after_date
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+            {
+                if let Some((_, after_time)) = after_date.split_once(char::is_whitespace) {
+                    rest = after_time.trim_start();
+                }
+            } else {
+                rest = after_date;
+            }
+        }
+    }
+
+    let token = rest.split_whitespace().next()?;
+    let cleaned = token
+        .trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | ':' | ','));
+    match cleaned.to_ascii_uppercase().as_str() {
+        "ERROR" | "ERR" | "FATAL" => Some("error"),
+        "WARN" | "WARNING" => Some("warn"),
+        "INFO" | "DEBUG" | "TRACE" => Some("info"),
+        _ => None,
+    }
+}
+
 pub(super) fn classify_host_log_level(line: &str, source: &str) -> &'static str {
     if source == "service-crash.log" || source == "last-launch-error.log" {
         return "error";
+    }
+    if let Some(explicit) = explicit_log_level_tag(line) {
+        return explicit;
     }
     let upper = line.to_ascii_uppercase();
     if upper.contains("ERROR")
@@ -196,6 +263,7 @@ pub(super) fn classify_host_log_level(line: &str, source: &str) -> &'static str 
         || upper.contains("FATAL")
         || upper.contains("FAILED")
         || upper.contains(" FAIL ")
+        || upper.starts_with("FAIL ")
         || line.contains("Error:")
     {
         "error"
@@ -238,8 +306,47 @@ pub(super) fn collect_host_log_sources(
     }
 
     if want_all || source_filter == "stream" {
-        if let Some(p) = locate_stream_log_path(config, explicit_data_dir) {
-            push_unique_log_candidate(&mut out, "stream-host.log", p);
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if !explicit_data_dir {
+            #[cfg(windows)]
+            {
+                candidates.push(
+                    local_data_dir()
+                        .join("ATIPiu Labs")
+                        .join("PiuLink Host")
+                        .join("logs")
+                        .join("stream-host.log"),
+                );
+                if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+                    let p = PathBuf::from(local_app_data)
+                        .join("ATIPiu Labs")
+                        .join("PiuLink Host")
+                        .join("logs")
+                        .join("stream-host.log");
+                    if !candidates.contains(&p) {
+                        candidates.push(p);
+                    }
+                }
+                if let Some(program_data) = std::env::var_os("ProgramData") {
+                    candidates.push(
+                        PathBuf::from(program_data)
+                            .join("PiuLink")
+                            .join("logs")
+                            .join("stream-host.log"),
+                    );
+                }
+            }
+        }
+        candidates.push(config.root_dir.join("logs").join("stream-host.log"));
+        candidates.push(config.root_dir.join("stream-host.log"));
+
+        for primary in candidates {
+            let rotated = primary.with_file_name("stream-host.log.1");
+            if primary.is_file() || rotated.is_file() {
+                push_unique_log_candidate(&mut out, "stream-host.log.1", rotated);
+                push_unique_log_candidate(&mut out, "stream-host.log", primary);
+                break;
+            }
         }
     }
 
@@ -265,7 +372,9 @@ pub(super) fn collect_host_log_sources(
             }
         }
         for c in candidates {
-            if c.is_file() {
+            let rotated = c.with_file_name("host.log.1");
+            if c.is_file() || rotated.is_file() {
+                push_unique_log_candidate(&mut out, "host.log.1", rotated);
                 push_unique_log_candidate(&mut out, "host.log", c);
                 break;
             }
@@ -285,7 +394,9 @@ pub(super) fn collect_host_log_sources(
             }
         }
         for c in candidates {
-            if c.is_file() {
+            let rotated = c.with_file_name("prelogin-host.log.1");
+            if c.is_file() || rotated.is_file() {
+                push_unique_log_candidate(&mut out, "prelogin-host.log.1", rotated);
                 push_unique_log_candidate(&mut out, "prelogin-host.log", c);
                 break;
             }
@@ -316,6 +427,14 @@ pub(super) fn collect_host_log_sources(
 }
 
 pub(super) fn read_tail_lines(path: &std::path::Path, max_lines: usize) -> Result<Vec<String>> {
+    read_tail_lines_filtered(path, max_lines, |_| true)
+}
+
+pub(super) fn read_tail_lines_filtered(
+    path: &std::path::Path,
+    max_lines: usize,
+    mut predicate: impl FnMut(&str) -> bool,
+) -> Result<Vec<String>> {
     use std::io::{Read, Seek, SeekFrom};
     if max_lines == 0 {
         return Ok(Vec::new());
@@ -331,7 +450,7 @@ pub(super) fn read_tail_lines(path: &std::path::Path, max_lines: usize) -> Resul
     let mut pos = file_len;
     let mut scanned = 0u64;
     let mut chunks: Vec<Vec<u8>> = Vec::new();
-    let mut newline_count = 0usize;
+    let mut matched_complete_lines = 0usize;
 
     while pos > 0 && scanned < MAX_SCAN_BYTES {
         let to_read = pos.min(CHUNK_SIZE).min(MAX_SCAN_BYTES - scanned);
@@ -340,9 +459,18 @@ pub(super) fn read_tail_lines(path: &std::path::Path, max_lines: usize) -> Resul
         file.seek(SeekFrom::Start(pos))?;
         let mut buf = vec![0u8; to_read as usize];
         file.read_exact(&mut buf)?;
-        newline_count += buf.iter().filter(|&&b| b == b'\n').count();
+        let chunk_text = String::from_utf8_lossy(&buf);
+        let mut chunk_lines = chunk_text.lines();
+        if pos > 0 && !buf.starts_with(b"\n") {
+            let _ = chunk_lines.next();
+        }
+        for line in chunk_lines {
+            if predicate(line) {
+                matched_complete_lines += 1;
+            }
+        }
         chunks.push(buf);
-        if newline_count > max_lines {
+        if matched_complete_lines > max_lines {
             break;
         }
     }
@@ -361,8 +489,13 @@ pub(super) fn read_tail_lines(path: &std::path::Path, max_lines: usize) -> Resul
             lines.remove(0);
         }
     }
-    let start = lines.len().saturating_sub(max_lines);
-    Ok(lines[start..].iter().map(|s| (*s).to_string()).collect())
+    let matched: Vec<String> = lines
+        .into_iter()
+        .filter(|line| predicate(line))
+        .map(str::to_string)
+        .collect();
+    let start = matched.len().saturating_sub(max_lines);
+    Ok(matched[start..].to_vec())
 }
 
 pub(super) fn cmd_stream_log(args: &mut Vec<String>, as_json: bool, config: &HostConfig, explicit_data_dir: bool) -> Result<u8> {
@@ -412,16 +545,31 @@ pub(super) fn cmd_logs(args: &mut Vec<String>, as_json: bool, config: &HostConfi
             as_json,
         );
     }
-        let entries = match build_logs_entries(
+    if !matches!(
+        source_filter.as_str(),
+        "all" | "stream" | "host" | "prelogin" | "crash" | "recovery"
+    ) {
+        return emit_usage_error(
+            &format!(
+                "Invalid --source '{source_filter}': expected all|stream|host|prelogin|crash|recovery."
+            ),
+            as_json,
+        );
+    }
+    if !matches!(level_filter.as_str(), "all" | "warn" | "warning" | "error") {
+        return emit_usage_error(
+            &format!("Invalid --level '{level_filter}': expected all|warn|error."),
+            as_json,
+        );
+    }
+    let entries = build_logs_entries(
         &config,
         explicit_data_dir,
         &source_filter,
         &level_filter,
         max_lines,
-    ) {
-        Ok(list) => list,
-        Err(err) => return emit_usage_error(&err, as_json),
-    };
+    )
+    .map_err(|err| anyhow::anyhow!(err))?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&entries)?);
     } else if entries.is_empty() {

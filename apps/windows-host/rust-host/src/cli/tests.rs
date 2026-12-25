@@ -1,5 +1,8 @@
 use super::{
-    config_cmds::{canonical_pref_key, parse_bool_toggle, redact_invite_link},
+    config_cmds::{
+        build_invite_mutation_json, canonical_pref_key, format_invite_mutation_text,
+        parse_bool_toggle, redact_invite_link,
+    },
     displays::load_driver_install_warnings,
     logs::{classify_host_log_level, collect_host_log_sources, locate_stream_log_path, read_tail_lines, summarize_stream_log_lines},
     *,
@@ -594,6 +597,122 @@ fn prefs_lease_invite_devices_and_approvals_offline_and_validation() {
             ]),
             0
         );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invite_enable_and_rotate_redact_link_unless_reveal_is_set() {
+    let link = Some("https://piulink.example/join#supersecret.token.material");
+
+    for action in ["enable", "rotate"] {
+        let redacted_json = build_invite_mutation_json(action, true, 2, link, false);
+        assert_eq!(redacted_json["linkRedacted"], true);
+        assert_eq!(
+            redacted_json["link"],
+            "https://piulink.example/join#<redacted>"
+        );
+        let redacted_text = format_invite_mutation_text(action, true, link, false);
+        assert!(!redacted_text.contains("supersecret.token.material"));
+        assert!(redacted_text.contains("#<redacted>"));
+
+        let revealed_json = build_invite_mutation_json(action, true, 2, link, true);
+        assert_eq!(revealed_json["linkRedacted"], false);
+        assert_eq!(
+            revealed_json["link"],
+            "https://piulink.example/join#supersecret.token.material"
+        );
+        let revealed_text = format_invite_mutation_text(action, true, link, true);
+        assert_eq!(
+            revealed_text,
+            "https://piulink.example/join#supersecret.token.material"
+        );
+    }
+}
+
+#[test]
+fn logs_filters_before_tail_includes_rotated_surfaces_read_errors_and_respects_warn_prefix() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-cli-logs-audit-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let logs_dir = dir.join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+
+    // 1. WARN lines mentioning "failed" or "ERROR" must stay classified as warn, not error.
+    assert_eq!(
+        classify_host_log_level("WARN: probe failed, retrying", "stream-host.log"),
+        "warn"
+    );
+    assert_eq!(
+        classify_host_log_level(
+            "[2026-12-25 10:00:02] WARN Reopening desktop capture after DXGI_ERROR_ACCESS_LOST",
+            "stream-host.log"
+        ),
+        "warn"
+    );
+    assert_eq!(
+        classify_host_log_level("2026-12-25T10:00:02Z WARNING: fallback failed", "host.log"),
+        "warn"
+    );
+    assert_eq!(
+        classify_host_log_level("ERROR: encoder init failed", "stream-host.log"),
+        "error"
+    );
+
+    // 2. Rotated stream-host.log.1 and prelogin-host.log.1 are included, and --level filters
+    // BEFORE tail truncation (so an error buried before 50 trailing INFO lines is still returned).
+    std::fs::write(
+        logs_dir.join("stream-host.log.1"),
+        "ERROR rotated stream failure\nINFO rotated tail\n",
+    )
+    .unwrap();
+    let mut primary_stream = String::from("ERROR buried stream error\nWARN: transient failed\n");
+    for i in 0..50 {
+        primary_stream.push_str(&format!("INFO trailing heartbeat {i}\n"));
+    }
+    std::fs::write(logs_dir.join("stream-host.log"), &primary_stream).unwrap();
+    std::fs::write(
+        logs_dir.join("prelogin-host.log.1"),
+        "ERROR rotated prelogin failure\n",
+    )
+    .unwrap();
+
+    let cfg = HostConfig::new(dir.clone());
+    let entries = build_logs_entries(&cfg, true, "all", "error", 5).unwrap();
+    let lines: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e.get("line").and_then(|v| v.as_str()))
+        .collect();
+    let sources: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e.get("source").and_then(|v| v.as_str()))
+        .collect();
+    assert!(lines.contains(&"ERROR buried stream error"), "got: {lines:?}");
+    assert!(lines.contains(&"ERROR rotated stream failure"), "got: {lines:?}");
+    assert!(lines.contains(&"ERROR rotated prelogin failure"), "got: {lines:?}");
+    assert!(
+        !lines.iter().any(|l| l.contains("WARN: transient failed")),
+        "WARN line must not be misclassified as error: {lines:?}"
+    );
+    assert!(sources.contains(&"stream-host.log.1"));
+    assert!(sources.contains(&"prelogin-host.log.1"));
+
+    // 3. Unreadable log file surfaces an error instead of silently returning empty.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked_path = logs_dir.join("stream-host.log");
+        let _exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_path)
+            .unwrap();
+        let err = build_logs_entries(&cfg, true, "stream", "all", 10)
+            .expect_err("exclusive lock must surface read error");
+        assert!(err.contains("stream-host.log"), "unexpected error: {err}");
     }
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -250,11 +250,27 @@ pub(super) fn collect_stream_trace_files(logs_dir: &std::path::Path) -> TraceFil
         .collect();
     matched.sort_by(|a, b| b.0.cmp(&a.0));
     let total_bytes = matched.iter().map(|(_, len, _)| *len).sum();
-    let latest_path = matched
+    let newest_non_empty_primary = matched
         .iter()
-        .find(|(_, _, p)| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
-        .or_else(|| matched.first())
-        .map(|(_, _, p)| p.clone());
+        .find(|(_, len, p)| *len > 0 && p.extension().and_then(|e| e.to_str()) == Some("jsonl"));
+    let newest_non_empty_any = matched.iter().find(|(_, len, _)| *len > 0);
+    let latest_path = match (newest_non_empty_primary, newest_non_empty_any) {
+        (Some(primary), Some(any)) => {
+            // Prefer a rotated `.jsonl.1` over `.jsonl` when it is genuinely newer (> 1s),
+            // while keeping `.jsonl` preferred when both are written in the same tick.
+            let any_significantly_newer = any
+                .0
+                .duration_since(primary.0)
+                .is_ok_and(|delta| delta > std::time::Duration::from_secs(1));
+            if any_significantly_newer {
+                Some(any.2.clone())
+            } else {
+                Some(primary.2.clone())
+            }
+        }
+        (None, Some(any)) => Some(any.2.clone()),
+        _ => matched.first().map(|(_, _, p)| p.clone()),
+    };
     let files = matched.into_iter().map(|(_, _, p)| p).collect::<Vec<_>>();
     TraceFilesSummary {
         latest_path,
@@ -297,24 +313,37 @@ pub(super) fn trace_status_json() -> serde_json::Value {
     })
 }
 
-pub(super) fn handle_trace_command(mode: &str, json_output: bool) -> Result<(), Error> {
-    let base = client_local_data_dir()
-        .ok_or_else(|| Error::Operation("无法定位 LOCALAPPDATA 目录。".into()))?;
+pub(super) fn apply_trace_mode_in_dir(base: &std::path::Path, mode: &str) -> Result<(), Error> {
     let flag_path = base.join("debug-trace.flag");
     let logs_dir = base.join("logs");
     match mode {
         "on" | "enable" | "1" => {
-            std::fs::create_dir_all(&base)
+            std::fs::create_dir_all(base)
                 .map_err(|e| Error::Operation(format!("无法创建配置目录：{e}")))?;
             std::fs::write(&flag_path, "1\n")
                 .map_err(|e| Error::Operation(format!("无法开启详细串流日志：{e}")))?;
         }
         "off" | "disable" | "0" => {
-            let _ = std::fs::remove_file(&flag_path);
+            if let Err(e) = std::fs::remove_file(&flag_path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(Error::Operation(format!("无法关闭详细串流日志：{e}")));
+                }
+            }
         }
         "clear" => {
+            let mut failures = Vec::new();
             for file in collect_stream_trace_files(&logs_dir).files {
-                let _ = std::fs::remove_file(file);
+                if let Err(e) = std::fs::remove_file(&file) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        failures.push(format!("{}: {e}", file.display()));
+                    }
+                }
+            }
+            if !failures.is_empty() {
+                return Err(Error::Operation(format!(
+                    "无法清理部分串流日志：{}",
+                    failures.join("; ")
+                )));
             }
         }
         "status" => {}
@@ -324,6 +353,13 @@ pub(super) fn handle_trace_command(mode: &str, json_output: bool) -> Result<(), 
             ));
         }
     }
+    Ok(())
+}
+
+pub(super) fn handle_trace_command(mode: &str, json_output: bool) -> Result<(), Error> {
+    let base = client_local_data_dir()
+        .ok_or_else(|| Error::Operation("无法定位 LOCALAPPDATA 目录。".into()))?;
+    apply_trace_mode_in_dir(&base, mode)?;
     let status = trace_status_json();
     if json_output {
         print_json(&status)?;
@@ -373,22 +409,43 @@ pub(super) fn trace_log_cmd(options: &[&str], json_output: bool) -> Result<(), E
     }
 }
 
-pub(crate) fn trace_log_report_json(lines: usize) -> serde_json::Value {
+pub(super) fn trace_log_report_json_from_dir(
+    logs_dir: &std::path::Path,
+    lines: usize,
+) -> serde_json::Value {
     let clamped = lines.clamp(1, 200);
-    let scan = client_local_data_dir()
-        .map(|b| collect_stream_trace_files(&b.join("logs")))
-        .unwrap_or(TraceFilesSummary {
-            latest_path: None,
-            file_count: 0,
-            total_bytes: 0,
-            files: Vec::new(),
-        });
-    let records = scan
-        .latest_path
-        .as_deref()
-        .map(|p| read_hud_log_file(p, clamped).records)
-        .unwrap_or_default();
-    let latest_str = scan.latest_path.as_ref().map(|p| p.display().to_string());
+    let scan = collect_stream_trace_files(logs_dir);
+    let mut chosen_path = scan.latest_path.clone();
+    let mut records: Vec<serde_json::Value> = Vec::new();
+
+    if let Some(ref primary) = chosen_path {
+        records = read_hud_log_file(primary, clamped).records;
+        if records.is_empty() {
+            for candidate in &scan.files {
+                if candidate == primary {
+                    continue;
+                }
+                let fallback = read_hud_log_file(candidate, clamped).records;
+                if !fallback.is_empty() {
+                    chosen_path = Some(candidate.clone());
+                    records = fallback;
+                    break;
+                }
+            }
+        } else if records.len() < clamped
+            && primary.extension().and_then(|e| e.to_str()) == Some("jsonl")
+        {
+            let rotated = PathBuf::from(format!("{}.1", primary.display()));
+            if rotated.is_file() {
+                let need = clamped - records.len();
+                let mut older = read_hud_log_file(&rotated, need).records;
+                older.extend(records);
+                records = older;
+            }
+        }
+    }
+
+    let latest_str = chosen_path.as_ref().map(|p| p.display().to_string());
     redact_bundle_json(json!({
         "latestPath": latest_str,
         "fileCount": scan.file_count,
@@ -396,4 +453,17 @@ pub(crate) fn trace_log_report_json(lines: usize) -> serde_json::Value {
         "count": records.len(),
         "records": records,
     }))
+}
+
+pub(crate) fn trace_log_report_json(lines: usize) -> serde_json::Value {
+    match client_local_data_dir() {
+        Some(base) => trace_log_report_json_from_dir(&base.join("logs"), lines),
+        None => redact_bundle_json(json!({
+            "latestPath": serde_json::Value::Null,
+            "fileCount": 0,
+            "totalBytes": 0,
+            "count": 0,
+            "records": [],
+        })),
+    }
 }

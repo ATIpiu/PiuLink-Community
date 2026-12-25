@@ -255,7 +255,7 @@ pub(super) fn doctor_cmd(options: &[&str], json_output: bool) -> Result<u8, Erro
         }
     }
 
-    let report = build_doctor_json();
+    let report = doctor_report_json();
     let overall_status = report["overallStatus"].as_str().unwrap_or("healthy");
     if json_output {
         print_json(&report)?;

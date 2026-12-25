@@ -9,7 +9,10 @@ use super::{
         fingerprint_matches_expected, format_stream_settings_summary, normalize_fingerprint,
         parse_invite_sanitized, stream_options, validate_persisted_prefs_options,
     },
-    telemetry::{collect_stream_trace_files, is_stream_trace_filename, read_hud_log_file},
+    telemetry::{
+        apply_trace_mode_in_dir, collect_stream_trace_files, is_stream_trace_filename,
+        read_hud_log_file, trace_log_report_json_from_dir,
+    },
     *,
 };
 use crate::commands::StreamSettings;
@@ -379,4 +382,96 @@ fn persisted_prefs_options_apply_stream_flags_and_reject_ephemeral_flags() {
         &["--privacy", "on"]
     )
     .is_err());
+}
+
+#[test]
+fn trace_log_reads_rotated_file_when_primary_is_empty_or_rotated_is_newer() {
+    let dir = std::env::temp_dir().join(format!("piulink-trace-rot-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Case 1: primary .jsonl is empty (just rotated), .jsonl.1 has records.
+    std::fs::write(dir.join("stream-trace-100.jsonl"), b"").unwrap();
+    std::fs::write(
+        dir.join("stream-trace-100.jsonl.1"),
+        b"{\"ts\":1,\"fps\":60}\n{\"ts\":2,\"fps\":59}\n",
+    )
+    .unwrap();
+    let report = trace_log_report_json_from_dir(&dir, 10);
+    assert_eq!(report["count"], 2);
+    assert!(report["latestPath"]
+        .as_str()
+        .is_some_and(|p| p.ends_with("stream-trace-100.jsonl.1")));
+
+    // Case 2: primary .jsonl has only 1 record, .jsonl.1 supplies earlier records up to limit.
+    std::fs::write(dir.join("stream-trace-100.jsonl"), b"{\"ts\":3,\"fps\":60}\n").unwrap();
+    let combined = trace_log_report_json_from_dir(&dir, 10);
+    assert_eq!(combined["count"], 3);
+    assert_eq!(combined["records"][0]["ts"], 1);
+    assert_eq!(combined["records"][2]["ts"], 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trace_off_and_clear_propagate_remove_file_errors() {
+    let dir = std::env::temp_dir().join(format!("piulink-trace-err-{}", Uuid::new_v4()));
+    let logs_dir = dir.join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+
+    // Missing flag / empty logs succeed idempotently.
+    assert!(apply_trace_mode_in_dir(&dir, "off").is_ok());
+    assert!(apply_trace_mode_in_dir(&dir, "clear").is_ok());
+
+    // Directory at debug-trace.flag causes remove_file to fail -> must propagate error.
+    let flag_dir = dir.join("debug-trace.flag");
+    std::fs::create_dir_all(&flag_dir).unwrap();
+    assert!(matches!(
+        apply_trace_mode_in_dir(&dir, "off"),
+        Err(Error::Operation(_))
+    ));
+    let _ = std::fs::remove_dir(&flag_dir);
+
+    // Exclusively locked trace file on Windows causes remove_file to fail -> must propagate error.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked = logs_dir.join("stream-trace-999.jsonl");
+        std::fs::write(&locked, b"{\"fps\":60}\n").unwrap();
+        let _guard = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
+        assert!(matches!(
+            apply_trace_mode_in_dir(&dir, "clear"),
+            Err(Error::Operation(_))
+        ));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doctor_report_redacts_paths_and_cli_accepts_leading_json_flag() {
+    let cancel = AtomicBool::new(false);
+    // Leading `--json` before a subcommand must be accepted cleanly.
+    let code = execute(&["--json".into(), "doctor".into()], &cancel).unwrap();
+    assert_eq!(code, 0);
+    // Bare `--json` with no subcommand must still be rejected as usage error.
+    assert!(matches!(
+        execute(&["--json".into()], &cancel),
+        Err(Error::Usage(_))
+    ));
+
+    // `doctor_report_json` must redact the Windows user profile name from local paths.
+    let report = doctor_report_json();
+    if let Ok(user) = std::env::var("USERNAME") {
+        let user_segment = format!(r"\Users\{user}\");
+        let serialized = serde_json::to_string(&report).unwrap();
+        assert!(
+            !serialized.contains(&user_segment),
+            "doctor_report_json leaked raw user path segment: {user_segment}"
+        );
+    }
 }

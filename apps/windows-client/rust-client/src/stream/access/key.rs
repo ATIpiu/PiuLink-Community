@@ -26,6 +26,24 @@ impl Drop for Handle {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum InspectError {
+    Invalid(String),
+    Transient(String),
+}
+
+impl InspectError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Invalid(msg) | Self::Transient(msg) => msg,
+        }
+    }
+
+    fn is_invalid(&self) -> bool {
+        matches!(self, Self::Invalid(_))
+    }
+}
+
 pub(super) struct DeviceKey(Handle);
 
 impl DeviceKey {
@@ -44,14 +62,16 @@ impl DeviceKey {
         }
         let software = provider(MS_KEY_STORAGE_PROVIDER)?;
         match open(&software, name) {
-            Ok(Some(handle)) => {
-                if let Ok(key) = Self::inspect(handle) {
-                    return Ok(key);
+            Ok(Some(handle)) => match Self::inspect(handle) {
+                Ok(key) => return Ok(key),
+                Err(InspectError::Invalid(_)) => {
+                    // `handle` was moved into `Self::inspect` and dropped before opening `stale`.
+                    if let Ok(Some(stale)) = open(&software, name) {
+                        delete_key(stale);
+                    }
                 }
-                if let Ok(Some(stale)) = open(&software, name) {
-                    delete_key(stale);
-                }
-            }
+                Err(InspectError::Transient(msg)) => return Err(msg),
+            },
             Ok(None) => {}
             Err(code) => {
                 crate::settings::record_event_detail(
@@ -62,18 +82,21 @@ impl DeviceKey {
         }
         if let Some(provider) = &platform {
             if let Ok(handle) = create(provider, name) {
-                if let Ok(key) = Self::inspect(handle) {
-                    return Ok(key);
-                }
-                if let Ok(Some(stale)) = open(provider, name) {
-                    delete_key(stale);
+                match Self::inspect(handle) {
+                    Ok(key) => return Ok(key),
+                    Err(InspectError::Invalid(_)) => {
+                        if let Ok(Some(stale)) = open(provider, name) {
+                            delete_key(stale);
+                        }
+                    }
+                    Err(InspectError::Transient(_)) => {}
                 }
             }
         }
-        Self::inspect(create(&software, name).map_err(error)?)
+        Self::inspect(create(&software, name).map_err(error)?).map_err(InspectError::into_message)
     }
 
-    fn inspect(handle: Handle) -> Result<Self, String> {
+    fn inspect(handle: Handle) -> Result<Self, InspectError> {
         let group = get::<12>(&handle, NCRYPT_ALGORITHM_GROUP_PROPERTY)?;
         let expected: Vec<_> = "ECDSA"
             .encode_utf16()
@@ -93,17 +116,24 @@ impl DeviceKey {
                     length,
                 ),
             );
-            return Err("本机设备签名密钥的类型或导出策略不受支持。".into());
+            return Err(InspectError::Invalid(
+                "本机设备签名密钥的类型或导出策略不受支持。".into(),
+            ));
         }
         let key = Self(handle);
         // Windows TPM KSP reports Length == 0 for ECDSA_P256; verify the actual curve via public_key().
         if length == 0 {
-            key.public_key()?;
+            key.public_key_checked()?;
         }
         Ok(key)
     }
 
     pub fn public_key(&self) -> Result<Vec<u8>, String> {
+        self.public_key_checked()
+            .map_err(InspectError::into_message)
+    }
+
+    fn public_key_checked(&self) -> Result<Vec<u8>, InspectError> {
         let mut bytes = [0; 72];
         let mut read = 0;
         status(unsafe {
@@ -118,12 +148,12 @@ impl DeviceKey {
                 NCRYPT_SILENT_FLAG,
             )
         })
-        .map_err(error)?;
+        .map_err(|code| InspectError::Transient(error(code)))?;
         if read != 72
             || bytes[..4] != BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes()
             || bytes[4..8] != 32u32.to_le_bytes()
         {
-            return Err("本机设备公钥的格式不受支持。".into());
+            return Err(InspectError::Invalid("本机设备公钥的格式不受支持。".into()));
         }
         Ok([SPKI_PREFIX, &bytes[8..]].concat())
     }
@@ -240,6 +270,7 @@ fn create_with_flags(
     )?;
     match unsafe { NCryptFinalizeKey(handle.0, NCRYPT_SILENT_FLAG) } {
         NTE_EXISTS => {
+            drop(handle);
             if let Some(existing) = open(provider, name)? {
                 return Ok(existing);
             }
@@ -261,7 +292,7 @@ fn create_with_flags(
     }
 }
 
-fn get<const N: usize>(handle: &Handle, property: PCWSTR) -> Result<[u8; N], String> {
+fn get<const N: usize>(handle: &Handle, property: PCWSTR) -> Result<[u8; N], InspectError> {
     let mut value = [0; N];
     let mut count = 0;
     status(unsafe {
@@ -274,9 +305,11 @@ fn get<const N: usize>(handle: &Handle, property: PCWSTR) -> Result<[u8; N], Str
             0,
         )
     })
-    .map_err(error)?;
+    .map_err(|code| InspectError::Transient(error(code)))?;
     if count != N as u32 {
-        return Err("本机设备签名密钥的属性格式不受支持。".into());
+        return Err(InspectError::Invalid(
+            "本机设备签名密钥的属性格式不受支持。".into(),
+        ));
     }
     Ok(value)
 }
@@ -385,5 +418,14 @@ mod tests {
             return;
         };
         exercise_persisted_cng_key(&platform);
+    }
+
+    #[test]
+    fn inspect_error_distinguishes_invalid_policy_from_transient_cng_failure() {
+        let invalid = InspectError::Invalid("bad policy".into());
+        let transient = InspectError::Transient("busy".into());
+        assert!(invalid.is_invalid());
+        assert!(!transient.is_invalid());
+        assert_eq!(transient.into_message(), "busy");
     }
 }
