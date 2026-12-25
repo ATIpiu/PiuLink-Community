@@ -1,0 +1,111 @@
+use super::diagnostics::{build_joint_diagnostics_payload, sanitize_diag_token};
+use super::*;
+use crate::models::{ComponentHealth, ComponentState, GpuInfo, HostSnapshot};
+
+#[test]
+fn sanitize_diag_token_enforces_allowlist_and_length() {
+    assert_eq!(sanitize_diag_token("  req_01.a-Z  ", "fb"), "req_01.a-Z");
+    assert_eq!(
+        sanitize_diag_token("id/1?token=secret\r\nX: y", "fb"),
+        "id1tokensecretXy"
+    );
+    assert_eq!(sanitize_diag_token("   ///  ", "unknown"), "unknown");
+    let long = "a".repeat(120);
+    assert_eq!(sanitize_diag_token(&long, "fb").len(), 64);
+}
+
+#[test]
+fn build_joint_diagnostics_payload_sanitizes_and_omits_secrets() {
+    let snapshot = HostSnapshot {
+        checked_at: "2026-01-01T00:00:00Z".to_string(),
+        device_name: "SECRET-USER-PC".to_string(),
+        windows_version: "windows (x86_64)".to_string(),
+        architecture: "x86_64".to_string(),
+        gpus: vec![GpuInfo::classify("NVIDIA GeForce RTX 4090")],
+        tailscale: ComponentHealth::new("Tailscale", ComponentState::Stopped, "down", None),
+        sunshine: ComponentHealth::new(
+            "Streaming Engine",
+            ComponentState::Ready,
+            "running",
+            Some("Config: C:\\Users\\secret\\piulink.conf".to_string()),
+        ),
+        tailscale_ip: Some("100.64.1.2".to_string()),
+        sunshine_endpoint: Some(ComponentHealth::new(
+            "HTTP Discovery",
+            ComponentState::Ready,
+            "ok",
+            None,
+        )),
+        firewall: Some(ComponentHealth::new(
+            "Firewall",
+            ComponentState::Ready,
+            "ok",
+            None,
+        )),
+        display: Some(
+            ComponentHealth::new(
+                "Display",
+                ComponentState::NeedsAttention,
+                "no display",
+                None,
+            )
+            .with_code("DISPLAY_NOT_READY"),
+        ),
+        lan_addresses: vec!["192.168.1.55".to_string()],
+    };
+
+    let payload = build_joint_diagnostics_payload(
+        1700000000,
+        "windows-host",
+        "corr-1\nBearer secret",
+        "win/client",
+        "rep 99",
+        &snapshot,
+    );
+    let serialized = payload.to_string();
+
+    assert!(payload["description"]
+        .as_str()
+        .unwrap()
+        .contains("correlation=corr-1Bearersecret"));
+    let events = payload["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["code"], "host.health");
+    assert_eq!(events[1]["level"], "warn");
+    let detail = events[1]["detail"].as_str().unwrap();
+    assert!(detail.contains("engine=ready"));
+    assert!(detail.contains("display=needs_attention"));
+    assert!(detail.contains("display_code=DISPLAY_NOT_READY"));
+    assert!(detail.contains("tailscale=stopped"));
+    assert!(detail.contains("gpu_count=1"));
+    assert!(detail.contains("gpu_vendors=nvidia"));
+    assert!(detail.contains("has_lan=true"));
+    assert!(!serialized.contains("SECRET-USER-PC"));
+    assert!(!serialized.contains("192.168.1.55"));
+    assert!(!serialized.contains("100.64.1.2"));
+    assert!(!serialized.contains("C:\\Users\\secret"));
+    assert!(!serialized.contains("RTX 4090"));
+}
+
+#[test]
+fn redact_diag_line_and_receipt_parser_enforce_diagnostics_contract() {
+    let raw = r#"ERROR user=C:\Users\Alice\AppData\Local\ATIPiu Labs\PiuLink Host\host.log peer=192.168.1.88:48989 url=https://47.93.41.226:8443/piulink/join#secret token=mySecretTok123 version=0.7.7"#;
+    let clean = redact_diag_line(raw);
+    assert!(!clean.contains("Alice"), "leaked username: {clean}");
+    assert!(!clean.contains("192.168.1.88"), "leaked IP: {clean}");
+    assert!(!clean.contains("47.93.41.226"), "leaked URL IP: {clean}");
+    assert!(!clean.contains("mySecretTok123"), "leaked token: {clean}");
+    assert!(clean.contains("0.7.7"), "version should be preserved: {clean}");
+    assert!(clean.chars().count() <= 240);
+
+    assert_eq!(
+        parse_diagnostics_receipt("  0123456789ABCDEF0123\n").unwrap(),
+        "0123456789abcdef0123"
+    );
+    assert_eq!(
+        parse_diagnostics_receipt(r#"{"receipt":"abcdef0123456789abcd"}"#).unwrap(),
+        "abcdef0123456789abcd"
+    );
+    assert!(parse_diagnostics_receipt("too-short").is_err());
+    assert!(parse_diagnostics_receipt("zzzzzzzzzzzzzzzzzzzz").is_err());
+}
