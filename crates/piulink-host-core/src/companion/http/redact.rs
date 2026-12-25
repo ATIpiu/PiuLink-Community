@@ -226,8 +226,10 @@ fn scrub_secrets(input: &str) -> String {
         if val_len > 0 && &rest[..val_len] != "[redacted]" && &rest[..val_len] != "<redacted>" {
             out.replace_range(val_start..val_start + val_len, "[redacted]");
             pos = val_start + "[redacted]".len();
+        } else if val_len > 0 {
+            pos = val_start + val_len;
         } else {
-            pos = val_start + val_len.max(1);
+            pos = val_start + rest.chars().next().map_or(1, char::len_utf8);
         }
     }
 
@@ -327,8 +329,10 @@ fn scrub_secrets(input: &str) -> String {
                 {
                     out.replace_range(actual_start..actual_start + val_len, "[redacted]");
                     kp = actual_start + "[redacted]".len();
+                } else if val_len > 0 {
+                    kp = actual_start + val_len;
                 } else {
-                    kp = actual_start + val_len.max(1);
+                    kp = actual_start + val_rest.chars().next().map_or(1, char::len_utf8);
                 }
             }
         }

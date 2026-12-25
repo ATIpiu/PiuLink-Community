@@ -583,14 +583,15 @@ pub(super) fn handle_displays_lease_route<S: Read + Write>(
 }
 
 fn enqueue_lease_repair(ctx: CompanionContext) {
-    use std::sync::{Condvar, Mutex, OnceLock};
-    static REPAIR_QUEUE: OnceLock<(Mutex<Option<CompanionContext>>, Condvar)> = OnceLock::new();
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    static REPAIR_QUEUE: OnceLock<Arc<(Mutex<Option<CompanionContext>>, Condvar)>> = OnceLock::new();
     let pair = REPAIR_QUEUE.get_or_init(|| {
-        let state = (Mutex::new(None::<CompanionContext>), Condvar::new());
+        let state = Arc::new((Mutex::new(None::<CompanionContext>), Condvar::new()));
+        let bg_state = Arc::clone(&state);
         let _ = std::thread::Builder::new()
             .name("piulink-lease-repair".to_string())
-            .spawn(|| {
-                let (lock, cvar) = REPAIR_QUEUE.get().expect("initialized");
+            .spawn(move || {
+                let (lock, cvar) = &*bg_state;
                 loop {
                     let next_ctx = {
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());

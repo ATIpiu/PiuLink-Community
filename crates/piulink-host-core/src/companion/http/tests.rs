@@ -109,3 +109,11 @@ fn redact_diag_line_and_receipt_parser_enforce_diagnostics_contract() {
     assert!(parse_diagnostics_receipt("too-short").is_err());
     assert!(parse_diagnostics_receipt("zzzzzzzzzzzzzzzzzzzz").is_err());
 }
+
+#[test]
+fn redact_diag_description_handles_multibyte_whitespace_after_secret_keys() {
+    let input = "token=\u{3000}abc bearer \u{3000}def password:\u{3000}ghi token=realSecret123";
+    let clean = redact_diag_description(input);
+    assert!(!clean.contains("realSecret123"), "leaked secret: {clean}");
+    assert!(clean.contains("token=[redacted]"), "expected redacted token: {clean}");
+}
