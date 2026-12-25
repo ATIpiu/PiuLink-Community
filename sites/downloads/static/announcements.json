@@ -2,17 +2,17 @@
   "version": 1,
   "items": [
     {
-      "id": "release-0.7.8",
-      "title": "PiuLink v0.7.8 已发布（Windows 窗口化无边框、Android 外接触控板双指滚动与 20:9 高刷虚拟屏、三端自动解锁与串流稳定性修复）",
-      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.8：新增 Windows 播放器窗口化无边框切换；Android 支持外接触控板双指滚动、隐藏悬浮球后按返回键自动恢复、快捷栏新增 Caps Lock，并修复 20:9 挖孔屏分辨率及托管虚拟屏 60fps 锁帧问题；三端 Host 自动解锁隔离 Caps Lock 并齐平虚拟屏高刷模式（Windows 90/144Hz、macOS 20:9/90-120Hz）；修复 Linux Mutter 模式恢复与 NVENC/VA-API 编码回退、macOS PiuLinkStream SIGSEGV 与 Capture 缩放异常，并加固 Rendezvous v3 优雅停机、UDP QoS 端口隔离与跨平台 CLI/MCP 帧校验。iOS、HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
+      "id": "release-0.7.9",
+      "title": "PiuLink v0.7.9 已发布（三端播放器画布缩放与指针映射、Windows 全屏/HUD 修复、macOS 原生全屏与修饰键修复、多屏热切与全仓审计加固）",
+      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.9：Windows、macOS 与 Linux 桌面播放器新增 100%–200% 画布缩放及缩放态精准指针映射；修复 Windows 全屏误触提示与 HUD 左侧边缘裁切问题；macOS 播放器支持原生 Ctrl+Cmd+F 全屏并修复 Caps Lock 与修饰键状态同步；加固三端多屏热切 requestId 绑定与状态收敛（B361），并完成 CLI/MCP/QoS/CNG/日志脱敏/Trace/Android Host 全仓审计修复（B360）。iOS、HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.7.8 Released (Windows Borderless Windowed Mode, Android Trackpad Scroll & 20:9 High-FPS Virtual Display, Cross-Platform Host & Stream Fixes)",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.8: adds windowed borderless mode toggle to the Windows player; adds Android external trackpad two-finger scroll, Back-key recovery for hidden floating ball, Caps Lock shortcut bar/picker support, and fixes 20:9 cutout resolution rounding & managed virtual display 60fps capping; isolates Caps Lock during auto-unlock across Host platforms with high-refresh virtual display parity (Windows 90/144Hz, macOS 20:9 & 90/120Hz); fixes Linux Mutter recovery & NVENC/VA-API encoder fallback, macOS PiuLinkStream SIGSEGV & Capture scaling, and hardens Rendezvous v3 graceful shutdown, UDP QoS socket/port isolation, and cross-platform CLI/MCP framing. iOS, HarmonyOS, and macOS x64 are not rebuilt in this minor release."
+          "title": "PiuLink v0.7.9 Released (Desktop Viewport Zoom & Pointer Mapping, Windows Fullscreen/HUD Fixes, macOS Native Fullscreen & Modifier Fixes, Multi-Display & Audit Hardening)",
+          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.9: adds 100%–200% viewport zoom with accurate pointer mapping across Windows, macOS, and Linux desktop players; fixes Windows fullscreen spurious toast and HUD left-edge clipping; adds native Ctrl+Cmd+F fullscreen and Caps Lock/modifier state fixes on macOS; hardens three-platform multi-display hot-switch requestId binding and state convergence (B361); and lands comprehensive audit fixes across CLI, MCP, QoS probing, Windows CNG keys, UTF-8 log redaction, tracing, and Android Host (B360). iOS, HarmonyOS, and macOS x64 are not rebuilt in this minor release."
         },
         "zh-TW": {
-          "title": "PiuLink v0.7.8 已發布（Windows 視窗化無邊框、Android 外接觸控板雙指捲動與 20:9 高刷虛擬螢幕、三端自動解鎖與串流穩定性修復）",
-          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.8：新增 Windows 播放器視窗化無邊框切換；Android 支援外接觸控板雙指捲動、隱藏懸浮球後按返回鍵自動恢復、捷徑列新增 Caps Lock，並修復 20:9 挖孔螢幕解析度及託管虛擬螢幕 60fps 鎖幀問題；三端 Host 自動解鎖隔離 Caps Lock 並齊平虛擬螢幕高刷模式（Windows 90/144Hz、macOS 20:9/90-120Hz）；修復 Linux Mutter 模式恢復與 NVENC/VA-API 編碼回退、macOS PiuLinkStream SIGSEGV 與 Capture 縮放異常，並加固 Rendezvous v3 優雅停機、UDP QoS 連接埠隔離與跨平台 CLI/MCP 幀驗證。iOS、HarmonyOS 與 macOS x64 本次小版本暫未重新建置。"
+          "title": "PiuLink v0.7.9 已發布（三端播放器畫布縮放與指標映射、Windows 全螢幕/HUD 修復、macOS 原生全螢幕與修飾鍵修復、多螢幕熱切與全倉審計加固）",
+          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.9：Windows、macOS 與 Linux 桌面播放器新增 100%–200% 畫布縮放及縮放態精準指標映射；修復 Windows 全螢幕誤觸提示與 HUD 左側邊緣裁切問題；macOS 播放器支援原生 Ctrl+Cmd+F 全螢幕並修復 Caps Lock 與修飾鍵狀態同步；加固三端多螢幕熱切 requestId 綁定與狀態收斂（B361），並完成 CLI/MCP/QoS/CNG/日誌脫敏/Trace/Android Host 全倉審計修復（B360）。iOS、HarmonyOS 與 macOS x64 本次小版本暫未重新建置。"
         }
       }
     }
