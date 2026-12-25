@@ -94,6 +94,7 @@ pub enum IpcCommand {
         error: String,
     },
     SetMode { width: u32, height: u32, fps: u32 },
+    SetZoom(u16),
     ToggleViewOnly,
     SendShortcut { modifiers: i32, keycode: i32 },
     Stop,
@@ -206,6 +207,10 @@ pub fn parse_control_line(line: &[u8]) -> Option<IpcCommand> {
             height: msg.height,
             fps: msg.fps.clamp(15, 360),
         }),
+        "setZoom" if msg.value > 0 => Some(IpcCommand::SetZoom(
+            crate::zoom::ViewportZoom::snap_percent(msg.value.min(u16::MAX as i32) as u16)
+                .percent(),
+        )),
         "toggleViewOnly" => Some(IpcCommand::ToggleViewOnly),
         "sendShortcut" if msg.keycode > 0 => Some(IpcCommand::SendShortcut {
             modifiers: msg.modifiers,
@@ -426,6 +431,9 @@ mod tests {
         // Protocol version mismatch must be rejected cleanly.
         let bad_ver = br#"{"protocolVersion":2,"command":"setDisplays","displays":[]}"#;
         assert_eq!(parse_control_line(bad_ver), None);
+
+        let zoom_line = br#"{"protocolVersion":1,"command":"setZoom","value":150}"#;
+        assert_eq!(parse_control_line(zoom_line), Some(IpcCommand::SetZoom(150)));
     }
 
     #[test]

@@ -13,10 +13,22 @@ pub enum PlayerHotkey {
     ToggleMouseCapture,
     /// 0-based remote display index (`0..=8` for `Ctrl+Option+Shift+1..9`).
     SelectDisplay(u8),
+    /// Step viewport zoom up (`Ctrl+Option+Shift+=` / Numpad `+`).
+    ZoomIn,
+    /// Step viewport zoom down (`Ctrl+Option+Shift+-` / Numpad `-`).
+    ZoomOut,
+    /// Reset viewport zoom to `100%` (`Ctrl+Option+Shift+0` / Numpad `0`).
+    ZoomReset,
 }
 
-/// Detect `Ctrl+Option+Shift+{Q,S,F,Z,1..9}` player hotkeys from macOS virtual keycodes.
+/// Detect player hotkeys from macOS virtual keycodes:
+/// - `Ctrl+Option+Shift+{Q,S,F,Z,1..9,0,=,-}`
+/// - macOS-native `Ctrl+Cmd+F` (`⌃⌘F`) for toggling fullscreen
 pub fn detect_hotkey(keycode: u16, modifiers: i32) -> Option<PlayerHotkey> {
+    // Standard macOS fullscreen shortcut: Ctrl+Cmd+F (without Option/Shift).
+    if keycode == 0x03 && modifiers == (MOD_CTRL | MOD_META) {
+        return Some(PlayerHotkey::ToggleFullscreen);
+    }
     let required = MOD_CTRL | MOD_ALT | MOD_SHIFT;
     if (modifiers & required) != required || (modifiers & MOD_META) != 0 {
         return None;
@@ -35,8 +47,24 @@ pub fn detect_hotkey(keycode: u16, modifiers: i32) -> Option<PlayerHotkey> {
         0x1A | 0x59 => Some(PlayerHotkey::SelectDisplay(6)), // kVK_ANSI_7 / Keypad7
         0x1C | 0x5B => Some(PlayerHotkey::SelectDisplay(7)), // kVK_ANSI_8 / Keypad8
         0x19 | 0x5C => Some(PlayerHotkey::SelectDisplay(8)), // kVK_ANSI_9 / Keypad9
+        0x18 | 0x45 => Some(PlayerHotkey::ZoomIn),           // kVK_ANSI_Equal / KeypadPlus
+        0x1B | 0x4E => Some(PlayerHotkey::ZoomOut),          // kVK_ANSI_Minus / KeypadMinus
+        0x1D | 0x52 => Some(PlayerHotkey::ZoomReset),        // kVK_ANSI_0 / Keypad0
         _ => None,
     }
+}
+
+/// Returns true when a macOS `flagsChanged` event for Caps Lock (`kVK_CapsLock = 0x39`)
+/// represents a genuine Caps Lock state flip rather than a macOS ABC/CJK input-source
+/// switch tap (where `NSEventModifierFlagCapsLock` does not change).
+pub const fn caps_lock_toggle_should_emit(prev_caps_on: bool, next_caps_on: bool) -> bool {
+    prev_caps_on != next_caps_on
+}
+
+/// Returns true if `vk` is one of the 8 left/right modifier virtual keys (`0x8000 | VK_*`).
+pub const fn is_modifier_vk(vk: i16) -> bool {
+    let raw = (vk as u16) & 0x7FFF;
+    matches!(raw, 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 | 0x5B | 0x5C)
 }
 
 /// Maps macOS virtual keycode (Carbon `kVK_*`) to Windows Virtual-Key code
@@ -212,7 +240,66 @@ mod tests {
         // Numpad 1..9 also map cleanly when Ctrl+Option+Shift are held.
         assert_eq!(detect_hotkey(0x53, mods), Some(PlayerHotkey::SelectDisplay(0)));
         assert_eq!(detect_hotkey(0x5C, mods), Some(PlayerHotkey::SelectDisplay(8)));
-        // Digit 0 is not a 1..9 screen hotkey.
-        assert_eq!(detect_hotkey(0x1D, mods), None);
+        // Digit 0 resets viewport zoom rather than selecting a display.
+        assert_eq!(detect_hotkey(0x1D, mods), Some(PlayerHotkey::ZoomReset));
+        assert_eq!(detect_hotkey(0x52, mods), Some(PlayerHotkey::ZoomReset));
+        assert_eq!(detect_hotkey(0x18, mods), Some(PlayerHotkey::ZoomIn));
+        assert_eq!(detect_hotkey(0x45, mods), Some(PlayerHotkey::ZoomIn));
+        assert_eq!(detect_hotkey(0x1B, mods), Some(PlayerHotkey::ZoomOut));
+        assert_eq!(detect_hotkey(0x4E, mods), Some(PlayerHotkey::ZoomOut));
+        // Regular zoom chords (e.g. Cmd+=, Ctrl+0) must pass through to the remote host.
+        assert_eq!(detect_hotkey(0x18, MOD_META), None);
+        assert_eq!(detect_hotkey(0x1B, MOD_CTRL), None);
+        assert_eq!(detect_hotkey(0x1D, MOD_CTRL), None);
+    }
+
+    #[test]
+    fn detects_macos_native_ctrl_cmd_f_fullscreen_without_swallowing_remote_find_chords() {
+        assert_eq!(
+            detect_hotkey(0x03, MOD_CTRL | MOD_META),
+            Some(PlayerHotkey::ToggleFullscreen)
+        );
+        // Remote Find / Search shortcuts must never be swallowed.
+        assert_eq!(detect_hotkey(0x03, MOD_CTRL), None);
+        assert_eq!(detect_hotkey(0x03, MOD_META), None);
+        assert_eq!(detect_hotkey(0x03, MOD_CTRL | MOD_SHIFT), None);
+        assert_eq!(detect_hotkey(0x03, MOD_META | MOD_SHIFT), None);
+        assert_eq!(detect_hotkey(0x03, MOD_META | MOD_ALT), None);
+        assert_eq!(
+            detect_hotkey(0x03, MOD_CTRL | MOD_META | MOD_SHIFT),
+            None
+        );
+        assert_eq!(detect_hotkey(0x03, MOD_CTRL | MOD_META | MOD_ALT), None);
+    }
+
+    #[test]
+    fn maps_caps_lock_control_and_command_modifiers_consistently() {
+        // Control -> VK_LCONTROL / VK_RCONTROL
+        assert_eq!(mac_keycode_to_moonlight_vk(0x3B), Some((0x8000 | 0xA2) as i16));
+        assert_eq!(mac_keycode_to_moonlight_vk(0x3E), Some((0x8000 | 0xA3) as i16));
+        // Command -> VK_LWIN / VK_RWIN (Meta)
+        assert_eq!(mac_keycode_to_moonlight_vk(0x37), Some((0x8000 | 0x5B) as i16));
+        assert_eq!(mac_keycode_to_moonlight_vk(0x36), Some((0x8000 | 0x5C) as i16));
+        // Option -> VK_LMENU / VK_RMENU (Alt)
+        assert_eq!(mac_keycode_to_moonlight_vk(0x3A), Some((0x8000 | 0xA4) as i16));
+        assert_eq!(mac_keycode_to_moonlight_vk(0x3D), Some((0x8000 | 0xA5) as i16));
+        // Shift -> VK_LSHIFT / VK_RSHIFT
+        assert_eq!(mac_keycode_to_moonlight_vk(0x38), Some((0x8000 | 0xA0) as i16));
+        assert_eq!(mac_keycode_to_moonlight_vk(0x3C), Some((0x8000 | 0xA1) as i16));
+        // Caps Lock -> VK_CAPITAL
+        let caps_vk = mac_keycode_to_moonlight_vk(0x39).unwrap();
+        assert_eq!(caps_vk, (0x8000 | 0x14) as i16);
+        assert!(!is_modifier_vk(caps_vk));
+
+        for kc in [0x38u16, 0x3C, 0x3B, 0x3E, 0x3A, 0x3D, 0x37, 0x36] {
+            assert!(is_modifier_vk(mac_keycode_to_moonlight_vk(kc).unwrap()));
+        }
+
+        // Caps Lock only emits a remote toggle tap when state actually flips
+        // (ignoring macOS ABC/CJK input-source-switch taps where Caps Lock stays off).
+        assert!(!caps_lock_toggle_should_emit(false, false));
+        assert!(caps_lock_toggle_should_emit(false, true));
+        assert!(caps_lock_toggle_should_emit(true, false));
+        assert!(!caps_lock_toggle_should_emit(true, true));
     }
 }

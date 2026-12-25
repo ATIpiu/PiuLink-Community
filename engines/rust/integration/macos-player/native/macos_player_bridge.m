@@ -34,6 +34,7 @@ typedef enum {
     PL_EV_TOOLBAR = 8,
     PL_EV_FOCUS_LOST = 9,
     PL_EV_SELECT_DISPLAY = 10,
+    PL_EV_SET_ZOOM = 11,
 } PLWindowEventKind;
 
 typedef struct {
@@ -125,6 +126,7 @@ typedef struct PLWindowHandle PLWindowHandle;
 @property (nonatomic, strong) NSButton *toggleBtn;
 @property (nonatomic, strong) NSStackView *actionsStack;
 @property (nonatomic, strong) NSButton *fullscreenBtn;
+@property (nonatomic, strong) NSButton *zoomBtn;
 @property (nonatomic, strong) NSButton *mouseBtn;
 @property (nonatomic, strong) NSButton *viewOnlyBtn;
 @property (nonatomic, strong) NSButton *shortcutBtn;
@@ -157,6 +159,7 @@ typedef struct PLWindowHandle PLWindowHandle;
 
 @interface PLPlayerView : NSView
 @property (nonatomic, assign) PLWindowHandle *owner;
+@property (nonatomic, strong) CALayer *videoLayer;
 @property (nonatomic, strong) CALayer *hudContainer;
 @property (nonatomic, strong) CATextLayer *hudLayer;
 @property (nonatomic, strong) PLStreamBarController *barController;
@@ -166,6 +169,7 @@ typedef struct PLWindowHandle PLWindowHandle;
 @property (nonatomic, assign) double relAccumY;
 @property (nonatomic, assign) double scrollAccumX;
 @property (nonatomic, assign) double scrollAccumY;
+- (void)layoutVideoLayer;
 @end
 
 @interface PLWindowDelegate : NSObject <NSWindowDelegate>
@@ -184,6 +188,7 @@ struct PLWindowHandle {
     int32_t height;
     _Atomic int32_t video_width;
     _Atomic int32_t video_height;
+    _Atomic int32_t zoom_percent;
     int32_t cursor_shape;
     bool desktop_mouse_mode;
     bool mouse_captured;
@@ -201,6 +206,13 @@ struct PLWindowHandle {
     _Atomic(CVPixelBufferRef) pending_pb;
     uint64_t resize_debounce_gen;
 };
+
+static double pl_window_zoom_scale(PLWindowHandle *h) {
+    int32_t pct = h ? atomic_load_explicit(&h->zoom_percent, memory_order_acquire) : 100;
+    if (pct < 100) pct = 100;
+    if (pct > 200) pct = 200;
+    return (double)pct / 100.0;
+}
 
 static void pl_push_event(PLWindowHandle *h, PLWindowEvent ev) {
     if (!h) return;
@@ -280,6 +292,7 @@ static void pl_layout_hud(PLPlayerView *view) {
     if (phys_h <= 0) phys_h = ((int32_t)bounds.size.height) & ~1;
     self.owner->width = phys_w;
     self.owner->height = phys_h;
+    [self.owner->view layoutVideoLayer];
     pl_layout_hud(self.owner->view);
     if (self.owner->view.barController) {
         [self.owner->view.barController layoutInBounds:bounds];
@@ -293,6 +306,71 @@ static void pl_layout_hud(PLPlayerView *view) {
         PLWindowEvent ev = { PL_EV_RESIZED, phys_w, phys_h, isFullscreen ? 1 : 0, 0 };
         pl_push_event(owner, ev);
     });
+}
+
+static void pl_flush_held_modifiers(PLWindowHandle *h) {
+    if (!h) return;
+    h->ungrab_chord_armed = false;
+    h->ungrab_chord_tainted = false;
+    static const int32_t kModKeyCodes[8] = { 56, 60, 59, 62, 58, 61, 55, 54 };
+    static const NSEventModifierFlags kModMasks[8] = {
+        NSEventModifierFlagShift, NSEventModifierFlagShift,
+        NSEventModifierFlagControl, NSEventModifierFlagControl,
+        NSEventModifierFlagOption, NSEventModifierFlagOption,
+        NSEventModifierFlagCommand, NSEventModifierFlagCommand,
+    };
+    uint16_t mask = h->active_mod_mask;
+    uint32_t prev_flags = h->last_flags;
+    h->active_mod_mask = 0;
+    // Preserve Caps Lock state bit so the next flagsChanged knows whether Caps actually flipped.
+    h->last_flags = prev_flags & (uint32_t)NSEventModifierFlagCapsLock;
+    for (int i = 0; i < 8; i++) {
+        bool was_down = ((mask & (1u << i)) != 0) ||
+                        (mask == 0 && (i % 2 == 0) && (prev_flags & kModMasks[i]) != 0);
+        if (was_down) {
+            PLWindowEvent ev = { PL_EV_KEY, kModKeyCodes[i], 0, 0, 0 };
+            pl_push_event(h, ev);
+        }
+    }
+    PLWindowEvent focusLostEv = { PL_EV_FOCUS_LOST, 0, 0, 0, 0 };
+    pl_push_event(h, focusLostEv);
+}
+
+static int32_t pl_modifier_down_from_event(uint16_t keyCode, NSEventModifierFlags flags, uint32_t cur, uint32_t prev) {
+    NSUInteger raw = (NSUInteger)flags;
+    switch (keyCode) {
+        case 56: // LShift (NX_DEVICELSHIFTKEYMASK = 0x0002, R = 0x0004)
+            if (!(flags & NSEventModifierFlagShift)) return 0;
+            return ((raw & 0x0006u) != 0) ? ((raw & 0x0002u) ? 1 : 0) : 1;
+        case 60: // RShift
+            if (!(flags & NSEventModifierFlagShift)) return 0;
+            return ((raw & 0x0006u) != 0) ? ((raw & 0x0004u) ? 1 : 0) : 1;
+        case 59: // LControl (NX_DEVICELCTLKEYMASK = 0x0001, R = 0x2000)
+            if (!(flags & NSEventModifierFlagControl)) return 0;
+            return ((raw & 0x2001u) != 0) ? ((raw & 0x0001u) ? 1 : 0) : 1;
+        case 62: // RControl
+            if (!(flags & NSEventModifierFlagControl)) return 0;
+            return ((raw & 0x2001u) != 0) ? ((raw & 0x2000u) ? 1 : 0) : 1;
+        case 58: // LOption (NX_DEVICELALTKEYMASK = 0x0020, R = 0x0040)
+            if (!(flags & NSEventModifierFlagOption)) return 0;
+            return ((raw & 0x0060u) != 0) ? ((raw & 0x0020u) ? 1 : 0) : 1;
+        case 61: // ROption
+            if (!(flags & NSEventModifierFlagOption)) return 0;
+            return ((raw & 0x0060u) != 0) ? ((raw & 0x0040u) ? 1 : 0) : 1;
+        case 55: // LCommand (NX_DEVICELCMDKEYMASK = 0x0008, R = 0x0010)
+            if (!(flags & NSEventModifierFlagCommand)) return 0;
+            return ((raw & 0x0018u) != 0) ? ((raw & 0x0008u) ? 1 : 0) : 1;
+        case 54: // RCommand
+            if (!(flags & NSEventModifierFlagCommand)) return 0;
+            return ((raw & 0x0018u) != 0) ? ((raw & 0x0010u) ? 1 : 0) : 1;
+        default:
+            return (cur > prev) ? 1 : 0;
+    }
+}
+
+- (void)windowWillEnterFullScreen:(NSNotification *)notification {
+    (void)notification;
+    pl_flush_held_modifiers(self.owner);
 }
 
 - (void)windowDidEnterFullScreen:(NSNotification *)notification {
@@ -316,6 +394,11 @@ static void pl_layout_hud(PLPlayerView *view) {
             [self.owner->view.barController layoutInBounds:bounds];
         }
     }
+}
+
+- (void)windowWillExitFullScreen:(NSNotification *)notification {
+    (void)notification;
+    pl_flush_held_modifiers(self.owner);
 }
 
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
@@ -346,6 +429,8 @@ static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
 - (void)windowDidBecomeKey:(NSNotification *)notification {
     (void)notification;
     if (!self.owner) return;
+    uint32_t capsBit = (uint32_t)([NSEvent modifierFlags] & NSEventModifierFlagCapsLock);
+    self.owner->last_flags = (self.owner->last_flags & ~(uint32_t)NSEventModifierFlagCapsLock) | capsBit;
     pl_sync_auto_mouse_capture(self.owner);
 }
 
@@ -358,29 +443,7 @@ static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
 - (void)windowDidResignKey:(NSNotification *)notification {
     (void)notification;
     if (!self.owner) return;
-    self.owner->ungrab_chord_armed = false;
-    self.owner->ungrab_chord_tainted = false;
-    static const int32_t kModKeyCodes[8] = { 56, 60, 59, 62, 58, 61, 55, 54 };
-    static const NSEventModifierFlags kModMasks[8] = {
-        NSEventModifierFlagShift, NSEventModifierFlagShift,
-        NSEventModifierFlagControl, NSEventModifierFlagControl,
-        NSEventModifierFlagOption, NSEventModifierFlagOption,
-        NSEventModifierFlagCommand, NSEventModifierFlagCommand,
-    };
-    uint16_t mask = self.owner->active_mod_mask;
-    uint32_t prev_flags = self.owner->last_flags;
-    self.owner->active_mod_mask = 0;
-    self.owner->last_flags = 0;
-    for (int i = 0; i < 8; i++) {
-        bool was_down = ((mask & (1u << i)) != 0) ||
-                        (mask == 0 && (i % 2 == 0) && (prev_flags & kModMasks[i]) != 0);
-        if (was_down) {
-            PLWindowEvent ev = { PL_EV_KEY, kModKeyCodes[i], 0, 0, 0 };
-            pl_push_event(self.owner, ev);
-        }
-    }
-    PLWindowEvent focusLostEv = { PL_EV_FOCUS_LOST, 0, 0, 0, 0 };
-    pl_push_event(self.owner, focusLostEv);
+    pl_flush_held_modifiers(self.owner);
     if (!self.owner->mouse_captured) return;
     self.owner->mouse_captured = false;
     self.owner->auto_mouse_captured = false;
@@ -805,6 +868,7 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
                                            forOrientation:NSLayoutConstraintOrientationHorizontal];
 
     _fullscreenBtn = pl_make_pill_button(@"全屏", self, @selector(onFullscreen:), NO);
+    _zoomBtn = pl_make_pill_button(@"缩放 100% ▾", self, @selector(onZoomMenu:), NO);
     _mouseBtn = pl_make_pill_button(@"桌面鼠标", self, @selector(onMouseMode:), NO);
     _viewOnlyBtn = pl_make_pill_button(@"只看", self, @selector(onViewOnly:), NO);
     _shortcutBtn = pl_make_pill_button(@"快捷键 ▾", self, @selector(onShortcutsMenu:), NO);
@@ -814,6 +878,7 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 
     [actions addArrangedSubview:_statusLabel];
     [actions addArrangedSubview:_fullscreenBtn];
+    [actions addArrangedSubview:_zoomBtn];
     [actions addArrangedSubview:_mouseBtn];
     [actions addArrangedSubview:_viewOnlyBtn];
     [actions addArrangedSubview:_shortcutBtn];
@@ -886,6 +951,19 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     _fullscreenBtn.layer.backgroundColor = _owner->fullscreen
         ? [[NSColor colorWithRed:0.56 green:0.77 blue:0.82 alpha:0.96] CGColor]
         : [[NSColor colorWithWhite:1.0 alpha:0.13] CGColor];
+    int32_t zoomPct = atomic_load_explicit(&_owner->zoom_percent, memory_order_acquire);
+    if (zoomPct < 100) zoomPct = 100;
+    BOOL zoomed = (zoomPct != 100);
+    NSString *zTitle = [NSString stringWithFormat:@"缩放 %d%% ▾", zoomPct];
+    _zoomBtn.attributedTitle = [[NSAttributedString alloc] initWithString:zTitle attributes:@{
+        NSForegroundColorAttributeName: zoomed
+            ? [NSColor colorWithRed:0.06 green:0.11 blue:0.13 alpha:1.0]
+            : [NSColor whiteColor],
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:zoomed ? NSFontWeightSemibold : NSFontWeightMedium],
+    }];
+    _zoomBtn.layer.backgroundColor = zoomed
+        ? [[NSColor colorWithRed:0.56 green:0.77 blue:0.82 alpha:0.96] CGColor]
+        : [[NSColor colorWithWhite:1.0 alpha:0.13] CGColor];
     NSString *mTitle = _owner->mouse_captured ? @"锁定鼠标" : @"桌面鼠标";
     _mouseBtn.attributedTitle = [[NSAttributedString alloc] initWithString:mTitle attributes:@{
         NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -943,6 +1021,10 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         mi.state = m.isCurrent ? NSControlStateValueOn : NSControlStateValueOff;
         [menu addItem:mi];
     }
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *zoomSubItem = [[NSMenuItem alloc] initWithTitle:@"画面缩放" action:nil keyEquivalent:@""];
+    zoomSubItem.submenu = [self buildZoomMenu];
+    [menu addItem:zoomSubItem];
     NSPoint pt = NSMakePoint(0, anchor.bounds.size.height + 4.0);
     [menu popUpMenuPositioningItem:nil atLocation:pt inView:anchor];
     if (_owner && _owner->window && _owner->view) {
@@ -1179,8 +1261,8 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     BOOL showHint = !showFull && _showingHint;
     BOOL showCompactTabs = !showFull && !showHint && hasMulti && !isFs && !isCaptured && compactW > 0.0;
 
-    CGFloat maxFullW = bounds.size.width > 40.0 ? bounds.size.width - 16.0 : 720.0;
-    CGFloat desiredFullW = hasMulti ? (688.0 + _inlineCapsuleWidthConstraint.constant) : 680.0;
+    CGFloat maxFullW = bounds.size.width > 40.0 ? bounds.size.width - 16.0 : 800.0;
+    CGFloat desiredFullW = hasMulti ? (786.0 + _inlineCapsuleWidthConstraint.constant) : 778.0;
     CGFloat fullW = fmin(desiredFullW, maxFullW);
 
     CGFloat barW = showFull ? fullW : (showHint ? 256.0 : (showCompactTabs ? compactW : 56.0));
@@ -1285,12 +1367,12 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     if (_guideLabel) {
         if (fullscreen) {
             _guideLabel.stringValue = hasMulti
-                ? @"全屏模式 · 移至顶部呼出多屏胶囊与控制栏 · ⌃⌥⇧1..9 切屏 · ⌃⌥⇧F 退出全屏"
-                : @"全屏模式 · 移至顶部居中呼出控制栏 · ⌃⌥⇧F 退出全屏 · ⌃⌥⇧Q 断开";
+                ? @"全屏模式 · 移至顶部呼出多屏胶囊与控制栏 · ⌃⌥⇧1..9 切屏 · ⌃⌘F 退出全屏"
+                : @"全屏模式 · 移至顶部居中呼出控制栏 · ⌃⌘F 退出全屏 · ⌃⌥⇧Q 断开";
         } else {
             _guideLabel.stringValue = hasMulti
                 ? @"顶部标签栏一键无中断切屏 · ⌃⌥⇧1..9 快捷键秒切 · 点右侧 ⋯ 展开控制栏"
-                : @"顶部居中悬浮栏可切换全屏与快捷键 · 全屏后按 ⌃⌥⇧F 退出";
+                : @"顶部居中悬浮栏可切换全屏与快捷键 · 按 ⌃⌘F 切换全屏";
         }
     }
     _showingGuide = YES;
@@ -1419,6 +1501,55 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 - (void)onShortcutAltTab:(id)sender { (void)sender; [self emitAction:9]; }
 - (void)onShortcutTaskMgr:(id)sender { (void)sender; [self emitAction:10]; }
 
+- (void)onZoomMenuItem:(NSMenuItem *)item {
+    if (!_owner) return;
+    int32_t pct = (int32_t)item.tag;
+    PLWindowEvent ev = { PL_EV_SET_ZOOM, pct, 0, 0, 0 };
+    pl_push_event(_owner, ev);
+    if (_owner->window && _owner->view) {
+        [_owner->window makeFirstResponder:_owner->view];
+    }
+}
+
+- (NSMenu *)buildZoomMenu {
+    int32_t curZoom = _owner ? atomic_load_explicit(&_owner->zoom_percent, memory_order_acquire) : 100;
+    if (curZoom < 100) curZoom = 100;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"画面缩放"];
+    static const int32_t kLevels[4] = { 100, 125, 150, 200 };
+    for (int i = 0; i < 4; i++) {
+        int32_t lvl = kLevels[i];
+        NSString *title = (lvl == 100)
+            ? @"100%（默认）  ⌃⌥⇧0"
+            : [NSString stringWithFormat:@"%d%%", lvl];
+        NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:title
+                                                    action:@selector(onZoomMenuItem:)
+                                             keyEquivalent:@""];
+        mi.target = self;
+        mi.tag = lvl;
+        mi.state = (curZoom == lvl) ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:mi];
+    }
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *resetItem = [[NSMenuItem alloc] initWithTitle:@"重置为 100%  ⌃⌥⇧0"
+                                                       action:@selector(onZoomMenuItem:)
+                                                keyEquivalent:@""];
+    resetItem.target = self;
+    resetItem.tag = 100;
+    resetItem.enabled = (curZoom != 100);
+    [menu addItem:resetItem];
+    return menu;
+}
+
+- (void)onZoomMenu:(id)sender {
+    NSButton *btn = (NSButton *)sender;
+    NSMenu *menu = [self buildZoomMenu];
+    NSPoint pt = NSMakePoint(0, btn.bounds.size.height + 4.0);
+    [menu popUpMenuPositioningItem:nil atLocation:pt inView:btn];
+    if (_owner && _owner->window && _owner->view) {
+        [_owner->window makeFirstResponder:_owner->view];
+    }
+}
+
 - (void)onShortcutsMenu:(id)sender {
     NSButton *btn = (NSButton *)sender;
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"快捷键"];
@@ -1445,10 +1576,20 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 
 - (void)layout {
     [super layout];
+    [self layoutVideoLayer];
     if (self.barController) {
         [self.barController layoutInBounds:self.bounds];
     }
     pl_layout_hud(self);
+}
+
+- (void)layoutVideoLayer {
+    if (!self.videoLayer) return;
+    NSRect vr = [self videoContentRect];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.videoLayer.frame = vr;
+    [CATransaction commit];
 }
 
 - (void)updateTrackingAreas {
@@ -1470,6 +1611,20 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     if (self.barController && !self.barController.pinned) {
         [self.barController setExpanded:NO animated:YES];
     }
+}
+
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    BOOL hasCtrl = (flags & NSEventModifierFlagControl) != 0;
+    BOOL hasCmd = (flags & NSEventModifierFlagCommand) != 0;
+    BOOL hasOpt = (flags & NSEventModifierFlagOption) != 0;
+    BOOL hasShift = (flags & NSEventModifierFlagShift) != 0;
+    // Handle macOS-native Ctrl+Cmd+F fullscreen toggle cleanly without an AppKit beep.
+    if (event.keyCode == 0x03 && hasCtrl && hasCmd && !hasOpt && !hasShift) {
+        [self keyDown:event];
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
 }
 
 - (void)keyDown:(NSEvent *)event {
@@ -1538,15 +1693,23 @@ static void pl_release_mouse_capture(PLWindowHandle *h, bool openToolbar);
         self.owner->ungrab_chord_tainted = false;
     }
 
-    int32_t down = 0;
-    switch (event.keyCode) {
-        case 56: case 60: down = (flags & NSEventModifierFlagShift) ? 1 : 0; break;
-        case 59: case 62: down = (flags & NSEventModifierFlagControl) ? 1 : 0; break;
-        case 58: case 61: down = (flags & NSEventModifierFlagOption) ? 1 : 0; break;
-        case 55: case 54: down = (flags & NSEventModifierFlagCommand) ? 1 : 0; break;
-        case 57: down = (flags & NSEventModifierFlagCapsLock) ? 1 : 0; break;
-        default: down = (cur > prev) ? 1 : 0; break;
+    // Caps Lock (kVK_CapsLock = 57) on macOS emits a single flagsChanged on state flip
+    // (never a separate release event), and short taps may switch macOS input source without
+    // toggling NSEventModifierFlagCapsLock. Emit a full press+release tap only on actual flips.
+    if (event.keyCode == 57) {
+        BOOL prevCaps = (prev & NSEventModifierFlagCapsLock) != 0;
+        BOOL curCaps = (cur & NSEventModifierFlagCapsLock) != 0;
+        if (curCaps != prevCaps) {
+            int32_t mods = pl_modifiers_from_flags(flags);
+            PLWindowEvent downEv = { PL_EV_KEY, 57, 1, mods, 0 };
+            PLWindowEvent upEv = { PL_EV_KEY, 57, 0, mods, 0 };
+            pl_push_event(self.owner, downEv);
+            pl_push_event(self.owner, upEv);
+        }
+        return;
     }
+
+    int32_t down = pl_modifier_down_from_event(event.keyCode, flags, cur, prev);
     int modSlot = pl_mod_slot_for_keycode(event.keyCode);
     if (modSlot >= 0) {
         if (down) {
@@ -1590,12 +1753,15 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
     int32_t raw_vh = self.owner ? atomic_load_explicit(&self.owner->video_height, memory_order_acquire) : 0;
     double vw = raw_vw > 0 ? (double)raw_vw : bw;
     double vh = raw_vh > 0 ? (double)raw_vh : bh;
-    double scale = fmin(bw / vw, bh / vh);
+    double zoom = pl_window_zoom_scale(self.owner);
+    double scale = fmin(bw / vw, bh / vh) * zoom;
     double rw = vw * scale;
     double rh = vh * scale;
+    if (rw < 1.0) rw = 1.0;
+    if (rh < 1.0) rh = 1.0;
     double rx = (bw - rw) * 0.5;
     double ry = (bh - rh) * 0.5;
-    return NSMakeRect(rx, ry, rw > 1.0 ? rw : 1.0, rh > 1.0 ? rh : 1.0);
+    return NSMakeRect(rx, ry, rw, rh);
 }
 
 - (void)emitMouseMove:(NSEvent *)event {
@@ -1670,6 +1836,9 @@ static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
         }
     }
     if ([self isEventInToolbar:event]) return;
+    if (!self.mouseCaptured) {
+        [self emitMouseMove:event];
+    }
     PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, 1, 1, 0, 0 };
     pl_push_event(self.owner, ev);
 }
@@ -1685,6 +1854,9 @@ static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
         pl_sync_auto_mouse_capture(self.owner);
     }
     if ([self isEventInToolbar:event]) return;
+    if (!self.mouseCaptured) {
+        [self emitMouseMove:event];
+    }
     PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, 3, 1, 0, 0 };
     pl_push_event(self.owner, ev);
 }
@@ -1695,6 +1867,9 @@ static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
 }
 - (void)otherMouseDown:(NSEvent *)event {
     if ([self isEventInToolbar:event]) return;
+    if (!self.mouseCaptured) {
+        [self emitMouseMove:event];
+    }
     int32_t btn = (event.buttonNumber == 2) ? 2 : (event.buttonNumber == 3 ? 4 : 5);
     PLWindowEvent ev = { PL_EV_MOUSE_BUTTON, btn, 1, 0, 0 };
     pl_push_event(self.owner, ev);
@@ -1746,6 +1921,8 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         h->height = height > 0 ? height : 720;
         atomic_init(&h->video_width, h->width);
         atomic_init(&h->video_height, h->height);
+        atomic_init(&h->zoom_percent, 100);
+        h->last_flags = (uint32_t)([NSEvent modifierFlags] & NSEventModifierFlagCapsLock);
         h->cursor_shape = 0;
         h->desktop_mouse_mode = desktop_mouse;
         h->mouse_captured = !desktop_mouse;
@@ -1774,7 +1951,16 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         view.mouseCaptured = h->mouse_captured;
         [view setWantsLayer:YES];
         view.layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-        view.layer.contentsGravity = kCAGravityResizeAspect;
+        view.layer.masksToBounds = YES;
+
+        CALayer *videoLayer = [CALayer layer];
+        videoLayer.contentsGravity = kCAGravityResize;
+        videoLayer.contentsScale = win.backingScaleFactor > 0 ? win.backingScaleFactor : 2.0;
+        videoLayer.magnificationFilter = kCAFilterLinear;
+        videoLayer.minificationFilter = kCAFilterTrilinear;
+        videoLayer.frame = [view videoContentRect];
+        [view.layer addSublayer:videoLayer];
+        view.videoLayer = videoLayer;
 
         CALayer *hudContainer = [CALayer layer];
         hudContainer.backgroundColor = [[NSColor colorWithRed:0.06 green:0.07 blue:0.09 alpha:0.74] CGColor];
@@ -1917,10 +2103,14 @@ void pl_window_present_pixelbuffer(PLWindowHandle *h, CVPixelBufferRef pb) {
                     BOOL wantsEdr = (pixFmt != kCVPixelFormatType_32BGRA);
                     [CATransaction begin];
                     [CATransaction setDisableActions:YES];
-                    if ([view.layer respondsToSelector:@selector(setWantsExtendedDynamicRangeContent:)]) {
-                        [(id)view.layer setValue:@(wantsEdr) forKey:@"wantsExtendedDynamicRangeContent"];
+                    CALayer *targetLayer = view.videoLayer ?: view.layer;
+                    if (view.videoLayer) {
+                        view.videoLayer.frame = [view videoContentRect];
                     }
-                    view.layer.contents = (__bridge id)surface;
+                    if ([targetLayer respondsToSelector:@selector(setWantsExtendedDynamicRangeContent:)]) {
+                        [(id)targetLayer setValue:@(wantsEdr) forKey:@"wantsExtendedDynamicRangeContent"];
+                    }
+                    targetLayer.contents = (__bridge id)surface;
                     [CATransaction commit];
                     CVPixelBufferRef prevDisplayed = view.displayedPixelBuffer;
                     view.displayedPixelBuffer = latest;
@@ -2040,6 +2230,29 @@ void pl_window_set_view_only(PLWindowHandle *h, bool view_only) {
     }
 }
 
+void pl_window_set_zoom_percent(PLWindowHandle *h, int32_t percent) {
+    if (!h) return;
+    if (percent != 100 && percent != 125 && percent != 150 && percent != 200) {
+        percent = 100;
+    }
+    atomic_store_explicit(&h->zoom_percent, percent, memory_order_release);
+    if (h->view) {
+        PLPlayerView *view = h->view;
+        dispatch_block_t apply = ^{
+            if (!view.owner) return;
+            [view layoutVideoLayer];
+            if (view.barController) {
+                [view.barController syncLabels];
+            }
+        };
+        if ([NSThread isMainThread]) {
+            apply();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), apply);
+        }
+    }
+}
+
 void pl_window_show_toast(PLWindowHandle *h, const char *text_utf8, double duration_secs) {
     if (!h || !text_utf8 || !h->view || !h->view.barController) return;
     @autoreleasepool {
@@ -2135,6 +2348,9 @@ void pl_window_destroy(PLWindowHandle *h) {
         }
         pthread_mutex_unlock(&g_vt_window_mu);
         if (h->view) {
+            if (h->view.videoLayer) {
+                h->view.videoLayer.contents = nil;
+            }
             h->view.layer.contents = nil;
             CVPixelBufferRef displayed = h->view.displayedPixelBuffer;
             h->view.displayedPixelBuffer = NULL;

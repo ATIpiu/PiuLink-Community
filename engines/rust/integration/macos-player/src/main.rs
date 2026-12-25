@@ -15,10 +15,11 @@ use piulink_macos_player::{
     native::{
         poll_gamepads, probe_native_capabilities, NativeWindow, EV_CLOSE, EV_FOCUS_LOST, EV_KEY,
         EV_MOUSE_ABS, EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_RESIZED, EV_SCROLL, EV_SELECT_DISPLAY,
-        EV_TOOLBAR, TOOLBAR_DISCONNECT, TOOLBAR_FULLSCREEN, TOOLBAR_HUD, TOOLBAR_IDR,
+        EV_SET_ZOOM, EV_TOOLBAR, TOOLBAR_DISCONNECT, TOOLBAR_FULLSCREEN, TOOLBAR_HUD, TOOLBAR_IDR,
         TOOLBAR_MOUSE_CAPTURE, TOOLBAR_SHORTCUT_ALT_TAB, TOOLBAR_SHORTCUT_CAD,
         TOOLBAR_SHORTCUT_TASKMGR, TOOLBAR_SHORTCUT_WIN_D, TOOLBAR_VIEW_ONLY,
     },
+    zoom::ViewportZoom,
 };
 use serde::Serialize;
 use std::process::ExitCode;
@@ -72,9 +73,10 @@ fn print_help() {
          Hotkeys:\n\
            Ctrl+Alt+Shift+Q            Quit stream\n\
            Ctrl+Alt+Shift+S            Toggle stats HUD overlay\n\
-           Ctrl+Alt+Shift+F            Toggle fullscreen\n\
+           Ctrl+Cmd+F / Ctrl+Alt+Shift+F  Toggle fullscreen\n\
            Ctrl+Alt+Shift+Z            Toggle relative mouse capture\n\
-           Ctrl+Alt+Shift+1..9         Switch remote display 1..9"
+           Ctrl+Alt+Shift+1..9         Switch remote display 1..9\n\
+           Ctrl+Alt+Shift+= / - / 0    Viewport zoom in / out / reset (100%)"
     );
 }
 
@@ -227,6 +229,27 @@ fn send_shortcut_chord(modifiers: i32, keycode: i32) {
     guard.disarmed = true;
 }
 
+fn apply_viewport_zoom(
+    current: &mut ViewportZoom,
+    next: ViewportZoom,
+    win: &NativeWindow,
+    explicit_reset: bool,
+) {
+    if *current == next {
+        if explicit_reset {
+            win.show_toast("画面缩放 · 当前已是 100%", 1.4);
+        }
+        return;
+    }
+    *current = next;
+    win.set_zoom_percent(next.percent());
+    if next.is_zoomed() {
+        win.show_toast(&format!("画面缩放 · {}", next.label()), 1.6);
+    } else {
+        win.show_toast("画面缩放 · 已重置为 100%", 1.6);
+    }
+}
+
 fn format_toolbar_status(width: u32, height: u32, fps: u16, view_only: bool) -> String {
     if view_only {
         format!("{width}×{height}@{fps} · 只看")
@@ -325,6 +348,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
     let mut hud_mode: u8 = if cfg.show_performance_overlay { 1 } else { 0 };
     let mut view_only = false;
+    let mut viewport_zoom = ViewportZoom::default();
     let mut held_keys: std::collections::HashSet<i16> = std::collections::HashSet::new();
     let mut held_mouse_buttons: std::collections::HashSet<i8> = std::collections::HashSet::new();
     let mut last_fps_tick = Instant::now();
@@ -464,6 +488,14 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                             win.set_toolbar_status(&format_toolbar_status(
                                 cfg.width, cfg.height, cfg.fps, view_only,
                             ));
+                        }
+                    }
+                    IpcCommand::SetZoom(percent) => {
+                        let next = ViewportZoom::snap_percent(percent);
+                        if let Some(ref win) = window {
+                            apply_viewport_zoom(&mut viewport_zoom, next, win, false);
+                        } else {
+                            viewport_zoom = next;
                         }
                     }
                     IpcCommand::ToggleViewOnly => {
@@ -608,7 +640,12 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                                             }
                                         }
                                     }
-                                    PlayerHotkey::ToggleFullscreen => win.toggle_fullscreen(),
+                                    PlayerHotkey::ToggleFullscreen => {
+                                        for vk in held_keys.drain() {
+                                            session::send_keyboard_input(vk, 0x04i8, 0, 0);
+                                        }
+                                        win.toggle_fullscreen();
+                                    }
                                     PlayerHotkey::ToggleMouseCapture => {
                                         win.toggle_mouse_capture();
                                         let hide = win.is_desktop_mouse_mode();
@@ -620,6 +657,18 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                                     }
                                     PlayerHotkey::SelectDisplay(idx) => {
                                         requested_display_index = Some(idx as usize);
+                                    }
+                                    PlayerHotkey::ZoomIn => {
+                                        let next = viewport_zoom.zoom_in();
+                                        apply_viewport_zoom(&mut viewport_zoom, next, win, false);
+                                    }
+                                    PlayerHotkey::ZoomOut => {
+                                        let next = viewport_zoom.zoom_out();
+                                        apply_viewport_zoom(&mut viewport_zoom, next, win, false);
+                                    }
+                                    PlayerHotkey::ZoomReset => {
+                                        let next = viewport_zoom.reset();
+                                        apply_viewport_zoom(&mut viewport_zoom, next, win, true);
                                     }
                                 }
                                 continue;
@@ -779,6 +828,10 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                         if ev.a >= 0 {
                             requested_display_index = Some(ev.a as usize);
                         }
+                    }
+                    EV_SET_ZOOM => {
+                        let next = ViewportZoom::snap_percent(ev.a.max(0) as u16);
+                        apply_viewport_zoom(&mut viewport_zoom, next, win, !next.is_zoomed());
                     }
                     _ => {}
                 }
@@ -975,7 +1028,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
     let control_alive = bridge.terminated_code().is_none() && snap.connection_started;
     if control_alive {
         // Release any lingering modifier keys on clean disconnect.
-        for mod_vk in [0xA2i16, 0xA0, 0xA4, 0x5B] {
+        for mod_vk in [0xA2i16, 0xA3, 0xA0, 0xA1, 0xA4, 0xA5, 0x5B, 0x5C] {
             session::send_keyboard_input((0x8000u16 as i16) | mod_vk, 0x04, 0, 0);
         }
         if host_cursor_hidden_sent {

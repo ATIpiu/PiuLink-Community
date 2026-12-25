@@ -4,3 +4,4 @@ pub mod gamestream;
 pub mod ipc;
 pub mod keymap;
 pub mod native;
+pub mod zoom;

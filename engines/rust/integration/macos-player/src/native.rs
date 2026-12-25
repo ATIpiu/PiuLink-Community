@@ -21,6 +21,7 @@ pub const EV_RESIZED: i32 = 7;
 pub const EV_TOOLBAR: i32 = 8;
 pub const EV_FOCUS_LOST: i32 = 9;
 pub const EV_SELECT_DISPLAY: i32 = 10;
+pub const EV_SET_ZOOM: i32 = 11;
 
 pub const TOOLBAR_FULLSCREEN: i32 = 1;
 pub const TOOLBAR_MOUSE_CAPTURE: i32 = 2;
@@ -145,6 +146,7 @@ mod ffi {
         pub fn pl_window_toggle_fullscreen(win: *mut c_void);
         pub fn pl_window_toggle_mouse_capture(win: *mut c_void);
         pub fn pl_window_set_view_only(win: *mut c_void, view_only: bool);
+        pub fn pl_window_set_zoom_percent(win: *mut c_void, percent: i32);
         pub fn pl_window_show_toast(win: *mut c_void, text_utf8: *const c_char, duration_secs: f64);
         pub fn pl_window_set_status(win: *mut c_void, text_utf8: *const c_char);
         pub fn pl_window_set_displays(
@@ -340,6 +342,17 @@ impl NativeWindow {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = view_only;
+        }
+    }
+
+    pub fn set_zoom_percent(&self, percent: u16) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::pl_window_set_zoom_percent(self.raw as *mut std::ffi::c_void, i32::from(percent));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = percent;
         }
     }
 
