@@ -4,9 +4,10 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
     Graphics::Gdi::{
         BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-        DrawTextW, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA,
-        AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_LEFT,
-        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HFONT, SRCCOPY, TRANSPARENT,
+        DrawTextW, GetDC, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, SetBkMode,
+        SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        BLENDFUNCTION, DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HFONT,
+        MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY, TRANSPARENT,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
@@ -114,6 +115,18 @@ impl StatsHud {
         };
         if ClientToScreen(owner, &mut pt) == 0 {
             return false;
+        }
+        let margin = chrome.scale_px(8).max(4);
+        let monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..std::mem::zeroed()
+        };
+        if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+            let (clamped_x, clamped_y) =
+                clamp_hud_origin(pt.x, pt.y, width, height, info.rcMonitor, margin);
+            pt.x = clamped_x;
+            pt.y = clamped_y;
         }
         let screen_key = (pt.x, pt.y, width, height);
         let content_changed = self.last_lines.as_ref() != Some(lines)
@@ -388,5 +401,60 @@ fn composite_text_mask(dst: &mut [u32], mask: &[u32], tr: u8, tg: u8, tb: u8) {
         let og = (tg * sa + dg * inv).round().clamp(0.0, 255.0) as u32;
         let ob = (tb * sa + db * inv).round().clamp(0.0, 255.0) as u32;
         *d = (oa << 24) | (or << 16) | (og << 8) | ob;
+    }
+}
+
+/// Clamps the HUD's top-left screen origin so the card stays cleanly inside the
+/// target monitor with a positive margin on every edge (preventing left/top clipping
+/// in both windowed and fullscreen modes).
+pub(crate) fn clamp_hud_origin(
+    screen_x: i32,
+    screen_y: i32,
+    width: i32,
+    height: i32,
+    monitor: RECT,
+    margin: i32,
+) -> (i32, i32) {
+    let margin = margin.max(0);
+    let max_x = (monitor.right - width - margin).max(monitor.left + margin);
+    let max_y = (monitor.bottom - height - margin).max(monitor.top + margin);
+    let min_x = (monitor.left + margin).min(max_x);
+    let min_y = (monitor.top + margin).min(max_y);
+    (screen_x.clamp(min_x, max_x), screen_y.clamp(min_y, max_y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_hud_origin_keeps_hud_inside_primary_and_secondary_monitors() {
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        // Clipped off the left/top edge in fullscreen or shifted window -> clamped to positive margin.
+        assert_eq!(clamp_hud_origin(-180, -24, 356, 94, primary, 12), (12, 12));
+        // Already inside with positive margin -> preserved.
+        assert_eq!(clamp_hud_origin(20, 20, 356, 94, primary, 12), (20, 20));
+        // Past bottom-right -> pulled back inside monitor.
+        assert_eq!(
+            clamp_hud_origin(3700, 2100, 356, 94, primary, 12),
+            (3840 - 356 - 12, 2160 - 94 - 12)
+        );
+
+        // Secondary monitor to the left of primary (negative coordinates).
+        let left_monitor = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        assert_eq!(
+            clamp_hud_origin(-2100, -10, 356, 94, left_monitor, 12),
+            (-1920 + 12, 12)
+        );
     }
 }

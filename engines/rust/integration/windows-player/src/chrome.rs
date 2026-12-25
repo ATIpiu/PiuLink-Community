@@ -1178,18 +1178,21 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         simple: bool,
         toolbar: Option<RECT>,
     ) -> Option<RECT> {
-        let margin = self.s(8);
-        let max_width = if simple { self.s(264) } else { self.s(318) };
-        let width = max_width.min(area.right - area.left - 2 * margin);
+        let margin = self.s(12);
+        let max_width = if simple { self.s(272) } else { self.s(356) };
+        let avail_w = (area.right - area.left - 2 * margin).max(0);
+        let width = max_width.min(avail_w);
         let height = if simple { self.s(54) } else { self.s(94) };
-        let left = area.left + margin;
-        let mut top = area.top + margin;
+        let left = area.left.max(0) + margin;
+        let mut top = area.top.max(0) + margin;
         if let Some(bar) = toolbar {
             if left + width + margin > bar.left && top < bar.bottom + self.s(4) {
                 top = bar.bottom + self.s(6);
             }
         }
-        (width >= self.s(200) && top + height + margin <= area.bottom)
+        (width >= self.s(200)
+            && left + width + margin <= area.right
+            && top + height + margin <= area.bottom)
             .then(|| rect(left, top, width, height))
     }
 

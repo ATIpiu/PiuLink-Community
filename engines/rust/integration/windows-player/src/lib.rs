@@ -47,7 +47,7 @@ pub use decode::{
 };
 pub use bitrate::{AutoBitratePreference, BitrateController, BitrateSample, BitrateTelemetry};
 pub use input::Input;
-pub use playback::{play, PlaybackHooks, StartupPhase};
+pub use playback::{append_stream_trace_line, play, PlaybackHooks, StartupPhase};
 pub use presentation::{D3dPresenter, PresentOutcome, VideoColor};
 pub use video_surface::{FrameBytes, VideoSurface, VideoSurfaceHandle};
 pub use receive::{AccessUnit, ReceiveEvent, VideoRateMetrics, VideoReceiver};

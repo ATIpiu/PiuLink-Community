@@ -414,16 +414,6 @@ pub(super) fn stream_trace_flag_path() -> Option<std::path::PathBuf> {
     })
 }
 
-pub(super) fn stream_trace_log_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|base| {
-        std::path::PathBuf::from(base)
-            .join("ATIPiu Labs")
-            .join("PiuLink Client")
-            .join("logs")
-            .join(format!("stream-trace-{}.jsonl", std::process::id()))
-    })
-}
-
 pub(super) fn stream_trace_enabled() -> bool {
     if std::env::var("PIULINK_STREAM_TRACE")
         .ok()
@@ -448,9 +438,6 @@ pub(super) fn log_stream_trace(event: &str, data: serde_json::Value) {
     if !stream_trace_enabled() {
         return;
     }
-    let Some(path) = stream_trace_log_path() else {
-        return;
-    };
     let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -461,11 +448,7 @@ pub(super) fn log_stream_trace(event: &str, data: serde_json::Value) {
         "data": data,
     })
     .to_string();
-    let _ = piulink_client_app::append_bounded_log_line(
-        &path,
-        &line,
-        piulink_client_app::DEFAULT_GLOBAL_LOG_MAX_BYTES,
-    );
+    piulink_windows_player::append_stream_trace_line(&line);
 }
 
 fn load_bool_setting_at(subkey: *const u16, value_name: *const u16) -> bool {
@@ -605,6 +588,7 @@ pub(super) struct State {
     pub(super) windowed: Cell<Option<WINDOWPLACEMENT>>,
     pub(super) borderless_window: Cell<Option<BorderlessWindowState>>,
     pub(super) compact: Cell<Option<CompactWindow>>,
+    pub(super) zoom_percent: Cell<u16>,
     pub(super) controls: Arc<Controls>,
     pub(super) chrome: RefCell<Option<std::rc::Rc<Chrome>>>,
     pub(super) show_toolbar: Cell<bool>,
@@ -968,6 +952,7 @@ pub(super) fn new_state(
         windowed: Cell::new(None),
         borderless_window: Cell::new(None),
         compact: Cell::new(None),
+        zoom_percent: Cell::new(100),
         controls,
         chrome: RefCell::new(None),
         show_toolbar: Cell::new(false),

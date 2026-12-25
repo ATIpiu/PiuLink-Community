@@ -252,12 +252,15 @@ pub extern "C" fn pl_client_stream_display_take() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn pl_client_stream_display_finish(applied: bool) -> bool {
-    let changed = {
+    let (changed, was_refresh) = {
         let mut state = DISPLAY_STATE
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if state.status == DISPLAY_PENDING {
-            state.status = if applied {
+            let was_refresh = state.pending_target == REFRESH_DISPLAY_MENU;
+            state.status = if was_refresh {
+                0
+            } else if applied {
                 DISPLAY_APPLIED
             } else {
                 DISPLAY_FAILED
@@ -266,12 +269,12 @@ pub extern "C" fn pl_client_stream_display_finish(applied: bool) -> bool {
             state.pending_capture_idx = None;
             state.pending_since = None;
             bump_display_revision();
-            true
+            (true, was_refresh)
         } else {
-            false
+            (false, false)
         }
     };
-    if changed {
+    if changed && !was_refresh {
         let chinese = CONTROL_STATE
             .lock()
             .unwrap_or_else(|error| error.into_inner())

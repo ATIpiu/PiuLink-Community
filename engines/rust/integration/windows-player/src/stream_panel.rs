@@ -74,6 +74,7 @@ const EMERALD: u32 = rgb(74, 222, 128);
 pub struct PanelSnapshot {
     pub fullscreen: bool,
     pub borderless_window: bool,
+    pub zoom_percent: u16,
     pub hud_mode: u8, // 0=Off, 1=Simple, 2=Detailed
     pub muted: bool,
     pub desktop_mouse: bool,
@@ -148,6 +149,7 @@ pub enum PanelItem {
     FrameRate(i32),
     BitrateChoice(i32),
     VideoCodec(u8),
+    ViewportZoom(u16),
     RefreshDisplays,
     Minimize,
     Disconnect,
@@ -243,6 +245,10 @@ impl PanelItem {
             Self::VideoCodec(code) => MenuAction {
                 kind: SET_VIDEO_CODEC,
                 value: i32::from(code),
+            },
+            Self::ViewportZoom(percent) => MenuAction {
+                kind: stream_bar::SET_VIEWPORT_ZOOM,
+                value: i32::from(percent),
             },
             Self::RefreshDisplays => MenuAction {
                 kind: stream_bar::DISPLAY_MODE,
@@ -483,6 +489,28 @@ impl PanelLayout {
             });
         }
         y += rows * (t_h + s(6)) + s(10);
+
+        // Row 5b: Viewport Zoom (`画面缩放`: 100% / 125% / 150% / 200%)
+        {
+            let z_gap = s(6);
+            let z_row_h = s(26);
+            let zoom_title = if snap.zoom_percent == 100 {
+                "画面缩放（100% 原始比例）".to_string()
+            } else {
+                format!("画面缩放（当前 {}% · 点 100% 重置）", snap.zoom_percent)
+            };
+            section_labels.push((rect(pad, y, inner_w, s(18)), zoom_title));
+            y += s(20);
+            let levels = stream_bar::VIEWPORT_ZOOM_LEVELS;
+            let z_w = (inner_w - z_gap * (levels.len() as i32 - 1)) / levels.len() as i32;
+            for (idx, &pct) in levels.iter().enumerate() {
+                slots.push(HitSlot {
+                    item: PanelItem::ViewportZoom(pct),
+                    bounds: rect(pad + idx as i32 * (z_w + z_gap), y, z_w, z_row_h),
+                });
+            }
+            y += z_row_h + s(10);
+        }
 
         // Row 6: Inline Quality & Display quick strip (always consistent, no page flip needed)
         if snap.has_quality_submenu {
@@ -1539,6 +1567,31 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
             PanelItem::QualityMenu => {
                 paint_action_pill(dc, state, r, "更多画质/切屏 ▾", is_hover);
             }
+            PanelItem::ViewportZoom(pct) => {
+                let active = snap.zoom_percent == pct;
+                let bg = if active {
+                    rgb(24, 44, 54)
+                } else if is_hover {
+                    BG_CARD_HOVER
+                } else {
+                    BG_CARD
+                };
+                let rim = if active || is_hover { ACCENT } else { BORDER };
+                rounded(dc, r, s(8), bg, Some(rim));
+                let fg = if active { ACCENT } else { FG };
+                let label = if pct == 100 {
+                    if active {
+                        "● 100%".to_string()
+                    } else {
+                        "100% 重置".to_string()
+                    }
+                } else if active {
+                    format!("● {pct}%")
+                } else {
+                    format!("{pct}%")
+                };
+                text(dc, r, state.small_font, &label, fg, DT_CENTER);
+            }
             PanelItem::DisplayToken(token) => {
                 let disabled = display_pending;
                 if let Some(item) = snap.display_items.iter().find(|d| d.token == token) {
@@ -1854,6 +1907,7 @@ mod tests {
         let snap = PanelSnapshot {
             fullscreen: true,
             borderless_window: false,
+            zoom_percent: 150,
             hud_mode: 1,
             muted: false,
             desktop_mouse: true,
@@ -1989,6 +2043,7 @@ mod tests {
         let snap = PanelSnapshot {
             fullscreen: false,
             borderless_window: true,
+            zoom_percent: 100,
             hud_mode: 0,
             muted: false,
             desktop_mouse: true,

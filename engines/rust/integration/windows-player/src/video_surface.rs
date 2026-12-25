@@ -53,6 +53,7 @@ struct PendingFrame {
 struct RenderState {
     pending: Option<PendingFrame>,
     target_size: (u32, u32),
+    draw_viewport: Option<(f32, f32, f32, f32)>,
     target_fps: u16,
     vsync: bool,
     monitor_changed: bool,
@@ -194,6 +195,7 @@ impl VideoSurface {
             state: Mutex::new(RenderState {
                 pending: None,
                 target_size: size,
+                draw_viewport: None,
                 target_fps: 60,
                 vsync: true,
                 monitor_changed: false,
@@ -273,6 +275,15 @@ impl VideoSurface {
         let mut state = self.shared.lock_state();
         state.target_fps = fps;
         self.shared.wake.notify_one();
+    }
+
+    pub fn set_draw_viewport(&self, viewport: Option<(f32, f32, f32, f32)>) {
+        let mut state = self.shared.lock_state();
+        if state.draw_viewport != viewport {
+            state.draw_viewport = viewport;
+            state.layout_dirty = true;
+            self.shared.wake.notify_one();
+        }
     }
 
     pub fn prepare(
@@ -489,6 +500,7 @@ fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
         };
         state.layout_dirty = false;
         let target_size = state.target_size;
+        let draw_viewport = state.draw_viewport;
         let target_fps = state.target_fps;
         let vsync = state.vsync;
         let monitor_changed = std::mem::take(&mut state.monitor_changed);
@@ -505,6 +517,7 @@ fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
         }
 
         presenter.set_target_fps(target_fps);
+        presenter.set_draw_viewport(draw_viewport);
         if monitor_changed {
             let _ = presenter.configure_color_space();
         }

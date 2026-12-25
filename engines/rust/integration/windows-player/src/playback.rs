@@ -232,7 +232,6 @@ fn trace_playback_record(
     static ENABLED: AtomicBool = AtomicBool::new(false);
     static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
     const RECHECK_MS: u64 = 2000;
-    const MAX_TRACE_BYTES: u64 = 10 * 1024 * 1024;
 
     let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -261,14 +260,28 @@ fn trace_playback_record(
     if !enabled {
         return;
     }
-    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
-        return;
-    };
-    let path = std::path::PathBuf::from(base)
-        .join("ATIPiu Labs")
-        .join("PiuLink Client")
-        .join("logs")
-        .join(format!("stream-trace-{}.jsonl", std::process::id()));
+    let mut obj = serde_json::Map::new();
+    obj.insert("tsMs".into(), serde_json::json!(ts_ms));
+    obj.insert("event".into(), serde_json::json!(event));
+    obj.insert("detail".into(), serde_json::json!(detail));
+    if let Some(extra) = extra {
+        obj.extend(extra);
+    }
+    let line = serde_json::Value::Object(obj).to_string();
+    append_stream_trace_line(&line);
+}
+
+const MAX_TRACE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Process-wide serializer for `stream-trace-<pid>.jsonl` writes and `.jsonl.1`
+/// rotation so concurrent writers (playback loop + UI/telemetry hooks) never
+/// clobber or interleave partial records.
+static TRACE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn append_stream_trace_line_to(path: &std::path::Path, line: &str, max_bytes: u64) {
+    let _guard = TRACE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     static TRACE_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
     let report_trace_err = |op: &str, err: &dyn std::fmt::Display| {
         if !TRACE_ERROR_REPORTED.swap(true, Ordering::AcqRel) {
@@ -284,31 +297,23 @@ fn trace_playback_record(
             return;
         }
     }
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() >= MAX_TRACE_BYTES {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() >= max_bytes {
             let rotated = path.with_extension("jsonl.1");
             if let Err(err) = std::fs::remove_file(&rotated) {
                 if err.kind() != std::io::ErrorKind::NotFound {
                     report_trace_err("remove rotated", &err);
                 }
             }
-            if let Err(err) = std::fs::rename(&path, &rotated) {
+            if let Err(err) = std::fs::rename(path, &rotated) {
                 report_trace_err("rotate", &err);
             }
         }
     }
-    let mut obj = serde_json::Map::new();
-    obj.insert("tsMs".into(), serde_json::json!(ts_ms));
-    obj.insert("event".into(), serde_json::json!(event));
-    obj.insert("detail".into(), serde_json::json!(detail));
-    if let Some(extra) = extra {
-        obj.extend(extra);
-    }
-    let line = serde_json::Value::Object(obj);
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(path)
     {
         Ok(mut file) => {
             use std::io::Write;
@@ -318,6 +323,20 @@ fn trace_playback_record(
         }
         Err(err) => report_trace_err("open", &err),
     }
+}
+
+/// Appends one serialized JSONL line to this process's `stream-trace-<pid>.jsonl`
+/// under the shared process-wide trace lock.
+pub fn append_stream_trace_line(line: &str) {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(base)
+        .join("ATIPiu Labs")
+        .join("PiuLink Client")
+        .join("logs")
+        .join(format!("stream-trace-{}.jsonl", std::process::id()));
+    append_stream_trace_line_to(&path, line, MAX_TRACE_BYTES);
 }
 
 #[derive(Clone, Copy)]

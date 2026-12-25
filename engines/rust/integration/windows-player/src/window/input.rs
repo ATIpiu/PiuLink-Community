@@ -1,6 +1,7 @@
-use super::{local_clipboard, state::State};
+use super::{layout::map_pointer_to_video, local_clipboard, state::State};
 use crate::system_keys::SystemKeys;
 use piulink_windows_player::Input;
+use std::collections::BTreeSet;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
 use windows_sys::Win32::{
@@ -8,8 +9,9 @@ use windows_sys::Win32::{
     Graphics::Gdi::{InvalidateRect, ScreenToClient},
     UI::{
         Input::KeyboardAndMouse::{
-            GetCapture, GetKeyState, ReleaseCapture, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-            VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+            GetCapture, GetKeyState, ReleaseCapture, VK_CAPITAL, VK_CONTROL, VK_LCONTROL,
+            VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+            VK_SHIFT,
         },
         WindowsAndMessaging::{
             GetCursorPos, GetForegroundWindow, IsIconic, LoadCursorW, PostMessageW, SetCursor,
@@ -349,7 +351,8 @@ impl State {
     }
 
     pub(super) fn release_keys(&self) {
-        for code in std::mem::take(&mut *self.keys.borrow_mut()) {
+        let held = std::mem::take(&mut *self.keys.borrow_mut());
+        for code in ordered_release_keys(&held) {
             self.map_key(code, true, 0, 0);
         }
         self.mapping.borrow_mut().clear();
@@ -384,13 +387,16 @@ impl State {
             return;
         }
         if self.absolute.get() {
-            if let Some(ratio) = self.video_bounds(window) {
-                if x >= ratio.left && x < ratio.right && y >= ratio.top && y < ratio.bottom {
+            if let (Some(visible), Some(zoomed)) =
+                (self.video_bounds(window), self.zoomed_video_bounds(window))
+            {
+                if let Some((px, py, width, height)) = map_pointer_to_video((x, y), visible, zoomed)
+                {
                     self.enqueue(Input::Position {
-                        x: x - ratio.left,
-                        y: y - ratio.top,
-                        width: ratio.right - ratio.left,
-                        height: ratio.bottom - ratio.top,
+                        x: px,
+                        y: py,
+                        width,
+                        height,
                     });
                 }
             }
@@ -438,5 +444,131 @@ pub(super) fn tracked_modifier(code: u8) -> u8 {
         VK_MENU | VK_LMENU | VK_RMENU => 4,
         VK_LWIN | VK_RWIN => 8,
         _ => 0,
+    }
+}
+
+/// Keys that should never forward OS key-repeat keydowns to the remote host.
+/// Suppressing auto-repeat on `VK_CAPITAL` prevents macOS Caps Lock / input-source
+/// toggling from flipping repeatedly and becoming inverted; suppressing auto-repeat
+/// on modifier keys prevents redundant modifier floods on macOS `CGEvent` flags.
+pub(super) fn is_non_repeating_key(code: u8) -> bool {
+    u16::from(code) == VK_CAPITAL || tracked_modifier(code) != 0
+}
+
+/// Computes accurate Moonlight modifier bits for a key event, ensuring:
+/// - Intercepted `VK_LWIN`/`VK_RWIN` down (where `GetKeyState` is 0 because `WH_KEYBOARD_LL`
+///   swallowed it) carries META (`0x08`) so macOS Command shortcuts work cleanly.
+/// - Releasing a modifier clears its bit unless the sibling L/R modifier is still held.
+pub(super) fn compute_key_modifiers(
+    raw_modifiers: u8,
+    tracked_keys: &BTreeSet<u8>,
+    code: u8,
+    released: bool,
+    alt_context: bool,
+    from_system_key: bool,
+) -> u8 {
+    let mut mods = raw_modifiers;
+    if from_system_key && alt_context {
+        mods |= 4;
+    }
+    let remaining_tracked = tracked_keys
+        .iter()
+        .copied()
+        .filter(|&k| !(released && k == code))
+        .map(tracked_modifier)
+        .fold(0u8, |left, right| left | right);
+    mods |= remaining_tracked & 8;
+    let key_mod = tracked_modifier(code);
+    if key_mod != 0 {
+        if released {
+            if remaining_tracked & key_mod == 0 {
+                mods &= !key_mod;
+            }
+        } else {
+            mods |= key_mod;
+        }
+    }
+    mods
+}
+
+/// Orders held keys for clean release (e.g. on fullscreen transition or focus loss):
+/// regular keys are released before modifiers so macOS never observes stray unmodified
+/// key-ups or stuck Command/Control/Option/Shift modifiers.
+pub(super) fn ordered_release_keys(held: &BTreeSet<u8>) -> Vec<u8> {
+    let mut regular = Vec::new();
+    let mut modifiers = Vec::new();
+    for &code in held {
+        if tracked_modifier(code) != 0 {
+            modifiers.push(code);
+        } else {
+            regular.push(code);
+        }
+    }
+    regular.extend(modifiers);
+    regular
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn non_repeating_keys_include_caps_lock_and_all_modifiers() {
+        assert!(is_non_repeating_key(VK_CAPITAL as u8));
+        assert!(is_non_repeating_key(VK_LWIN as u8));
+        assert!(is_non_repeating_key(VK_RWIN as u8));
+        assert!(is_non_repeating_key(VK_LCONTROL as u8));
+        assert!(is_non_repeating_key(VK_RCONTROL as u8));
+        assert!(is_non_repeating_key(VK_LMENU as u8));
+        assert!(is_non_repeating_key(VK_LSHIFT as u8));
+        assert!(!is_non_repeating_key(b'A'));
+    }
+
+    #[test]
+    fn win_and_ctrl_modifiers_are_accurate_for_macos_command_and_control() {
+        let mut tracked = BTreeSet::new();
+        // Intercepted VK_LWIN down via SYSTEM_KEY (GetKeyState returns 0): must carry META (8).
+        let down_mods = compute_key_modifiers(0x10, &tracked, VK_LWIN as u8, false, false, true);
+        assert_eq!(down_mods & 8, 8);
+        tracked.insert(VK_LWIN as u8);
+
+        // Pressing 'C' while VK_LWIN is tracked (Cmd+C on macOS): carries META (8).
+        let c_mods = compute_key_modifiers(0, &tracked, b'C', false, false, false);
+        assert_eq!(c_mods & 8, 8);
+
+        // Releasing VK_LWIN when no other Win key is held: META bit must clear to 0.
+        let up_mods = compute_key_modifiers(0x18, &tracked, VK_LWIN as u8, true, false, true);
+        assert_eq!(up_mods & 8, 0);
+
+        // If VK_RWIN is also held, releasing VK_LWIN keeps META (8) set.
+        tracked.insert(VK_RWIN as u8);
+        let up_with_rwin = compute_key_modifiers(0x18, &tracked, VK_LWIN as u8, true, false, true);
+        assert_eq!(up_with_rwin & 8, 8);
+
+        // VK_LCONTROL down sets CTRL (2), up clears CTRL (2).
+        let ctrl_down =
+            compute_key_modifiers(0, &BTreeSet::new(), VK_LCONTROL as u8, false, false, false);
+        assert_eq!(ctrl_down & 2, 2);
+        let mut ctrl_tracked = BTreeSet::new();
+        ctrl_tracked.insert(VK_LCONTROL as u8);
+        let ctrl_up =
+            compute_key_modifiers(2, &ctrl_tracked, VK_LCONTROL as u8, true, false, false);
+        assert_eq!(ctrl_up & 2, 0);
+    }
+
+    #[test]
+    fn ordered_release_keys_releases_regular_keys_before_modifiers() {
+        let mut held = BTreeSet::new();
+        held.insert(VK_LCONTROL as u8);
+        held.insert(VK_LWIN as u8);
+        held.insert(VK_CAPITAL as u8);
+        held.insert(b'A');
+        let ordered = ordered_release_keys(&held);
+        let pos_a = ordered.iter().position(|&k| k == b'A').unwrap();
+        let pos_caps = ordered.iter().position(|&k| k == VK_CAPITAL as u8).unwrap();
+        let pos_win = ordered.iter().position(|&k| k == VK_LWIN as u8).unwrap();
+        let pos_ctrl = ordered.iter().position(|&k| k == VK_LCONTROL as u8).unwrap();
+        assert!(pos_a < pos_win && pos_a < pos_ctrl);
+        assert!(pos_caps < pos_win && pos_caps < pos_ctrl);
     }
 }

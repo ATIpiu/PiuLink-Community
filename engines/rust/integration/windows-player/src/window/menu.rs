@@ -248,6 +248,7 @@ impl State {
         let panel_snap = crate::stream_panel::PanelSnapshot {
             fullscreen: state.fullscreen,
             borderless_window: self.is_borderless_window(),
+            zoom_percent: self.zoom_percent.get(),
             hud_mode: match controls.hud_mode_value() {
                 piulink_client_app::HudMode::Off => 0,
                 piulink_client_app::HudMode::Simple => 1,
@@ -382,6 +383,15 @@ impl State {
             }
             stream_bar::TOGGLE_COMPACT => self.toggle_compact(window),
             stream_bar::TOGGLE_BORDERLESS_WINDOW => self.toggle_borderless_window(window),
+            stream_bar::SET_VIEWPORT_ZOOM => {
+                let next = super::layout::normalize_zoom_percent(action.value.max(0) as u16);
+                self.zoom_percent.set(next);
+                stream_bar::push_hot_apply_toast(if next == 100 {
+                    "画面缩放 · 已重置为 100%".to_string()
+                } else {
+                    format!("画面缩放 · {next}%")
+                });
+            }
             stream_bar::TOGGLE_VIEW_ONLY => {
                 self.toggle_view_only(window);
                 stream_bar::push_hot_apply_toast(if self.view_only() {

@@ -4,7 +4,10 @@ use super::{
         normalize_drop_point, revoke_drop_target, screen_to_client, DropHoverState, DropSignal,
         DroppedFilesEvent,
     },
-    input::{modifiers, physical_virtual_key, tracked_modifier},
+    input::{
+        compute_key_modifiers, is_non_repeating_key, modifiers, physical_virtual_key,
+        tracked_modifier,
+    },
     layout::target_rect_for_dpi_change,
     start_wait_animation,
     state::{HotkeyAction, State},
@@ -578,12 +581,9 @@ unsafe fn wndproc_inner(
             } else {
                 matches!(message, WM_KEYUP | WM_SYSKEYUP)
             };
-            let mut modifiers = modifiers() | if lparam & (1 << 24) != 0 { 0x10 } else { 0 };
+            let raw_modifiers = modifiers() | if lparam & (1 << 24) != 0 { 0x10 } else { 0 };
             let alt_context = matches!(message, SYSTEM_KEY | WM_SYSKEYDOWN | WM_SYSKEYUP)
                 && lparam & (1 << 29) != 0;
-            if message == SYSTEM_KEY && alt_context {
-                modifiers |= 4;
-            }
             let tracked = state
                 .keys
                 .borrow()
@@ -591,18 +591,20 @@ unsafe fn wndproc_inner(
                 .copied()
                 .map(tracked_modifier)
                 .fold(0, |left, right| left | right);
-            modifiers |= tracked & 8;
+            let modifiers = compute_key_modifiers(
+                raw_modifiers,
+                &state.keys.borrow(),
+                code,
+                released,
+                alt_context,
+                message == SYSTEM_KEY,
+            );
             if message == WM_SYSKEYDOWN && wparam == VK_F4 as usize {
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             let local_modifiers = modifiers | tracked | (u8::from(alt_context) << 2);
-            if state.local_shortcut(
-                window,
-                code,
-                local_modifiers,
-                released,
-                lparam & (1 << 30) != 0,
-            ) {
+            let repeated = lparam & (1 << 30) != 0;
+            if state.local_shortcut(window, code, local_modifiers, released, repeated) {
                 return 0;
             }
             if released {
@@ -660,8 +662,10 @@ unsafe fn wndproc_inner(
                     state.map_key(code, released, modifiers, 0);
                 }
             } else if state.playing.get() && !state.view_only() {
-                state.keys.borrow_mut().insert(code);
-                state.map_key(code, released, modifiers, 0);
+                let inserted = state.keys.borrow_mut().insert(code);
+                if !(is_non_repeating_key(code) && (repeated || !inserted)) {
+                    state.map_key(code, released, modifiers, 0);
+                }
             }
         }
         WM_INPUT => {

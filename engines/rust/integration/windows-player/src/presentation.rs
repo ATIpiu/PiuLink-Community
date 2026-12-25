@@ -220,6 +220,7 @@ pub struct D3dPresenter {
     color: VideoColor,
     hdr_tonemap_sdr: bool,
     frame_latency_timeout_ms: u32,
+    draw_viewport: Option<(f32, f32, f32, f32)>,
     inner: Option<PresenterInner>,
     applied_hdr_metadata: Option<Hdr10Metadata>,
 }
@@ -271,6 +272,7 @@ impl D3dPresenter {
             color,
             hdr_tonemap_sdr: false,
             frame_latency_timeout_ms: DEFAULT_FRAME_LATENCY_TIMEOUT_MS,
+            draw_viewport: None,
             inner: Some(inner),
             applied_hdr_metadata: None,
         };
@@ -281,6 +283,10 @@ impl D3dPresenter {
 
     pub fn set_target_fps(&mut self, fps: u16) {
         self.frame_latency_timeout_ms = frame_latency_timeout_ms_for_fps(fps);
+    }
+
+    pub fn set_draw_viewport(&mut self, viewport: Option<(f32, f32, f32, f32)>) {
+        self.draw_viewport = viewport;
     }
 
     /// Display packed two-plane NV12 for SDR or packed P010 for HDR10.
@@ -388,6 +394,7 @@ impl D3dPresenter {
             self.configure_color_space()?;
         }
         let latency_timeout = self.frame_latency_timeout_ms;
+        let draw_viewport = self.draw_viewport;
         let inner = self
             .inner
             .as_mut()
@@ -410,7 +417,9 @@ impl D3dPresenter {
             let blit_started = Instant::now();
             {
                 let back_buffer: ID3D11Texture2D = inner.chain.GetBuffer(0)?;
-                inner.renderer.blit_gpu(frame, target, &back_buffer)?;
+                inner
+                    .renderer
+                    .blit_gpu(frame, target, draw_viewport, &back_buffer)?;
             }
             let blit_duration = blit_started.elapsed();
             let present_hr = inner.chain.Present(u32::from(vsync), present_flags);
@@ -508,6 +517,7 @@ impl D3dPresenter {
             self.configure_color_space()?;
         }
         let latency_timeout = self.frame_latency_timeout_ms;
+        let draw_viewport = self.draw_viewport;
         let inner = self
             .inner
             .as_mut()
@@ -530,7 +540,9 @@ impl D3dPresenter {
             let blit_started = Instant::now();
             {
                 let back_buffer: ID3D11Texture2D = inner.chain.GetBuffer(0)?;
-                inner.renderer.blit(data, source, target, &back_buffer)?;
+                inner
+                    .renderer
+                    .blit(data, source, target, draw_viewport, &back_buffer)?;
             }
             let blit_duration = blit_started.elapsed();
             let present_hr = inner.chain.Present(u32::from(vsync), present_flags);
@@ -1077,6 +1089,7 @@ impl VideoProcessor {
         &mut self,
         frame: &GpuFrame,
         target: (u32, u32),
+        draw_viewport: Option<(f32, f32, f32, f32)>,
         destination: &ID3D11Texture2D,
     ) -> Result<()> {
         let (y_srv, uv_srv, is_rgba) = self.gpu_srvs_for(frame)?;
@@ -1085,7 +1098,7 @@ impl VideoProcessor {
         } else {
             self.ps.clone()
         };
-        self.draw_planes(y_srv, uv_srv, target, destination, &ps)
+        self.draw_planes(y_srv, uv_srv, target, draw_viewport, destination, &ps)
     }
 
     unsafe fn draw_planes(
@@ -1093,6 +1106,7 @@ impl VideoProcessor {
         y_srv: ID3D11ShaderResourceView,
         uv_srv: Option<ID3D11ShaderResourceView>,
         target: (u32, u32),
+        draw_viewport: Option<(f32, f32, f32, f32)>,
         destination: &ID3D11Texture2D,
         ps: &ID3D11PixelShader,
     ) -> Result<()> {
@@ -1109,11 +1123,13 @@ impl VideoProcessor {
             }
         };
 
+        let (top_left_x, top_left_y, vp_w, vp_h) =
+            draw_viewport.unwrap_or((0.0, 0.0, target.0 as f32, target.1 as f32));
         let viewport = D3D11_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: target.0 as f32,
-            Height: target.1 as f32,
+            TopLeftX: top_left_x,
+            TopLeftY: top_left_y,
+            Width: vp_w.max(1.0),
+            Height: vp_h.max(1.0),
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
@@ -1142,6 +1158,7 @@ impl VideoProcessor {
         data: &[u8],
         source: (u32, u32),
         target: (u32, u32),
+        draw_viewport: Option<(f32, f32, f32, f32)>,
         destination: &ID3D11Texture2D,
     ) -> Result<()> {
         validate_size(source)?;
@@ -1190,6 +1207,7 @@ impl VideoProcessor {
             active.y_srv.clone(),
             active.uv.as_ref().map(|(_, srv)| srv.clone()),
             target,
+            draw_viewport,
             destination,
             &ps,
         )
@@ -1461,7 +1479,7 @@ mod tests {
                 )
                 .unwrap();
             let texture = texture.unwrap();
-            gpu.blit(data, source, target, &texture).unwrap();
+            gpu.blit(data, source, target, None, &texture).unwrap();
 
             let mut staging = None;
             gpu.device

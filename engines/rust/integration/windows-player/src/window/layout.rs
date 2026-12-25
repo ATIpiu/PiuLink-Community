@@ -63,11 +63,16 @@ impl State {
 
     pub(super) unsafe fn video_bounds(&self, window: HWND) -> Option<RECT> {
         let viewport = self.viewport(window);
-        self.picture
-            .lock()
-            .ok()?
-            .as_ref()
-            .map(|frame| letterbox(viewport, frame.width as i32, frame.height as i32))
+        let zoomed = self.zoomed_video_bounds(window)?;
+        Some(visible_video_rect(viewport, zoomed))
+    }
+
+    pub(super) unsafe fn zoomed_video_bounds(&self, window: HWND) -> Option<RECT> {
+        let viewport = self.viewport(window);
+        let zoom = self.zoom_percent.get();
+        self.picture.lock().ok()?.as_ref().map(|frame| {
+            zoomed_video_rect(viewport, frame.width as i32, frame.height as i32, zoom)
+        })
     }
 
     pub(super) unsafe fn toggle_compact(&self, window: HWND) {
@@ -469,6 +474,65 @@ fn initial_size_for_work_area(
     )
 }
 
+pub(super) fn normalize_zoom_percent(percent: u16) -> u16 {
+    match percent {
+        125 | 150 | 200 => percent,
+        _ => 100,
+    }
+}
+
+pub(super) fn zoomed_video_rect(area: RECT, width: i32, height: i32, zoom_percent: u16) -> RECT {
+    let base = letterbox(area, width, height);
+    let zoom = normalize_zoom_percent(zoom_percent);
+    if zoom == 100 {
+        return base;
+    }
+    let base_w = (base.right - base.left).max(1) as i64;
+    let base_h = (base.bottom - base.top).max(1) as i64;
+    let zoomed_w = ((base_w * i64::from(zoom) + 50) / 100).max(1) as i32;
+    let zoomed_h = ((base_h * i64::from(zoom) + 50) / 100).max(1) as i32;
+    let center_x = (area.left + area.right) / 2;
+    let center_y = (area.top + area.bottom) / 2;
+    let left = center_x - zoomed_w / 2;
+    let top = center_y - zoomed_h / 2;
+    RECT {
+        left,
+        top,
+        right: left + zoomed_w,
+        bottom: top + zoomed_h,
+    }
+}
+
+pub(super) fn visible_video_rect(viewport: RECT, zoomed: RECT) -> RECT {
+    let left = zoomed.left.max(viewport.left);
+    let top = zoomed.top.max(viewport.top);
+    let right = zoomed.right.min(viewport.right).max(left);
+    let bottom = zoomed.bottom.min(viewport.bottom).max(top);
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+pub(super) fn map_pointer_to_video(
+    (x, y): (i32, i32),
+    visible: RECT,
+    zoomed: RECT,
+) -> Option<(i32, i32, i32, i32)> {
+    let zoomed_w = zoomed.right - zoomed.left;
+    let zoomed_h = zoomed.bottom - zoomed.top;
+    if zoomed_w <= 0 || zoomed_h <= 0 {
+        return None;
+    }
+    if x >= visible.left && x < visible.right && y >= visible.top && y < visible.bottom {
+        Some((x - zoomed.left, y - zoomed.top, zoomed_w, zoomed_h))
+    } else {
+        None
+    }
+}
+
 pub(super) fn letterbox(area: RECT, width: i32, height: i32) -> RECT {
     let wide = (area.right - area.left).max(1);
     let tall = (area.bottom - area.top).max(1);
@@ -570,5 +634,38 @@ mod layout_tests {
         let fallback = restore_windowed_style(WS_POPUP | WS_VISIBLE);
         assert_eq!(fallback & WS_POPUP, 0);
         assert_eq!(fallback & WS_OVERLAPPEDWINDOW, WS_OVERLAPPEDWINDOW);
+    }
+
+    #[test]
+    fn viewport_zoom_scales_preserving_aspect_and_maps_pointer_accurately() {
+        let viewport = RECT {
+            left: 0,
+            top: 44,
+            right: 1920,
+            bottom: 1124,
+        };
+        assert_eq!(normalize_zoom_percent(100), 100);
+        assert_eq!(normalize_zoom_percent(125), 125);
+        assert_eq!(normalize_zoom_percent(150), 150);
+        assert_eq!(normalize_zoom_percent(200), 200);
+        assert_eq!(normalize_zoom_percent(999), 100);
+
+        let z100 = zoomed_video_rect(viewport, 1920, 1080, 100);
+        assert_eq!((z100.left, z100.top, z100.right, z100.bottom), (0, 44, 1920, 1124));
+
+        let z200 = zoomed_video_rect(viewport, 1920, 1080, 200);
+        assert_eq!((z200.right - z200.left, z200.bottom - z200.top), (3840, 2160));
+        let vis = visible_video_rect(viewport, z200);
+        // Visible surface never intrudes into title bar (top == 44) or beyond viewport.
+        assert_eq!((vis.left, vis.top, vis.right, vis.bottom), (0, 44, 1920, 1124));
+
+        // Clicking exact center of viewport maps to exact center of remote video (0.5, 0.5).
+        let center = map_pointer_to_video((960, 584), vis, z200).unwrap();
+        assert_eq!(center, (1920, 1080, 3840, 2160));
+        // Clicking top-left of visible viewport at 200% zoom maps to (0.25, 0.25) of remote frame.
+        let tl = map_pointer_to_video((0, 44), vis, z200).unwrap();
+        assert_eq!(tl, (960, 540, 3840, 2160));
+        // Clicking inside the title bar (y < 44) is rejected.
+        assert_eq!(map_pointer_to_video((500, 20), vis, z200), None);
     }
 }

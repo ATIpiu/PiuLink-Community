@@ -1,6 +1,6 @@
 use super::{
     client_area,
-    layout::letterbox,
+    layout::{visible_video_rect, zoomed_video_rect},
     state::{Picture, PictureFormat, State},
     NEW_FRAME,
 };
@@ -18,9 +18,9 @@ use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-        EndPaint, MonitorFromWindow, SelectObject, SetStretchBltMode, StretchDIBits, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-        MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
+        EndPaint, IntersectClipRect, MonitorFromWindow, RestoreDC, SaveDC, SelectObject,
+        SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR,
+        DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
     },
     UI::WindowsAndMessaging::{IsZoomed, PostMessageW},
 };
@@ -33,6 +33,7 @@ pub(super) struct ChromeLayout {
     overlays: [Option<[i32; 4]>; 4],
     fullscreen: bool,
     borderless_window: bool,
+    zoom_percent: u16,
     display_revision: u64,
 }
 
@@ -40,6 +41,7 @@ pub(super) struct ChromeLayout {
 pub(super) struct GpuPresentKey {
     serial: u64,
     target: [i32; 4],
+    zoomed: [i32; 4],
     overlays: [Option<[i32; 4]>; 4],
     monitor: isize,
 }
@@ -170,6 +172,7 @@ impl State {
         window: HWND,
         picture: &Arc<Picture>,
         area: RECT,
+        zoomed: RECT,
         overlays: [Option<RECT>; 4],
     ) -> bool {
         if area.right <= area.left || area.bottom <= area.top {
@@ -188,6 +191,7 @@ impl State {
         let key = GpuPresentKey {
             serial: picture.serial,
             target: rect_key(area),
+            zoomed: rect_key(zoomed),
             overlays: overlays.map(|o| o.map(rect_key)),
             monitor,
         };
@@ -213,8 +217,17 @@ impl State {
                 newly_created = true;
             }
         }
+        let draw_viewport = (rect_key(zoomed) != rect_key(area)).then(|| {
+            (
+                (zoomed.left - area.left) as f32,
+                (zoomed.top - area.top) as f32,
+                (zoomed.right - zoomed.left).max(1) as f32,
+                (zoomed.bottom - zoomed.top).max(1) as f32,
+            )
+        });
         let moved = should_reconfigure_monitor(self.surface_monitor.replace(monitor), monitor);
         let succeeded = surface.as_mut().is_some_and(|surface| {
+            surface.set_draw_viewport(draw_viewport);
             let prepared = surface
                 .prepare(area, overlays, self.enable_vsync, moved)
                 .is_ok();
@@ -291,7 +304,9 @@ impl State {
                 }
                 _ => None,
             });
-        let target = letterbox(viewport, frame.width as i32, frame.height as i32);
+        let zoom_percent = self.zoom_percent.get();
+        let zoomed = zoomed_video_rect(viewport, frame.width as i32, frame.height as i32, zoom_percent);
+        let target = visible_video_rect(viewport, zoomed);
         if let (Some(skin), Some(panel)) = (chrome.as_ref(), stats_panel) {
             let mut pending_hud_log = None;
             if let Ok(info) = self.controls.performance.lock() {
@@ -339,10 +354,11 @@ impl State {
             overlays: overlays.map(|o| o.map(rect_key)),
             fullscreen,
             borderless_window,
+            zoom_percent,
             display_revision: crate::stream_bar::display_state_revision(),
         };
         drop(chrome);
-        let on_gpu = self.draw_surface(window, &frame, target, overlays);
+        let on_gpu = self.draw_surface(window, &frame, target, zoomed, overlays);
         if !on_gpu {
             return true;
         }
@@ -399,9 +415,11 @@ impl State {
             });
         let microphone =
             microphone.zip(chrome.as_ref().map(|skin| skin.microphone_panel(viewport)));
-        let target = frame
-            .as_ref()
-            .map(|frame| letterbox(viewport, frame.width as i32, frame.height as i32));
+        let zoom_percent = self.zoom_percent.get();
+        let zoomed = frame.as_ref().map(|frame| {
+            zoomed_video_rect(viewport, frame.width as i32, frame.height as i32, zoom_percent)
+        });
+        let target = zoomed.map(|z| visible_video_rect(viewport, z));
         let mut hud_rendered = false;
         if print_dc.is_null() {
             if let (Some(skin), Some((panel, lines))) = (chrome.as_deref(), stats.as_ref()) {
@@ -445,9 +463,9 @@ impl State {
         ];
         let now = Instant::now();
         let presenting = print_dc.is_null() && self.controls.painting.load(Ordering::Relaxed);
-        let on_gpu = match (frame.as_ref(), target) {
-            (Some(frame), Some(target)) if presenting => {
-                self.draw_surface(window, frame, target, overlays)
+        let on_gpu = match (frame.as_ref(), target, zoomed) {
+            (Some(frame), Some(target), Some(zoomed)) if presenting => {
+                self.draw_surface(window, frame, target, zoomed, overlays)
             }
             _ => false,
         };
@@ -489,7 +507,7 @@ impl State {
                 self.playing.get(),
             );
         }
-        if let (Some(frame), Some(target)) = (frame, target) {
+        if let (Some(frame), Some(target), Some(zoomed)) = (frame, target, zoomed) {
             if !print_dc.is_null()
                 || on_gpu
                 || target.left != viewport.left
@@ -505,7 +523,7 @@ impl State {
                         .bitmap
                         .get_or_init(|| Bitmap::from_frame(&frame, self.full_color_range))
                         .as_ref()
-                        .is_some_and(|bitmap| bitmap.draw(dc, target)));
+                        .is_some_and(|bitmap| bitmap.draw_clipped(dc, zoomed, target)));
             if !on_gpu && presenting && painted && frame.serial != self.presented.replace(frame.serial) {
                 self.controls.first_presented.store(true, Ordering::Release);
                 if let Ok(mut render) = self.controls.render_measurement.lock() {
@@ -546,6 +564,7 @@ impl State {
                     overlays: overlays.map(|o| o.map(rect_key)),
                     fullscreen,
                     borderless_window,
+                    zoom_percent,
                     display_revision: crate::stream_bar::display_state_revision(),
                 }));
             }
@@ -589,6 +608,18 @@ impl Bitmap {
             .ok()
             .and_then(|w| usize::try_from(self.height).ok().and_then(|h| w.checked_mul(h)))
             .is_some_and(|expected| expected > 0 && self.pixels.len() >= expected)
+    }
+
+    unsafe fn draw_clipped(&self, dc: HDC, rect: RECT, clip: RECT) -> bool {
+        let saved = SaveDC(dc);
+        if saved != 0 {
+            IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+        }
+        let ok = self.draw(dc, rect);
+        if saved != 0 {
+            RestoreDC(dc, saved);
+        }
+        ok
     }
 
     unsafe fn draw(&self, dc: HDC, rect: RECT) -> bool {

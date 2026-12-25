@@ -365,3 +365,29 @@ fn tracks_pending_capture_target_across_take_until_finish_and_bumps_revision() {
     assert!(display_state_revision() > rev2);
     pl_client_stream_display_reset();
 }
+
+#[test]
+fn display_menu_refresh_failure_does_not_mark_display_failed_or_flash_toast() {
+    let _guard = DISPLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    pl_client_stream_display_reset();
+    pl_client_stream_display_queue(REFRESH_DISPLAY_MENU);
+    assert_eq!(pl_client_stream_display_take(), REFRESH_DISPLAY_MENU);
+    assert!(pl_client_stream_display_finish(false));
+    assert_eq!(pl_client_stream_display_status(), 0);
+    // Ensure viewport zoom menu item IDs map cleanly to SET_VIEWPORT_ZOOM.
+    assert_eq!(
+        pl_client_stream_menu_action_from_id(60),
+        MenuAction {
+            kind: crate::stream_bar::SET_VIEWPORT_ZOOM,
+            value: 100
+        }
+    );
+    assert_eq!(
+        pl_client_stream_menu_action_from_id(63),
+        MenuAction {
+            kind: crate::stream_bar::SET_VIEWPORT_ZOOM,
+            value: 200
+        }
+    );
+    pl_client_stream_display_reset();
+}
