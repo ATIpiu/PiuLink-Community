@@ -5,12 +5,26 @@ use std::time::{Duration, Instant};
 const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 const PROBE_TARGETS: &[(&str, u16)] = &[
     (super::OFFICIAL_RENDEZVOUS_HOST, 3478),
-    ("atipiu.org", 3478),
+    ("47.93.41.226", 3478),
     ("stun.miwifi.com", 3478),
+    ("atipiu.org", 3478),
+    ("stun.cloudflare.com", 3478),
 ];
 
+const PACKET_READ_TIMEOUT: Duration = Duration::from_millis(600);
 const BASELINE_PACKETS: usize = 8;
 const BURST_PACKETS: usize = 16;
+
+fn is_fake_ip(addr: SocketAddr) -> bool {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let octets = v4.ip().octets();
+            // RFC 2544 benchmark range (198.18.0.0/15), commonly used by TUN/Clash fake-IP DNS.
+            octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
+        }
+        SocketAddr::V6(_) => false,
+    }
+}
 
 fn build_stun_binding_request(tx_id: [u8; 12]) -> [u8; 20] {
     let mut pkt = [0u8; 20];
@@ -61,7 +75,7 @@ fn run_wave(
 ) -> WaveStats {
     let mut rtts_ms: Vec<u32> = Vec::with_capacity(count);
     let mut buf = [0u8; 256];
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(220)));
+    let _ = socket.set_read_timeout(Some(PACKET_READ_TIMEOUT));
 
     for i in 0..count {
         let mut tx = [0u8; 12];
@@ -71,7 +85,7 @@ fn run_wave(
         let req = build_stun_binding_request(tx);
         let sent_at = Instant::now();
         if socket.send_to(&req, target).is_ok() {
-            let deadline = sent_at + Duration::from_millis(220);
+            let deadline = sent_at + PACKET_READ_TIMEOUT;
             while Instant::now() < deadline {
                 match socket.recv_from(&mut buf) {
                     Ok((n, _)) if is_matching_stun_response(&buf[..n], &tx) => {
@@ -265,7 +279,10 @@ pub(crate) fn quick_stun_udp_ping() -> Option<(String, u64)> {
         let Ok(addrs) = (host, port).to_socket_addrs() else {
             continue;
         };
-        let Some(addr) = addrs.into_iter().find(SocketAddr::is_ipv4) else {
+        let Some(addr) = addrs
+            .into_iter()
+            .find(|a| a.is_ipv4() && !is_fake_ip(*a))
+        else {
             continue;
         };
         let sent_at = Instant::now();
@@ -319,6 +336,7 @@ pub(crate) fn run_udp_qos_probe_report(custom_target: Option<&str>) -> Result<Ud
     let local_udp_port = socket.local_addr().ok().map(|a| a.port());
 
     let mut chosen_addr: Option<(String, SocketAddr)> = None;
+    let mut chosen_socket: Option<UdpSocket> = None;
     let mut first_probe: Option<WaveStats> = None;
 
     for (host, port) in &candidates {
@@ -329,20 +347,34 @@ pub(crate) fn run_udp_qos_probe_report(custom_target: Option<&str>) -> Result<Ud
         let Some(addr) = all_addrs
             .iter()
             .copied()
-            .find(SocketAddr::is_ipv4)
+            .find(|a| a.is_ipv4() && !is_fake_ip(*a))
+            .or_else(|| all_addrs.iter().copied().find(SocketAddr::is_ipv4))
             .or_else(|| all_addrs.first().copied())
         else {
             continue;
         };
-        let probe = run_wave(&socket, addr, BASELINE_PACKETS, Duration::from_millis(40), 1);
+        // Skip TUN fake-IP destinations (198.18.0.0/15) for default probes so we don't stall
+        // before trying direct IP / domestic STUN servers.
+        if custom_target.is_none() && is_fake_ip(addr) {
+            continue;
+        }
+        // Use a dedicated socket per candidate so Windows WSAECONNRESET or late replies from a
+        // previous target cannot poison the next STUN server probe.
+        let Ok(candidate_sock) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        let probe = run_wave(&candidate_sock, addr, BASELINE_PACKETS, Duration::from_millis(40), 1);
         if probe.received > 0 {
             chosen_addr = Some((format!("{host}:{port}"), addr));
+            chosen_socket = Some(candidate_sock);
             first_probe = Some(probe);
             break;
         }
     }
 
-    let (Some((target_label, target)), Some(baseline)) = (chosen_addr, first_probe) else {
+    let (Some((target_label, target)), Some(probe_socket), Some(baseline)) =
+        (chosen_addr, chosen_socket, first_probe)
+    else {
         return Ok(UdpQosReport {
             udp_socket_bind_ok: true,
             local_udp_port,
@@ -356,11 +388,11 @@ pub(crate) fn run_udp_qos_probe_report(custom_target: Option<&str>) -> Result<Ud
             policed_suspected: false,
             baseline: None,
             burst: None,
-            verdict: "UDP 探测不可达（所有探测节点均无响应，请检查防火墙或路由器 UDP 限制）".to_string(),
+            verdict: "UDP 探测不可达（所有探测节点均无响应；如开启了 VPN/TUN 代理请确认 UDP 已放行，或检查防火墙/路由器限制）".to_string(),
         });
     };
 
-    let burst = run_wave(&socket, target, BURST_PACKETS, Duration::from_millis(15), 2);
+    let burst = run_wave(&probe_socket, target, BURST_PACKETS, Duration::from_millis(15), 2);
     let total_sent = baseline.sent + burst.sent;
     let total_received = baseline.received + burst.received;
     let (total_loss_pct, avg_rtt, jitter, policed_suspected) =
