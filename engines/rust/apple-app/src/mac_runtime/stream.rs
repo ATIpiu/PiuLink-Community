@@ -557,10 +557,11 @@ impl MacRuntime {
         let ipc_sender_slot: Arc<std::sync::Mutex<Option<LiveStreamIpcSender>>> =
             Arc::new(std::sync::Mutex::new(None));
         let ipc_sender_for_cb = Arc::clone(&ipc_sender_slot);
+        let latest_select_req_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let host_for_ipc_cb = host_only.clone();
         let ipc = LiveStreamIpc::start(move |line| {
             if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                let mut select_req: Option<(u32, String, Option<String>)> = None;
+                let mut select_req: Option<(u32, String, Option<u64>, Option<String>)> = None;
                 {
                     let mut g = shared_ipc.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(sid) = val
@@ -608,38 +609,58 @@ impl MacRuntime {
                             .unwrap_or("")
                             .trim()
                             .to_owned();
-                        select_req = Some((disp_idx, disp_id, g.live_session_id.clone()));
+                        let req_id = sel.get("requestId").and_then(Value::as_u64);
+                        select_req = Some((disp_idx, disp_id, req_id, g.live_session_id.clone()));
                     }
                 }
-                if let Some((disp_idx, disp_id, session_id)) = select_req {
+                if let Some((disp_idx, disp_id, req_id, session_id)) = select_req {
+                    if let Some(rid) = req_id {
+                        latest_select_req_id.fetch_max(rid, Ordering::AcqRel);
+                    }
                     let sender_opt = ipc_sender_for_cb
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     if let Some(sender) = sender_opt {
                         let host_sw = host_for_ipc_cb.clone();
+                        let latest_req = Arc::clone(&latest_select_req_id);
                         thread::spawn(move || {
-                            match switch_companion_display_and_build_tabs(
+                            let result = switch_companion_display_and_build_tabs(
                                 &host_sw,
                                 48011,
                                 session_id.as_deref(),
                                 disp_idx,
                                 &disp_id,
-                            ) {
+                            );
+                            // Drop stale out-of-order responses if a newer switch request arrived.
+                            if let Some(rid) = req_id {
+                                if latest_req.load(Ordering::Acquire) > rid {
+                                    return;
+                                }
+                            }
+                            match result {
                                 Ok(tabs) => {
-                                    let _ = sender.send_command(&json!({
+                                    let mut payload = json!({
                                         "protocolVersion": 1,
                                         "command": "setDisplays",
                                         "displays": tabs,
                                         "switched": true,
-                                    }));
+                                    });
+                                    if let Some(rid) = req_id {
+                                        payload["requestId"] = json!(rid);
+                                    }
+                                    let _ = sender.send_command(&payload);
                                 }
                                 Err(err) => {
-                                    let _ = sender.send_command(&json!({
+                                    let mut payload = json!({
                                         "protocolVersion": 1,
                                         "command": "setDisplayFailed",
                                         "error": err,
-                                    }));
+                                    });
+                                    if let Some(rid) = req_id {
+                                        payload["requestId"] = json!(rid);
+                                    }
+                                    let _ = sender.send_command(&payload);
                                 }
                             }
                         });

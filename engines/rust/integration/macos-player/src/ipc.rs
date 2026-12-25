@@ -28,6 +28,8 @@ pub struct SelectDisplayRequest {
     pub display_index: u32,
     #[serde(default)]
     pub display_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -78,6 +80,8 @@ pub struct ControlMessage {
     #[serde(default)]
     pub switched: bool,
     #[serde(default)]
+    pub request_id: Option<u64>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -88,9 +92,11 @@ pub enum IpcCommand {
     SetDisplays {
         displays: Vec<DisplayTabItem>,
         switched: bool,
+        request_id: Option<u64>,
         error: Option<String>,
     },
     SetDisplayFailed {
+        request_id: Option<u64>,
         error: String,
     },
     SetMode { width: u32, height: u32, fps: u32 },
@@ -100,12 +106,61 @@ pub enum IpcCommand {
     Stop,
 }
 
-pub fn encode_select_display_line(display_index: u32, display_id: &str) -> Vec<u8> {
+/// Decision for applying an incoming `setDisplays` / `setDisplayFailed` response
+/// against the currently pending display switch request ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DisplayResponseDisposition {
+    /// Stale out-of-order response from an older request; ignore completely.
+    IgnoreStale,
+    /// Normal inventory refresh while a switch is still in flight; keep pending state.
+    ApplyKeepPending,
+    /// Matches the active pending switch (or no switch is pending); apply and clear pending.
+    ApplyClearPending,
+}
+
+pub fn classify_display_switch_response(
+    pending_req_id: Option<u64>,
+    last_completed_req_id: u64,
+    response_req_id: Option<u64>,
+    is_switch_completion: bool,
+) -> DisplayResponseDisposition {
+    match (pending_req_id, response_req_id) {
+        (Some(pending), Some(resp)) => {
+            if resp == pending {
+                DisplayResponseDisposition::ApplyClearPending
+            } else {
+                DisplayResponseDisposition::IgnoreStale
+            }
+        }
+        (Some(_), None) => {
+            if is_switch_completion {
+                DisplayResponseDisposition::ApplyClearPending
+            } else {
+                DisplayResponseDisposition::ApplyKeepPending
+            }
+        }
+        (None, Some(resp)) => {
+            if resp <= last_completed_req_id {
+                DisplayResponseDisposition::IgnoreStale
+            } else {
+                DisplayResponseDisposition::ApplyClearPending
+            }
+        }
+        (None, None) => DisplayResponseDisposition::ApplyClearPending,
+    }
+}
+
+pub fn encode_select_display_line(
+    display_index: u32,
+    display_id: &str,
+    request_id: u64,
+) -> Vec<u8> {
     let msg = SelectDisplayMessage {
         protocol_version: 1,
         select_display: SelectDisplayRequest {
             display_index,
             display_id: display_id.trim().to_owned(),
+            request_id: Some(request_id),
         },
     };
     let mut line = serde_json::to_vec(&msg).unwrap_or_default();
@@ -193,9 +248,11 @@ pub fn parse_control_line(line: &[u8]) -> Option<IpcCommand> {
         "setDisplays" => Some(IpcCommand::SetDisplays {
             displays: msg.displays,
             switched: msg.switched,
+            request_id: msg.request_id,
             error: msg.error.filter(|s| !s.trim().is_empty()),
         }),
         "setDisplayFailed" | "controlFailed" => Some(IpcCommand::SetDisplayFailed {
+            request_id: msg.request_id,
             error: msg
                 .error
                 .map(|s| s.trim().to_owned())
@@ -258,11 +315,16 @@ mod unix_ipc {
             }
         }
 
-        pub fn send_select_display(&mut self, display_index: u32, display_id: &str) {
+        pub fn send_select_display(
+            &mut self,
+            display_index: u32,
+            display_id: &str,
+            request_id: u64,
+        ) {
             if self.closed {
                 return;
             }
-            let line = encode_select_display_line(display_index, display_id);
+            let line = encode_select_display_line(display_index, display_id, request_id);
             if !line.is_empty() {
                 self.write_raw_line(&line);
             }
@@ -347,7 +409,13 @@ mod unix_ipc {
 
         pub fn send_telemetry(&mut self, _msg: &TelemetryMessage) {}
 
-        pub fn send_select_display(&mut self, _display_index: u32, _display_id: &str) {}
+        pub fn send_select_display(
+            &mut self,
+            _display_index: u32,
+            _display_id: &str,
+            _request_id: u64,
+        ) {
+        }
 
         pub fn poll_commands(&mut self) -> Vec<IpcCommand> {
             Vec::new()
@@ -394,7 +462,7 @@ mod tests {
 
     #[test]
     fn parses_set_displays_downlink_and_failure_commands() {
-        let line = r#"{"protocolVersion":1,"command":"setDisplays","switched":true,"displays":[{"index":0,"id":"disp-1","title":"1 · DELL U2723QE","isPrimary":true,"current":false},{"index":1,"id":"disp-2","title":"屏幕 2 · 2560×1440","primary":false,"selected":true}]}"#.as_bytes();
+        let line = r#"{"protocolVersion":1,"command":"setDisplays","switched":true,"requestId":7,"displays":[{"index":0,"id":"disp-1","title":"1 · DELL U2723QE","isPrimary":true,"current":false},{"index":1,"id":"disp-2","title":"屏幕 2 · 2560×1440","primary":false,"selected":true}]}"#.as_bytes();
         let cmd = parse_control_line(line).expect("parse setDisplays");
         assert_eq!(
             cmd,
@@ -416,14 +484,16 @@ mod tests {
                     },
                 ],
                 switched: true,
+                request_id: Some(7),
                 error: None,
             }
         );
 
-        let fail_line = r#"{"protocolVersion":1,"command":"setDisplayFailed","error":"目标显示器不可用"}"#.as_bytes();
+        let fail_line = r#"{"protocolVersion":1,"command":"setDisplayFailed","requestId":7,"error":"目标显示器不可用"}"#.as_bytes();
         assert_eq!(
             parse_control_line(fail_line),
             Some(IpcCommand::SetDisplayFailed {
+                request_id: Some(7),
                 error: "目标显示器不可用".into(),
             })
         );
@@ -438,12 +508,37 @@ mod tests {
 
     #[test]
     fn encodes_select_display_uplink_line() {
-        let encoded = encode_select_display_line(1, r"\\.\DISPLAY2");
+        let encoded = encode_select_display_line(1, r"\\.\DISPLAY2", 42);
         assert_eq!(encoded.last(), Some(&b'\n'));
         let parsed: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(parsed["protocolVersion"], 1);
         assert_eq!(parsed["selectDisplay"]["displayIndex"], 1);
         assert_eq!(parsed["selectDisplay"]["displayId"], r"\\.\DISPLAY2");
+        assert_eq!(parsed["selectDisplay"]["requestId"], 42);
+    }
+
+    #[test]
+    fn display_switch_request_id_ignores_out_of_order_and_preserves_pending_on_refresh() {
+        // Pending request #3: out-of-order response for #2 must be ignored.
+        assert_eq!(
+            classify_display_switch_response(Some(3), 1, Some(2), true),
+            DisplayResponseDisposition::IgnoreStale
+        );
+        // Normal inventory refresh (request_id=None, switched=false) must NOT clear pending #3.
+        assert_eq!(
+            classify_display_switch_response(Some(3), 1, None, false),
+            DisplayResponseDisposition::ApplyKeepPending
+        );
+        // Matching response #3 clears pending.
+        assert_eq!(
+            classify_display_switch_response(Some(3), 1, Some(3), true),
+            DisplayResponseDisposition::ApplyClearPending
+        );
+        // Late response #2 after #3 already completed must be ignored.
+        assert_eq!(
+            classify_display_switch_response(None, 3, Some(2), true),
+            DisplayResponseDisposition::IgnoreStale
+        );
     }
 
     #[test]

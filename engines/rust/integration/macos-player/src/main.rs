@@ -10,7 +10,10 @@ use piulink_macos_player::{
         negotiate_stream_session, pair_and_pin_host, quit_remote_app_with_pin,
         sign_device_access_proof, switch_companion_display_tab, ClientIdentity,
     },
-    ipc::{AutoFitStreamRequest, DisplayTabItem, IpcBridge, IpcCommand, TelemetryMessage},
+    ipc::{
+        classify_display_switch_response, AutoFitStreamRequest, DisplayResponseDisposition,
+        DisplayTabItem, IpcBridge, IpcCommand, TelemetryMessage,
+    },
     keymap::{detect_hotkey, mac_keycode_to_moonlight_vk, PlayerHotkey},
     native::{
         poll_gamepads, probe_native_capabilities, NativeWindow, EV_CLOSE, EV_FOCUS_LOST, EV_KEY,
@@ -363,12 +366,17 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
     let mut pending_auto_fit: Option<(AutoFitStreamRequest, Instant)> = None;
     let mut last_sent_auto_fit: Option<AutoFitStreamRequest> = None;
     let mut displays: Vec<DisplayTabItem> = Vec::new();
-    let mut pending_display_switch: Option<(u32, Instant)> = None;
+    let mut pending_display_switch: Option<(u32, u64, Instant)> = None;
+    let mut next_display_switch_req_id: u64 = 1;
+    let mut last_completed_display_switch_req_id: u64 = 0;
     let mut exit_code = ExitCode::SUCCESS;
 
     enum StandaloneDisplayOutcome {
         Initial(Vec<DisplayTabItem>),
-        Switched(Result<Vec<DisplayTabItem>, String>),
+        Switched {
+            req_id: u64,
+            result: Result<Vec<DisplayTabItem>, String>,
+        },
     }
     let (standalone_disp_tx, standalone_disp_rx) =
         std::sync::mpsc::channel::<StandaloneDisplayOutcome>();
@@ -438,6 +446,9 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                             let cfg_sw = cfg.clone();
                             let tx_sw = standalone_disp_tx.clone();
                             let target_idx = idx as u32;
+                            let req_id = next_display_switch_req_id;
+                            next_display_switch_req_id = next_display_switch_req_id.wrapping_add(1).max(1);
+                            pending_display_switch = Some((target_idx, req_id, Instant::now()));
                             thread::spawn(move || {
                                 let res = switch_companion_display_tab(
                                     &cfg_sw,
@@ -446,33 +457,70 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                                     Duration::from_secs(6),
                                 )
                                 .map_err(|e| e.to_string());
-                                let _ = tx_sw.send(StandaloneDisplayOutcome::Switched(res));
+                                let _ = tx_sw.send(StandaloneDisplayOutcome::Switched {
+                                    req_id,
+                                    result: res,
+                                });
                             });
                         }
                     }
                     IpcCommand::SetDisplays {
                         displays: mut next_displays,
                         switched,
+                        request_id,
                         error,
                     } => {
-                        pending_display_switch = None;
+                        let disposition = classify_display_switch_response(
+                            pending_display_switch.map(|(_, rid, _)| rid),
+                            last_completed_display_switch_req_id,
+                            request_id,
+                            switched || error.is_some(),
+                        );
+                        if disposition == DisplayResponseDisposition::IgnoreStale {
+                            continue;
+                        }
+                        if disposition == DisplayResponseDisposition::ApplyClearPending {
+                            if let Some(rid) = request_id {
+                                last_completed_display_switch_req_id =
+                                    last_completed_display_switch_req_id.max(rid);
+                            }
+                            pending_display_switch = None;
+                        }
                         for (i, item) in next_displays.iter_mut().enumerate() {
                             item.index = i as u32;
                         }
                         displays = next_displays;
                         if let Some(ref win) = window {
-                            win.set_displays(&displays, None);
-                            if let Some(err_msg) = error {
-                                win.show_toast(&format!("切屏未完成：{err_msg}"), 2.4);
-                            } else if switched {
-                                session::request_idr();
-                                if let Some(cur) = displays.iter().find(|d| d.current) {
-                                    win.show_toast(&format!("已切换至「{}」", cur.title), 1.8);
+                            win.set_displays(
+                                &displays,
+                                pending_display_switch.map(|(p, _, _)| p),
+                            );
+                            if disposition == DisplayResponseDisposition::ApplyClearPending {
+                                if let Some(err_msg) = error {
+                                    win.show_toast(&format!("切屏未完成：{err_msg}"), 2.4);
+                                } else if switched {
+                                    session::request_idr();
+                                    if let Some(cur) = displays.iter().find(|d| d.current) {
+                                        win.show_toast(&format!("已切换至「{}」", cur.title), 1.8);
+                                    }
                                 }
                             }
                         }
                     }
-                    IpcCommand::SetDisplayFailed { error } => {
+                    IpcCommand::SetDisplayFailed { request_id, error } => {
+                        let disposition = classify_display_switch_response(
+                            pending_display_switch.map(|(_, rid, _)| rid),
+                            last_completed_display_switch_req_id,
+                            request_id,
+                            true,
+                        );
+                        if disposition == DisplayResponseDisposition::IgnoreStale {
+                            continue;
+                        }
+                        if let Some(rid) = request_id {
+                            last_completed_display_switch_req_id =
+                                last_completed_display_switch_req_id.max(rid);
+                        }
                         pending_display_switch = None;
                         if let Some(ref win) = window {
                             win.set_displays(&displays, None);
@@ -559,38 +607,58 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                         }
                         displays = tabs;
                         if let Some(ref win) = window {
-                            win.set_displays(&displays, pending_display_switch.map(|(p, _)| p));
+                            win.set_displays(
+                                &displays,
+                                pending_display_switch.map(|(p, _, _)| p),
+                            );
                         }
                     }
                 }
-                StandaloneDisplayOutcome::Switched(Ok(mut tabs)) => {
-                    pending_display_switch = None;
-                    for (i, item) in tabs.iter_mut().enumerate() {
-                        item.index = i as u32;
+                StandaloneDisplayOutcome::Switched { req_id, result } => {
+                    let disposition = classify_display_switch_response(
+                        pending_display_switch.map(|(_, rid, _)| rid),
+                        last_completed_display_switch_req_id,
+                        Some(req_id),
+                        true,
+                    );
+                    if disposition == DisplayResponseDisposition::IgnoreStale {
+                        continue;
                     }
-                    displays = tabs;
-                    session::request_idr();
-                    if let Some(ref win) = window {
-                        win.set_displays(&displays, None);
-                        if let Some(cur) = displays.iter().find(|d| d.current) {
-                            win.show_toast(&format!("已切换至「{}」", cur.title), 1.8);
+                    last_completed_display_switch_req_id =
+                        last_completed_display_switch_req_id.max(req_id);
+                    pending_display_switch = None;
+                    match result {
+                        Ok(mut tabs) => {
+                            for (i, item) in tabs.iter_mut().enumerate() {
+                                item.index = i as u32;
+                            }
+                            displays = tabs;
+                            session::request_idr();
+                            if let Some(ref win) = window {
+                                win.set_displays(&displays, None);
+                                if let Some(cur) = displays.iter().find(|d| d.current) {
+                                    win.show_toast(&format!("已切换至「{}」", cur.title), 1.8);
+                                }
+                            }
                         }
-                    }
-                }
-                StandaloneDisplayOutcome::Switched(Err(err)) => {
-                    pending_display_switch = None;
-                    if let Some(ref win) = window {
-                        win.set_displays(&displays, None);
-                        win.show_toast(&format!("切屏失败：{err}"), 2.4);
+                        Err(err) => {
+                            if let Some(ref win) = window {
+                                win.set_displays(&displays, None);
+                                win.show_toast(&format!("切屏失败：{err}"), 2.4);
+                            }
+                        }
                     }
                 }
             }
         }
 
         if pending_display_switch
-            .is_some_and(|(_, since)| since.elapsed() >= Duration::from_secs(8))
+            .is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_secs(8))
         {
-            pending_display_switch = None;
+            if let Some((_, rid, _)) = pending_display_switch.take() {
+                last_completed_display_switch_req_id =
+                    last_completed_display_switch_req_id.max(rid);
+            }
             if let Some(ref win) = window {
                 win.set_displays(&displays, None);
                 win.show_toast("切屏响应超时，已恢复当前屏幕状态", 2.2);
@@ -856,12 +924,16 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                             &format!("当前已在「{}」", displays[target_idx].title),
                             1.4,
                         );
-                    } else if pending_display_switch.map(|(p, _)| p) != Some(target_idx as u32) {
+                    } else if pending_display_switch.map(|(p, _, _)| p) != Some(target_idx as u32) {
                         let target_id = displays[target_idx].id.clone();
-                        pending_display_switch = Some((target_idx as u32, Instant::now()));
+                        let req_id = next_display_switch_req_id;
+                        next_display_switch_req_id =
+                            next_display_switch_req_id.wrapping_add(1).max(1);
+                        pending_display_switch =
+                            Some((target_idx as u32, req_id, Instant::now()));
                         win.set_displays(&displays, Some(target_idx as u32));
                         if let Some(ref mut ipc_bridge) = ipc {
-                            ipc_bridge.send_select_display(target_idx as u32, &target_id);
+                            ipc_bridge.send_select_display(target_idx as u32, &target_id, req_id);
                         } else {
                             let cfg_sw = cfg.clone();
                             let tx_sw = standalone_disp_tx.clone();
@@ -874,16 +946,25 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                                     Duration::from_secs(6),
                                 )
                                 .map_err(|e| e.to_string());
-                                let _ = tx_sw.send(StandaloneDisplayOutcome::Switched(res));
+                                let _ = tx_sw.send(StandaloneDisplayOutcome::Switched {
+                                    req_id,
+                                    result: res,
+                                });
                             });
                         }
                     }
                 } else if let Some(ref mut ipc_bridge) = ipc {
-                    ipc_bridge.send_select_display(target_idx as u32, "");
+                    let req_id = next_display_switch_req_id;
+                    next_display_switch_req_id = next_display_switch_req_id.wrapping_add(1).max(1);
+                    pending_display_switch = Some((target_idx as u32, req_id, Instant::now()));
+                    ipc_bridge.send_select_display(target_idx as u32, "", req_id);
                 } else {
                     let cfg_sw = cfg.clone();
                     let tx_sw = standalone_disp_tx.clone();
                     let idx_u32 = target_idx as u32;
+                    let req_id = next_display_switch_req_id;
+                    next_display_switch_req_id = next_display_switch_req_id.wrapping_add(1).max(1);
+                    pending_display_switch = Some((idx_u32, req_id, Instant::now()));
                     thread::spawn(move || {
                         let res = switch_companion_display_tab(
                             &cfg_sw,
@@ -892,7 +973,10 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                             Duration::from_secs(6),
                         )
                         .map_err(|e| e.to_string());
-                        let _ = tx_sw.send(StandaloneDisplayOutcome::Switched(res));
+                        let _ = tx_sw.send(StandaloneDisplayOutcome::Switched {
+                            req_id,
+                            result: res,
+                        });
                     });
                 }
             }

@@ -221,8 +221,12 @@ fn redact_user_paths(input: &str) -> String {
             }
             continue;
         }
-        let lower8 = rest.get(..8).map(|p| p.to_ascii_lowercase());
-        if matches!(lower8.as_deref(), Some(":\\users\\") | Some(":/users/")) && i >= 1 {
+        if i >= 1
+            && rest.as_bytes().get(..8).is_some_and(|prefix| {
+                prefix.eq_ignore_ascii_case(b":\\users\\")
+                    || prefix.eq_ignore_ascii_case(b":/users/")
+            })
+        {
             out.push_str(&rest[..8]);
             i += 8;
             let start = i;
@@ -496,24 +500,28 @@ fn read_mac_log_entries(
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
-        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-        let start = lines.len().saturating_sub(max_lines);
-        for line in &lines[start..] {
-            let clean = sanitize_cli_log_line(line.trim());
-            let lvl = classify_log_level(&clean);
-            let keep = match level_filter {
-                "error" => lvl == "error",
-                "warn" | "warning" => lvl == "error" || lvl == "warn",
-                _ => true,
-            };
-            if keep {
-                entries.push(json!({
-                    "source": file_name,
-                    "level": lvl,
-                    "line": clean,
-                }));
-            }
-        }
+        let matching: Vec<serde_json::Value> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|line| {
+                let clean = sanitize_cli_log_line(line.trim());
+                let lvl = classify_log_level(&clean);
+                let keep = match level_filter {
+                    "error" => lvl == "error",
+                    "warn" | "warning" => lvl == "error" || lvl == "warn",
+                    _ => true,
+                };
+                keep.then(|| {
+                    json!({
+                        "source": file_name,
+                        "level": lvl,
+                        "line": clean,
+                    })
+                })
+            })
+            .collect();
+        let start = matching.len().saturating_sub(max_lines);
+        entries.extend_from_slice(&matching[start..]);
     }
     (Some(log_dir), entries)
 }
@@ -546,14 +554,19 @@ fn take_bool_flag(args: &mut Vec<String>, flag: &str) -> bool {
     args.len() != before
 }
 
-pub(crate) fn probe_target_json(raw_target: &str) -> Result<(bool, serde_json::Value), String> {
+pub(crate) fn is_rejected_invite_probe_target(raw_target: &str) -> bool {
     let trimmed = raw_target.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
+    lower.contains("://")
         || lower.contains("join#")
-        || lower.contains("invite")
-    {
+        || trimmed.contains('#')
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+}
+
+pub(crate) fn probe_target_json(raw_target: &str) -> Result<(bool, serde_json::Value), String> {
+    let trimmed = raw_target.trim();
+    if is_rejected_invite_probe_target(trimmed) {
         return Err("Pass host[:port] only (raw invite URLs are not accepted by probe).".into());
     }
     let (host, port) = parse_probe_host_port(trimmed)?;
@@ -1184,6 +1197,39 @@ mod tests {
             sanitize_cli_log_line("path /Users/alice/Library/Logs"),
             "path /Users/<USER>/Library/Logs"
         );
+        // UTF-8 multi-byte text before/inside Windows & macOS paths must redact cleanly without panic.
+        assert_eq!(
+            sanitize_cli_log_line("中文日志 C:\\Users\\张三\\AppData\\Local"),
+            "中文日志 C:\\Users\\<USER>\\AppData\\Local"
+        );
+        assert_eq!(
+            sanitize_cli_log_line("路径 /Users/测试用户/Desktop"),
+            "路径 /Users/<USER>/Desktop"
+        );
+
+        // --level filtering must happen BEFORE --lines tail truncation.
+        let mut many_lines = String::from("ERROR early crash before info flood\n");
+        for idx in 0..20 {
+            many_lines.push_str(&format!("INFO heartbeat {idx}\n"));
+        }
+        fs::write(log_dir.join("host.log"), &many_lines).unwrap();
+        let (_, err_entries) = read_mac_log_entries(Some(&log_dir), 5, "error");
+        assert_eq!(err_entries.len(), 1);
+        assert!(err_entries[0]["line"]
+            .as_str()
+            .unwrap()
+            .contains("early crash"));
+
+        // probe target validation allows valid hostnames containing "invite",
+        // while rejecting invite URLs / fragments.
+        assert!(!is_rejected_invite_probe_target("invite-box.local"));
+        assert!(!is_rejected_invite_probe_target("invite-box.local:48989"));
+        assert!(is_rejected_invite_probe_target(
+            "https://47.93.41.226:8443/piulink/join#abc.def"
+        ));
+        assert!(is_rejected_invite_probe_target("piulink://invite/abc"));
+        assert!(is_rejected_invite_probe_target("join#abc.def"));
+        assert!(probe_target_json("https://example.com/join#abc").is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
