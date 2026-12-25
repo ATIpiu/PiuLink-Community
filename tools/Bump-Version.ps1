@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^\d+\.\d+\.\d+$')]
@@ -75,10 +75,7 @@ Update-FileRegex 'piulink-android/app/build.gradle' '(versionName\s+")[^"]+(")' 
 Update-FileRegex 'piulink-android/app/build.gradle' '(versionCode\s*=\s*)\d+' "`${1}$AndroidVersionCode" 'android versionCode'
 
 # iOS
-Update-FileRegex 'apps/ios-client/prepare.py' '(MARKETING_VERSION = 0\.1\.6;", "MARKETING_VERSION = )\d+\.\d+\.\d+(;")' "`${1}$Version`${2}" 'ios MARKETING_VERSION'
-if ($IosBuildNumber -gt 0) {
-    Update-FileRegex 'apps/ios-client/prepare.py' '(r"\\g<1>)\d+(\\2")' "`${1}$IosBuildNumber`${2}" 'ios prepare.py build number'
-}
+Update-FileRegex 'apps/ios-client/prepare.py' '(marketing_version\s*=\s*")\d+\.\d+\.\d+(")' "`${1}$Version`${2}" 'ios marketing_version'
 
 # HarmonyOS
 Update-FileRegex 'apps/harmony-client/piulink.patch' '(\+\s+"versionName":\s*")[^"]+(")' "`${1}$Version`${2}" 'harmony versionName'
