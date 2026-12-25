@@ -2,6 +2,21 @@
   "version": 1,
   "items": [
     {
+      "id": "release-0.7.7",
+      "title": "PiuLink v0.7.7 已发布（PC 端文件拖入/拖出完整落地、Linux VAAPI 0 FPS 与证书指纹修复、macOS 解码回调修复）",
+      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.7：完整打通 PC-to-PC 文件拖入与窗口边界拖出（OLE DoDragDrop + HTTP Range 206 按需流式传输），修复 Windows 远端虚拟文件剪贴板 STA 死锁、窗口失焦标题栏重绘及拖放命中层问题；修复 Linux VAAPI（H.264/HEVC）CBR 模式下第 8 帧后掉至 0 FPS、Linux 客户端 SPKI 证书指纹校验不匹配及无 xclip/wl-clipboard 桌面环境下的 GTK3 剪贴板回退；修复 macOS VideoToolbox 首帧解码回调误判，并合入本轮 MultiWan 打洞与全端审计加固。iOS、HarmonyOS 与 macOS x64 本次暂未重新构建。",
+      "locales": {
+        "en": {
+          "title": "PiuLink v0.7.7 Released (End-to-End PC File Drag-In/Drag-Out, Linux VAAPI 0-FPS & SPKI Pin Fixes, macOS VideoToolbox Fix)",
+          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.7: delivers end-to-end PC-to-PC file drag-in and boundary drag-out (OLE DoDragDrop + HTTP Range 206 on-demand streaming), fixes the Windows virtual file clipboard STA message-pump deadlock, focus-loss titlebar repaint, and drop-surface hit-testing; fixes Linux VAAPI (H.264/HEVC) dropping to 0 FPS after frame 8 under CBR, Linux client SPKI fingerprint pinning, and GTK3 clipboard fallback on stock Ubuntu desktops; fixes macOS VideoToolbox decode callback handling, alongside MultiWan P2P punch and cross-platform audit hardening. iOS, HarmonyOS, and macOS x64 are not rebuilt in this patch."
+        },
+        "zh-TW": {
+          "title": "PiuLink v0.7.7 已發布（PC 端檔案拖入/拖出完整落地、Linux VAAPI 0 FPS 與憑證指紋修復、macOS 解碼回呼修復）",
+          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.7：完整打通 PC-to-PC 檔案拖入與視窗邊界拖出（OLE DoDragDrop + HTTP Range 206 按需串流傳輸），修復 Windows 遠端虛擬檔案剪貼簿 STA 死結、視窗失焦標題列重繪與拖放命中層問題；修復 Linux VAAPI（H.264/HEVC）CBR 模式下第 8 幀後掉至 0 FPS、Linux 用戶端 SPKI 憑證指紋驗證不匹配與無 xclip/wl-clipboard 桌面環境的 GTK3 剪貼簿回退；修復 macOS VideoToolbox 首幀解碼回呼誤判，並合入本輪 MultiWan 打洞與全端審計加固。iOS、HarmonyOS 與 macOS x64 本次暫未重新建置。"
+        }
+      }
+    },
+    {
       "id": "release-0.7.6",
       "title": "PiuLink v0.7.6 已发布（HUD 分辨率同步与左上角优化、全量审计安全加固、AI 诊断 CLI 升级）",
       "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.6：修复客户端改分辨率后 HUD 仍显示旧分辨率及热切屏编码分辨率不同步问题，并将 HUD 优化固定至窗口正左上角；完成 v0.7.3–v0.7.5 全量代码审计全部 P1/P2/P3 修复（含 1024 分片防重放窗口、RTSP/Legacy 加密加固、Windows DACL/TOCTOU 与 MSI 防回滚、macOS AV1 能力回退与 10-bit HDR、Android 传输防泄漏与暂隐藏手机被控端入口、Linux 全色域解码、Rendezvous 限流安全）；升级 piulink / piulink-host AI 诊断命令与内置诊断 Skill。iOS 与 HarmonyOS 暂保持 0.7.1 / 0.7.2，将在后续补发。",
