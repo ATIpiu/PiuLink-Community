@@ -935,13 +935,27 @@ unsafe fn make_font(dpi: i32, size: i32, weight: i32) -> HFONT {
     )
 }
 
+#[allow(dead_code)]
 pub unsafe fn show_stream_panel(
     owner: HWND,
     anchor_client: (i32, i32),
     snap: PanelSnapshot,
 ) -> MenuAction {
+    show_stream_panel_with_view(owner, anchor_client, snap, PanelView::Main)
+}
+
+pub unsafe fn show_stream_panel_with_view(
+    owner: HWND,
+    anchor_client: (i32, i32),
+    snap: PanelSnapshot,
+    initial_view: PanelView,
+) -> MenuAction {
     let dpi = GetDpiForWindow(owner).max(96) as i32;
-    let layout = PanelLayout::build(dpi, &snap);
+    let layout = if initial_view == PanelView::Main {
+        PanelLayout::build(dpi, &snap)
+    } else {
+        PanelLayout::build_for_view(dpi, &snap, initial_view)
+    };
 
     let mut pt = POINT {
         x: anchor_client.0,

@@ -4,6 +4,7 @@ import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.media.projection.MediaProjection;
 import android.os.Build;
@@ -197,19 +198,23 @@ public final class AndroidScreenEncoder {
 
     /**
      * Reconfigures encoder dimensions when orientation or requested resolution changes.
+     * Reuses the live {@link VirtualDisplay} via {@link VirtualDisplay#resize} and
+     * {@link VirtualDisplay#setSurface} so Android 14+ never revokes the single-use
+     * {@link MediaProjection} token.
      */
     public boolean reconfigureSize(int newSourceWidth, int newSourceHeight) {
         if (newSourceWidth <= 0 || newSourceHeight <= 0) {
             return false;
         }
         Thread oldThread;
+        int nextW;
+        int nextH;
         synchronized (lock) {
             this.sourceWidth = newSourceWidth;
             this.sourceHeight = newSourceHeight;
 
             int boundW = maxWidth;
             int boundH = maxHeight;
-            // Align max bounds to the same orientation as the source screen
             boolean sourcePortrait = newSourceHeight > newSourceWidth;
             boolean boundPortrait = boundH > boundW;
             if (sourcePortrait != boundPortrait) {
@@ -219,15 +224,18 @@ public final class AndroidScreenEncoder {
             }
 
             int[] dims = computeAlignedSize(newSourceWidth, newSourceHeight, boundW, boundH);
-            if (dims[0] == encodedWidth && dims[1] == encodedHeight && running) {
+            int[] clamped = clampToCodecCapabilities(mimeType, dims[0], dims[1]);
+            nextW = clamped[0];
+            nextH = clamped[1];
+
+            if (nextW == encodedWidth && nextH == encodedHeight && running) {
                 requestKeyFrame();
                 return true;
             }
 
-            this.encodedWidth = dims[0];
-            this.encodedHeight = dims[1];
-
-            if (!running) {
+            if (!running || virtualDisplay == null) {
+                this.encodedWidth = nextW;
+                this.encodedHeight = nextH;
                 return true;
             }
 
@@ -239,9 +247,73 @@ public final class AndroidScreenEncoder {
         joinThreadQuietly(oldThread);
 
         synchronized (lock) {
-            releasePipelineLocked();
+            Surface oldSurface = inputSurface;
+            MediaCodec oldCodec = mediaCodec;
+            inputSurface = null;
+            mediaCodec = null;
             cachedCodecConfig = null;
-            return startPipelineLocked();
+
+            MediaCodec newCodec = null;
+            Surface newSurface = null;
+            try {
+                this.encodedWidth = nextW;
+                this.encodedHeight = nextH;
+                newCodec = createAndConfigureCodec(mimeType, nextW, nextH, fps, bitrateBps);
+                newSurface = newCodec.createInputSurface();
+                if (virtualDisplay != null) {
+                    virtualDisplay.resize(nextW, nextH, densityDpi);
+                    virtualDisplay.setSurface(newSurface);
+                } else {
+                    virtualDisplay = mediaProjection.createVirtualDisplay(
+                            "PiuLinkHostScreen",
+                            nextW,
+                            nextH,
+                            densityDpi,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                            newSurface,
+                            null,
+                            null);
+                }
+                if (oldSurface != null) {
+                    try { oldSurface.release(); } catch (Throwable ignored) {}
+                }
+                if (oldCodec != null) {
+                    try { oldCodec.stop(); } catch (Throwable ignored) {}
+                    try { oldCodec.release(); } catch (Throwable ignored) {}
+                }
+
+                newCodec.start();
+                this.mediaCodec = newCodec;
+                this.inputSurface = newSurface;
+                this.running = true;
+
+                final MediaCodec started = newCodec;
+                Thread worker = new Thread(() -> drainLoop(started), "PiuLink-VideoEncoder");
+                this.drainThread = worker;
+                worker.start();
+
+                Log.i(TAG, "Hot-reconfigured screen encoder: " + mimeType + " "
+                        + nextW + "x" + nextH + "@" + fps + "fps");
+                return true;
+            } catch (Throwable t) {
+                Log.e(TAG, "Failed to hot-reconfigure screen encoder", t);
+                if (newSurface != null) {
+                    try { newSurface.release(); } catch (Throwable ignored) {}
+                }
+                if (newCodec != null) {
+                    try { newCodec.stop(); } catch (Throwable ignored) {}
+                    try { newCodec.release(); } catch (Throwable ignored) {}
+                }
+                if (oldSurface != null) {
+                    try { oldSurface.release(); } catch (Throwable ignored) {}
+                }
+                if (oldCodec != null) {
+                    try { oldCodec.stop(); } catch (Throwable ignored) {}
+                    try { oldCodec.release(); } catch (Throwable ignored) {}
+                }
+                releasePipelineLocked();
+                return false;
+            }
         }
     }
 
@@ -250,6 +322,9 @@ public final class AndroidScreenEncoder {
         Surface surface = null;
         VirtualDisplay display = null;
         try {
+            int[] clamped = clampToCodecCapabilities(mimeType, encodedWidth, encodedHeight);
+            this.encodedWidth = clamped[0];
+            this.encodedHeight = clamped[1];
             codec = createAndConfigureCodec(mimeType, encodedWidth, encodedHeight, fps, bitrateBps);
             surface = codec.createInputSurface();
             display = mediaProjection.createVirtualDisplay(
@@ -372,16 +447,28 @@ public final class AndroidScreenEncoder {
                 -1
         };
 
+        String preferredEncoderName = selectBestEncoderName(mime);
         Throwable lastError = null;
         for (int mode : bitrateModes) {
             MediaCodec codec = null;
             try {
-                codec = MediaCodec.createEncoderByType(mime);
+                codec = (preferredEncoderName != null)
+                        ? MediaCodec.createByCodecName(preferredEncoderName)
+                        : MediaCodec.createEncoderByType(mime);
+                int safeBitrate = bitrate;
+                try {
+                    MediaCodecInfo.VideoCapabilities vc = codec.getCodecInfo()
+                            .getCapabilitiesForType(mime).getVideoCapabilities();
+                    if (vc != null && vc.getBitrateRange() != null) {
+                        safeBitrate = vc.getBitrateRange().clamp(bitrate);
+                    }
+                } catch (Throwable ignored) {
+                }
                 MediaFormat format = MediaFormat.createVideoFormat(mime, width, height);
                 format.setInteger(
                         MediaFormat.KEY_COLOR_FORMAT,
                         MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-                format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+                format.setInteger(MediaFormat.KEY_BIT_RATE, safeBitrate);
                 format.setInteger(MediaFormat.KEY_FRAME_RATE, frameRate);
                 format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, DEFAULT_I_FRAME_INTERVAL_SEC);
                 format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_PREVIOUS_FRAME_AFTER_US);
@@ -410,6 +497,110 @@ public final class AndroidScreenEncoder {
             }
         }
         throw new IOException("Unable to configure video encoder for " + mime, lastError);
+    }
+
+    /**
+     * Returns true when the device exposes an HEVC surface encoder supporting at least 1080p.
+     * Devices/emulators with only AOSP software HEVC (capped at 512x512) return false so
+     * clients automatically negotiate full-HD H.264 instead.
+     */
+    public static boolean supportsHighResHevc() {
+        try {
+            MediaCodecInfo best = selectBestEncoderInfo(MediaFormat.MIMETYPE_VIDEO_HEVC);
+            if (best == null) {
+                return false;
+            }
+            MediaCodecInfo.CodecCapabilities caps =
+                    best.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC);
+            MediaCodecInfo.VideoCapabilities vc = caps != null ? caps.getVideoCapabilities() : null;
+            if (vc == null) {
+                return false;
+            }
+            return vc.getSupportedWidths().getUpper() >= 1080
+                    && vc.getSupportedHeights().getUpper() >= 1080;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean isSoftwareEncoder(MediaCodecInfo info) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return info.isSoftwareOnly();
+        }
+        String name = info.getName().toLowerCase(java.util.Locale.ROOT);
+        return name.startsWith("c2.android.")
+                || name.startsWith("omx.google.")
+                || name.contains(".sw.");
+    }
+
+    private static MediaCodecInfo selectBestEncoderInfo(String mime) {
+        try {
+            MediaCodecInfo[] infos = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+            MediaCodecInfo best = null;
+            long bestScore = -1L;
+            for (MediaCodecInfo info : infos) {
+                if (!info.isEncoder()) {
+                    continue;
+                }
+                boolean matchesMime = false;
+                for (String type : info.getSupportedTypes()) {
+                    if (mime.equalsIgnoreCase(type)) {
+                        matchesMime = true;
+                        break;
+                    }
+                }
+                if (!matchesMime) {
+                    continue;
+                }
+                try {
+                    MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(mime);
+                    MediaCodecInfo.VideoCapabilities vc = caps != null ? caps.getVideoCapabilities() : null;
+                    if (vc == null) {
+                        continue;
+                    }
+                    long maxPixels = (long) vc.getSupportedWidths().getUpper()
+                            * (long) vc.getSupportedHeights().getUpper();
+                    long hwBonus = isSoftwareEncoder(info) ? 0L : 100_000_000_000L;
+                    long score = hwBonus + maxPixels;
+                    if (score > bestScore) {
+                        bestScore = score;
+                        best = info;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            return best;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static String selectBestEncoderName(String mime) {
+        MediaCodecInfo best = selectBestEncoderInfo(mime);
+        return best != null ? best.getName() : null;
+    }
+
+    private static int[] clampToCodecCapabilities(String mime, int reqW, int reqH) {
+        try {
+            MediaCodecInfo best = selectBestEncoderInfo(mime);
+            MediaCodecInfo.CodecCapabilities caps = (best != null)
+                    ? best.getCapabilitiesForType(mime)
+                    : null;
+            MediaCodecInfo.VideoCapabilities vc = caps != null ? caps.getVideoCapabilities() : null;
+            if (vc != null) {
+                int upperW = vc.getSupportedWidths().getUpper();
+                int upperH = vc.getSupportedHeights().getUpper();
+                if (reqW > upperW || reqH > upperH) {
+                    int[] fitted = computeAlignedSize(reqW, reqH, upperW, upperH);
+                    Log.i(TAG, "Clamped encoder dimensions from " + reqW + "x" + reqH
+                            + " to " + fitted[0] + "x" + fitted[1]
+                            + " (codec=" + best.getName() + " upper=" + upperW + "x" + upperH + ")");
+                    return fitted;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return new int[] { reqW, reqH };
     }
 
     private void drainLoop(MediaCodec codec) {

@@ -3,6 +3,7 @@
 
 use piulink_client_engine::playout_ring::AudioPlayoutRing;
 use serde::Serialize;
+#[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::sync::Arc;
 
@@ -19,6 +20,7 @@ pub const EV_SCROLL: i32 = 6;
 pub const EV_RESIZED: i32 = 7;
 pub const EV_TOOLBAR: i32 = 8;
 pub const EV_FOCUS_LOST: i32 = 9;
+pub const EV_SELECT_DISPLAY: i32 = 10;
 
 pub const TOOLBAR_FULLSCREEN: i32 = 1;
 pub const TOOLBAR_MOUSE_CAPTURE: i32 = 2;
@@ -30,6 +32,15 @@ pub const TOOLBAR_SHORTCUT_CAD: i32 = 7;
 pub const TOOLBAR_SHORTCUT_WIN_D: i32 = 8;
 pub const TOOLBAR_SHORTCUT_ALT_TAB: i32 = 9;
 pub const TOOLBAR_SHORTCUT_TASKMGR: i32 = 10;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RawDisplayTab {
+    pub index: i32,
+    pub title_utf8: *const std::ffi::c_char,
+    pub is_primary: bool,
+    pub is_current: bool,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -69,7 +80,7 @@ pub struct CodecProbeReport {
 
 #[cfg(target_os = "macos")]
 mod ffi {
-    use super::{RawGamepadState, RawWindowEvent};
+    use super::{RawDisplayTab, RawGamepadState, RawWindowEvent};
     use std::ffi::c_void;
     use std::os::raw::c_char;
 
@@ -136,6 +147,12 @@ mod ffi {
         pub fn pl_window_set_view_only(win: *mut c_void, view_only: bool);
         pub fn pl_window_show_toast(win: *mut c_void, text_utf8: *const c_char, duration_secs: f64);
         pub fn pl_window_set_status(win: *mut c_void, text_utf8: *const c_char);
+        pub fn pl_window_set_displays(
+            win: *mut c_void,
+            tabs: *const RawDisplayTab,
+            count: i32,
+            pending_index: i32,
+        );
         pub fn pl_window_destroy(win: *mut c_void);
 
         pub fn pl_gamepads_poll(
@@ -357,6 +374,46 @@ impl NativeWindow {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = text;
+        }
+    }
+
+    pub fn set_displays(
+        &self,
+        displays: &[crate::ipc::DisplayTabItem],
+        pending_index: Option<u32>,
+    ) {
+        #[cfg(target_os = "macos")]
+        {
+            let c_titles: Vec<CString> = displays
+                .iter()
+                .map(|d| {
+                    let clean = d.title.replace('\0', "");
+                    CString::new(clean).unwrap_or_else(|_| CString::new("屏幕").unwrap())
+                })
+                .collect();
+            let raw_tabs: Vec<RawDisplayTab> = displays
+                .iter()
+                .zip(c_titles.iter())
+                .map(|(d, c_str)| RawDisplayTab {
+                    index: d.index as i32,
+                    title_utf8: c_str.as_ptr(),
+                    is_primary: d.is_primary,
+                    is_current: d.current,
+                })
+                .collect();
+            let pending = pending_index.map_or(-1, |idx| idx as i32);
+            unsafe {
+                ffi::pl_window_set_displays(
+                    self.raw as *mut std::ffi::c_void,
+                    raw_tabs.as_ptr(),
+                    raw_tabs.len() as i32,
+                    pending,
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (displays, pending_index);
         }
     }
 }

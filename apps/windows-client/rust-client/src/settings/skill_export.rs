@@ -37,28 +37,38 @@ pub(crate) const DEFAULT_SKILL_ZIP_NAME: &str = "piulink-diagnose-skill.zip";
 
 pub(crate) const SKILL_MD: &str =
     include_str!("../../../../../skills/piulink-diagnose/SKILL.md");
+pub(crate) const SKILL_REF_WINDOWS: &str =
+    include_str!("../../../../../skills/piulink-diagnose/references/windows-playbook.md");
+pub(crate) const SKILL_REF_LINUX_MAC_MOBILE: &str =
+    include_str!("../../../../../skills/piulink-diagnose/references/linux-macos-mobile.md");
+pub(crate) const SKILL_REF_METRICS: &str =
+    include_str!("../../../../../skills/piulink-diagnose/references/metrics-and-thresholds.md");
 
 pub(crate) const SKILL_README: &str = "\
 PiuLink AI Diagnostic Skill Package (piulink-diagnose)
 ======================================================
 
-This archive contains a portable Agent Skill (`piulink-diagnose/SKILL.md`) designed
-for stateless AI-assisted diagnostics with Claude Code, Codex, Cursor, Antigravity,
-or local LLMs.
+This archive contains a portable Agent Skill (`piulink-diagnose/SKILL.md` + `references/`)
+designed for stateless AI-assisted diagnostics with Claude Code, Codex, Cursor, Gemini CLI,
+Antigravity, or local LLMs.
 
 How to install
 --------------
 1. Extract this archive so the `piulink-diagnose` folder sits inside your agent's
-   skills directory:
+   skills directory (or run `piulink skill install`):
    - Claude Code / Codex / Antigravity: `<project>/.agents/skills/piulink-diagnose/`
      or `~/.agents/skills/piulink-diagnose/` (or `~/.claude/skills/piulink-diagnose/`)
    - Cursor: `.cursor/skills/piulink-diagnose/`
+   - Gemini CLI: `~/.gemini/skills/piulink-diagnose/`
 2. Ask your AI assistant: \"Diagnose why PiuLink cannot connect\" or \"Use piulink-diagnose\".
 
 Stateless CLI quick reference
 -----------------------------
-- Client health & environment summary: `piulink diagnose --json`
-- Host service & port self-check:      `piulink-host check --json`
+- One-shot offline Client+Host bundle: `piulink bundle --with-local-host --json`
+- Client health & structured findings: `piulink doctor --json`
+- Real 24-packet UDP STUN QoS probe:   `piulink qos-probe --json`
+- Host service, port & display check:  `piulink-host summary --json`
+- Zero-config stdio MCP servers:       `piulink mcp` / `piulink-host mcp`
 - Dry-run anonymized log preview:      `piulink upload-logs --dry-run --json`
 - Upload anonymized logs (after OK):   `piulink upload-logs --yes --json`
 
@@ -83,9 +93,22 @@ pub(crate) fn build_skill_zip_bytes() -> Vec<u8> {
     let entries_spec = [
         ("piulink-diagnose/SKILL.md", SKILL_MD.as_bytes()),
         ("piulink-diagnose/README.txt", SKILL_README.as_bytes()),
+        (
+            "piulink-diagnose/references/windows-playbook.md",
+            SKILL_REF_WINDOWS.as_bytes(),
+        ),
+        (
+            "piulink-diagnose/references/linux-macos-mobile.md",
+            SKILL_REF_LINUX_MAC_MOBILE.as_bytes(),
+        ),
+        (
+            "piulink-diagnose/references/metrics-and-thresholds.md",
+            SKILL_REF_METRICS.as_bytes(),
+        ),
     ];
 
-    let mut out = Vec::with_capacity(SKILL_MD.len() + SKILL_README.len() + 512);
+    let total_payload: usize = entries_spec.iter().map(|(_, d)| d.len()).sum();
+    let mut out = Vec::with_capacity(total_payload + 1024);
     let mut entries = Vec::with_capacity(entries_spec.len());
 
     // Fixed reproducible DOS timestamp (2026-01-01 00:00:00)
@@ -261,16 +284,16 @@ mod tests {
             .windows(4)
             .rposition(|w| w == b"PK\x05\x06")
             .expect("eocd");
-        assert_eq!(read_u16(&zip, eocd_pos + 8), 2);
-        assert_eq!(read_u16(&zip, eocd_pos + 10), 2);
+        assert_eq!(read_u16(&zip, eocd_pos + 8), 5);
+        assert_eq!(read_u16(&zip, eocd_pos + 10), 5);
         let cd_size = read_u32(&zip, eocd_pos + 12) as usize;
         let cd_off = read_u32(&zip, eocd_pos + 16) as usize;
         assert_eq!(cd_off + cd_size, eocd_pos);
 
-        // Verify both local headers and payload CRCs
+        // Verify all local headers and payload CRCs
         let mut cursor = 0usize;
         let mut names = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..5 {
             assert_eq!(&zip[cursor..cursor + 4], b"PK\x03\x04");
             let crc_expected = read_u32(&zip, cursor + 14);
             let comp_len = read_u32(&zip, cursor + 18) as usize;
@@ -289,11 +312,24 @@ mod tests {
         assert_eq!(cursor, cd_off);
         assert_eq!(
             names,
-            vec!["piulink-diagnose/SKILL.md", "piulink-diagnose/README.txt"]
+            vec![
+                "piulink-diagnose/SKILL.md",
+                "piulink-diagnose/README.txt",
+                "piulink-diagnose/references/windows-playbook.md",
+                "piulink-diagnose/references/linux-macos-mobile.md",
+                "piulink-diagnose/references/metrics-and-thresholds.md",
+            ]
         );
 
         assert!(SKILL_MD.contains("name: piulink-diagnose"));
-        assert!(!SKILL_MD.contains("C:\\Users\\"));
-        assert!(!SKILL_MD.contains("192.168."));
+        for doc in [
+            SKILL_MD,
+            SKILL_REF_WINDOWS,
+            SKILL_REF_LINUX_MAC_MOBILE,
+            SKILL_REF_METRICS,
+        ] {
+            assert!(!doc.contains("C:\\Users\\"));
+            assert!(!doc.contains("192.168."));
+        }
     }
 }

@@ -1,4 +1,7 @@
-use super::display::{display_menu_payload, parse_display_items, DisplayItem};
+use super::display::{
+    capture_display_items, display_menu_payload, display_state_revision, parse_display_items,
+    pending_capture_target, DisplayItem, DISPLAY_TEST_LOCK,
+};
 use super::menu::menu_action;
 use super::theme::{
     BITRATES, BITRATE, BUTTONS, COMPACT_MENU_ITEM, DISPLAY_APPLIED, DISPLAY_FAILED, DISPLAY_MODE,
@@ -6,48 +9,9 @@ use super::theme::{
 };
 use super::*;
 
-static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[test]
-fn hits_only_visible_button_rectangles() {
-    let left = (1280 - WIDTH) / 2;
-    assert_eq!(pl_client_stream_bar_hit(1280, left + 85, 5), 1);
-    assert_eq!(pl_client_stream_bar_hit(1280, left + 207, 5), 0);
-    assert_eq!(pl_client_stream_bar_hit(1280, left + 212, 36), 2);
-    assert_eq!(pl_client_stream_bar_hit(1280, left + 212, 37), 0);
-    assert_eq!(pl_client_stream_bar_hit(200, 100, 5), 0);
-    assert_eq!(pl_client_stream_bar_hit(1280, i32::MIN, 5), 0);
-}
-
-#[test]
-fn draws_both_locales_and_leaves_short_buffers_untouched() {
-    let len = (WIDTH * HEIGHT) as usize;
-    let mut english = vec![0; len];
-    let mut chinese = vec![0; len];
-    unsafe {
-        assert!(!pl_client_stream_bar_draw(
-            english.as_mut_ptr(),
-            len - 1,
-            false
-        ));
-        assert!(english.iter().all(|&pixel| pixel == 0));
-        assert!(pl_client_stream_bar_draw(english.as_mut_ptr(), len, false));
-        assert!(pl_client_stream_bar_draw(chinese.as_mut_ptr(), len, true));
-    }
-    assert_ne!(english, chinese);
-    for pixels in [english, chinese] {
-        assert!(pixels.iter().all(|pixel| pixel >> 24 == 0xff));
-        assert_eq!(pixels[0], PLAN_B_BAR_EDGE);
-        assert_eq!(pixels[(5 * WIDTH + BUTTONS[0].0) as usize], PLAN_B_ACCENT_GLACIER);
-        assert_eq!(pixels[(5 * WIDTH + BUTTONS[1].0) as usize], PLAN_B_DANGER_RIM);
-        assert_eq!(pixels[(8 * WIDTH + BUTTONS[1].0 + 4) as usize], PLAN_B_DANGER_BG);
-        assert!(pixels.contains(&PLAN_B_TEXT_PRIMARY) || pixels.contains(&PLAN_B_ON_GLACIER));
-    }
-}
-
 #[test]
 fn plan_b_drawer_layout_surface_and_hot_apply_toast_match_spec() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DISPLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Operation logic: Left = menu/drawer, Right = shortcut rail.
     // Standard 1280x720 desktop: 42% = 537px (within 420..=560), 22px radius, 16px left margin
     let std_layout = compute_drawer_layout(1280, 720);
@@ -206,8 +170,45 @@ fn validates_complete_monitor_snapshots_before_replacing_them() {
 }
 
 #[test]
+fn hits_only_visible_button_rectangles() {
+    let left = (1280 - WIDTH) / 2;
+    assert_eq!(pl_client_stream_bar_hit(1280, left + 85, 5), 1);
+    assert_eq!(pl_client_stream_bar_hit(1280, left + 207, 5), 0);
+    assert_eq!(pl_client_stream_bar_hit(1280, left + 212, 36), 2);
+    assert_eq!(pl_client_stream_bar_hit(1280, left + 212, 37), 0);
+    assert_eq!(pl_client_stream_bar_hit(200, 100, 5), 0);
+    assert_eq!(pl_client_stream_bar_hit(1280, i32::MIN, 5), 0);
+}
+
+#[test]
+fn draws_both_locales_and_leaves_short_buffers_untouched() {
+    let len = (WIDTH * HEIGHT) as usize;
+    let mut english = vec![0; len];
+    let mut chinese = vec![0; len];
+    unsafe {
+        assert!(!pl_client_stream_bar_draw(
+            english.as_mut_ptr(),
+            len - 1,
+            false
+        ));
+        assert!(english.iter().all(|&pixel| pixel == 0));
+        assert!(pl_client_stream_bar_draw(english.as_mut_ptr(), len, false));
+        assert!(pl_client_stream_bar_draw(chinese.as_mut_ptr(), len, true));
+    }
+    assert_ne!(english, chinese);
+    for pixels in [english, chinese] {
+        assert!(pixels.iter().all(|pixel| pixel >> 24 == 0xff));
+        assert_eq!(pixels[0], PLAN_B_BAR_EDGE);
+        assert_eq!(pixels[(5 * WIDTH + BUTTONS[0].0) as usize], PLAN_B_ACCENT_GLACIER);
+        assert_eq!(pixels[(5 * WIDTH + BUTTONS[1].0) as usize], PLAN_B_DANGER_RIM);
+        assert_eq!(pixels[(8 * WIDTH + BUTTONS[1].0 + 4) as usize], PLAN_B_DANGER_BG);
+        assert!(pixels.contains(&PLAN_B_TEXT_PRIMARY) || pixels.contains(&PLAN_B_ON_GLACIER));
+    }
+}
+
+#[test]
 fn waits_for_host_before_accepting_another_display_request() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DISPLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     pl_client_stream_display_reset();
     pl_client_stream_display_queue(-999);
     assert_eq!(pl_client_stream_display_take(), 0);
@@ -225,7 +226,7 @@ fn waits_for_host_before_accepting_another_display_request() {
 
 #[test]
 fn manages_live_bitrate_state_and_presets() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DISPLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut presets = [0i32; 16];
     let count = unsafe { pl_client_stream_bitrate_presets(presets.as_mut_ptr(), presets.len()) };
     assert_eq!(count, BITRATES.len());
@@ -260,7 +261,7 @@ fn manages_live_bitrate_state_and_presets() {
 
 #[test]
 fn manages_controls_mic_and_display_item_queries() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DISPLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     pl_client_stream_controls_reset();
     let mut state = ControlState::default();
     assert!(unsafe { pl_client_stream_controls_get(&mut state) });
@@ -324,4 +325,36 @@ fn manages_controls_mic_and_display_item_queries() {
             value: 0
         }
     );
+    pl_client_stream_display_reset();
+}
+
+#[test]
+fn tracks_pending_capture_target_across_take_until_finish_and_bumps_revision() {
+    let _guard = DISPLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    pl_client_stream_display_reset();
+    let rev0 = display_state_revision();
+    let line = br#"{"command":"displayMenuSnapshot","data":"1000,1,1,312E20446973706C61792031;1001,1,0,322E20446973706C61792032;1002,2,1,313932307831303830","protocolVersion":1}"#;
+    assert!(unsafe { pl_client_stream_display_menu_update(line.as_ptr(), line.len()) });
+    let rev1 = display_state_revision();
+    assert!(rev1 > rev0);
+
+    let captures = capture_display_items();
+    assert_eq!(captures.len(), 2);
+    assert_eq!(captures[0].token, 1000);
+    assert_eq!(captures[1].token, 1001);
+    assert_eq!(pending_capture_target(), None);
+
+    pl_client_stream_display_queue(1001);
+    let rev2 = display_state_revision();
+    assert!(rev2 > rev1);
+    assert_eq!(pending_capture_target(), Some((Some(1), 1001)));
+
+    // Taking the queued IPC request must keep pending_capture_target alive while awaiting host ack!
+    assert_eq!(pl_client_stream_display_take(), 1001);
+    assert_eq!(pending_capture_target(), Some((Some(1), 1001)));
+
+    assert!(pl_client_stream_display_finish(true));
+    assert_eq!(pending_capture_target(), None);
+    assert!(display_state_revision() > rev2);
+    pl_client_stream_display_reset();
 }

@@ -245,7 +245,35 @@ final class DisplayInventoryClient {
 
     private static Inventory fetchOnce(Context context, String hostUuid, String host, Network directNetwork) throws Exception {
         if (host == null || host.trim().isEmpty()) throw new IOException("Host address is missing");
-        HttpURLConnection connection = openCompanion(context, NetHelper.stripIpv6Zone(host), "/v1/displays", directNetwork, null, hostUuid);
+        String cleanHost = NetHelper.stripIpv6Zone(host);
+        // Prefer Rust companionHttpsRequest so GET /v1/displays presents the exact same
+        // Rust mTLS client identity that DeviceAccessFlow.authorize() just authorized on 48011.
+        // Fall back to Java openCompanion() only if the bridge fails or returns 403 (legacy Java cert).
+        try {
+            com.limelight.nvstream.http.ComputerDetails comp = pairedComputer(context, hostUuid, cleanHost);
+            String resolvedHostId = comp != null ? comp.uuid : hostUuid;
+            int port = com.limelight.piulink.access.DeviceAccessFlow.companionPort(context, resolvedHostId, cleanHost);
+            JSONObject rpc = new JSONObject();
+            rpc.put("host", cleanHost);
+            rpc.put("port", port);
+            rpc.put("method", "GET");
+            rpc.put("path", "/v1/displays");
+            if (comp != null && comp.serverCert != null) {
+                rpc.put("serverCertDerB64", android.util.Base64.encodeToString(
+                        comp.serverCert.getEncoded(), android.util.Base64.NO_WRAP));
+            }
+            String raw = PiuLinkRustBridge.invoke("companionHttpsRequest", rpc.toString());
+            JSONObject resp = new JSONObject(raw);
+            if (resp.optBoolean("ok", false)) {
+                JSONObject data = resp.optJSONObject("data");
+                if (data != null && data.optInt("status", 0) == HttpURLConnection.HTTP_OK) {
+                    return parseInventory(data.optString("body", "{}"));
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall through to legacy Java mTLS client path.
+        }
+        HttpURLConnection connection = openCompanion(context, cleanHost, "/v1/displays", directNetwork, null, hostUuid);
         connection.setRequestMethod("GET");
         connection.setConnectTimeout(PEER_CONNECT_TIMEOUT_MS);
         connection.setReadTimeout(5000);

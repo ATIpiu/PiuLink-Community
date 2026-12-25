@@ -79,6 +79,10 @@ fn run_self_test() -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--cli") {
+        let code = piulink_apple_app::cli::run_cli(&args[pos + 1..]);
+        std::process::exit(i32::from(code));
+    }
     if args.iter().any(|a| a == "--self-test") {
         if let Err(err) = run_self_test() {
             eprintln!("self-test failed: {err}");

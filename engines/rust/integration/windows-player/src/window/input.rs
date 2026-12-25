@@ -53,7 +53,17 @@ impl State {
         }
         if !matches!(
             code,
-            b'M' | b'X' | b'S' | b'C' | b'D' | b'Q' | b'L' | b'V' | b'P' | b'W'
+            b'M'
+                | b'X'
+                | b'S'
+                | b'C'
+                | b'D'
+                | b'Q'
+                | b'L'
+                | b'V'
+                | b'P'
+                | b'W'
+                | b'1'..=b'9'
         ) {
             return false;
         }
@@ -97,6 +107,9 @@ impl State {
                 b'Q' => {
                     self.release_keys();
                     PostMessageW(window, WM_CLOSE, 0, 0);
+                }
+                b'1'..=b'9' => {
+                    self.switch_display_by_index(window, (code - b'1') as usize);
                 }
                 _ => {}
             }

@@ -54,6 +54,7 @@ function Update-FileRegex {
 Write-Host "=== Bumping PiuLink version to $Version (android versionCode=$AndroidVersionCode) ===" -ForegroundColor Cyan
 
 # Windows Host & Client
+Update-FileRegex 'crates/piulink-host-core/Cargo.toml' '(?m)(^version\s*=\s*")[^"]+(")' "`${1}$Version`${2}" 'host-core version'
 Update-FileRegex 'apps/windows-host/rust-host/Cargo.toml' '(?m)(^version\s*=\s*")[^"]+(")' "`${1}$Version`${2}" 'windows-host version'
 Update-FileRegex 'apps/windows-client/rust-client/Cargo.toml' '(?m)(^version\s*=\s*")[^"]+(")' "`${1}$Version`${2}" 'windows-client version'
 Update-FileRegex 'apps/windows-client/rust-client/installer-version.txt' '\A\s*\d+\.\d+\.\d+\s*\z' "$Version`n" 'windows-client installer-version'

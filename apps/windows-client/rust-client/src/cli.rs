@@ -34,6 +34,16 @@ const HELP: &str = "PiuLink Client CLI for Windows
 
     piulink hosts [--json]                   List saved Host profiles
     piulink discover [--json]                Find Hosts on the local network
+    piulink save-host <name> --target-stdin [--json]
+                                             Save a Host address or invitation from stdin
+    piulink remove-host <id> [--json]        Remove a saved Host profile by UUID
+    piulink configure-host <id> [options] [--json]
+                                             Update a saved Host profile's stream options by UUID
+    piulink prefs <show|set|reset> [<host>] [options] [--json]
+                                             Inspect, update, or reset default/per-Host stream prefs
+    piulink routes [<host>] [--probe-all] [--json]
+                                             Inspect candidate routes and optionally probe latency
+    piulink parse-invite <url> [--json]      Validate an invitation URL offline (redacted output)
     piulink probe <host> [--json]            Check whether the streaming port responds
     piulink apps <host> [--json]             Read the paired Host's application list
     piulink displays <host> [--json]         Read the paired Host's available displays
@@ -45,7 +55,7 @@ const HELP: &str = "PiuLink Client CLI for Windows
     piulink upload-logs [--json] [--dry-run] [--yes] [--description TEXT]
                                              Preview and upload app-only diagnostics with consent
     piulink status [--json]                  Show client version, saved host count, and port config
-    piulink doctor [--json]                  One-shot stateless client diagnostic summary
+    piulink doctor [--strict-exit] [--json]  One-shot stateless client health check & findings
     piulink bundle [--with-local-host|--no-local-host] [--out FILE] [--json]
                                              Export one-shot sanitized offline client+host bundle
     piulink tunnel [--json]                  Check local UDP bind and STUN TCP/UDP reachability
@@ -58,11 +68,12 @@ const HELP: &str = "PiuLink Client CLI for Windows
     piulink logs [--lines N] [--json]        Show recent local client diagnostic events
     piulink version [--json]                 Show client CLI version and platform info
     piulink skill <show|status|install>      Inspect or install the AI diagnostic skill
+    piulink mcp                              Run built-in read-only diagnostic MCP server over stdio
 
     <host> accepts a saved name, profile ID, network address, or quoted Host invitation.
-    Stream options override the saved profile for this run.
+    Stream options override the saved profile for this run (or persist via `piulink prefs set`).
       --resolution WIDTHxHEIGHT   --fps NUMBER   --bitrate KBPS   --display-id ID
-      --display-mode windowed|fullscreen|borderless
+      --display-mode windowed|fullscreen|borderless   --codec auto|h264|hevc|av1   --hdr on|off
       --auto-bitrate balanced|stable|quality
       --password PASSWORD   --password-stdin";
 const USAGE: &str = "Invalid command or arguments. Run piulink --help.";
@@ -161,6 +172,9 @@ pub(crate) fn run_with_skip(skip: usize) -> ExitCode {
 }
 
 fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
+    if args.first().is_some_and(|first| first == "--json") {
+        return Err(Error::Usage(USAGE.into()));
+    }
     let mut command: Vec<_> = args.iter().map(String::as_str).collect();
     let before_len = command.len();
     command.retain(|&arg| arg != "--json");
@@ -196,15 +210,19 @@ fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
                 ))
             }
         },
-        ["save-host", name, "--target-stdin"] if json_output => {
-            save_host(name, cancel)?;
+        ["save-host", name, "--target-stdin"] => {
+            save_host(name, json_output, cancel)?;
         }
-        ["remove-host", id] if json_output => {
+        ["remove-host", id] => {
             let id = profile_id(id)?;
             profiles::remove(id, cancel)?;
-            print_json(&json!({"removed": id.to_string()}))?;
+            if json_output {
+                print_json(&json!({"removed": id.to_string()}))?;
+            } else {
+                outln(format_args!("Removed saved Host {id}."))?;
+            }
         }
-        ["configure-host", id, options @ ..] if json_output => {
+        ["configure-host", id, options @ ..] => {
             let id = profile_id(id)?;
             let current = profiles::configure(id, cancel, |saved| {
                 let settings = saved.stream_settings.clone().unwrap_or_default();
@@ -212,13 +230,27 @@ fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
                 let (settings, display, _, _, _) = stream_options(settings, display, options)?;
                 Ok((settings, display))
             })?;
-            print_json(&json!({
+            let payload = json!({
                 "id": id.to_string(),
                 "name": current.name,
                 "address": current.address,
                 "displayId": current.display_id,
                 "streamSettings": current.stream_settings,
-            }))?;
+            });
+            if json_output {
+                print_json(&payload)?;
+            } else {
+                outln(format_args!("Updated saved Host {} ({id}).", current.name))?;
+            }
+        }
+        ["prefs", options @ ..] => {
+            prefs_cmd(options, json_output, cancel)?;
+        }
+        ["routes", options @ ..] => {
+            routes_cmd(options, json_output, cancel)?;
+        }
+        ["parse-invite", options @ ..] => {
+            return parse_invite_cmd(options, json_output);
         }
         ["probe", target] => return probe(profiles::target(target)?, json_output, cancel),
         ["apps", target] => {
@@ -275,11 +307,14 @@ fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
         ["status"] => {
             status_cmd(json_output)?;
         }
-        ["doctor"] => {
-            doctor_cmd(json_output)?;
+        ["doctor", options @ ..] => {
+            return doctor_cmd(options, json_output);
         }
         ["bundle", options @ ..] => {
             bundle_cmd(options, json_output)?;
+        }
+        ["mcp"] => {
+            crate::mcp::run_stdio_server(cancel).map_err(Error::Operation)?;
         }
         ["tunnel"] => {
             return tunnel_cmd(json_output);
@@ -315,7 +350,7 @@ fn resolve(
     devices::resolve_metadata(target.metadata, cancel).map_err(Into::into)
 }
 
-fn save_host(name: &str, cancel: &AtomicBool) -> Result<(), Error> {
+fn save_host(name: &str, json_output: bool, cancel: &AtomicBool) -> Result<(), Error> {
     if name.encode_utf16().count() > 128 {
         return Err(Error::Usage(
             "Supply a device name between 1 and 128 characters.".into(),
@@ -333,11 +368,22 @@ fn save_host(name: &str, cancel: &AtomicBool) -> Result<(), Error> {
         devices::save(name, &target, cancel).map_err(devices::SaveError::message)
     };
     match result {
-        Ok(Reply::Saved(device)) => print_json(&json!({
-            "id": device.id,
-            "name": device.name,
-            "address": device.address,
-        })),
+        Ok(Reply::Saved(device)) => {
+            if json_output {
+                print_json(&json!({
+                    "id": device.id,
+                    "name": device.name,
+                    "address": device.address,
+                }))
+            } else {
+                outln(format_args!(
+                    "Saved Host {} ({}) [{}]",
+                    device.name,
+                    device.address,
+                    device.id.as_deref().unwrap_or("")
+                ))
+            }
+        }
         Ok(Reply::Cancelled) => Err(Error::Cancelled),
         Err(error) if error == devices::DUPLICATE_ADDRESS => Err(Error::Usage(error)),
         Err(error) => Err(Error::Operation(error)),
@@ -948,6 +994,24 @@ fn execute_consent_upload(
 }
 
 const EMBEDDED_DIAGNOSE_SKILL: &str = include_str!("../../../../skills/piulink-diagnose/SKILL.md");
+const EMBEDDED_DIAGNOSE_SKILL_FILES: &[(&str, &str)] = &[
+    (
+        "SKILL.md",
+        include_str!("../../../../skills/piulink-diagnose/SKILL.md"),
+    ),
+    (
+        "references/windows-playbook.md",
+        include_str!("../../../../skills/piulink-diagnose/references/windows-playbook.md"),
+    ),
+    (
+        "references/linux-macos-mobile.md",
+        include_str!("../../../../skills/piulink-diagnose/references/linux-macos-mobile.md"),
+    ),
+    (
+        "references/metrics-and-thresholds.md",
+        include_str!("../../../../skills/piulink-diagnose/references/metrics-and-thresholds.md"),
+    ),
+];
 
 fn version_cmd(json_output: bool) -> Result<(), Error> {
     let exe = exe_path();
@@ -1303,9 +1367,30 @@ fn hud_log_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
         }
     }
 
+    let report = hud_log_report_json(lines);
+    if json_output {
+        print_json(&report)
+    } else if !report["exists"].as_bool().unwrap_or(false) {
+        outln(format_args!(
+            "No stream HUD log found ({}).",
+            report["path"].as_str().unwrap_or("LOCALAPPDATA unavailable")
+        ))
+    } else if !report["latest"].is_null() {
+        outln(format_args!(
+            "Latest HUD ({} records): {}",
+            report["count"].as_u64().unwrap_or(0),
+            format_hud_summary_line(&report["latest"])
+        ))
+    } else {
+        outln(format_args!("Stream HUD log exists but has no valid JSONL records."))
+    }
+}
+
+pub(crate) fn hud_log_report_json(lines: usize) -> serde_json::Value {
+    let clamped = lines.clamp(1, 200);
     let path = hud_log_path();
     let data = match path.as_deref() {
-        Some(p) => read_hud_log_file(p, lines),
+        Some(p) => read_hud_log_file(p, clamped),
         None => HudLogData {
             exists: false,
             records: Vec::new(),
@@ -1313,28 +1398,13 @@ fn hud_log_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
         },
     };
     let path_str = path.as_ref().map(|p| p.display().to_string());
-    if json_output {
-        print_json(&json!({
-            "path": path_str,
-            "exists": data.exists,
-            "count": data.records.len(),
-            "latest": data.latest,
-            "records": data.records,
-        }))
-    } else if !data.exists {
-        outln(format_args!(
-            "No stream HUD log found ({}).",
-            path_str.as_deref().unwrap_or("LOCALAPPDATA unavailable")
-        ))
-    } else if let Some(latest) = &data.latest {
-        outln(format_args!(
-            "Latest HUD ({} records): {}",
-            data.records.len(),
-            format_hud_summary_line(latest)
-        ))
-    } else {
-        outln(format_args!("Stream HUD log exists but has no valid JSONL records."))
-    }
+    redact_bundle_json(json!({
+        "path": path_str,
+        "exists": data.exists,
+        "count": data.records.len(),
+        "latest": data.latest,
+        "records": data.records,
+    }))
 }
 
 struct TraceFilesSummary {
@@ -1425,57 +1495,302 @@ fn trace_status_json() -> serde_json::Value {
     })
 }
 
-fn doctor_cmd(json_output: bool) -> Result<(), Error> {
-    let exe = exe_path();
-    let version = settings::installed_version_label(&exe);
-    let env = settings::diagnostic_env_summary();
-    let saved_count = profiles::hosts().map(|list| list.len()).unwrap_or(0);
-    let custom_port = crate::devices::custom_port();
-    let all_events = settings::diagnostic_events_json();
-    let stream_events = filter_stream_events(&all_events, 10);
-    let error_warn_events = filter_error_warn_events(&all_events, 20);
-    let hud_path = hud_log_path();
-    let hud_data = match hud_path.as_deref() {
-        Some(p) => read_hud_log_file(p, 20),
-        None => HudLogData {
-            exists: false,
-            records: Vec::new(),
-            latest: None,
-        },
-    };
-    let trace = trace_status_json();
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DoctorFinding {
+    pub code: String,
+    pub severity: &'static str,
+    pub summary: String,
+    pub suggested_command: String,
+}
 
-    if json_output {
-        print_json(&build_doctor_json())
+fn evaluate_doctor_health(
+    saved_host_count: usize,
+    hud_latest: Option<&serde_json::Value>,
+    error_warn_events: &[serde_json::Value],
+) -> (&'static str, Vec<DoctorFinding>) {
+    let mut findings = Vec::new();
+
+    if saved_host_count == 0 {
+        findings.push(DoctorFinding {
+            code: "client.no_saved_hosts".into(),
+            severity: "info",
+            summary: "No saved Host profiles are configured on this client yet.".into(),
+            suggested_command: "piulink discover --json".into(),
+        });
+    }
+
+    if let Some(latest) = hud_latest.filter(|v| v.is_object()) {
+        if let Some(enc) = latest.get("host_encode_ms").and_then(serde_json::Value::as_f64) {
+            if enc > 16.0 {
+                findings.push(DoctorFinding {
+                    code: "hud.high_host_encode_latency".into(),
+                    severity: "error",
+                    summary: format!(
+                        "Host encode latency is critically high ({enc:.1} ms > 16.0 ms)."
+                    ),
+                    suggested_command: "piulink-host doctor --json".into(),
+                });
+            } else if enc > 8.0 {
+                findings.push(DoctorFinding {
+                    code: "hud.elevated_host_encode_latency".into(),
+                    severity: "warning",
+                    summary: format!("Host encode latency is elevated ({enc:.1} ms > 8.0 ms)."),
+                    suggested_command: "piulink-host stream-log --lines 30 --json".into(),
+                });
+            }
+        }
+        if let Some(dec) = latest.get("avg_decode_ms").and_then(serde_json::Value::as_f64) {
+            if dec > 12.0 {
+                findings.push(DoctorFinding {
+                    code: "hud.high_client_decode_latency".into(),
+                    severity: "error",
+                    summary: format!(
+                        "Client video decode latency is critically high ({dec:.1} ms > 12.0 ms)."
+                    ),
+                    suggested_command: "piulink prefs show --json".into(),
+                });
+            } else if dec > 6.0 {
+                findings.push(DoctorFinding {
+                    code: "hud.elevated_client_decode_latency".into(),
+                    severity: "warning",
+                    summary: format!(
+                        "Client video decode latency is elevated ({dec:.1} ms > 6.0 ms)."
+                    ),
+                    suggested_command: "piulink prefs show --json".into(),
+                });
+            }
+        }
+        if let Some(q) = latest
+            .get("queue_render_ms")
+            .and_then(serde_json::Value::as_f64)
+        {
+            if q > 20.0 {
+                findings.push(DoctorFinding {
+                    code: "hud.high_render_queue_latency".into(),
+                    severity: "error",
+                    summary: format!(
+                        "Client render queue latency is critically high ({q:.1} ms > 20.0 ms)."
+                    ),
+                    suggested_command: "piulink trace-log --lines 30 --json".into(),
+                });
+            } else if q > 10.0 {
+                findings.push(DoctorFinding {
+                    code: "hud.elevated_render_queue_latency".into(),
+                    severity: "warning",
+                    summary: format!(
+                        "Client render queue latency is elevated ({q:.1} ms > 10.0 ms)."
+                    ),
+                    suggested_command: "piulink hud-log --lines 20 --json".into(),
+                });
+            }
+        }
+        if let Some(rtt) = latest.get("rtt_ms").and_then(serde_json::Value::as_f64) {
+            if rtt > 80.0 {
+                findings.push(DoctorFinding {
+                    code: "hud.high_network_rtt".into(),
+                    severity: "error",
+                    summary: format!("Stream round-trip latency is high ({rtt:.0} ms > 80 ms)."),
+                    suggested_command: "piulink routes --probe-all --json".into(),
+                });
+            } else if rtt > 35.0 {
+                findings.push(DoctorFinding {
+                    code: "hud.elevated_network_rtt".into(),
+                    severity: "warning",
+                    summary: format!(
+                        "Stream round-trip latency is elevated ({rtt:.0} ms > 35 ms)."
+                    ),
+                    suggested_command: "piulink qos-probe --json".into(),
+                });
+            }
+        }
+    }
+
+    let mut auth_tls_sev: Option<&'static str> = None;
+    let mut connect_timeout_sev: Option<&'static str> = None;
+    let mut decoder_sev: Option<&'static str> = None;
+    let mut tunnel_sev: Option<&'static str> = None;
+    let mut other_sev: Option<&'static str> = None;
+
+    let bump_sev = |slot: &mut Option<&'static str>, is_err: bool| {
+        let next = if is_err { "error" } else { "warning" };
+        if *slot != Some("error") {
+            *slot = Some(next);
+        }
+    };
+
+    for ev in error_warn_events {
+        let is_err = ev
+            .get("level")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|l| matches!(l.to_ascii_lowercase().as_str(), "error" | "err"));
+        let text = ev.to_string().to_ascii_lowercase();
+        if text.contains("tls")
+            || text.contains("rejected")
+            || text.contains("fingerprint")
+            || text.contains("cert")
+            || text.contains("auth")
+        {
+            bump_sev(&mut auth_tls_sev, is_err);
+        } else if text.contains("connect")
+            || text.contains("timeout")
+            || text.contains("unreachable")
+            || text.contains("refused")
+        {
+            bump_sev(&mut connect_timeout_sev, is_err);
+        } else if text.contains("decode")
+            || text.contains("codec")
+            || text.contains("stream")
+            || text.contains("video")
+        {
+            bump_sev(&mut decoder_sev, is_err);
+        } else if text.contains("tunnel")
+            || text.contains("stun")
+            || text.contains("ice")
+            || text.contains("invite")
+            || text.contains("rendezvous")
+        {
+            bump_sev(&mut tunnel_sev, is_err);
+        } else {
+            bump_sev(&mut other_sev, is_err);
+        }
+    }
+
+    if let Some(severity) = auth_tls_sev {
+        findings.push(DoctorFinding {
+            code: "events.connect_auth_or_tls".into(),
+            severity,
+            summary: "Recent connection TLS, identity verification, or authorization failures were recorded.".into(),
+            suggested_command: "piulink logs --lines 30 --json".into(),
+        });
+    }
+    if let Some(severity) = connect_timeout_sev {
+        findings.push(DoctorFinding {
+            code: "events.connect_timeout_or_unreachable".into(),
+            severity,
+            summary: "Recent Host connection timeouts or unreachable errors were recorded.".into(),
+            suggested_command: "piulink routes --probe-all --json".into(),
+        });
+    }
+    if let Some(severity) = decoder_sev {
+        findings.push(DoctorFinding {
+            code: "events.stream_or_decoder".into(),
+            severity,
+            summary: "Recent stream pipeline or video decoder issues were recorded.".into(),
+            suggested_command: "piulink stream-stats --json".into(),
+        });
+    }
+    if let Some(severity) = tunnel_sev {
+        findings.push(DoctorFinding {
+            code: "events.tunnel_or_nat".into(),
+            severity,
+            summary: "Recent P2P tunnel, STUN, or invitation traversal issues were recorded.".into(),
+            suggested_command: "piulink tunnel --json".into(),
+        });
+    }
+    if let Some(severity) = other_sev {
+        findings.push(DoctorFinding {
+            code: "events.recent_errors_or_warnings".into(),
+            severity,
+            summary: format!(
+                "{} recent client diagnostic warning/error event(s) were recorded.",
+                error_warn_events.len()
+            ),
+            suggested_command: "piulink logs --lines 30 --json".into(),
+        });
+    }
+
+    let overall_status = if findings.iter().any(|f| f.severity == "error") {
+        "unhealthy"
+    } else if findings.iter().any(|f| f.severity == "warning") {
+        "degraded"
     } else {
-        outln(format_args!("=== PiuLink Client Doctor ==="))?;
+        "healthy"
+    };
+    (overall_status, findings)
+}
+
+fn doctor_exit_code(overall_status: &str, strict_exit: bool) -> u8 {
+    if !strict_exit {
+        return 0;
+    }
+    match overall_status {
+        "healthy" => 0,
+        "degraded" => 4,
+        "unhealthy" => 3,
+        _ => 3,
+    }
+}
+
+pub(crate) fn doctor_report_json() -> serde_json::Value {
+    redact_bundle_json(build_doctor_json())
+}
+
+fn doctor_cmd(options: &[&str], json_output: bool) -> Result<u8, Error> {
+    let mut strict_exit = false;
+    for &opt in options {
+        if opt == "--strict-exit" {
+            strict_exit = true;
+        } else {
+            return Err(Error::Usage(
+                "Usage: piulink doctor [--strict-exit] [--json]".into(),
+            ));
+        }
+    }
+
+    let report = build_doctor_json();
+    let overall_status = report["overallStatus"].as_str().unwrap_or("healthy");
+    if json_output {
+        print_json(&report)?;
+    } else {
+        outln(format_args!(
+            "=== PiuLink Client Doctor [{}] ===",
+            overall_status.to_ascii_uppercase()
+        ))?;
         outln(format_args!(
             "Version: {} ({}/{}) | Saved hosts: {} | Custom port: {} | Trace: {}",
-            version,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            saved_count,
-            custom_port.map_or_else(|| "default (48989)".to_string(), |p| p.to_string()),
-            if trace["enabled"].as_bool().unwrap_or(false) {
+            report["version"].as_str().unwrap_or(""),
+            report["platform"].as_str().unwrap_or(""),
+            report["arch"].as_str().unwrap_or(""),
+            report["savedHostCount"].as_u64().unwrap_or(0),
+            report["customPort"]
+                .as_u64()
+                .map_or_else(|| "default (48989)".to_string(), |p| p.to_string()),
+            if report["trace"]["enabled"].as_bool().unwrap_or(false) {
                 "ON"
             } else {
                 "OFF"
             }
         ))?;
-        match &hud_data.latest {
-            Some(latest) => outln(format_args!("Latest HUD: {}", format_hud_summary_line(latest)))?,
-            None => outln(format_args!("Latest HUD: none (exists={})", hud_data.exists))?,
+        if !report["hud"]["latest"].is_null() {
+            outln(format_args!(
+                "Latest HUD: {}",
+                format_hud_summary_line(&report["hud"]["latest"])
+            ))?;
+        } else {
+            outln(format_args!(
+                "Latest HUD: none (exists={})",
+                report["hud"]["exists"].as_bool().unwrap_or(false)
+            ))?;
         }
         outln(format_args!(
             "Recent stream events: {} | ERROR/WARN events: {}",
-            stream_events.len(),
-            error_warn_events.len()
+            report["streamStats"]["count"].as_u64().unwrap_or(0),
+            report["errorWarnEvents"]["count"].as_u64().unwrap_or(0)
         ))?;
-        for ev in &error_warn_events {
-            outln(format_args!("  {ev}"))?;
+        if let Some(findings) = report["findings"].as_array() {
+            for f in findings {
+                outln(format_args!(
+                    "  [{}] {}: {} (try: {})",
+                    f["severity"].as_str().unwrap_or("info"),
+                    f["code"].as_str().unwrap_or(""),
+                    f["summary"].as_str().unwrap_or(""),
+                    f["suggestedCommand"].as_str().unwrap_or("")
+                ))?;
+            }
         }
-        Ok(())
     }
+    Ok(doctor_exit_code(overall_status, strict_exit))
 }
 
 fn logs_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
@@ -1545,10 +1860,14 @@ fn skill_cmd(options: &[&str], json_output: bool) -> Result<u8, Error> {
             let items: Vec<_> = targets
                 .iter()
                 .map(|(name, rel)| {
-                    let path = home.join(rel[0]).join(rel[1]).join("piulink-diagnose").join("SKILL.md");
+                    let root = home.join(rel[0]).join(rel[1]).join("piulink-diagnose");
+                    let path = root.join("SKILL.md");
                     let installed = path.exists();
                     let up_to_date = installed
-                        && std::fs::read_to_string(&path).is_ok_and(|c| c == EMBEDDED_DIAGNOSE_SKILL);
+                        && EMBEDDED_DIAGNOSE_SKILL_FILES.iter().all(|(rel_file, expected)| {
+                            std::fs::read_to_string(root.join(rel_file))
+                                .is_ok_and(|c| c == *expected)
+                        });
                     json!({
                         "agent": name,
                         "path": path.display().to_string(),
@@ -1630,14 +1949,22 @@ fn skill_cmd(options: &[&str], json_output: bool) -> Result<u8, Error> {
 
             let mut installed = Vec::with_capacity(dests.len());
             for (agent, path) in &dests {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| Error::Operation(e.to_string()))?;
+                let root = path
+                    .parent()
+                    .ok_or_else(|| Error::Operation("Invalid skill destination path.".into()))?;
+                for (rel_file, content) in EMBEDDED_DIAGNOSE_SKILL_FILES {
+                    let target_file = root.join(rel_file);
+                    if let Some(parent) = target_file.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| Error::Operation(e.to_string()))?;
+                    }
+                    std::fs::write(&target_file, content.as_bytes())
+                        .map_err(|e| Error::Operation(e.to_string()))?;
                 }
-                std::fs::write(path, EMBEDDED_DIAGNOSE_SKILL.as_bytes())
-                    .map_err(|e| Error::Operation(e.to_string()))?;
                 installed.push(json!({
                     "agent": agent,
                     "path": path.display().to_string(),
+                    "fileCount": EMBEDDED_DIAGNOSE_SKILL_FILES.len(),
                 }));
             }
             if json_output {
@@ -1719,6 +2046,23 @@ fn trace_log_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
             return Err(Error::Usage(USAGE.into()));
         }
     }
+    let report = trace_log_report_json(lines);
+    if json_output {
+        print_json(&report)
+    } else if report["count"].as_u64().unwrap_or(0) == 0 {
+        outln(format_args!("No stream trace records found."))
+    } else {
+        if let Some(records) = report["records"].as_array() {
+            for rec in records {
+                outln(format_args!("{rec}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn trace_log_report_json(lines: usize) -> serde_json::Value {
+    let clamped = lines.clamp(1, 200);
     let scan = client_local_data_dir()
         .map(|b| collect_stream_trace_files(&b.join("logs")))
         .unwrap_or(TraceFilesSummary {
@@ -1730,25 +2074,16 @@ fn trace_log_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
     let records = scan
         .latest_path
         .as_deref()
-        .map(|p| read_hud_log_file(p, lines).records)
+        .map(|p| read_hud_log_file(p, clamped).records)
         .unwrap_or_default();
     let latest_str = scan.latest_path.as_ref().map(|p| p.display().to_string());
-    if json_output {
-        print_json(&json!({
-            "latestPath": latest_str,
-            "fileCount": scan.file_count,
-            "totalBytes": scan.total_bytes,
-            "count": records.len(),
-            "records": records,
-        }))
-    } else if records.is_empty() {
-        outln(format_args!("No stream trace records found."))
-    } else {
-        for rec in &records {
-            outln(format_args!("{rec}"))?;
-        }
-        Ok(())
-    }
+    redact_bundle_json(json!({
+        "latestPath": latest_str,
+        "fileCount": scan.file_count,
+        "totalBytes": scan.total_bytes,
+        "count": records.len(),
+        "records": records,
+    }))
 }
 
 fn build_doctor_json() -> serde_json::Value {
@@ -1770,7 +2105,11 @@ fn build_doctor_json() -> serde_json::Value {
         },
     };
     let trace = trace_status_json();
+    let (overall_status, findings) =
+        evaluate_doctor_health(saved_count, hud_data.latest.as_ref(), &error_warn_events);
     json!({
+        "overallStatus": overall_status,
+        "findings": findings,
         "version": version,
         "platform": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
@@ -1895,39 +2234,7 @@ fn capture_local_host_summary_json(host_cli: &std::path::Path) -> serde_json::Va
     }
 }
 
-fn bundle_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
-    let mut with_host_override: Option<bool> = None;
-    let mut out_path: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < options.len() {
-        match options[i] {
-            "--with-local-host" => {
-                with_host_override = Some(true);
-                i += 1;
-            }
-            "--no-local-host" => {
-                with_host_override = Some(false);
-                i += 1;
-            }
-            "--out" => {
-                let Some(val) = options.get(i + 1) else {
-                    return Err(Error::Usage("Option --out requires a file path.".into()));
-                };
-                if val.trim().is_empty() || val.starts_with('-') {
-                    return Err(Error::Usage("Option --out requires a valid file path.".into()));
-                }
-                out_path = Some(PathBuf::from(val));
-                i += 2;
-            }
-            _ => {
-                return Err(Error::Usage(
-                    "Usage: piulink bundle [--with-local-host|--no-local-host] [--out FILE] [--json]"
-                        .into(),
-                ));
-            }
-        }
-    }
-
+pub(crate) fn build_bundle_json(with_host_override: Option<bool>) -> serde_json::Value {
     let exe = exe_path();
     let client_doctor = redact_bundle_json(build_doctor_json());
     let hud_records = hud_log_path()
@@ -1965,7 +2272,7 @@ fn bundle_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let bundle = json!({
+    json!({
         "schema": 1,
         "kind": "piulink-offline-diagnostic-bundle",
         "generatedAtUnix": generated_unix,
@@ -1976,7 +2283,43 @@ fn bundle_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
             "recentTraceRecords": redact_bundle_json(json!(trace_records)),
         },
         "localHost": local_host,
-    });
+    })
+}
+
+fn bundle_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
+    let mut with_host_override: Option<bool> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < options.len() {
+        match options[i] {
+            "--with-local-host" => {
+                with_host_override = Some(true);
+                i += 1;
+            }
+            "--no-local-host" => {
+                with_host_override = Some(false);
+                i += 1;
+            }
+            "--out" => {
+                let Some(val) = options.get(i + 1) else {
+                    return Err(Error::Usage("Option --out requires a file path.".into()));
+                };
+                if val.trim().is_empty() || val.starts_with('-') {
+                    return Err(Error::Usage("Option --out requires a valid file path.".into()));
+                }
+                out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            _ => {
+                return Err(Error::Usage(
+                    "Usage: piulink bundle [--with-local-host|--no-local-host] [--out FILE] [--json]"
+                        .into(),
+                ));
+            }
+        }
+    }
+
+    let bundle = build_bundle_json(with_host_override);
 
     if let Some(dest) = out_path {
         if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -2005,6 +2348,574 @@ fn bundle_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
         let _ = json_output;
         print_json(&bundle)
     }
+}
+
+fn parse_invite_sanitized(raw: &str) -> Result<serde_json::Value, String> {
+    let inv = Invite::parse(raw)?;
+    Ok(json!({
+        "valid": true,
+        "serviceBase": inv.service_base(),
+        "hostId": inv.host_id.to_string(),
+        "roomIdPrefix": inv.room_prefix(),
+        "hasHostKey": inv.has_host_key(),
+        "hasSecret": inv.has_secret(),
+        "portHint": inv.port_hint(),
+        "hintCount": inv.hint_count(),
+        "hintTypes": inv.hint_kinds(),
+    }))
+}
+
+fn parse_invite_cmd(options: &[&str], json_output: bool) -> Result<u8, Error> {
+    if options.len() != 1 || options[0].trim().is_empty() || options[0].starts_with('-') {
+        return Err(Error::Usage(
+            "Usage: piulink parse-invite <url> [--json]".into(),
+        ));
+    }
+    match parse_invite_sanitized(options[0]) {
+        Ok(val) => {
+            if json_output {
+                print_json(&val)?;
+            } else {
+                outln(format_args!("Valid PiuLink invitation:"))?;
+                outln(format_args!(
+                    "  Service base: {}",
+                    val["serviceBase"].as_str().unwrap_or("")
+                ))?;
+                outln(format_args!(
+                    "  Host ID:      {}",
+                    val["hostId"].as_str().unwrap_or("")
+                ))?;
+                outln(format_args!(
+                    "  Room prefix:  {}...",
+                    val["roomIdPrefix"].as_str().unwrap_or("")
+                ))?;
+                outln(format_args!(
+                    "  Credentials:  hasHostKey={} hasSecret={} | portHint={} | hints={}",
+                    val["hasHostKey"].as_bool().unwrap_or(false),
+                    val["hasSecret"].as_bool().unwrap_or(false),
+                    val["portHint"]
+                        .as_u64()
+                        .map_or_else(|| "default".to_string(), |p| p.to_string()),
+                    val["hintCount"].as_u64().unwrap_or(0),
+                ))?;
+            }
+            Ok(0)
+        }
+        Err(err_msg) => {
+            if json_output {
+                print_json(&json!({
+                    "valid": false,
+                    "error": err_msg,
+                }))?;
+                Ok(64)
+            } else {
+                Err(Error::Usage(err_msg))
+            }
+        }
+    }
+}
+
+const ROUTE_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+
+fn route_network_priority(network_type: &str) -> u8 {
+    match network_type {
+        "lan_ipv4" => 0,
+        "ipv6" => 1,
+        "tailscale" => 2,
+        "hostname" => 3,
+        "wan_ipv4" => 4,
+        "invite" => 5,
+        _ => 6,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EvaluatedCandidate {
+    snapshot: devices::routes::RouteCandidateSnapshot,
+    probed: bool,
+    reachable: Option<bool>,
+    latency_ms: Option<u64>,
+    detail: Option<String>,
+}
+
+fn select_recommended_route_index(
+    candidates: &[EvaluatedCandidate],
+    probe_all: bool,
+) -> Option<(usize, &'static str)> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if probe_all {
+        let best_direct = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| {
+                if c.reachable == Some(true) {
+                    let ms = c.latency_ms.unwrap_or(u64::MAX);
+                    let net_rank = route_network_priority(c.snapshot.network_type);
+                    let active_rank = if c.snapshot.active { 0u8 } else { 1u8 };
+                    Some((ms, net_rank, active_rank, idx))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|&(ms, net_rank, active_rank, idx)| (ms, net_rank, active_rank, idx));
+        if let Some((_, _, _, best_idx)) = best_direct {
+            return Some((best_idx, "lowest_latency_reachable_direct"));
+        }
+        if let Some((inv_idx, _)) = candidates
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.snapshot.kind == "invite")
+        {
+            return Some((inv_idx, "direct_unreachable_fallback_to_invite"));
+        }
+        return None;
+    }
+    let idx = candidates
+        .iter()
+        .position(|c| c.snapshot.active)
+        .unwrap_or(0);
+    Some((idx, "active_saved_route"))
+}
+
+pub(crate) fn routes_report_json(
+    host: Option<&str>,
+    probe_all: bool,
+    cancel: &AtomicBool,
+) -> Result<serde_json::Value, String> {
+    if let Some(h) = host {
+        if h.contains("://") {
+            return Err(
+                "Invitation URLs cannot be passed to routes; supply a saved Host name/ID or use parse-invite."
+                    .into(),
+            );
+        }
+    }
+    let snapshots = devices::routes::inspect_host_routes(host)?;
+    let mut hosts_out = Vec::with_capacity(snapshots.len());
+
+    for host_snap in snapshots {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Operation cancelled.".into());
+        }
+        let probe_outcomes: Vec<Option<Result<Duration, String>>> = if probe_all {
+            thread::scope(|scope| {
+                let handles: Vec<_> = host_snap
+                    .candidates
+                    .iter()
+                    .map(|cand| {
+                        let addr = cand
+                            .address
+                            .as_deref()
+                            .filter(|a| !a.is_empty() && !a.contains("://"));
+                        scope.spawn(move || {
+                            if cancel.load(Ordering::Acquire) {
+                                return None;
+                            }
+                            addr.map(|target| native_session::probe_port(target, ROUTE_PROBE_TIMEOUT))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or(None))
+                    .collect()
+            })
+        } else {
+            vec![None; host_snap.candidates.len()]
+        };
+
+        let evaluated: Vec<EvaluatedCandidate> = host_snap
+            .candidates
+            .into_iter()
+            .zip(probe_outcomes)
+            .map(|(snapshot, outcome)| match outcome {
+                Some(Ok(elapsed)) => {
+                    let ms = (elapsed.as_secs_f64() * 1000.0).round().max(1.0) as u64;
+                    EvaluatedCandidate {
+                        snapshot,
+                        probed: true,
+                        reachable: Some(true),
+                        latency_ms: Some(ms),
+                        detail: Some(format!("responded in {ms} ms")),
+                    }
+                }
+                Some(Err(err)) => EvaluatedCandidate {
+                    snapshot,
+                    probed: true,
+                    reachable: Some(false),
+                    latency_ms: None,
+                    detail: Some(crate::ai_assist::sanitize_and_truncate_output(&err, 200)),
+                },
+                None => EvaluatedCandidate {
+                    snapshot,
+                    probed: false,
+                    reachable: None,
+                    latency_ms: None,
+                    detail: None,
+                },
+            })
+            .collect();
+
+        let recommended = select_recommended_route_index(&evaluated, probe_all);
+        let recommended_summary = recommended.map(|(idx, reason)| {
+            let c = &evaluated[idx];
+            json!({
+                "index": idx,
+                "id": c.snapshot.id,
+                "label": c.snapshot.label,
+                "kind": c.snapshot.kind,
+                "networkType": c.snapshot.network_type,
+                "address": c.snapshot.address,
+                "latencyMs": c.latency_ms,
+                "reason": reason,
+            })
+        });
+
+        let candidates_json: Vec<serde_json::Value> = evaluated
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let is_rec = recommended.is_some_and(|(rec_idx, _)| rec_idx == idx);
+                json!({
+                    "id": c.snapshot.id,
+                    "label": c.snapshot.label,
+                    "kind": c.snapshot.kind,
+                    "networkType": c.snapshot.network_type,
+                    "address": c.snapshot.address,
+                    "active": c.snapshot.active,
+                    "lastUsed": c.snapshot.last_used,
+                    "probed": c.probed,
+                    "reachable": c.reachable,
+                    "latencyMs": c.latency_ms,
+                    "detail": c.detail,
+                    "recommended": is_rec,
+                })
+            })
+            .collect();
+
+        hosts_out.push(json!({
+            "id": host_snap.profile_id,
+            "name": host_snap.name,
+            "primaryAddress": host_snap.primary_address,
+            "fixedRoute": host_snap.fixed,
+            "recommendedRoute": recommended_summary,
+            "candidates": candidates_json,
+        }));
+    }
+
+    Ok(json!({
+        "probeAll": probe_all,
+        "count": hosts_out.len(),
+        "hosts": hosts_out,
+    }))
+}
+
+fn routes_cmd(options: &[&str], json_output: bool, cancel: &AtomicBool) -> Result<(), Error> {
+    let mut probe_all = false;
+    let mut host_filter: Option<&str> = None;
+    for &opt in options {
+        if opt == "--probe-all" {
+            probe_all = true;
+        } else if !opt.starts_with('-') && host_filter.is_none() {
+            host_filter = Some(opt);
+        } else {
+            return Err(Error::Usage(
+                "Usage: piulink routes [<host>] [--probe-all] [--json]".into(),
+            ));
+        }
+    }
+
+    let report = routes_report_json(host_filter, probe_all, cancel).map_err(|msg| {
+        if msg.contains("Invitation URLs") || msg.contains("请选择") || msg.contains("找不到") {
+            Error::Usage(msg)
+        } else {
+            Error::Operation(msg)
+        }
+    })?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+
+    if json_output {
+        print_json(&report)
+    } else {
+        let Some(hosts) = report["hosts"].as_array() else {
+            return Ok(());
+        };
+        if hosts.is_empty() {
+            return outln(format_args!("No saved Hosts."));
+        }
+        for h in hosts {
+            outln(format_args!(
+                "Host: {} ({}) [id={}]",
+                h["name"].as_str().unwrap_or(""),
+                h["primaryAddress"].as_str().unwrap_or(""),
+                h["id"].as_str().unwrap_or("")
+            ))?;
+            if let Some(cands) = h["candidates"].as_array() {
+                for c in cands {
+                    let addr = c["address"].as_str().unwrap_or("<p2p-invite>");
+                    let active_tag = if c["active"].as_bool().unwrap_or(false) {
+                        " [active]"
+                    } else {
+                        ""
+                    };
+                    let rec_tag = if c["recommended"].as_bool().unwrap_or(false) {
+                        " [RECOMMENDED]"
+                    } else {
+                        ""
+                    };
+                    let probe_str = if c["probed"].as_bool().unwrap_or(false) {
+                        if c["reachable"].as_bool().unwrap_or(false) {
+                            format!(" -> REACHABLE ({} ms)", c["latencyMs"].as_u64().unwrap_or(0))
+                        } else {
+                            " -> UNREACHABLE".to_string()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    outln(format_args!(
+                        "  - [{} / {}] {}{}{}{}",
+                        c["kind"].as_str().unwrap_or(""),
+                        c["networkType"].as_str().unwrap_or(""),
+                        addr,
+                        active_tag,
+                        probe_str,
+                        rec_tag
+                    ))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_persisted_prefs_options(
+    base: StreamSettings,
+    display: Option<String>,
+    options: &[&str],
+) -> Result<(StreamSettings, Option<String>), String> {
+    if options.is_empty() {
+        return Err(
+            "Supply at least one stream preference option (e.g. --codec hevc --fps 60).".into(),
+        );
+    }
+    let (settings, next_display, privacy, pwd, pwd_stdin) = stream_options(base, display, options)?;
+    if privacy || pwd.is_some() || pwd_stdin {
+        return Err(
+            "--password, --password-stdin, and --privacy are per-session stream options and cannot be persisted in prefs."
+                .into(),
+        );
+    }
+    Ok((settings, next_display))
+}
+
+fn format_stream_settings_summary(s: &StreamSettings, display_id: Option<&str>) -> String {
+    let bitrate_label = if s.auto_bitrate {
+        format!("auto ({}, cap {} kbps)", s.auto_bitrate_preference, s.bitrate_kbps)
+    } else {
+        format!("{} kbps (manual)", s.bitrate_kbps)
+    };
+    format!(
+        "{} @ {}fps | codec={} | bitrate={} | mode={} | hdr={} | audio={} | displayId={}",
+        s.resolution,
+        s.frames_per_second,
+        s.video_codec,
+        bitrate_label,
+        s.display_mode,
+        if s.enable_hdr { "on" } else { "off" },
+        s.audio_configuration,
+        display_id.unwrap_or("auto")
+    )
+}
+
+fn prefs_cmd(options: &[&str], json_output: bool, cancel: &AtomicBool) -> Result<(), Error> {
+    let usage = || {
+        Error::Usage(
+            "Usage: piulink prefs <show|set|reset> [<host>] [options] [--json]".into(),
+        )
+    };
+    let (action, rest) = match options.split_first() {
+        None => ("show", &[][..]),
+        Some((&act, tail)) => (act, tail),
+    };
+    match action {
+        "show" => {
+            if rest.len() > 1 {
+                return Err(usage());
+            }
+            if let Some(&host_arg) = rest.first() {
+                let saved = profiles::find_saved(host_arg)?;
+                let has_custom = saved.stream_settings.is_some();
+                let effective = saved
+                    .stream_settings
+                    .unwrap_or_else(devices::load_default_stream_settings);
+                if json_output {
+                    print_json(&json!({
+                        "scope": "host",
+                        "id": saved.id,
+                        "name": saved.name,
+                        "address": saved.address,
+                        "displayId": saved.display_id,
+                        "hasCustomStreamSettings": has_custom,
+                        "streamSettings": effective,
+                    }))?;
+                } else {
+                    outln(format_args!(
+                        "Host prefs for {} ({}) [custom={}]:\n  {}",
+                        saved.name,
+                        saved.id,
+                        has_custom,
+                        format_stream_settings_summary(&effective, saved.display_id.as_deref())
+                    ))?;
+                }
+            } else {
+                let defaults = devices::load_default_stream_settings();
+                if json_output {
+                    print_json(&json!({
+                        "scope": "default",
+                        "id": serde_json::Value::Null,
+                        "name": serde_json::Value::Null,
+                        "displayId": serde_json::Value::Null,
+                        "streamSettings": defaults,
+                    }))?;
+                } else {
+                    outln(format_args!(
+                        "Default stream prefs:\n  {}",
+                        format_stream_settings_summary(&defaults, None)
+                    ))?;
+                }
+            }
+            Ok(())
+        }
+        "set" => {
+            let Some((&host_arg, opt_args)) = rest.split_first() else {
+                return Err(usage());
+            };
+            if opt_args.is_empty() {
+                return Err(Error::Usage(
+                    "Supply at least one stream option for `piulink prefs set <host> ...`.".into(),
+                ));
+            }
+            let saved = profiles::find_saved(host_arg)?;
+            let id: Uuid = saved
+                .id
+                .parse()
+                .map_err(|_| Error::Operation("Invalid saved Host UUID.".into()))?;
+            let updated = profiles::configure(id, cancel, |current| {
+                let base = current
+                    .stream_settings
+                    .clone()
+                    .unwrap_or_else(devices::load_default_stream_settings);
+                let display = current.display_id.clone();
+                validate_persisted_prefs_options(base, display, opt_args)
+            })?;
+            let effective = updated
+                .stream_settings
+                .unwrap_or_else(devices::load_default_stream_settings);
+            if json_output {
+                print_json(&json!({
+                    "scope": "host",
+                    "id": id.to_string(),
+                    "name": updated.name,
+                    "address": updated.address,
+                    "displayId": updated.display_id,
+                    "streamSettings": effective,
+                }))?;
+            } else {
+                outln(format_args!(
+                    "Updated stream prefs for {} ({id}):\n  {}",
+                    updated.name,
+                    format_stream_settings_summary(&effective, updated.display_id.as_deref())
+                ))?;
+            }
+            Ok(())
+        }
+        "reset" => {
+            if rest.len() != 1 {
+                return Err(usage());
+            }
+            let saved = profiles::find_saved(rest[0])?;
+            let id: Uuid = saved
+                .id
+                .parse()
+                .map_err(|_| Error::Operation("Invalid saved Host UUID.".into()))?;
+            let updated = profiles::reset_stream_settings(id, cancel)?;
+            let effective = updated
+                .stream_settings
+                .unwrap_or_else(devices::load_default_stream_settings);
+            if json_output {
+                print_json(&json!({
+                    "scope": "host",
+                    "reset": true,
+                    "id": id.to_string(),
+                    "name": updated.name,
+                    "address": updated.address,
+                    "displayId": updated.display_id,
+                    "streamSettings": effective,
+                }))?;
+            } else {
+                outln(format_args!(
+                    "Reset stream prefs for {} ({id}) to defaults:\n  {}",
+                    updated.name,
+                    format_stream_settings_summary(&effective, updated.display_id.as_deref())
+                ))?;
+            }
+            Ok(())
+        }
+        _ => Err(usage()),
+    }
+}
+
+pub(crate) fn probe_report_json(
+    host: &str,
+    cancel: &AtomicBool,
+) -> Result<serde_json::Value, String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains("://") {
+        return Err(
+            "Supply a saved Host name/UUID or direct host[:port] (do not pass raw invite URLs)."
+                .into(),
+        );
+    }
+    let target = profiles::target(trimmed).map_err(|e| match e {
+        profiles::Error::Usage(m) | profiles::Error::Operation(m) => m,
+    })?;
+    let (address, _route) = resolve(target, cancel).map_err(|e| match e {
+        Error::Usage(m) | Error::Operation(m) => m,
+        Error::Cancelled => "Operation cancelled.".into(),
+    })?;
+    let endpoint = Endpoint::parse(&address)?;
+    let (reachable, latency, latency_ms, detail) =
+        match native_session::probe_port(&address, PROBE_TIMEOUT) {
+            Ok(elapsed) => {
+                let millis = (elapsed.as_secs_f64() * 1000.0).round().max(1.0);
+                (
+                    true,
+                    Some(timespan(elapsed)),
+                    Some(millis as u64),
+                    format!("Sunshine control port responded in {millis:.0} ms."),
+                )
+            }
+            Err(error) => (
+                false,
+                None,
+                None,
+                format!(
+                    "Could not reach {}:{}: {error}",
+                    endpoint.host, endpoint.port
+                ),
+            ),
+        };
+    Ok(redact_bundle_json(json!({
+        "isReachable": reachable,
+        "latency": latency,
+        "latencyMs": latency_ms,
+        "detail": detail,
+        "error": serde_json::Value::Null,
+    })))
 }
 
 #[cfg(test)]
@@ -2197,5 +3108,180 @@ mod tests {
             qos_probe_cmd(&["example.com:99999"], true),
             Err(Error::Usage(_))
         ));
+    }
+
+    #[test]
+    fn doctor_health_findings_and_strict_exit_codes_classify_correctly() {
+        // Fresh client with 0 saved hosts and no warnings/errors -> healthy (info finding only), exit 0.
+        let (status, findings) = evaluate_doctor_health(0, None, &[]);
+        assert_eq!(status, "healthy");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "client.no_saved_hosts");
+        assert_eq!(findings[0].severity, "info");
+        assert_eq!(doctor_exit_code(status, true), 0);
+        assert_eq!(doctor_exit_code(status, false), 0);
+
+        // Elevated HUD metrics -> degraded, strict exit 4, non-strict exit 0.
+        let degraded_hud = json!({
+            "host_encode_ms": 9.5,
+            "avg_decode_ms": 7.2,
+            "queue_render_ms": 11.4,
+            "rtt_ms": 42
+        });
+        let (status_deg, findings_deg) = evaluate_doctor_health(2, Some(&degraded_hud), &[]);
+        assert_eq!(status_deg, "degraded");
+        assert_eq!(findings_deg.len(), 4);
+        assert!(findings_deg.iter().all(|f| f.severity == "warning"));
+        assert_eq!(doctor_exit_code(status_deg, true), 4);
+        assert_eq!(doctor_exit_code(status_deg, false), 0);
+
+        // Error-level connection TLS/rejected event -> unhealthy, strict exit 3, non-strict exit 0.
+        let err_events = vec![
+            json!({ "level": "error", "code": "connect.tls_rejected" }),
+            json!({ "level": "warning", "code": "decode.slow_frame" }),
+        ];
+        let (status_unhealthy, findings_unhealthy) =
+            evaluate_doctor_health(1, None, &err_events);
+        assert_eq!(status_unhealthy, "unhealthy");
+        assert!(findings_unhealthy
+            .iter()
+            .any(|f| f.code == "events.connect_auth_or_tls" && f.severity == "error"));
+        assert!(findings_unhealthy
+            .iter()
+            .any(|f| f.code == "events.stream_or_decoder" && f.severity == "warning"));
+        assert_eq!(doctor_exit_code(status_unhealthy, true), 3);
+        assert_eq!(doctor_exit_code(status_unhealthy, false), 0);
+    }
+
+    #[test]
+    fn parse_invite_sanitized_validates_and_never_leaks_secret_material() {
+        let room_head = "deadbeef";
+        let room_tail = "0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+        let room = format!("{room_head}{room_tail}");
+        assert_eq!(room.len(), 64);
+        let host_key = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+        let access_secret = "9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA";
+        let host_id = "2ada6f80-d8de-4aa3-9dda-6d586923f155";
+        let url = format!(
+            "https://example.org:8443/piulink/join#{room}.{host_id}.{host_key}.{access_secret}.192.168.1.4:8046~100.105.52.18:8046~[fd00::7]:8046"
+        );
+
+        let parsed = parse_invite_sanitized(&url).expect("valid invite");
+        assert_eq!(parsed["valid"], true);
+        assert_eq!(parsed["serviceBase"], "https://example.org:8443/piulink/");
+        assert_eq!(parsed["hostId"], host_id);
+        assert_eq!(parsed["roomIdPrefix"], room_head);
+        assert_eq!(parsed["hasHostKey"], true);
+        assert_eq!(parsed["hasSecret"], true);
+        assert_eq!(parsed["portHint"], 8046);
+        assert_eq!(parsed["hintCount"], 3);
+
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(
+            !serialized.contains(room_tail),
+            "remaining 56 chars of bearer room token must never appear in output"
+        );
+        assert!(
+            !serialized.contains(host_key),
+            "host_key must never appear in output"
+        );
+        assert!(
+            !serialized.contains(access_secret),
+            "access_secret must never appear in output"
+        );
+
+        let bad_url = format!("http://example.org/piulink/join#{room}.{host_id}.{host_key}.{access_secret}.");
+        let err = parse_invite_sanitized(&bad_url).expect_err("http invite must fail");
+        assert!(!err.contains(&room));
+        assert!(!err.contains(host_key));
+        assert!(!err.contains(access_secret));
+    }
+
+    #[test]
+    fn route_recommendation_prefers_lowest_latency_direct_and_falls_back_to_invite() {
+        let mk = |kind: &'static str,
+                  net: &'static str,
+                  addr: Option<&str>,
+                  active: bool,
+                  reachable: Option<bool>,
+                  ms: Option<u64>| EvaluatedCandidate {
+            snapshot: devices::routes::RouteCandidateSnapshot {
+                id: None,
+                label: "route".into(),
+                kind,
+                network_type: net,
+                address: addr.map(str::to_owned),
+                active,
+                last_used: None,
+            },
+            probed: reachable.is_some(),
+            reachable,
+            latency_ms: ms,
+            detail: None,
+        };
+
+        let cands = vec![
+            mk("invite", "invite", None, true, None, None),
+            mk("direct", "tailscale", Some("100.100.1.2"), false, Some(true), Some(28)),
+            mk("direct", "lan_ipv4", Some("192.168.1.30"), false, Some(true), Some(3)),
+        ];
+        assert_eq!(
+            select_recommended_route_index(&cands, true),
+            Some((2, "lowest_latency_reachable_direct"))
+        );
+        assert_eq!(
+            select_recommended_route_index(&cands, false),
+            Some((0, "active_saved_route"))
+        );
+
+        let all_down = vec![
+            mk("direct", "lan_ipv4", Some("192.168.1.30"), true, Some(false), None),
+            mk("invite", "invite", None, false, None, None),
+        ];
+        assert_eq!(
+            select_recommended_route_index(&all_down, true),
+            Some((1, "direct_unreachable_fallback_to_invite"))
+        );
+    }
+
+    #[test]
+    fn persisted_prefs_options_apply_stream_flags_and_reject_ephemeral_flags() {
+        let (updated, disp) = validate_persisted_prefs_options(
+            StreamSettings::default(),
+            None,
+            &[
+                "--codec",
+                "hevc",
+                "--hdr",
+                "on",
+                "--auto-bitrate",
+                "quality",
+                "--fps",
+                "120",
+                "--display-id",
+                "virtual-1",
+            ],
+        )
+        .unwrap();
+        assert_eq!(updated.video_codec, "hevc");
+        assert!(updated.enable_hdr);
+        assert!(updated.auto_bitrate);
+        assert_eq!(updated.auto_bitrate_preference, "quality");
+        assert_eq!(updated.frames_per_second, 120);
+        assert_eq!(disp.as_deref(), Some("virtual-1"));
+
+        assert!(validate_persisted_prefs_options(StreamSettings::default(), None, &[]).is_err());
+        assert!(validate_persisted_prefs_options(
+            StreamSettings::default(),
+            None,
+            &["--password", "123456"]
+        )
+        .is_err());
+        assert!(validate_persisted_prefs_options(
+            StreamSettings::default(),
+            None,
+            &["--privacy", "on"]
+        )
+        .is_err());
     }
 }

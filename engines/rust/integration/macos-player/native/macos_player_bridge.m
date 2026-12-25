@@ -33,6 +33,7 @@ typedef enum {
     PL_EV_RESIZED = 7,
     PL_EV_TOOLBAR = 8,
     PL_EV_FOCUS_LOST = 9,
+    PL_EV_SELECT_DISPLAY = 10,
 } PLWindowEventKind;
 
 typedef struct {
@@ -42,6 +43,13 @@ typedef struct {
     int32_t c;
     int32_t d;
 } PLWindowEvent;
+
+typedef struct {
+    int32_t index;
+    const char *title_utf8;
+    bool is_primary;
+    bool is_current;
+} PLRawDisplayTab;
 
 typedef struct {
     int16_t slot;
@@ -70,11 +78,49 @@ enum {
 
 typedef struct PLWindowHandle PLWindowHandle;
 
+@interface PLDisplayTabModel : NSObject
+@property (nonatomic, assign) int32_t index;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, assign) BOOL isPrimary;
+@property (nonatomic, assign) BOOL isCurrent;
+- (NSString *)labelForTier:(int)tier;
+@end
+
+@class PLDisplayTabChipView;
+
+@interface PLDisplayTabChipView : NSView
+@property (nonatomic, assign) int32_t chipKind; // 0 = display, 1 = expand (⋯), 2 = overflow (▾)
+@property (nonatomic, assign) int32_t displayIndex;
+@property (nonatomic, copy) NSString *displayText;
+@property (nonatomic, assign) BOOL isPrimary;
+@property (nonatomic, assign) BOOL isCurrent;
+@property (nonatomic, assign) BOOL isPending;
+@property (nonatomic, assign) BOOL isCapsuleMode;
+@property (nonatomic, assign) BOOL showTrailingDivider;
+@property (nonatomic, assign) BOOL hovered;
+@property (nonatomic, assign) BOOL pressed;
+@property (nonatomic, assign) CGFloat pulsePhase;
+@property (nonatomic, copy) void (^onActivate)(PLDisplayTabChipView *sender);
++ (CGFloat)preferredWidthForText:(NSString *)text
+                         hasIcon:(BOOL)hasIcon
+                       isPending:(BOOL)isPending
+                       isCapsule:(BOOL)isCapsule;
+@end
+
 @interface PLStreamBarController : NSObject
 @property (nonatomic, assign) PLWindowHandle *owner;
 @property (nonatomic, strong) NSVisualEffectView *barView;
 @property (nonatomic, strong) NSView *handlePill;
 @property (nonatomic, strong) NSTextField *hintLabel;
+@property (nonatomic, strong) NSView *compactTabBar;
+@property (nonatomic, strong) NSView *inlineCapsuleTrack;
+@property (nonatomic, strong) NSLayoutConstraint *inlineCapsuleWidthConstraint;
+@property (nonatomic, copy) NSArray<PLDisplayTabModel *> *displayTabs;
+@property (nonatomic, assign) int32_t pendingDisplayIndex;
+@property (nonatomic, strong) NSMutableArray<PLDisplayTabChipView *> *activeChips;
+@property (nonatomic, strong) NSTimer *pulseTimer;
+@property (nonatomic, assign) double pulsePhaseStep;
+@property (nonatomic, assign) BOOL autoExpandedForGuide;
 @property (nonatomic, strong) NSStackView *rootStack;
 @property (nonatomic, strong) NSButton *toggleBtn;
 @property (nonatomic, strong) NSStackView *actionsStack;
@@ -105,6 +151,8 @@ typedef struct PLWindowHandle PLWindowHandle;
 - (void)updateForMousePoint:(NSPoint)loc inBounds:(NSRect)bounds;
 - (void)syncLabels;
 - (void)setStatusText:(NSString *)text;
+- (void)setDisplayTabs:(NSArray<PLDisplayTabModel *> *)tabs pendingIndex:(int32_t)pendingIndex;
+- (void)invalidateTimers;
 @end
 
 @interface PLPlayerView : NSView
@@ -188,18 +236,29 @@ static int pl_mod_slot_for_keycode(uint16_t keyCode) {
     }
 }
 
-static void pl_layout_hud(PLPlayerView *view) {
+static void pl_layout_hud_with_bar(PLPlayerView *view, NSRect barFrame) {
     if (!view || !view.hudContainer || !view.hudLayer) return;
     NSRect b = view.bounds;
     CGFloat w = 360.0;
     CGFloat h = 58.0;
     CGFloat y = b.size.height - h - 10.0;
+    if (barFrame.size.width > 0.0 && barFrame.size.height > 14.0 && (12.0 + w + 10.0 > barFrame.origin.x)) {
+        CGFloat belowBar = barFrame.origin.y - h - 8.0;
+        if (belowBar < y) y = belowBar;
+    }
     if (y < 10.0) y = 10.0;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     view.hudContainer.frame = CGRectMake(12.0, y, w, h);
     view.hudLayer.frame = CGRectMake(10.0, 5.0, w - 20.0, h - 10.0);
     [CATransaction commit];
+}
+
+static void pl_layout_hud(PLPlayerView *view) {
+    NSRect barFrame = (view && view.barController && view.barController.barView && !view.barController.barView.isHidden)
+        ? view.barController.barView.frame
+        : NSZeroRect;
+    pl_layout_hud_with_bar(view, barFrame);
 }
 
 @implementation PLWindowDelegate
@@ -403,6 +462,219 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     return btn;
 }
 
+@implementation PLDisplayTabModel
+- (NSString *)labelForTier:(int)tier {
+    if (tier == 0 && self.title.length > 0) {
+        return self.title;
+    }
+    if (tier == 1) {
+        return [NSString stringWithFormat:@"屏幕 %d", self.index + 1];
+    }
+    return [NSString stringWithFormat:@"%d", self.index + 1];
+}
+@end
+
+@implementation PLDisplayTabChipView
+- (BOOL)acceptsFirstResponder { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *area in [self.trackingAreas copy]) {
+        [self removeTrackingArea:area];
+    }
+    NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect;
+    NSTrackingArea *area = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
+    [self addTrackingArea:area];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    self.hovered = YES;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    self.hovered = NO;
+    self.pressed = NO;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    self.pressed = YES;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    BOOL wasPressed = self.pressed;
+    self.pressed = NO;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    self.hovered = NSPointInRect(pt, self.bounds);
+    [self setNeedsDisplay:YES];
+    if (wasPressed && self.hovered && self.onActivate) {
+        self.onActivate(self);
+    }
+}
+
++ (CGFloat)preferredWidthForText:(NSString *)text
+                         hasIcon:(BOOL)hasIcon
+                       isPending:(BOOL)isPending
+                       isCapsule:(BOOL)isCapsule {
+    NSFont *font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+    CGSize sz = [text ?: @"" sizeWithAttributes:@{ NSFontAttributeName: font }];
+    CGFloat pad = isCapsule ? 14.0 : 18.0;
+    CGFloat iconW = hasIcon ? 16.5 : 0.0;
+    CGFloat pendW = isPending ? 9.0 : 0.0;
+    CGFloat total = ceil(sz.width + pad + iconW + pendW);
+    CGFloat minW = isCapsule ? 38.0 : 44.0;
+    CGFloat maxW = isCapsule ? 112.0 : 168.0;
+    if (total < minW) total = minW;
+    if (total > maxW) total = maxW;
+    return total;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSGraphicsContext *ctx = [NSGraphicsContext currentContext];
+    ctx.shouldAntialias = YES;
+    NSRect b = self.bounds;
+
+    // ChipKind == 1: "⋯" button on the right edge of the compact multi-display tab bar
+    if (self.chipKind == 1) {
+        NSRect pill = NSInsetRect(b, 2.0, 3.0);
+        if (self.pressed || self.hovered) {
+            NSColor *bg = self.pressed
+                ? [NSColor colorWithSRGBRed:0.149 green:0.196 blue:0.239 alpha:0.95]
+                : [NSColor colorWithSRGBRed:0.114 green:0.133 blue:0.161 alpha:0.94];
+            [bg setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:6.5 yRadius:6.5] fill];
+        }
+        NSColor *dotColor = self.hovered
+            ? [NSColor colorWithSRGBRed:0.957 green:0.957 blue:0.965 alpha:1.0]
+            : [NSColor colorWithSRGBRed:0.620 green:0.624 blue:0.655 alpha:0.96];
+        [dotColor setFill];
+        CGFloat cy = NSMidY(b) - 1.4;
+        CGFloat cx = NSMidX(b);
+        for (int i = -1; i <= 1; i++) {
+            NSRect dr = NSMakeRect(cx + (CGFloat)i * 4.8 - 1.4, cy, 2.8, 2.8);
+            [[NSBezierPath bezierPathWithOvalInRect:dr] fill];
+        }
+        return;
+    }
+
+    NSRect pill = NSInsetRect(b, 1.5, 2.5);
+    CGFloat radius = self.isCapsuleMode ? 6.5 : 7.5;
+    NSColor *glacier = [NSColor colorWithSRGBRed:0.557 green:0.773 blue:0.816 alpha:1.0]; // #8EC5D0
+
+    if (self.isPending) {
+        [[NSColor colorWithSRGBRed:0.122 green:0.173 blue:0.212 alpha:0.96] setFill];
+        NSBezierPath *bgPath = [NSBezierPath bezierPathWithRoundedRect:pill xRadius:radius yRadius:radius];
+        [bgPath fill];
+        CGFloat pulseAlpha = 0.42 + 0.56 * self.pulsePhase;
+        [[glacier colorWithAlphaComponent:pulseAlpha] setStroke];
+        NSBezierPath *strokePath = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(pill, 0.6, 0.6)
+                                                                   xRadius:radius - 0.5
+                                                                   yRadius:radius - 0.5];
+        strokePath.lineWidth = 1.25;
+        [strokePath stroke];
+    } else if (self.isCurrent) {
+        [[NSColor colorWithSRGBRed:0.149 green:0.196 blue:0.239 alpha:0.98] setFill]; // #26323D
+        NSBezierPath *bgPath = [NSBezierPath bezierPathWithRoundedRect:pill xRadius:radius yRadius:radius];
+        [bgPath fill];
+        [[glacier colorWithAlphaComponent:0.24] setStroke];
+        NSBezierPath *rim = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(pill, 0.5, 0.5)
+                                                            xRadius:radius - 0.5
+                                                            yRadius:radius - 0.5];
+        rim.lineWidth = 1.0;
+        [rim stroke];
+        // 2px Glacier Cyan bottom indicator bar (#8EC5D0)
+        CGFloat barW = fmax(10.0, NSWidth(pill) - 12.0);
+        NSRect indRect = NSMakeRect(NSMidX(pill) - barW * 0.5, NSMinY(pill) + 0.5, barW, 2.0);
+        [glacier setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:indRect xRadius:1.0 yRadius:1.0] fill];
+    } else if (self.pressed || self.hovered) {
+        NSColor *hov = self.pressed
+            ? [NSColor colorWithSRGBRed:0.133 green:0.165 blue:0.200 alpha:0.95]
+            : [NSColor colorWithSRGBRed:0.114 green:0.133 blue:0.161 alpha:0.92]; // #1D2229
+        [hov setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:radius yRadius:radius] fill];
+    }
+
+    CGFloat leftX = NSMinX(pill) + (self.isCapsuleMode ? 6.5 : 8.0);
+    CGFloat rightEdge = NSMaxX(pill) - (self.isCapsuleMode ? 6.0 : 7.5);
+    CGFloat midY = NSMidY(pill) + (self.isCurrent ? 0.5 : 0.0);
+
+    if (self.chipKind == 0) {
+        NSColor *iconStroke = (self.isCurrent || self.isPending)
+            ? glacier
+            : (self.hovered
+                ? [NSColor colorWithSRGBRed:0.86 green:0.90 blue:0.93 alpha:1.0]
+                : [NSColor colorWithSRGBRed:0.620 green:0.624 blue:0.655 alpha:0.95]);
+        [iconStroke setStroke];
+        NSRect screenRect = NSMakeRect(leftX, midY - 2.3, 11.2, 7.2);
+        NSBezierPath *mon = [NSBezierPath bezierPathWithRoundedRect:screenRect xRadius:1.5 yRadius:1.5];
+        mon.lineWidth = 1.2;
+        [mon stroke];
+        NSBezierPath *stand = [NSBezierPath bezierPath];
+        stand.lineWidth = 1.15;
+        [stand moveToPoint:NSMakePoint(NSMidX(screenRect), NSMinY(screenRect))];
+        [stand lineToPoint:NSMakePoint(NSMidX(screenRect), NSMinY(screenRect) - 2.0)];
+        [stand moveToPoint:NSMakePoint(NSMidX(screenRect) - 2.8, NSMinY(screenRect) - 2.0)];
+        [stand lineToPoint:NSMakePoint(NSMidX(screenRect) + 2.8, NSMinY(screenRect) - 2.0)];
+        [stand stroke];
+        if (self.isPrimary) {
+            NSColor *core = (self.isCurrent || self.isPending)
+                ? glacier
+                : [NSColor colorWithSRGBRed:0.188 green:0.820 blue:0.345 alpha:0.95]; // #30D158
+            [core setFill];
+            NSRect dot = NSMakeRect(NSMidX(screenRect) - 1.3, NSMidY(screenRect) - 1.3, 2.6, 2.6);
+            [[NSBezierPath bezierPathWithOvalInRect:dot] fill];
+        }
+        leftX += 15.2;
+    }
+
+    if (self.isPending) {
+        CGFloat dotAlpha = 0.35 + 0.65 * self.pulsePhase;
+        [[glacier colorWithAlphaComponent:dotAlpha] setFill];
+        NSRect pDot = NSMakeRect(rightEdge - 4.0, midY - 2.0, 4.0, 4.0);
+        [[NSBezierPath bezierPathWithOvalInRect:pDot] fill];
+        rightEdge -= 6.5;
+    }
+
+    NSString *label = self.displayText ?: @"";
+    if (label.length > 0 && rightEdge > leftX + 4.0) {
+        NSFont *font = [NSFont systemFontOfSize:11.5
+                                         weight:(self.isCurrent || self.isPending) ? NSFontWeightSemibold : NSFontWeightMedium];
+        NSColor *fg = self.isCurrent
+            ? [NSColor colorWithSRGBRed:0.957 green:0.957 blue:0.965 alpha:1.0] // #F4F4F6
+            : ((self.isPending || self.hovered)
+                ? [NSColor colorWithSRGBRed:0.902 green:0.925 blue:0.949 alpha:1.0] // #E6ECF2
+                : [NSColor colorWithSRGBRed:0.620 green:0.624 blue:0.655 alpha:1.0]); // #9E9FA7
+        NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+        ps.lineBreakMode = NSLineBreakByTruncatingTail;
+        ps.alignment = (self.chipKind == 2) ? NSTextAlignmentCenter : NSTextAlignmentLeft;
+        NSDictionary *attrs = @{
+            NSFontAttributeName: font,
+            NSForegroundColorAttributeName: fg,
+            NSParagraphStyleAttributeName: ps,
+        };
+        CGSize ts = [label sizeWithAttributes:attrs];
+        NSRect tr = NSMakeRect(leftX, floor(midY - ts.height * 0.5), rightEdge - leftX, ceil(ts.height));
+        [label drawInRect:tr withAttributes:attrs];
+    }
+
+    // 1px x 14px breathing divider (#2E3138) between adjacent inactive tabs
+    if (self.showTrailingDivider && !self.isCurrent && !self.isPending && !self.hovered) {
+        [[NSColor colorWithSRGBRed:0.180 green:0.192 blue:0.220 alpha:0.95] setFill];
+        NSRect divRect = NSMakeRect(NSMaxX(b) - 0.5, floor((NSHeight(b) - 14.0) * 0.5), 1.0, 14.0);
+        NSRectFill(divRect);
+    }
+}
+@end
+
 @implementation PLStreamBarController
 - (instancetype)initWithOwner:(PLWindowHandle *)owner icon:(NSImage *)icon {
     self = [super init];
@@ -410,6 +682,9 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     _owner = owner;
     _expanded = NO;
     _pinned = NO;
+    _pendingDisplayIndex = -1;
+    _displayTabs = @[];
+    _activeChips = [NSMutableArray array];
 
     NSVisualEffectView *bar = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 56, 12)];
     bar.material = NSVisualEffectMaterialHUDWindow;
@@ -420,10 +695,16 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     bar.layer.cornerRadius = 6.0;
     bar.layer.borderWidth = 1.0;
     bar.layer.borderColor = [[NSColor colorWithWhite:1.0 alpha:0.20] CGColor];
-    bar.layer.backgroundColor = [[NSColor colorWithRed:0.08 green:0.09 blue:0.12 alpha:0.62] CGColor];
+    bar.layer.backgroundColor = [[NSColor colorWithSRGBRed:0.086 green:0.133 blue:0.169 alpha:0.78] CGColor];
     bar.layer.masksToBounds = YES;
     bar.alphaValue = 0.58;
     _barView = bar;
+
+    // Docked Windowed Multi-Display Tab Bar (Plan B Mist-Teal & Glacier Vibrancy)
+    NSView *compactTabs = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 200, 32)];
+    compactTabs.hidden = YES;
+    [bar addSubview:compactTabs];
+    _compactTabBar = compactTabs;
 
     // Tiny grabber pill shown when collapsed
     NSView *handle = [[NSView alloc] initWithFrame:NSMakeRect(16, 4, 24, 3.5)];
@@ -490,6 +771,24 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
                        forOrientation:NSLayoutConstraintOrientationHorizontal];
     _toggleBtn = toggle;
     [root addArrangedSubview:toggle];
+
+    // Recessed Segmented Capsule Track (#101820) shown inside fullscreen/expanded floating control pod
+    NSView *capsuleTrack = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 120, 26)];
+    capsuleTrack.wantsLayer = YES;
+    capsuleTrack.layer.cornerRadius = 8.5;
+    capsuleTrack.layer.borderWidth = 1.0;
+    capsuleTrack.layer.borderColor = [[NSColor colorWithSRGBRed:0.557 green:0.773 blue:0.816 alpha:0.18] CGColor];
+    capsuleTrack.layer.backgroundColor = [[NSColor colorWithSRGBRed:0.063 green:0.094 blue:0.125 alpha:0.92] CGColor];
+    capsuleTrack.translatesAutoresizingMaskIntoConstraints = NO;
+    capsuleTrack.hidden = YES;
+    NSLayoutConstraint *capW = [capsuleTrack.widthAnchor constraintEqualToConstant:120.0];
+    capW.active = YES;
+    [capsuleTrack.heightAnchor constraintEqualToConstant:26.0].active = YES;
+    [capsuleTrack setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                           forOrientation:NSLayoutConstraintOrientationHorizontal];
+    _inlineCapsuleTrack = capsuleTrack;
+    _inlineCapsuleWidthConstraint = capW;
+    [root addArrangedSubview:capsuleTrack];
 
     NSStackView *actions = [[NSStackView alloc] initWithFrame:NSZeroRect];
     actions.orientation = NSUserInterfaceLayoutOrientationHorizontal;
@@ -607,32 +906,307 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     }];
 }
 
+- (void)invalidateTimers {
+    if (_pulseTimer) {
+        [_pulseTimer invalidate];
+        _pulseTimer = nil;
+    }
+}
+
+- (void)selectDisplayAtIndex:(int32_t)idx {
+    if (!_owner || idx < 0) return;
+    PLWindowEvent ev = { PL_EV_SELECT_DISPLAY, idx, 0, 0, 0 };
+    pl_push_event(_owner, ev);
+    if (_owner->window && _owner->view) {
+        [_owner->window makeFirstResponder:_owner->view];
+    }
+}
+
+- (void)onOverflowDisplayMenuItem:(NSMenuItem *)item {
+    [self selectDisplayAtIndex:(int32_t)item.tag];
+}
+
+- (void)showOverflowDisplayMenuFromView:(NSView *)anchor {
+    if (_displayTabs.count < 2 || !anchor) return;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"切换屏幕"];
+    for (PLDisplayTabModel *m in _displayTabs) {
+        NSString *hk = (m.index >= 0 && m.index < 9)
+            ? [NSString stringWithFormat:@"  ⌃⌥⇧%d", m.index + 1]
+            : @"";
+        NSString *pri = m.isPrimary ? @" (主屏)" : @"";
+        NSString *title = [NSString stringWithFormat:@"%@%@%@", [m labelForTier:0], pri, hk];
+        NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:title
+                                                    action:@selector(onOverflowDisplayMenuItem:)
+                                             keyEquivalent:@""];
+        mi.target = self;
+        mi.tag = m.index;
+        mi.state = m.isCurrent ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:mi];
+    }
+    NSPoint pt = NSMakePoint(0, anchor.bounds.size.height + 4.0);
+    [menu popUpMenuPositioningItem:nil atLocation:pt inView:anchor];
+    if (_owner && _owner->window && _owner->view) {
+        [_owner->window makeFirstResponder:_owner->view];
+    }
+}
+
+- (void)updatePulseTimerState {
+    if (_pendingDisplayIndex >= 0 && _displayTabs.count >= 2) {
+        if (!_pulseTimer) {
+            __weak PLStreamBarController *weakSelf = self;
+            _pulseTimer = [NSTimer timerWithTimeInterval:0.06
+                                                 repeats:YES
+                                                   block:^(NSTimer *timer) {
+                (void)timer;
+                PLStreamBarController *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf.pulsePhaseStep += 0.30;
+                CGFloat phase = (CGFloat)(0.5 + 0.5 * sin(strongSelf.pulsePhaseStep));
+                for (PLDisplayTabChipView *chip in strongSelf.activeChips) {
+                    if (chip.isPending) {
+                        chip.pulsePhase = phase;
+                        [chip setNeedsDisplay:YES];
+                    }
+                }
+            }];
+            [[NSRunLoop mainRunLoop] addTimer:_pulseTimer forMode:NSRunLoopCommonModes];
+        }
+    } else {
+        [self invalidateTimers];
+    }
+}
+
+- (CGFloat)rebuildDisplayTabViewsForBounds:(NSRect)bounds {
+    [_activeChips removeAllObjects];
+    for (NSView *sub in [_compactTabBar.subviews copy]) {
+        [sub removeFromSuperview];
+    }
+    for (NSView *sub in [_inlineCapsuleTrack.subviews copy]) {
+        [sub removeFromSuperview];
+    }
+
+    NSUInteger total = _displayTabs.count;
+    if (total < 2) {
+        _inlineCapsuleTrack.hidden = YES;
+        return 0.0;
+    }
+
+    CGFloat curPulse = (CGFloat)(0.5 + 0.5 * sin(_pulsePhaseStep));
+    __weak PLStreamBarController *weakSelf = self;
+
+    // 1. Build inline recessed segmented capsule chips for Fullscreen / Expanded control pod
+    _inlineCapsuleTrack.hidden = NO;
+    NSUInteger capMaxDirect = (total > 4) ? 3 : total;
+    CGFloat capX = 3.0;
+    for (NSUInteger i = 0; i < capMaxDirect; i++) {
+        PLDisplayTabModel *m = _displayTabs[i];
+        BOOL isPend = (_pendingDisplayIndex == m.index);
+        BOOL isCur = m.isCurrent && (_pendingDisplayIndex < 0);
+        NSString *txt = (total <= 3) ? [m labelForTier:1] : [m labelForTier:2];
+        CGFloat w = [PLDisplayTabChipView preferredWidthForText:txt hasIcon:YES isPending:isPend isCapsule:YES];
+        PLDisplayTabChipView *chip = [[PLDisplayTabChipView alloc] initWithFrame:NSMakeRect(capX, 0, w, 26.0)];
+        chip.chipKind = 0;
+        chip.displayIndex = m.index;
+        chip.displayText = txt;
+        chip.isPrimary = m.isPrimary;
+        chip.isCurrent = isCur;
+        chip.isPending = isPend;
+        chip.isCapsuleMode = YES;
+        chip.pulsePhase = curPulse;
+        int32_t targetIdx = m.index;
+        chip.onActivate = ^(PLDisplayTabChipView *sender) {
+            (void)sender;
+            [weakSelf selectDisplayAtIndex:targetIdx];
+        };
+        [_inlineCapsuleTrack addSubview:chip];
+        [_activeChips addObject:chip];
+        capX += w + 2.0;
+    }
+    if (total > capMaxDirect) {
+        BOOL ovPend = NO;
+        BOOL ovCur = NO;
+        for (NSUInteger k = capMaxDirect; k < total; k++) {
+            PLDisplayTabModel *om = _displayTabs[k];
+            if (_pendingDisplayIndex == om.index) ovPend = YES;
+            if (om.isCurrent && _pendingDisplayIndex < 0) ovCur = YES;
+        }
+        NSString *moreTxt = [NSString stringWithFormat:@"+%lu ▾", (unsigned long)(total - capMaxDirect)];
+        CGFloat w = [PLDisplayTabChipView preferredWidthForText:moreTxt hasIcon:NO isPending:ovPend isCapsule:YES];
+        PLDisplayTabChipView *ov = [[PLDisplayTabChipView alloc] initWithFrame:NSMakeRect(capX, 0, w, 26.0)];
+        ov.chipKind = 2;
+        ov.displayIndex = -2;
+        ov.displayText = moreTxt;
+        ov.isCurrent = ovCur;
+        ov.isPending = ovPend;
+        ov.isCapsuleMode = YES;
+        ov.pulsePhase = curPulse;
+        ov.onActivate = ^(PLDisplayTabChipView *sender) {
+            [weakSelf showOverflowDisplayMenuFromView:sender];
+        };
+        [_inlineCapsuleTrack addSubview:ov];
+        [_activeChips addObject:ov];
+        capX += w + 2.0;
+    }
+    _inlineCapsuleWidthConstraint.constant = capX + 1.0;
+
+    // 2. Build Windowed docked UU远程 / Windows Terminal Mist-Teal Tab Bar + right "⋯" expand button
+    CGFloat maxAvailW = fmax(220.0, bounds.size.width - 24.0);
+    NSUInteger maxDirect = (total > 5) ? 4 : total;
+    int chosenTier = 2;
+    for (int tier = 0; tier <= 2; tier++) {
+        CGFloat sumW = 10.0 + 33.0; // padding + right divider + "⋯" button
+        for (NSUInteger i = 0; i < maxDirect; i++) {
+            PLDisplayTabModel *m = _displayTabs[i];
+            BOOL isPend = (_pendingDisplayIndex == m.index);
+            sumW += [PLDisplayTabChipView preferredWidthForText:[m labelForTier:tier]
+                                                        hasIcon:YES
+                                                      isPending:isPend
+                                                      isCapsule:NO] + 2.0;
+        }
+        if (total > maxDirect) sumW += 48.0;
+        if (sumW <= maxAvailW) {
+            chosenTier = tier;
+            break;
+        }
+    }
+
+    CGFloat x = 4.0;
+    for (NSUInteger i = 0; i < maxDirect; i++) {
+        PLDisplayTabModel *m = _displayTabs[i];
+        BOOL isPend = (_pendingDisplayIndex == m.index);
+        BOOL isCur = m.isCurrent && (_pendingDisplayIndex < 0);
+        BOOL nextActive = NO;
+        if (i + 1 < maxDirect) {
+            PLDisplayTabModel *nm = _displayTabs[i + 1];
+            nextActive = (nm.isCurrent && _pendingDisplayIndex < 0) || (_pendingDisplayIndex == nm.index);
+        }
+        NSString *txt = [m labelForTier:chosenTier];
+        CGFloat w = [PLDisplayTabChipView preferredWidthForText:txt hasIcon:YES isPending:isPend isCapsule:NO];
+        PLDisplayTabChipView *chip = [[PLDisplayTabChipView alloc] initWithFrame:NSMakeRect(x, 0, w, 32.0)];
+        chip.chipKind = 0;
+        chip.displayIndex = m.index;
+        chip.displayText = txt;
+        chip.isPrimary = m.isPrimary;
+        chip.isCurrent = isCur;
+        chip.isPending = isPend;
+        chip.isCapsuleMode = NO;
+        chip.showTrailingDivider = ((i + 1 < maxDirect) && !isCur && !isPend && !nextActive);
+        chip.pulsePhase = curPulse;
+        int32_t targetIdx = m.index;
+        chip.onActivate = ^(PLDisplayTabChipView *sender) {
+            (void)sender;
+            [weakSelf selectDisplayAtIndex:targetIdx];
+        };
+        [_compactTabBar addSubview:chip];
+        [_activeChips addObject:chip];
+        x += w + 2.0;
+    }
+    if (total > maxDirect) {
+        BOOL ovPend = NO;
+        BOOL ovCur = NO;
+        for (NSUInteger k = maxDirect; k < total; k++) {
+            PLDisplayTabModel *om = _displayTabs[k];
+            if (_pendingDisplayIndex == om.index) ovPend = YES;
+            if (om.isCurrent && _pendingDisplayIndex < 0) ovCur = YES;
+        }
+        NSString *ovTxt = [NSString stringWithFormat:@"+%lu ▾", (unsigned long)(total - maxDirect)];
+        CGFloat ow = [PLDisplayTabChipView preferredWidthForText:ovTxt hasIcon:NO isPending:ovPend isCapsule:NO];
+        PLDisplayTabChipView *ov = [[PLDisplayTabChipView alloc] initWithFrame:NSMakeRect(x, 0, ow, 32.0)];
+        ov.chipKind = 2;
+        ov.displayIndex = -2;
+        ov.displayText = ovTxt;
+        ov.isCurrent = ovCur;
+        ov.isPending = ovPend;
+        ov.pulsePhase = curPulse;
+        ov.onActivate = ^(PLDisplayTabChipView *sender) {
+            [weakSelf showOverflowDisplayMenuFromView:sender];
+        };
+        [_compactTabBar addSubview:ov];
+        [_activeChips addObject:ov];
+        x += ow + 2.0;
+    }
+
+    // 1px x 14px separator before right "⋯" toolbar expand button
+    NSView *sep = [[NSView alloc] initWithFrame:NSMakeRect(x + 2.0, 9.0, 1.0, 14.0)];
+    sep.wantsLayer = YES;
+    sep.layer.backgroundColor = [[NSColor colorWithSRGBRed:0.180 green:0.192 blue:0.220 alpha:0.95] CGColor];
+    [_compactTabBar addSubview:sep];
+    x += 6.0;
+
+    PLDisplayTabChipView *moreBtn = [[PLDisplayTabChipView alloc] initWithFrame:NSMakeRect(x, 0, 28.0, 32.0)];
+    moreBtn.chipKind = 1;
+    moreBtn.displayIndex = -1;
+    moreBtn.toolTip = @"展开串流控制栏";
+    moreBtn.onActivate = ^(PLDisplayTabChipView *sender) {
+        (void)sender;
+        [weakSelf expandTemporarily:4.0];
+    };
+    [_compactTabBar addSubview:moreBtn];
+    x += 32.0;
+
+    _compactTabBar.frame = NSMakeRect(0, 0, x, 32.0);
+    return x;
+}
+
+- (void)setDisplayTabs:(NSArray<PLDisplayTabModel *> *)tabs pendingIndex:(int32_t)pendingIndex {
+    _displayTabs = tabs ? [tabs copy] : @[];
+    _pendingDisplayIndex = pendingIndex;
+    [self updatePulseTimerState];
+    if (_displayTabs.count >= 2 && _autoExpandedForGuide && !_pinned && _owner && !_owner->fullscreen) {
+        _autoExpandedForGuide = NO;
+        _keepExpandedUntil = 0;
+        _expanded = NO;
+        if (_showingGuide && _guideLabel) {
+            _guideLabel.stringValue = @"顶部标签栏一键无中断切屏 · ⌃⌥⇧1..9 快捷键秒切 · 点右侧 ⋯ 展开控制栏";
+        }
+    }
+    if (_owner && _owner->view) {
+        [self layoutInBounds:_owner->view.bounds animated:YES];
+    }
+}
+
 - (void)layoutInBounds:(NSRect)bounds {
     [self layoutInBounds:bounds animated:NO];
 }
 
 - (void)layoutInBounds:(NSRect)bounds animated:(BOOL)animated {
+    BOOL hasMulti = (_displayTabs.count >= 2);
+    BOOL isFs = (_owner && _owner->fullscreen);
+    BOOL isCaptured = (_owner && _owner->mouse_captured);
+    CGFloat compactW = [self rebuildDisplayTabViewsForBounds:bounds];
+
     BOOL showFull = _expanded || _pinned;
     BOOL showHint = !showFull && _showingHint;
-    CGFloat maxFullW = bounds.size.width > 40.0 ? bounds.size.width - 16.0 : 680.0;
-    CGFloat fullW = fmin(680.0, maxFullW);
-    CGFloat barW = showFull ? fullW : (showHint ? 256.0 : 56.0);
-    CGFloat barH = showFull ? 34.0 : (showHint ? 26.0 : 12.0);
-    CGFloat topMargin = (showFull || showHint) ? 10.0 : 4.0;
+    BOOL showCompactTabs = !showFull && !showHint && hasMulti && !isFs && !isCaptured && compactW > 0.0;
+
+    CGFloat maxFullW = bounds.size.width > 40.0 ? bounds.size.width - 16.0 : 720.0;
+    CGFloat desiredFullW = hasMulti ? (688.0 + _inlineCapsuleWidthConstraint.constant) : 680.0;
+    CGFloat fullW = fmin(desiredFullW, maxFullW);
+
+    CGFloat barW = showFull ? fullW : (showHint ? 256.0 : (showCompactTabs ? compactW : 56.0));
+    CGFloat barH = showFull ? (hasMulti ? 36.0 : 34.0) : (showHint ? 26.0 : (showCompactTabs ? 32.0 : 12.0));
+    CGFloat topMargin = (showFull || showHint) ? 10.0 : (showCompactTabs ? 5.0 : 4.0);
     CGFloat x = floor((bounds.size.width - barW) * 0.5);
     CGFloat y = bounds.size.height - barH - topMargin;
     if (x < 8.0) x = 8.0;
     if (y < 4.0) y = 4.0;
     NSRect targetFrame = NSMakeRect(x, y, barW, barH);
-    CGFloat targetRadius = showFull ? 17.0 : (showHint ? 13.0 : 6.0);
-    CGFloat targetAlpha = showFull ? 0.98 : (showHint ? 0.92 : 0.58);
+    CGFloat targetRadius = showFull ? (hasMulti ? 13.0 : 17.0) : (showHint ? 13.0 : (showCompactTabs ? 10.0 : 6.0));
+    CGFloat targetAlpha = showFull ? 0.98 : (showHint ? 0.92 : (showCompactTabs ? 0.96 : 0.58));
 
     _rootStack.hidden = !showFull;
     _hintLabel.hidden = !showHint;
-    _handlePill.hidden = (showFull || showHint);
+    _compactTabBar.hidden = !showCompactTabs;
+    _handlePill.hidden = (showFull || showHint || showCompactTabs);
+    if (showCompactTabs) {
+        _compactTabBar.frame = NSMakeRect(0, 0, barW, barH);
+    }
+    _barView.layer.borderColor = (showCompactTabs || (showFull && hasMulti))
+        ? [[NSColor colorWithSRGBRed:0.557 green:0.773 blue:0.816 alpha:0.24] CGColor]
+        : [[NSColor colorWithWhite:1.0 alpha:0.20] CGColor];
 
     CGFloat guideMaxW = bounds.size.width > 40.0 ? bounds.size.width - 24.0 : 480.0;
-    CGFloat guideW = fmin(_owner && _owner->fullscreen ? 496.0 : 420.0, guideMaxW);
+    CGFloat guideW = fmin(isFs ? 516.0 : (hasMulti ? 476.0 : 420.0), guideMaxW);
     CGFloat guideH = 32.0;
     CGFloat guideX = floor((bounds.size.width - guideW) * 0.5);
     CGFloat guideY = y - guideH - 8.0;
@@ -659,6 +1233,9 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         _barView.layer.cornerRadius = targetRadius;
         _guideView.frame = guideFrame;
         _guideView.alphaValue = _showingGuide ? 0.96 : 0.0;
+    }
+    if (_owner && _owner->view) {
+        pl_layout_hud_with_bar(_owner->view, targetFrame);
     }
 }
 
@@ -704,14 +1281,22 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 }
 
 - (void)showEntryGuide:(BOOL)fullscreen duration:(NSTimeInterval)seconds {
+    BOOL hasMulti = (_displayTabs.count >= 2);
     if (_guideLabel) {
-        _guideLabel.stringValue = fullscreen
-            ? @"全屏模式 · 移至顶部居中呼出控制栏 · ⌃⌥⇧F 退出全屏 · ⌃⌥⇧Q 断开"
-            : @"顶部居中悬浮栏可切换全屏与快捷键 · 全屏后按 ⌃⌥⇧F 退出";
+        if (fullscreen) {
+            _guideLabel.stringValue = hasMulti
+                ? @"全屏模式 · 移至顶部呼出多屏胶囊与控制栏 · ⌃⌥⇧1..9 切屏 · ⌃⌥⇧F 退出全屏"
+                : @"全屏模式 · 移至顶部居中呼出控制栏 · ⌃⌥⇧F 退出全屏 · ⌃⌥⇧Q 断开";
+        } else {
+            _guideLabel.stringValue = hasMulti
+                ? @"顶部标签栏一键无中断切屏 · ⌃⌥⇧1..9 快捷键秒切 · 点右侧 ⋯ 展开控制栏"
+                : @"顶部居中悬浮栏可切换全屏与快捷键 · 全屏后按 ⌃⌥⇧F 退出";
+        }
     }
     _showingGuide = YES;
     uint64_t gen = ++_guideGeneration;
-    if (_owner && !_owner->mouse_captured) {
+    if (_owner && !_owner->mouse_captured && (fullscreen || !hasMulti)) {
+        _autoExpandedForGuide = !fullscreen;
         [self expandTemporarily:seconds];
     } else if (_owner && _owner->view) {
         [self layoutInBounds:_owner->view.bounds animated:YES];
@@ -722,6 +1307,7 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         PLStreamBarController *strongSelf = weakSelf;
         if (!strongSelf || strongSelf.guideGeneration != gen) return;
         strongSelf.showingGuide = NO;
+        strongSelf.autoExpandedForGuide = NO;
         if (strongSelf.owner && strongSelf.owner->view) {
             [strongSelf layoutInBounds:strongSelf.owner->view.bounds animated:YES];
         }
@@ -776,9 +1362,18 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         if (_expanded) [self setExpanded:NO animated:YES];
         return;
     }
+    BOOL hasMulti = (_displayTabs.count >= 2);
+    BOOL isFs = (_owner && _owner->fullscreen);
     if (!_expanded) {
+        // In Windowed multi-display mode, the compact tab bar is permanently docked at top center;
+        // hovering a display tab must stay rock-steady without auto-expanding the full toolbar
+        // (users click the trailing "⋯" button to expand the full toolbar).
+        if (hasMulti && !isFs) {
+            return;
+        }
         CGFloat centerX = bounds.size.width * 0.5;
-        if (fabs(loc.x - centerX) <= 64.0 && loc.y >= bounds.size.height - 22.0) {
+        CGFloat halfHotW = (hasMulti && isFs) ? 140.0 : 64.0;
+        if (fabs(loc.x - centerX) <= halfHotW && loc.y >= bounds.size.height - 22.0) {
             [self setExpanded:YES animated:YES];
         }
     } else {
@@ -787,6 +1382,7 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         if (NSPointInRect(loc, hotZone) || inGuide) {
             _keepExpandedUntil = 0;
         } else if (CFAbsoluteTimeGetCurrent() >= _keepExpandedUntil) {
+            _autoExpandedForGuide = NO;
             [self setExpanded:NO animated:YES];
         }
     }
@@ -1464,6 +2060,34 @@ void pl_window_set_status(PLWindowHandle *h, const char *text_utf8) {
     });
 }
 
+void pl_window_set_displays(PLWindowHandle *h, const PLRawDisplayTab *tabs, int32_t count, int32_t pending_index) {
+    if (!h || !h->view || !h->view.barController) return;
+    @autoreleasepool {
+        NSMutableArray<PLDisplayTabModel *> *models =
+            [NSMutableArray arrayWithCapacity:(count > 0 ? (NSUInteger)count : 0)];
+        if (tabs && count > 0) {
+            for (int32_t i = 0; i < count; i++) {
+                PLDisplayTabModel *m = [[PLDisplayTabModel alloc] init];
+                m.index = tabs[i].index;
+                NSString *t = tabs[i].title_utf8 ? [NSString stringWithUTF8String:tabs[i].title_utf8] : nil;
+                m.title = (t && t.length > 0) ? t : [NSString stringWithFormat:@"屏幕 %d", tabs[i].index + 1];
+                m.isPrimary = tabs[i].is_primary ? YES : NO;
+                m.isCurrent = tabs[i].is_current ? YES : NO;
+                [models addObject:m];
+            }
+        }
+        NSArray<PLDisplayTabModel *> *snapshot = [models copy];
+        PLStreamBarController *bar = h->view.barController;
+        if ([NSThread isMainThread]) {
+            [bar setDisplayTabs:snapshot pendingIndex:pending_index];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [bar setDisplayTabs:snapshot pendingIndex:pending_index];
+            });
+        }
+    }
+}
+
 void pl_window_toggle_mouse_capture(PLWindowHandle *h) {
     if (!h || !h->view) return;
     if (h->view_only) {
@@ -1501,6 +2125,7 @@ void pl_window_destroy(PLWindowHandle *h) {
         atomic_store_explicit(&h->present_pending, false, memory_order_release);
         if (h->view) {
             if (h->view.barController) {
+                [h->view.barController invalidateTimers];
                 h->view.barController.owner = NULL;
             }
             h->view.owner = NULL;

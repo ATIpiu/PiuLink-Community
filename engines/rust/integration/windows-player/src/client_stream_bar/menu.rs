@@ -112,6 +112,7 @@ pub(crate) struct MicrophoneMenu<'a> {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 pub(crate) unsafe fn native_menu(
     window: Handle,
     state: &MenuState,

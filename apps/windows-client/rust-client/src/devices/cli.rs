@@ -34,8 +34,8 @@ pub(crate) struct PublicProfile {
     pub address: String,
     created_at: Option<String>,
     pub last_connected_at: Option<String>,
-    stream_settings: Option<StreamSettings>,
-    display_id: Option<String>,
+    pub stream_settings: Option<StreamSettings>,
+    pub display_id: Option<String>,
     recent_applications: Option<Vec<String>>,
     mac_address: Option<String>,
 }
@@ -84,6 +84,35 @@ pub(crate) fn hosts() -> Result<Vec<PublicProfile>, String> {
         .iter()
         .map(public_profile)
         .collect()
+}
+
+pub(crate) fn find_saved(target: &str) -> Result<PublicProfile, Error> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains("://") {
+        return Err(Error::Usage(
+            "Choose a saved Host by name, address, or profile ID.".into(),
+        ));
+    }
+    let profiles = Repository::local()?.load()?;
+    let profile = repository::find(&profiles, trimmed)
+        .map_err(Error::Usage)?
+        .ok_or_else(|| Error::Usage(format!("No saved Host matches '{trimmed}'.")))?;
+    public_profile(profile).map_err(Error::Operation)
+}
+
+pub(crate) fn reset_stream_settings(id: Uuid, cancel: &AtomicBool) -> Result<Device, Error> {
+    let defaults = super::load_default_stream_settings();
+    let device = Repository::local()?.mutate_with::<Device, Error>(cancel, |profiles| {
+        let profile = profiles
+            .iter_mut()
+            .find(|profile| profile.id() == Some(id))
+            .ok_or_else(missing)?;
+        profile.configure(&defaults);
+        Ok(profile.device()?)
+    })?;
+    super::clear_player_display_mode(id);
+    super::clear_player_hud_mode(id);
+    Ok(device)
 }
 
 fn public_profile(profile: &Profile) -> Result<PublicProfile, String> {

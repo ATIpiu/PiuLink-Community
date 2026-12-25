@@ -706,12 +706,23 @@ fn rtsp_handshake_video_audio_push_and_enet_control() {
         .peer_mut(peer_id)
         .send(0, &Packet::reliable(&rel_rec[..]))
         .unwrap();
+
+    // Send PIULINK_EXT (0x55a0) live bitrate SET (op=1u32, 24500u32 kbps)
+    let mut ext_set = [0u8; 8];
+    ext_set[..4].copy_from_slice(&1u32.to_le_bytes());
+    ext_set[4..8].copy_from_slice(&24_500u32.to_le_bytes());
+    let ext_rec = make_control_record(3, 0x55a0, &ext_set);
+    enet_client
+        .peer_mut(peer_id)
+        .send(0, &Packet::reliable(&ext_rec[..]))
+        .unwrap();
     enet_client.flush();
 
     let mut got_idr = false;
     let mut got_rel = false;
+    let mut got_bitrate = false;
     let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && !(got_idr && got_rel) {
+    while Instant::now() < deadline && !(got_idr && got_rel && got_bitrate) {
         let _ = enet_client.service();
         for ev in runtime.poll_events(16) {
             if ev == HostEvent::RequestIdr {
@@ -720,11 +731,15 @@ fn rtsp_handshake_video_audio_push_and_enet_control() {
             if ev == (HostEvent::InputMouseRel { dx: 15, dy: -8 }) {
                 got_rel = true;
             }
+            if ev == (HostEvent::UpdateBitrate { bitrate_kbps: 24_500 }) {
+                got_bitrate = true;
+            }
         }
         thread::sleep(Duration::from_millis(10));
     }
     assert!(got_idr, "did not receive RequestIdr event");
     assert!(got_rel, "did not receive InputMouseRel event");
+    assert!(got_bitrate, "did not receive UpdateBitrate event");
     assert_eq!(runtime.status().input_events_received, 1);
 }
 
@@ -815,4 +830,196 @@ fn input_packet_parser_covers_all_event_types() {
             y: 0.75,
         })
     );
+}
+
+#[test]
+fn companion_device_access_v1_password_enrolls_peer_and_serves_tls_clipboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_port = alloc_base_port();
+    let mut runtime = AndroidHostRuntime::start(HostConfig {
+        data_dir: dir.path().to_path_buf(),
+        device_name: "Companion Access Phone".to_owned(),
+        base_port,
+        screen_width: 1080,
+        screen_height: 2400,
+        refresh_hz: 60,
+    })
+    .unwrap();
+
+    let status = runtime.status();
+    assert_eq!(status.paired_count, 0);
+    let companion_port = status.companion_port;
+    let https_port = status.https_port;
+    let password = status.access_password.clone();
+
+    let client_id = generate_client_identity(None, None).unwrap();
+    let client_cert_pem = client_id.cert_pem.clone();
+    let client_key_pem = client_id.pkcs8_pem.to_vec();
+    let host_cert_pem = HostIdentity::open_or_create(dir.path()).unwrap().cert_pem;
+    let tls_cfg = build_client_tls_config(&client_cert_pem, &client_key_pem, &host_cert_pem);
+
+    // 1. Device Access v1 (marker 0x01) with password enrollment
+    {
+        let mut tcp = TcpStream::connect(("127.0.0.1", companion_port)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.write_all(&[0x01]).unwrap();
+
+        let server_name = ServerName::try_from("piulink-device-access").unwrap();
+        let conn = ClientConnection::new(Arc::clone(&tls_cfg), server_name).unwrap();
+        let mut tls = StreamOwned::new(conn, tcp);
+
+        let mut len_buf = [0u8; 4];
+        tls.read_exact(&mut len_buf).unwrap();
+        let challenge_len = u32::from_be_bytes(len_buf) as usize;
+        let mut challenge_bytes = vec![0u8; challenge_len];
+        tls.read_exact(&mut challenge_bytes).unwrap();
+        let challenge: Value = serde_json::from_slice(&challenge_bytes).unwrap();
+        assert_eq!(challenge["nonce"].as_str().unwrap().len(), 64);
+
+        let proof = serde_json::to_vec(&serde_json::json!({
+            "name": "Windows-Test-Client",
+            "password": password,
+            "requestApproval": false,
+        }))
+        .unwrap();
+        tls.write_all(&(proof.len() as u32).to_be_bytes()).unwrap();
+        tls.write_all(&proof).unwrap();
+        tls.flush().unwrap();
+
+        tls.read_exact(&mut len_buf).unwrap();
+        let reply_len = u32::from_be_bytes(len_buf) as usize;
+        let mut reply_bytes = vec![0u8; reply_len];
+        tls.read_exact(&mut reply_bytes).unwrap();
+        let reply: Value = serde_json::from_slice(&reply_bytes).unwrap();
+        assert_eq!(reply["status"], "Authorized");
+        assert_eq!(reply["launchPermit"].as_str().unwrap().len(), 64);
+    }
+
+    assert_eq!(runtime.status().paired_count, 1);
+
+    // 2. Enrolled peer can immediately access HTTPS mTLS /applist and Companion TLS /v1/displays/clipboard
+    let (code_apps, body_apps) =
+        https_request(https_port, Arc::clone(&tls_cfg), "GET", "/applist", None);
+    assert_eq!(code_apps, 200);
+    assert_eq!(xml_text(&body_apps, "AppTitle"), "Phone Screen");
+
+    let (code_clip_post, _) = https_request(
+        companion_port,
+        Arc::clone(&tls_cfg),
+        "POST",
+        "/v1/displays/clipboard",
+        Some(r#"{"text":"companion-clip"}"#),
+    );
+    assert_eq!(code_clip_post, 200);
+
+    let (code_clip_get, body_clip_get) = https_request(
+        companion_port,
+        Arc::clone(&tls_cfg),
+        "GET",
+        "/v1/displays/clipboard",
+        None,
+    );
+    assert_eq!(code_clip_get, 200);
+    let clip_json: Value = serde_json::from_str(&body_clip_get).unwrap();
+    assert_eq!(clip_json["text"], "companion-clip");
+
+    // 3. Companion textFocus state tracking
+    runtime.set_text_focus(true);
+    let (code_tf, body_tf) = https_request(
+        companion_port,
+        Arc::clone(&tls_cfg),
+        "POST",
+        "/v1/displays/input-status",
+        Some(r#"{"action":"textFocus"}"#),
+    );
+    assert_eq!(code_tf, 200);
+    let tf_json: Value = serde_json::from_str(&body_tf).unwrap();
+    assert_eq!(tf_json["active"], true);
+
+    // 4. Companion File Transfer: roots -> upload -> list -> range download -> traversal rejection
+    let (code_roots, body_roots) = https_request(
+        companion_port,
+        Arc::clone(&tls_cfg),
+        "GET",
+        "/v1/transfer/roots",
+        None,
+    );
+    assert_eq!(code_roots, 200);
+    let roots_json: Value = serde_json::from_str(&body_roots).unwrap();
+    let inbox_path = roots_json["roots"][0]["path"].as_str().unwrap().to_owned();
+
+    let (code_up, body_up) = https_request(
+        companion_port,
+        Arc::clone(&tls_cfg),
+        "POST",
+        "/v1/transfer/upload?name=hello.txt",
+        Some("ABCDEF012345"),
+    );
+    assert_eq!(code_up, 200);
+    let up_json: Value = serde_json::from_str(&body_up).unwrap();
+    assert_eq!(up_json["ok"], true);
+    assert_eq!(up_json["fileName"], "hello.txt");
+    let saved_path = up_json["savedPath"].as_str().unwrap().to_owned();
+
+    let list_req = serde_json::json!({ "path": inbox_path }).to_string();
+    let (code_list, body_list) = https_request(
+        companion_port,
+        Arc::clone(&tls_cfg),
+        "POST",
+        "/v1/transfer/list",
+        Some(&list_req),
+    );
+    assert_eq!(code_list, 200);
+    let list_json: Value = serde_json::from_str(&body_list).unwrap();
+    assert_eq!(list_json["entries"][0]["name"], "hello.txt");
+    assert_eq!(list_json["entries"][0]["size"], 12);
+
+    let dl_req = serde_json::json!({ "path": saved_path }).to_string();
+    let (code_dl, body_dl) = https_request(
+        companion_port,
+        Arc::clone(&tls_cfg),
+        "POST",
+        "/v1/transfer/download",
+        Some(&dl_req),
+    );
+    assert_eq!(code_dl, 200);
+    assert_eq!(body_dl, "ABCDEF012345");
+
+    // Outside sandbox path must be rejected with 403
+    let outside = dir.path().join("android-host").join("identity.json");
+    let outside_req = serde_json::json!({ "path": outside.to_string_lossy() }).to_string();
+    let (code_deny, _) = https_request(
+        companion_port,
+        Arc::clone(&tls_cfg),
+        "POST",
+        "/v1/transfer/download",
+        Some(&outside_req),
+    );
+    assert_eq!(code_deny, 403);
+
+    // Unpaired peer must be rejected with 403 on Companion TLS routes
+    let stranger_id = generate_client_identity(None, None).unwrap();
+    let stranger_tls = build_client_tls_config(
+        &stranger_id.cert_pem,
+        &stranger_id.pkcs8_pem,
+        &host_cert_pem,
+    );
+    let (code_unpaired, _) = https_request(
+        companion_port,
+        stranger_tls,
+        "GET",
+        "/v1/transfer/roots",
+        None,
+    );
+    assert_eq!(code_unpaired, 403);
+
+    // 5. Access password rotation updates status and persists to disk
+    let new_pw = runtime.rotate_access_password().unwrap();
+    assert_eq!(new_pw.len(), 6);
+    assert_ne!(new_pw, password);
+    assert_eq!(runtime.status().access_password, new_pw);
+
+    runtime.stop();
+    let reloaded = HostIdentity::open_or_create(dir.path()).unwrap();
+    assert_eq!(reloaded.access_password(), new_pw);
 }

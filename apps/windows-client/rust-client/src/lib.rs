@@ -10,6 +10,7 @@ mod invite;
 mod matte_icons;
 mod matte_theme;
 mod matte_ui;
+mod mcp;
 mod native_files;
 mod native_session;
 mod profile_settings;

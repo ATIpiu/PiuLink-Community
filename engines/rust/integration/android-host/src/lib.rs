@@ -290,6 +290,8 @@ pub struct HostState {
     pub(crate) identity: HostIdentity,
     pub(crate) companion_port: u16,
     pub(crate) stop: AtomicBool,
+    pub(crate) text_focus: AtomicBool,
+    pub(crate) hevc_supported: AtomicBool,
     pub(crate) screen: RwLock<(u32, u32, u32)>,
     pub(crate) events: Mutex<VecDeque<HostEvent>>,
     pub(crate) clipboard: Mutex<(String, u64)>,
@@ -328,7 +330,7 @@ impl HostState {
             screen_height,
             refresh_hz,
             active_session: self.rtsp_manager.is_session_active(),
-            access_password: self.identity.access_password.clone(),
+            access_password: self.identity.access_password(),
             pending_pin_client: self.pin_gate.pending_client_name(),
             pending_approval_client: self.approval_gate.pending_client_name(),
             paired_count: self.identity.paired_count(),
@@ -397,6 +399,8 @@ impl AndroidHostRuntime {
             identity,
             companion_port,
             stop: AtomicBool::new(false),
+            text_focus: AtomicBool::new(false),
+            hevc_supported: AtomicBool::new(true),
             screen: RwLock::new((screen_w, screen_h, refresh_hz)),
             events: Mutex::new(VecDeque::new()),
             clipboard: Mutex::new((String::new(), 0)),
@@ -486,6 +490,18 @@ impl AndroidHostRuntime {
         let mut clip = self.state.clipboard.lock().unwrap();
         clip.0 = text;
         clip.1 = clip.1.wrapping_add(1);
+    }
+
+    pub fn set_text_focus(&self, active: bool) {
+        self.state.text_focus.store(active, Ordering::Release);
+    }
+
+    pub fn set_hevc_supported(&self, supported: bool) {
+        self.state.hevc_supported.store(supported, Ordering::Release);
+    }
+
+    pub fn rotate_access_password(&self) -> Result<String> {
+        self.state.identity.rotate_access_password()
     }
 
     pub fn state(&self) -> &Arc<HostState> {
@@ -639,4 +655,23 @@ pub fn set_clipboard(text: String) {
         clip.0 = text;
         clip.1 = clip.1.wrapping_add(1);
     }
+}
+
+pub fn set_text_focus(active: bool) {
+    if let Some(state) = clone_global_state() {
+        state.text_focus.store(active, Ordering::Release);
+    }
+}
+
+pub fn set_hevc_supported(supported: bool) {
+    if let Some(state) = clone_global_state() {
+        state.hevc_supported.store(supported, Ordering::Release);
+    }
+}
+
+pub fn rotate_access_password() -> Result<String> {
+    let Some(state) = clone_global_state() else {
+        bail!("Android Host is not running");
+    };
+    state.identity.rotate_access_password()
 }

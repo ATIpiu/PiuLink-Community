@@ -23,6 +23,12 @@ mod tests;
 
 pub use context::CompanionContext;
 pub use enumeration::{enumerate_displays, has_active_physical_display, is_host_display_ready};
+pub use http::{
+    build_host_diagnostics_upload_payload, collect_host_log_tail_events,
+    collect_host_log_tail_events_for_config, parse_diagnostics_receipt, redact_diag_description,
+    redact_diag_line, upload_diagnostics_payload, upload_diagnostics_payload_to_endpoints,
+    DEFAULT_DIAGNOSTICS_ENDPOINTS,
+};
 pub use server::DisplayCompanionServer;
 #[allow(unused_imports)]
 pub(crate) use types::{PeerConnectionLimiter, PeerSlotGuard};

@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use jni::{
@@ -7,11 +8,12 @@ use jni::{
     JNIEnv,
 };
 use piulink_android_host::HostConfig;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::jstr_opt;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct InviteState {
     enabled: bool,
     code: String,
@@ -19,6 +21,27 @@ struct InviteState {
 }
 
 static INVITE_STATE: Mutex<Option<InviteState>> = Mutex::new(None);
+static INVITE_DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn load_persisted_invite(data_dir: &Path) -> Option<InviteState> {
+    let path = data_dir.join("android-host").join("invite.json");
+    let raw = fs::read(path).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn persist_invite_if_possible(state: &InviteState) {
+    let dir_opt = INVITE_DATA_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(data_dir) = dir_opt {
+        let dir = data_dir.join("android-host");
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(bytes) = serde_json::to_vec_pretty(state) {
+            let _ = fs::write(dir.join("invite.json"), bytes);
+        }
+    }
+}
 
 fn to_jstring(env: &mut JNIEnv<'_>, s: &str) -> jstring {
     env.new_string(s)
@@ -65,8 +88,14 @@ pub extern "system" fn Java_com_limelight_piulink_host_HostNativeBridge_nativeHo
     let height = u32::try_from(screen_height.max(16)).unwrap_or(1920);
     let hz = u32::try_from(refresh_hz.max(1)).unwrap_or(60);
 
+    let data_path = PathBuf::from(&dir);
+    *INVITE_DATA_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(data_path.clone());
+    if let Some(saved_invite) = load_persisted_invite(&data_path) {
+        *INVITE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(saved_invite);
+    }
+
     let cfg = HostConfig {
-        data_dir: PathBuf::from(dir),
+        data_dir: data_path,
         device_name: name,
         base_port: port,
         screen_width: width,
@@ -267,6 +296,36 @@ pub extern "system" fn Java_com_limelight_piulink_host_HostNativeBridge_nativeHo
     }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_host_HostNativeBridge_nativeHostSetTextFocus<'local>(
+    _env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+    active: jboolean,
+) {
+    piulink_android_host::set_text_focus(active != 0);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_host_HostNativeBridge_nativeHostSetHevcSupported<'local>(
+    _env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+    supported: jboolean,
+) {
+    piulink_android_host::set_hevc_supported(supported != 0);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_host_HostNativeBridge_nativeHostRotatePassword<'local>(
+    mut env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+) -> jstring {
+    let out = match piulink_android_host::rotate_access_password() {
+        Ok(pw) => json!({ "ok": true, "access_password": pw }).to_string(),
+        Err(e) => json_err(format!("{e:#}")),
+    };
+    to_jstring(&mut env, &out)
+}
+
 fn generate_invite_code(relay_url: &str) -> String {
     let status = piulink_android_host::host_status();
     let token = uuid::Uuid::new_v4().simple().to_string();
@@ -302,8 +361,16 @@ pub extern "system" fn Java_com_limelight_piulink_host_HostNativeBridge_nativeHo
         .unwrap_or_else(|| "https://rendezvous.atipiu.org".to_string());
 
     let mut guard = INVITE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = guard.get_or_insert_with(InviteState::default);
+    let state = guard.get_or_insert_with(|| {
+        INVITE_DATA_DIR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            .and_then(load_persisted_invite)
+            .unwrap_or_default()
+    });
 
+    let mut mutated = false;
     match act.as_str() {
         "enable" => {
             state.relay_url = relay;
@@ -311,17 +378,23 @@ pub extern "system" fn Java_com_limelight_piulink_host_HostNativeBridge_nativeHo
                 state.code = generate_invite_code(&state.relay_url);
             }
             state.enabled = true;
+            mutated = true;
         }
         "rotate" => {
             state.relay_url = relay;
             state.code = generate_invite_code(&state.relay_url);
             state.enabled = true;
+            mutated = true;
         }
         "disable" => {
             state.enabled = false;
             state.code.clear();
+            mutated = true;
         }
         _ => {}
+    }
+    if mutated {
+        persist_invite_if_possible(state);
     }
 
     let out = json!({

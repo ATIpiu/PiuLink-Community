@@ -81,6 +81,12 @@ impl State {
             Button::DismissGuide => {
                 self.dismiss_guide(window);
             }
+            Button::DisplayTab(token) => {
+                self.switch_display_by_token(window, token);
+            }
+            Button::MoreDisplays => {
+                self.open_menu_with_view(window, crate::stream_panel::PanelView::Quality);
+            }
             Button::Close | Button::Leave => {
                 self.release_keys();
                 self.release(window);
@@ -89,7 +95,77 @@ impl State {
         }
     }
 
+    pub(super) unsafe fn switch_display_by_token(&self, window: HWND, token: i32) {
+        if !self.controls.live_display {
+            stream_bar::push_hot_apply_toast("当前会话暂不支持远端多屏切换");
+            InvalidateRect(window, null(), 0);
+            return;
+        }
+        let captures = stream_bar::capture_display_items();
+        let is_current = captures
+            .iter()
+            .any(|item| item.token == token && item.current);
+        let status = stream_bar::pl_client_stream_display_status();
+        if is_current && status != stream_bar::DISPLAY_PENDING {
+            InvalidateRect(window, null(), 0);
+            return;
+        }
+        if status == stream_bar::DISPLAY_PENDING {
+            stream_bar::push_hot_apply_toast("正在切换屏幕，请稍候…");
+        } else {
+            stream_bar::pl_client_stream_display_queue(token);
+        }
+        InvalidateRect(window, null(), 0);
+    }
+
+    pub(super) unsafe fn switch_display_by_index(&self, window: HWND, index: usize) {
+        if !self.controls.live_display {
+            stream_bar::push_hot_apply_toast("当前会话暂不支持远端多屏切换");
+            InvalidateRect(window, null(), 0);
+            return;
+        }
+        let captures = stream_bar::capture_display_items();
+        if captures.is_empty() {
+            stream_bar::push_hot_apply_toast("正在同步远端屏幕列表，请稍候…");
+            InvalidateRect(window, null(), 0);
+            return;
+        }
+        let Some(target) = captures.get(index) else {
+            if captures.len() == 1 {
+                stream_bar::push_hot_apply_toast("当前主机仅连接 1 块屏幕");
+            } else {
+                stream_bar::push_hot_apply_toast(format!(
+                    "未找到屏幕 {}（当前共 {} 块屏幕）",
+                    index + 1,
+                    captures.len()
+                ));
+            }
+            InvalidateRect(window, null(), 0);
+            return;
+        };
+        let status = stream_bar::pl_client_stream_display_status();
+        if target.current && status != stream_bar::DISPLAY_PENDING {
+            stream_bar::push_hot_apply_toast(format!("当前已在屏幕 {}", index + 1));
+            InvalidateRect(window, null(), 0);
+            return;
+        }
+        if status == stream_bar::DISPLAY_PENDING {
+            stream_bar::push_hot_apply_toast("正在切换屏幕，请稍候…");
+        } else {
+            stream_bar::pl_client_stream_display_queue(target.token);
+        }
+        InvalidateRect(window, null(), 0);
+    }
+
     pub(super) unsafe fn open_menu(&self, window: HWND) {
+        self.open_menu_with_view(window, crate::stream_panel::PanelView::Main);
+    }
+
+    pub(super) unsafe fn open_menu_with_view(
+        &self,
+        window: HWND,
+        initial_view: crate::stream_panel::PanelView,
+    ) {
         self.pointer_lock_suspended.set(true);
         self.release(window);
         self.suspend_system_keys();
@@ -190,7 +266,12 @@ impl State {
             status_summary,
             custom_shortcuts: custom_shortcuts.clone(),
         };
-        let action = crate::stream_panel::show_stream_panel(window, anchor, panel_snap);
+        let action = crate::stream_panel::show_stream_panel_with_view(
+            window,
+            anchor,
+            panel_snap,
+            initial_view,
+        );
         self.menu_open.set(false);
         self.pointer_lock_suspended.set(false);
         if self.pending_close.replace(false) {

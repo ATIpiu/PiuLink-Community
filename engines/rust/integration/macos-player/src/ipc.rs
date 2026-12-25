@@ -9,6 +9,34 @@ pub struct AutoFitStreamRequest {
     pub fullscreen: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayTabItem {
+    pub index: u32,
+    #[serde(default)]
+    pub id: String,
+    pub title: String,
+    #[serde(default, alias = "primary")]
+    pub is_primary: bool,
+    #[serde(default, alias = "selected")]
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectDisplayRequest {
+    pub display_index: u32,
+    #[serde(default)]
+    pub display_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectDisplayMessage {
+    pub protocol_version: u8,
+    pub select_display: SelectDisplayRequest,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetryMessage {
@@ -24,6 +52,8 @@ pub struct TelemetryMessage {
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_fit_stream: Option<AutoFitStreamRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub select_display: Option<SelectDisplayRequest>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -43,16 +73,110 @@ pub struct ControlMessage {
     pub modifiers: i32,
     #[serde(default)]
     pub keycode: i32,
+    #[serde(default)]
+    pub displays: Vec<DisplayTabItem>,
+    #[serde(default)]
+    pub switched: bool,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IpcCommand {
     SetBitrateKbps(i32),
     SetDisplay(i32),
+    SetDisplays {
+        displays: Vec<DisplayTabItem>,
+        switched: bool,
+        error: Option<String>,
+    },
+    SetDisplayFailed {
+        error: String,
+    },
     SetMode { width: u32, height: u32, fps: u32 },
     ToggleViewOnly,
     SendShortcut { modifiers: i32, keycode: i32 },
     Stop,
+}
+
+pub fn encode_select_display_line(display_index: u32, display_id: &str) -> Vec<u8> {
+    let msg = SelectDisplayMessage {
+        protocol_version: 1,
+        select_display: SelectDisplayRequest {
+            display_index,
+            display_id: display_id.trim().to_owned(),
+        },
+    };
+    let mut line = serde_json::to_vec(&msg).unwrap_or_default();
+    if !line.is_empty() {
+        line.push(b'\n');
+    }
+    line
+}
+
+fn is_generic_display_name(s: &str, one_based_index: usize) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with(r"\\.\display") || lower.starts_with("display") && lower[7..].trim().chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "display"
+            | "monitor"
+            | "screen"
+            | "default"
+            | "generic pnp monitor"
+            | "通用即插即用监视器"
+            | "显示器"
+            | "屏幕"
+    ) || lower == format!("screen {one_based_index}")
+        || lower == format!("monitor {one_based_index}")
+        || lower == format!("display {one_based_index}")
+        || trimmed == format!("屏幕 {one_based_index}")
+        || trimmed == format!("显示器 {one_based_index}")
+}
+
+pub fn format_display_tab_title(
+    index: usize,
+    raw_name: &str,
+    width: u32,
+    height: u32,
+    is_virtual: bool,
+) -> String {
+    let num = index + 1;
+    let cleaned = raw_name
+        .trim()
+        .trim_start_matches(r"\\.\")
+        .split(" · ")
+        .next()
+        .unwrap_or("")
+        .trim();
+    if is_virtual {
+        return format!("屏幕 {num} · 虚拟");
+    }
+    if !is_generic_display_name(cleaned, num) {
+        let mut short: String = cleaned.chars().take(18).collect();
+        if cleaned.chars().count() > 18 {
+            short.push('…');
+        }
+        let prefix_num = format!("{num} · ");
+        if short.starts_with(&prefix_num) {
+            return short;
+        }
+        return format!("{num} · {short}");
+    }
+    if width > 0 && height > 0 {
+        format!("屏幕 {num} · {width}×{height}")
+    } else {
+        format!("屏幕 {num}")
+    }
 }
 
 pub fn parse_control_line(line: &[u8]) -> Option<IpcCommand> {
@@ -65,6 +189,18 @@ pub fn parse_control_line(line: &[u8]) -> Option<IpcCommand> {
     match msg.command.as_str() {
         "setBitrateKbps" if msg.value >= 500 => Some(IpcCommand::SetBitrateKbps(msg.value)),
         "setDisplay" => Some(IpcCommand::SetDisplay(msg.value)),
+        "setDisplays" => Some(IpcCommand::SetDisplays {
+            displays: msg.displays,
+            switched: msg.switched,
+            error: msg.error.filter(|s| !s.trim().is_empty()),
+        }),
+        "setDisplayFailed" | "controlFailed" => Some(IpcCommand::SetDisplayFailed {
+            error: msg
+                .error
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "切换屏幕失败".to_owned()),
+        }),
         "setMode" if msg.width >= 320 && msg.height >= 240 => Some(IpcCommand::SetMode {
             width: msg.width,
             height: msg.height,
@@ -113,15 +249,29 @@ mod unix_ipc {
             }
             if let Ok(mut line) = serde_json::to_vec(msg) {
                 line.push(b'\n');
-                if let Err(err) = self.stream.write_all(&line) {
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::BrokenPipe
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::NotConnected
-                    ) {
-                        self.closed = true;
-                    }
+                self.write_raw_line(&line);
+            }
+        }
+
+        pub fn send_select_display(&mut self, display_index: u32, display_id: &str) {
+            if self.closed {
+                return;
+            }
+            let line = encode_select_display_line(display_index, display_id);
+            if !line.is_empty() {
+                self.write_raw_line(&line);
+            }
+        }
+
+        fn write_raw_line(&mut self, line: &[u8]) {
+            if let Err(err) = self.stream.write_all(line) {
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::NotConnected
+                ) {
+                    self.closed = true;
                 }
             }
         }
@@ -192,6 +342,8 @@ mod unix_ipc {
 
         pub fn send_telemetry(&mut self, _msg: &TelemetryMessage) {}
 
+        pub fn send_select_display(&mut self, _display_index: u32, _display_id: &str) {}
+
         pub fn poll_commands(&mut self) -> Vec<IpcCommand> {
             Vec::new()
         }
@@ -217,9 +369,11 @@ mod tests {
             rtt_ms: 8,
             session_id: None,
             auto_fit_stream: None,
+            select_display: None,
         };
         let without = serde_json::to_string(&base).unwrap();
         assert!(!without.contains("autoFitStream"));
+        assert!(!without.contains("selectDisplay"));
 
         let with_resize = TelemetryMessage {
             auto_fit_stream: Some(AutoFitStreamRequest {
@@ -231,5 +385,76 @@ mod tests {
         };
         let json = serde_json::to_string(&with_resize).unwrap();
         assert!(json.contains("\"autoFitStream\":{\"width\":2560,\"height\":1600,\"fullscreen\":true}"));
+    }
+
+    #[test]
+    fn parses_set_displays_downlink_and_failure_commands() {
+        let line = r#"{"protocolVersion":1,"command":"setDisplays","switched":true,"displays":[{"index":0,"id":"disp-1","title":"1 · DELL U2723QE","isPrimary":true,"current":false},{"index":1,"id":"disp-2","title":"屏幕 2 · 2560×1440","primary":false,"selected":true}]}"#.as_bytes();
+        let cmd = parse_control_line(line).expect("parse setDisplays");
+        assert_eq!(
+            cmd,
+            IpcCommand::SetDisplays {
+                displays: vec![
+                    DisplayTabItem {
+                        index: 0,
+                        id: "disp-1".into(),
+                        title: "1 · DELL U2723QE".into(),
+                        is_primary: true,
+                        current: false,
+                    },
+                    DisplayTabItem {
+                        index: 1,
+                        id: "disp-2".into(),
+                        title: "屏幕 2 · 2560×1440".into(),
+                        is_primary: false,
+                        current: true,
+                    },
+                ],
+                switched: true,
+                error: None,
+            }
+        );
+
+        let fail_line = r#"{"protocolVersion":1,"command":"setDisplayFailed","error":"目标显示器不可用"}"#.as_bytes();
+        assert_eq!(
+            parse_control_line(fail_line),
+            Some(IpcCommand::SetDisplayFailed {
+                error: "目标显示器不可用".into(),
+            })
+        );
+
+        // Protocol version mismatch must be rejected cleanly.
+        let bad_ver = br#"{"protocolVersion":2,"command":"setDisplays","displays":[]}"#;
+        assert_eq!(parse_control_line(bad_ver), None);
+    }
+
+    #[test]
+    fn encodes_select_display_uplink_line() {
+        let encoded = encode_select_display_line(1, r"\\.\DISPLAY2");
+        assert_eq!(encoded.last(), Some(&b'\n'));
+        let parsed: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(parsed["protocolVersion"], 1);
+        assert_eq!(parsed["selectDisplay"]["displayIndex"], 1);
+        assert_eq!(parsed["selectDisplay"]["displayId"], r"\\.\DISPLAY2");
+    }
+
+    #[test]
+    fn formats_display_tab_titles_concisely() {
+        assert_eq!(
+            format_display_tab_title(0, r"\\.\DISPLAY1", 2560, 1440, false),
+            "屏幕 1 · 2560×1440"
+        );
+        assert_eq!(
+            format_display_tab_title(1, "DELL U2723QE · 3840×2160@60Hz", 3840, 2160, false),
+            "2 · DELL U2723QE"
+        );
+        assert_eq!(
+            format_display_tab_title(2, "PiuLink Virtual Display", 1920, 1080, true),
+            "屏幕 3 · 虚拟"
+        );
+        assert_eq!(
+            format_display_tab_title(0, "Generic PnP Monitor", 0, 0, false),
+            "屏幕 1"
+        );
     }
 }

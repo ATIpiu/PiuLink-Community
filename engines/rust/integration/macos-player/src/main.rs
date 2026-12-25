@@ -6,17 +6,18 @@ use piulink_macos_player::{
     bridge::{is_retryable_error, is_retryable_termination, MacPlatformBridge},
     config::{parse_cli_args, CliAction, PlayerConfig},
     gamestream::{
-        authorize_device_access_with_pin, fetch_app_list_with_pin, negotiate_stream_session,
-        pair_and_pin_host, quit_remote_app_with_pin, sign_device_access_proof, ClientIdentity,
+        authorize_device_access_with_pin, fetch_app_list_with_pin, fetch_companion_display_tabs,
+        negotiate_stream_session, pair_and_pin_host, quit_remote_app_with_pin,
+        sign_device_access_proof, switch_companion_display_tab, ClientIdentity,
     },
-    ipc::{AutoFitStreamRequest, IpcBridge, IpcCommand, TelemetryMessage},
+    ipc::{AutoFitStreamRequest, DisplayTabItem, IpcBridge, IpcCommand, TelemetryMessage},
     keymap::{detect_hotkey, mac_keycode_to_moonlight_vk, PlayerHotkey},
     native::{
         poll_gamepads, probe_native_capabilities, NativeWindow, EV_CLOSE, EV_FOCUS_LOST, EV_KEY,
-        EV_MOUSE_ABS, EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_RESIZED, EV_SCROLL, EV_TOOLBAR,
-        TOOLBAR_DISCONNECT, TOOLBAR_FULLSCREEN, TOOLBAR_HUD, TOOLBAR_IDR, TOOLBAR_MOUSE_CAPTURE,
-        TOOLBAR_SHORTCUT_ALT_TAB, TOOLBAR_SHORTCUT_CAD, TOOLBAR_SHORTCUT_TASKMGR,
-        TOOLBAR_SHORTCUT_WIN_D, TOOLBAR_VIEW_ONLY,
+        EV_MOUSE_ABS, EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_RESIZED, EV_SCROLL, EV_SELECT_DISPLAY,
+        EV_TOOLBAR, TOOLBAR_DISCONNECT, TOOLBAR_FULLSCREEN, TOOLBAR_HUD, TOOLBAR_IDR,
+        TOOLBAR_MOUSE_CAPTURE, TOOLBAR_SHORTCUT_ALT_TAB, TOOLBAR_SHORTCUT_CAD,
+        TOOLBAR_SHORTCUT_TASKMGR, TOOLBAR_SHORTCUT_WIN_D, TOOLBAR_VIEW_ONLY,
     },
 };
 use serde::Serialize;
@@ -72,7 +73,8 @@ fn print_help() {
            Ctrl+Alt+Shift+Q            Quit stream\n\
            Ctrl+Alt+Shift+S            Toggle stats HUD overlay\n\
            Ctrl+Alt+Shift+F            Toggle fullscreen\n\
-           Ctrl+Alt+Shift+Z            Toggle relative mouse capture"
+           Ctrl+Alt+Shift+Z            Toggle relative mouse capture\n\
+           Ctrl+Alt+Shift+1..9         Switch remote display 1..9"
     );
 }
 
@@ -296,6 +298,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
             rtt_ms: 0,
             session_id: cfg.session_id.clone(),
             auto_fit_stream: None,
+            select_display: None,
         });
     }
 
@@ -335,7 +338,27 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
     let mut last_ipc_tick = Instant::now();
     let mut pending_auto_fit: Option<(AutoFitStreamRequest, Instant)> = None;
     let mut last_sent_auto_fit: Option<AutoFitStreamRequest> = None;
+    let mut displays: Vec<DisplayTabItem> = Vec::new();
+    let mut pending_display_switch: Option<(u32, Instant)> = None;
     let mut exit_code = ExitCode::SUCCESS;
+
+    enum StandaloneDisplayOutcome {
+        Initial(Vec<DisplayTabItem>),
+        Switched(Result<Vec<DisplayTabItem>, String>),
+    }
+    let (standalone_disp_tx, standalone_disp_rx) =
+        std::sync::mpsc::channel::<StandaloneDisplayOutcome>();
+    if ipc.is_none() && window.is_some() {
+        let cfg_init = cfg.clone();
+        let tx_init = standalone_disp_tx.clone();
+        thread::spawn(move || {
+            if let Ok(tabs) = fetch_companion_display_tabs(&cfg_init, Duration::from_secs(4)) {
+                if !tabs.is_empty() {
+                    let _ = tx_init.send(StandaloneDisplayOutcome::Initial(tabs));
+                }
+            }
+        });
+    }
 
     if cfg.content_adaptive {
         let _ = session::send_piulink_control(3, 1);
@@ -374,7 +397,63 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                         let _ = session::send_piulink_control(1, kbps);
                     }
                     IpcCommand::SetDisplay(idx) => {
-                        let _ = session::send_piulink_control(3, idx);
+                        pending_display_switch = None;
+                        session::request_idr();
+                        if idx >= 0 && (idx as usize) < displays.len() {
+                            for (i, d) in displays.iter_mut().enumerate() {
+                                d.current = i == idx as usize;
+                            }
+                            if let Some(ref win) = window {
+                                win.set_displays(&displays, None);
+                                win.show_toast(
+                                    &format!("已切换至「{}」", displays[idx as usize].title),
+                                    1.8,
+                                );
+                            }
+                        } else if ipc.is_none() && idx >= 0 {
+                            let cfg_sw = cfg.clone();
+                            let tx_sw = standalone_disp_tx.clone();
+                            let target_idx = idx as u32;
+                            thread::spawn(move || {
+                                let res = switch_companion_display_tab(
+                                    &cfg_sw,
+                                    target_idx,
+                                    "",
+                                    Duration::from_secs(6),
+                                )
+                                .map_err(|e| e.to_string());
+                                let _ = tx_sw.send(StandaloneDisplayOutcome::Switched(res));
+                            });
+                        }
+                    }
+                    IpcCommand::SetDisplays {
+                        displays: mut next_displays,
+                        switched,
+                        error,
+                    } => {
+                        pending_display_switch = None;
+                        for (i, item) in next_displays.iter_mut().enumerate() {
+                            item.index = i as u32;
+                        }
+                        displays = next_displays;
+                        if let Some(ref win) = window {
+                            win.set_displays(&displays, None);
+                            if let Some(err_msg) = error {
+                                win.show_toast(&format!("切屏未完成：{err_msg}"), 2.4);
+                            } else if switched {
+                                session::request_idr();
+                                if let Some(cur) = displays.iter().find(|d| d.current) {
+                                    win.show_toast(&format!("已切换至「{}」", cur.title), 1.8);
+                                }
+                            }
+                        }
+                    }
+                    IpcCommand::SetDisplayFailed { error } => {
+                        pending_display_switch = None;
+                        if let Some(ref win) = window {
+                            win.set_displays(&displays, None);
+                            win.show_toast(&format!("切屏失败：{error}"), 2.4);
+                        }
                     }
                     IpcCommand::SetMode { width, height, fps } => {
                         cfg.width = width;
@@ -439,6 +518,55 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
             }
         }
 
+        while let Ok(outcome) = standalone_disp_rx.try_recv() {
+            match outcome {
+                StandaloneDisplayOutcome::Initial(mut tabs) => {
+                    if displays.is_empty() {
+                        for (i, item) in tabs.iter_mut().enumerate() {
+                            item.index = i as u32;
+                        }
+                        displays = tabs;
+                        if let Some(ref win) = window {
+                            win.set_displays(&displays, pending_display_switch.map(|(p, _)| p));
+                        }
+                    }
+                }
+                StandaloneDisplayOutcome::Switched(Ok(mut tabs)) => {
+                    pending_display_switch = None;
+                    for (i, item) in tabs.iter_mut().enumerate() {
+                        item.index = i as u32;
+                    }
+                    displays = tabs;
+                    session::request_idr();
+                    if let Some(ref win) = window {
+                        win.set_displays(&displays, None);
+                        if let Some(cur) = displays.iter().find(|d| d.current) {
+                            win.show_toast(&format!("已切换至「{}」", cur.title), 1.8);
+                        }
+                    }
+                }
+                StandaloneDisplayOutcome::Switched(Err(err)) => {
+                    pending_display_switch = None;
+                    if let Some(ref win) = window {
+                        win.set_displays(&displays, None);
+                        win.show_toast(&format!("切屏失败：{err}"), 2.4);
+                    }
+                }
+            }
+        }
+
+        if pending_display_switch
+            .is_some_and(|(_, since)| since.elapsed() >= Duration::from_secs(8))
+        {
+            pending_display_switch = None;
+            if let Some(ref win) = window {
+                win.set_displays(&displays, None);
+                win.show_toast("切屏响应超时，已恢复当前屏幕状态", 2.2);
+            }
+        }
+
+        let mut requested_display_index: Option<usize> = None;
+
         if let Some(ref win) = window {
             let mut quit = false;
             for ev in win.poll_events() {
@@ -489,6 +617,9 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                                         if hide {
                                             win.show_toast("已切换桌面直达鼠标", 2.0);
                                         }
+                                    }
+                                    PlayerHotkey::SelectDisplay(idx) => {
+                                        requested_display_index = Some(idx as usize);
                                     }
                                 }
                                 continue;
@@ -644,11 +775,73 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                         }
                         _ => {}
                     },
+                    EV_SELECT_DISPLAY => {
+                        if ev.a >= 0 {
+                            requested_display_index = Some(ev.a as usize);
+                        }
+                    }
                     _ => {}
                 }
             }
             if quit {
                 break;
+            }
+
+            if let Some(target_idx) = requested_display_index {
+                if !displays.is_empty() {
+                    if target_idx >= displays.len() {
+                        if displays.len() <= 1 {
+                            win.show_toast("当前主机仅检测到 1 块屏幕", 1.6);
+                        } else {
+                            win.show_toast(
+                                &format!("当前主机共有 {} 块屏幕", displays.len()),
+                                1.6,
+                            );
+                        }
+                    } else if displays[target_idx].current && pending_display_switch.is_none() {
+                        win.show_toast(
+                            &format!("当前已在「{}」", displays[target_idx].title),
+                            1.4,
+                        );
+                    } else if pending_display_switch.map(|(p, _)| p) != Some(target_idx as u32) {
+                        let target_id = displays[target_idx].id.clone();
+                        pending_display_switch = Some((target_idx as u32, Instant::now()));
+                        win.set_displays(&displays, Some(target_idx as u32));
+                        if let Some(ref mut ipc_bridge) = ipc {
+                            ipc_bridge.send_select_display(target_idx as u32, &target_id);
+                        } else {
+                            let cfg_sw = cfg.clone();
+                            let tx_sw = standalone_disp_tx.clone();
+                            let idx_u32 = target_idx as u32;
+                            thread::spawn(move || {
+                                let res = switch_companion_display_tab(
+                                    &cfg_sw,
+                                    idx_u32,
+                                    &target_id,
+                                    Duration::from_secs(6),
+                                )
+                                .map_err(|e| e.to_string());
+                                let _ = tx_sw.send(StandaloneDisplayOutcome::Switched(res));
+                            });
+                        }
+                    }
+                } else if let Some(ref mut ipc_bridge) = ipc {
+                    ipc_bridge.send_select_display(target_idx as u32, "");
+                } else {
+                    let cfg_sw = cfg.clone();
+                    let tx_sw = standalone_disp_tx.clone();
+                    let idx_u32 = target_idx as u32;
+                    thread::spawn(move || {
+                        let res = switch_companion_display_tab(
+                            &cfg_sw,
+                            idx_u32,
+                            "",
+                            Duration::from_secs(6),
+                        )
+                        .map_err(|e| e.to_string());
+                        let _ = tx_sw.send(StandaloneDisplayOutcome::Switched(res));
+                    });
+                }
             }
 
             let should_hide_host_cursor = win.is_desktop_mouse_mode();
@@ -769,6 +962,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                     rtt_ms: current_rtt_ms(),
                     session_id: cfg.session_id.clone(),
                     auto_fit_stream: ready_auto_fit,
+                    select_display: None,
                 });
             }
         }

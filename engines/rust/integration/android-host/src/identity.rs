@@ -245,8 +245,10 @@ pub struct HostIdentity {
     pub cert_der: CertificateDer<'static>,
     pub cert_signature: Vec<u8>,
     pub fingerprint: String,
-    pub access_password: String,
     pub signing_key: RsaPrivateKey,
+    id_path: PathBuf,
+    key_pem: String,
+    access_password: RwLock<String>,
     resolver: Arc<SingleCertAndKey>,
     paired_path: PathBuf,
     peers: Mutex<Vec<PairedPeer>>,
@@ -337,8 +339,10 @@ impl HostIdentity {
             cert_der,
             cert_signature,
             fingerprint,
-            access_password: id_file.access_password,
             signing_key,
+            id_path,
+            key_pem: id_file.key_pem,
+            access_password: RwLock::new(id_file.access_password),
             resolver,
             paired_path,
             peers: Mutex::new(peers),
@@ -347,13 +351,49 @@ impl HostIdentity {
         })
     }
 
+    pub fn access_password(&self) -> String {
+        self.access_password
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Generates and persists a fresh 6-digit access password, clearing failed backoff lockouts.
+    pub fn rotate_access_password(&self) -> Result<String> {
+        let prev = self.access_password();
+        let mut next = generate_access_password();
+        for _ in 0..8 {
+            if next != prev {
+                break;
+            }
+            next = generate_access_password();
+        }
+        let updated = IdentityFile {
+            unique_id: self.unique_id.clone(),
+            cert_pem: String::from_utf8_lossy(&self.cert_pem).into_owned(),
+            key_pem: self.key_pem.clone(),
+            access_password: next.clone(),
+        };
+        write_json_atomic(&self.id_path, &updated)?;
+        *self
+            .access_password
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = next.clone();
+        self.password_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        Ok(next)
+    }
+
     pub fn verify_access_password(&self, peer_key: &str, candidate: &str) -> bool {
         const MAX_BACKOFF_ENTRIES: usize = 256;
         const IDLE_TTL: Duration = Duration::from_secs(600);
+        let expected = self.access_password();
 
         Self::verify_access_password_inner(
             &self.password_backoff,
-            &self.access_password,
+            &expected,
             peer_key,
             candidate,
             Instant::now(),

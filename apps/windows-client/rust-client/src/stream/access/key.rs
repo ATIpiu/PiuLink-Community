@@ -43,12 +43,21 @@ impl DeviceKey {
             }
         }
         let software = provider(MS_KEY_STORAGE_PROVIDER)?;
-        if let Some(handle) = open(&software, name).map_err(error)? {
-            if let Ok(key) = Self::inspect(handle) {
-                return Ok(key);
+        match open(&software, name) {
+            Ok(Some(handle)) => {
+                if let Ok(key) = Self::inspect(handle) {
+                    return Ok(key);
+                }
+                if let Ok(Some(stale)) = open(&software, name) {
+                    delete_key(stale);
+                }
             }
-            if let Ok(Some(stale)) = open(&software, name) {
-                delete_key(stale);
+            Ok(None) => {}
+            Err(code) => {
+                crate::settings::record_event_detail(
+                    "device_key.open_retry",
+                    format!("software_ksp_open_failed code={:#010x}", code as u32),
+                );
             }
         }
         if let Some(provider) = &platform {
@@ -183,6 +192,15 @@ fn open(provider: &Handle, name: PCWSTR) -> Result<Option<Handle>, HRESULT> {
 }
 
 fn create(provider: &Handle, name: PCWSTR) -> Result<Handle, HRESULT> {
+    create_with_flags(provider, name, NCRYPT_SILENT_FLAG, true)
+}
+
+fn create_with_flags(
+    provider: &Handle,
+    name: PCWSTR,
+    flags: u32,
+    allow_overwrite_retry: bool,
+) -> Result<Handle, HRESULT> {
     let mut handle = 0;
     let code = unsafe {
         NCryptCreatePersistedKey(
@@ -191,11 +209,26 @@ fn create(provider: &Handle, name: PCWSTR) -> Result<Handle, HRESULT> {
             BCRYPT_ECDSA_P256_ALGORITHM,
             name,
             0,
-            NCRYPT_SILENT_FLAG,
+            flags,
         )
     };
     if code == NTE_EXISTS {
-        return open(provider, name)?.ok_or(NTE_NOT_FOUND);
+        if let Some(existing) = open(provider, name)? {
+            return Ok(existing);
+        }
+        if allow_overwrite_retry {
+            crate::settings::record_event_detail(
+                "device_key.recreate",
+                "existing_key_unreadable_overwrite_retry",
+            );
+            return create_with_flags(
+                provider,
+                name,
+                NCRYPT_SILENT_FLAG | NCRYPT_OVERWRITE_KEY_FLAG,
+                false,
+            );
+        }
+        return Err(NTE_NOT_FOUND);
     }
     status(code)?;
     let handle = Handle(handle);
@@ -206,7 +239,24 @@ fn create(provider: &Handle, name: PCWSTR) -> Result<Handle, HRESULT> {
         NCRYPT_ALLOW_SIGNING_FLAG,
     )?;
     match unsafe { NCryptFinalizeKey(handle.0, NCRYPT_SILENT_FLAG) } {
-        NTE_EXISTS => open(provider, name)?.ok_or(NTE_NOT_FOUND),
+        NTE_EXISTS => {
+            if let Some(existing) = open(provider, name)? {
+                return Ok(existing);
+            }
+            if allow_overwrite_retry {
+                crate::settings::record_event_detail(
+                    "device_key.recreate",
+                    "finalize_exists_unreadable_overwrite_retry",
+                );
+                return create_with_flags(
+                    provider,
+                    name,
+                    NCRYPT_SILENT_FLAG | NCRYPT_OVERWRITE_KEY_FLAG,
+                    false,
+                );
+            }
+            Err(NTE_NOT_FOUND)
+        }
         code => status(code).map(|()| handle),
     }
 }

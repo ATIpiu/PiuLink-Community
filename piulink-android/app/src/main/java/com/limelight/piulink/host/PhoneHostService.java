@@ -34,6 +34,8 @@ import org.json.JSONObject;
 import java.io.File;
 import java.util.Iterator;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -166,8 +168,67 @@ public final class PhoneHostService extends Service {
     private volatile String lastError = "";
     private volatile int screenWidth;
     private volatile int screenHeight;
+    private volatile int lastObservedScreenWidth;
+    private volatile int lastObservedScreenHeight;
     private volatile int screenDpi = 320;
     private volatile int screenRefreshHz = 60;
+    private volatile boolean displayListenerRegistered;
+
+    private final ExecutorService reconfigureExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "PiuLink-PhoneHost-Reconfig");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override
+        public void onDisplayAdded(int displayId) { }
+
+        @Override
+        public void onDisplayRemoved(int displayId) { }
+
+        @Override
+        public void onDisplayChanged(int displayId) {
+            if (displayId != Display.DEFAULT_DISPLAY || !hostCoreRunning) {
+                return;
+            }
+            refreshDisplayMetrics();
+            final int nextW = screenWidth;
+            final int nextH = screenHeight;
+            final int nextHz = screenRefreshHz;
+            if (nextW == lastObservedScreenWidth && nextH == lastObservedScreenHeight) {
+                return;
+            }
+            lastObservedScreenWidth = nextW;
+            lastObservedScreenHeight = nextH;
+
+            reconfigureExecutor.execute(() -> {
+                synchronized (captureLock) {
+                    AndroidScreenEncoder enc = screenEncoder;
+                    PiuLinkHostInputService inputService = PiuLinkHostInputService.getInstance();
+                    if (capturing && enc != null) {
+                        // Keep the active session's negotiated canvas intact so client hardware decoders
+                        // never clip mid-stream SPS dimension swaps; VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
+                        // automatically scales and centers the rotated display inside the live canvas,
+                        // while PiuLinkHostInputService un-letterboxes touch/mouse coordinates accurately.
+                        if (inputService != null) {
+                            inputService.updateDisplayGeometry(
+                                    nextW, nextH, enc.getEncodedWidth(), enc.getEncodedHeight());
+                        }
+                        enc.requestKeyFrame();
+                    } else {
+                        if (inputService != null) {
+                            inputService.updateDisplayGeometry(nextW, nextH, nextW, nextH);
+                        }
+                        if (HostNativeBridge.isLoaded()) {
+                            HostNativeBridge.updateScreen(nextW, nextH, nextHz);
+                        }
+                    }
+                }
+                refreshAndBroadcastStatus();
+            });
+        }
+    };
 
     private volatile MediaProjection mediaProjection;
     private volatile AndroidScreenEncoder screenEncoder;
@@ -628,6 +689,19 @@ public final class PhoneHostService extends Service {
 
         lastError = "";
         hostCoreRunning = true;
+        lastObservedScreenWidth = screenWidth;
+        lastObservedScreenHeight = screenHeight;
+        HostNativeBridge.setHevcSupported(AndroidScreenEncoder.supportsHighResHevc());
+
+        try {
+            DisplayManager dm = (DisplayManager) getSystemService(DISPLAY_SERVICE);
+            if (dm != null && !displayListenerRegistered) {
+                dm.registerDisplayListener(displayListener, MAIN_HANDLER);
+                displayListenerRegistered = true;
+            }
+        } catch (Throwable t) {
+            LimeLog.warning("PhoneHostService: registerDisplayListener failed: " + t);
+        }
 
         PiuLinkHostInputService inputService = PiuLinkHostInputService.getInstance();
         if (inputService != null) {
@@ -665,6 +739,15 @@ public final class PhoneHostService extends Service {
     private void stopHostEverything() {
         hostCoreRunning = false;
         MAIN_HANDLER.removeCallbacks(periodicStatusTask);
+        if (displayListenerRegistered) {
+            try {
+                DisplayManager dm = (DisplayManager) getSystemService(DISPLAY_SERVICE);
+                if (dm != null) {
+                    dm.unregisterDisplayListener(displayListener);
+                }
+            } catch (Throwable ignored) { }
+            displayListenerRegistered = false;
+        }
         stopEventPollLoop();
         stopCaptureInternal();
         pendingCaptureConfig = null;
@@ -826,6 +909,15 @@ public final class PhoneHostService extends Service {
                 }
                 break;
             }
+            case "UpdateBitrate": {
+                int kbps = optIntAny(p, 0, "bitrate_kbps", "bitrateKbps", "bitrate");
+                AndroidScreenEncoder enc = screenEncoder;
+                if (enc != null && kbps > 0) {
+                    int clampedKbps = Math.max(500, Math.min(kbps, 200_000));
+                    enc.updateBitrate(clampedKbps * 1000);
+                }
+                break;
+            }
             case "PinRequested": {
                 String info = optStringAny(p, "client_name", "clientName", "client", "peer", "remote_addr", "remoteAddr");
                 pinRequested = true;
@@ -834,6 +926,12 @@ public final class PhoneHostService extends Service {
                 for (StatusListener l : LISTENERS) {
                     MAIN_HANDLER.post(() -> l.onPinRequested(pinClientInfo));
                 }
+                refreshAndBroadcastStatus();
+                break;
+            }
+            case "ApprovalRequested": {
+                String info = optStringAny(p, "client_name", "clientName", "client", "peer");
+                showPinNotification(info == null ? "" : info);
                 refreshAndBroadcastStatus();
                 break;
             }
@@ -970,14 +1068,42 @@ public final class PhoneHostService extends Service {
             }
             if (capturing && screenEncoder != null) {
                 // Android 14+ revokes a MediaProjection token if VirtualDisplay is torn down and recreated.
-                // Reuse the live encoder and immediately force an IDR keyframe for the new session.
+                // Reuse the live encoder, sync bitrate/orientation, and immediately force an IDR keyframe.
+                int nextBitrate = Math.max(500_000, config.bitrateBps);
+                screenEncoder.updateBitrate(nextBitrate);
+                screenEncoder.reconfigureSize(evenDimension(screenWidth), evenDimension(screenHeight));
+                PiuLinkHostInputService inputService = PiuLinkHostInputService.getInstance();
+                if (inputService != null) {
+                    inputService.updateDisplayGeometry(
+                            screenWidth,
+                            screenHeight,
+                            screenEncoder.getEncodedWidth(),
+                            screenEncoder.getEncodedHeight());
+                }
+                if (HostNativeBridge.isLoaded()) {
+                    int fps = Math.max(15, Math.min(config.fps, 120));
+                    HostNativeBridge.updateScreen(
+                            screenEncoder.getEncodedWidth(),
+                            screenEncoder.getEncodedHeight(),
+                            fps);
+                }
                 screenEncoder.requestKeyFrame();
                 return;
             }
             stopCaptureLocked();
 
-            int width = evenDimension(config.width > 0 ? config.width : screenWidth);
-            int height = evenDimension(config.height > 0 ? config.height : screenHeight);
+            int srcW = evenDimension(screenWidth);
+            int srcH = evenDimension(screenHeight);
+            int boundW = evenDimension(config.width > 0 ? config.width : srcW);
+            int boundH = evenDimension(config.height > 0 ? config.height : srcH);
+            if ((srcH > srcW) != (boundH > boundW)) {
+                int tmp = boundW;
+                boundW = boundH;
+                boundH = tmp;
+            }
+            int[] aligned = AndroidScreenEncoder.computeAlignedSize(srcW, srcH, boundW, boundH);
+            int width = aligned[0];
+            int height = aligned[1];
             int fps = Math.max(15, Math.min(config.fps, 120));
             int bitrate = Math.max(500_000, config.bitrateBps);
 
@@ -1011,6 +1137,20 @@ public final class PhoneHostService extends Service {
                     return;
                 }
                 screenEncoder = encoder;
+                PiuLinkHostInputService liveInput = PiuLinkHostInputService.getInstance();
+                if (liveInput != null) {
+                    liveInput.updateDisplayGeometry(
+                            screenWidth,
+                            screenHeight,
+                            encoder.getEncodedWidth(),
+                            encoder.getEncodedHeight());
+                }
+                if (HostNativeBridge.isLoaded()) {
+                    HostNativeBridge.updateScreen(
+                            encoder.getEncodedWidth(),
+                            encoder.getEncodedHeight(),
+                            fps);
+                }
 
                 try {
                     AndroidAudioCapturer capturer = new AndroidAudioCapturer(

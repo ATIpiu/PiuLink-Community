@@ -303,6 +303,8 @@ impl PlaybackHooks for Hooks {
                         pipe_failed = true;
                     }
                 }
+            } else if !pending_drops.is_empty() {
+                stream_bar::push_hot_apply_toast("当前为仅观看模式，无法拖入发送文件");
             }
             let poll_result = pipe.poll(
                 fps,
@@ -320,6 +322,9 @@ impl PlaybackHooks for Hooks {
                     }
                 },
                 |new_fps| applied_fps = Some(new_fps),
+                || unsafe {
+                    InvalidateRect(self.window as HWND, null(), 0);
+                },
             );
             match poll_result {
                 Ok(input) => {

@@ -282,16 +282,19 @@ struct TestWindow(HWND);
 
 impl TestWindow {
     fn new(state: &State) -> Self {
+        static CLASS: OnceLock<()> = OnceLock::new();
         unsafe {
             let instance = GetModuleHandleW(null());
             let class = wide("PiuLinkLocalKeyFixture");
-            let registration = WNDCLASSW {
-                lpfnWndProc: Some(wndproc),
-                hInstance: instance,
-                lpszClassName: class.as_ptr(),
-                ..Default::default()
-            };
-            assert_ne!(RegisterClassW(&registration), 0);
+            CLASS.get_or_init(|| {
+                let registration = WNDCLASSW {
+                    lpfnWndProc: Some(wndproc),
+                    hInstance: instance,
+                    lpszClassName: class.as_ptr(),
+                    ..Default::default()
+                };
+                assert_ne!(RegisterClassW(&registration), 0);
+            });
             let window = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class.as_ptr(),
@@ -351,4 +354,128 @@ fn window_rect(window: HWND) -> (i32, i32, i32, i32) {
     let mut rect = RECT::default();
     assert_ne!(unsafe { GetWindowRect(window, &mut rect) }, 0);
     (rect.left, rect.top, rect.right, rect.bottom)
+}
+
+#[test]
+fn display_switch_hotkeys_and_title_tab_clicks_queue_display_tokens_without_hijacking_ctrl_digits() {
+    use crate::stream_bar::{
+        pl_client_stream_display_finish, pl_client_stream_display_reset,
+        pl_client_stream_display_take, set_display_items_for_test, DisplayItem, DISPLAY_TEST_LOCK,
+    };
+
+    let _guard = DISPLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct ResetOnDrop;
+    impl Drop for ResetOnDrop {
+        fn drop(&mut self) {
+            pl_client_stream_display_reset();
+        }
+    }
+    let _reset = ResetOnDrop;
+    pl_client_stream_display_reset();
+
+    set_display_items_for_test(vec![
+        DisplayItem {
+            token: 1000,
+            desktop: false,
+            current: true,
+            title: "1. DELL U2723QE".to_owned(),
+        },
+        DisplayItem {
+            token: 1001,
+            desktop: false,
+            current: false,
+            title: "2. LG 27GP950".to_owned(),
+        },
+        DisplayItem {
+            token: 1002,
+            desktop: true,
+            current: true,
+            title: "2560 × 1440 · 120 Hz".to_owned(),
+        },
+    ]);
+
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "endpoint": "127.0.0.1",
+        "rtspUrl": "rtspenc://127.0.0.1:48010",
+        "riKey": ([0u8; 16]),
+        "riKeyId": 0,
+        "width": 1280,
+        "height": 720,
+        "fps": 60,
+        "codec": "H.264",
+        "bitrateKbps": 15000,
+        "audioChannels": 2,
+        "displayMode": "windowed",
+        "desktopMouseMode": true,
+        "hdr": false,
+    }))
+    .unwrap();
+    let (sender, received) = mpsc::channel();
+    let mut state = new_state(&config, sender, KeyMap::default(), true);
+    Arc::get_mut(&mut state.controls).unwrap().live_display = true;
+    state.playing.set(true);
+    let window = TestWindow::new(&state);
+    unsafe {
+        SetWindowPos(
+            window.0,
+            null_mut(),
+            0,
+            0,
+            1000,
+            640,
+            SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+        state
+            .chrome
+            .replace(Some(std::rc::Rc::new(Chrome::new(window.0))));
+    }
+
+    // 1. Ordinary Ctrl+2 must NOT be hijacked — it must forward '2' to the remote desktop!
+    event(window.0, WM_KEYDOWN, VK_CONTROL as usize, 1);
+    event(window.0, WM_KEYDOWN, b'2' as usize, 1);
+    event(window.0, WM_KEYUP, b'2' as usize, 1);
+    event(window.0, WM_KEYUP, VK_CONTROL as usize, 1);
+    let forwarded: Vec<_> = received.try_iter().collect();
+    assert_eq!(pl_client_stream_display_take(), 0);
+    assert!(forwarded
+        .iter()
+        .any(|ev| matches!(ev, Input::Key { code: b'2', released: false, .. })));
+
+    // 2. Ctrl+Alt+Shift+2 switches directly to remote screen 2 (token 1001) without forwarding '2'!
+    chord(window.0, b'2');
+    assert_eq!(pl_client_stream_display_take(), 1001);
+    assert!(received
+        .try_iter()
+        .all(|ev| !matches!(ev, Input::Key { code: b'2', .. })));
+    pl_client_stream_display_finish(true);
+
+    // 3. Ctrl+Alt+Shift+1 on already-current screen 1 does not enqueue a redundant switch.
+    chord(window.0, b'1');
+    assert_eq!(pl_client_stream_display_take(), 0);
+
+    // 4. Ctrl+Alt+Shift+5 (out-of-range screen) does not enqueue a switch.
+    chord(window.0, b'5');
+    assert_eq!(pl_client_stream_display_take(), 0);
+
+    // 5. Clicking screen 2's title-bar leaf tab triggers pl_client_stream_display_queue(1001)
+    //    without leaking mouse button events to the remote host.
+    let area = unsafe { client_area(window.0) };
+    let tab2_bounds = {
+        let chrome_ref = state.chrome.borrow();
+        let chrome = chrome_ref.as_ref().unwrap();
+        let captures = crate::stream_bar::capture_display_items();
+        let tabs = chrome.title_tabs_layout(area, true, &captures, None);
+        assert_eq!(tabs.slots.len(), 2);
+        tabs.slots[1].bounds
+    };
+    let click_x = (tab2_bounds.left + tab2_bounds.right) / 2;
+    let click_y = (tab2_bounds.top + tab2_bounds.bottom) / 2;
+    let lparam = ((click_y as usize & 0xffff) << 16) | (click_x as usize & 0xffff);
+    event(window.0, WM_LBUTTONDOWN, 1, lparam as isize);
+    event(window.0, WM_LBUTTONUP, 0, lparam as isize);
+    assert_eq!(pl_client_stream_display_take(), 1001);
+    assert!(received
+        .try_iter()
+        .all(|ev| !matches!(ev, Input::Button { .. })));
+    pl_client_stream_display_finish(true);
 }

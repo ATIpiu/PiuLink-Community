@@ -492,6 +492,56 @@ impl<'a> Invite<'a> {
         format!("https://{}/piulink/", self.authority.to_ascii_lowercase())
     }
 
+    pub(crate) fn room_prefix(&self) -> &str {
+        &self.room[..self.room.len().min(8)]
+    }
+
+    pub(crate) fn has_host_key(&self) -> bool {
+        self.host_key.is_some()
+    }
+
+    pub(crate) fn has_secret(&self) -> bool {
+        self.access_secret.is_some()
+    }
+
+    pub(crate) fn port_hint(&self) -> Option<u16> {
+        self.hints.iter().find_map(|hint| hint.port)
+    }
+
+    pub(crate) fn hint_count(&self) -> usize {
+        self.hints.len()
+    }
+
+    pub(crate) fn hint_kinds(&self) -> Vec<&'static str> {
+        self.hints
+            .iter()
+            .map(|hint| match hint.address {
+                IpAddr::V4(v4) => {
+                    let [first, second, _, _] = v4.octets();
+                    if first == 100 && (64..=127).contains(&second) {
+                        "tailscale"
+                    } else {
+                        "lan_ipv4"
+                    }
+                }
+                IpAddr::V6(_) => "ipv6",
+            })
+            .collect()
+    }
+
+    pub(crate) fn hint_targets(&self) -> Vec<String> {
+        self.hints
+            .iter()
+            .map(|hint| {
+                Endpoint {
+                    host: hint.address.to_string(),
+                    port: hint.port.unwrap_or_else(configured_default_port),
+                }
+                .moonlight_target()
+            })
+            .collect()
+    }
+
     pub(crate) fn verify_route(&self, endpoint: &Endpoint) -> bool {
         server_info(
             &direct_http(Duration::from_secs(3)),

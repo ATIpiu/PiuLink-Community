@@ -48,6 +48,7 @@ pub struct Bridge {
     file: File,
     pending: Vec<u8>,
     outgoing: VecDeque<u8>,
+    initial_playing_synced: bool,
 }
 
 impl Bridge {
@@ -76,6 +77,7 @@ impl Bridge {
             file,
             pending: Vec::new(),
             outgoing: VecDeque::new(),
+            initial_playing_synced: false,
         })
     }
 
@@ -93,11 +95,14 @@ impl Bridge {
         display: bool,
         rate: BitrateTelemetry,
     ) -> io::Result<()> {
-        let request = if display {
+        let request = if display && !first {
             stream_bar::pl_client_stream_display_take()
         } else {
             0
         };
+        if !first {
+            self.initial_playing_synced = true;
+        }
         self.telemetry(fps, first, display, request, Some(rate))
     }
 
@@ -164,11 +169,13 @@ impl Bridge {
         ceiling: i32,
         mut microphone: impl FnMut(MicrophoneStatus),
         mut on_display_fps: impl FnMut(u16),
+        mut on_display_changed: impl FnMut(),
     ) -> io::Result<Option<Input>> {
         self.flush()?;
         if live {
             let request = stream_bar::pl_client_stream_display_take();
-            if request != 0 {
+            if request != 0 || !self.initial_playing_synced {
+                self.initial_playing_synced = true;
                 self.telemetry(fps, false, live, request, None)?;
             }
         }
@@ -239,6 +246,7 @@ impl Bridge {
             if unsafe {
                 stream_bar::pl_client_stream_display_menu_update(message.as_ptr(), message.len())
             } {
+                on_display_changed();
                 continue;
             }
             let mut value = 0;
@@ -264,6 +272,7 @@ impl Bridge {
                     if (15..=480).contains(&value) {
                         on_display_fps(value as u16);
                     }
+                    on_display_changed();
                     None
                 }
                 _ => None,

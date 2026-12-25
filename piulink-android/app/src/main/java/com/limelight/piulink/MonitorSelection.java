@@ -231,9 +231,27 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
             warmPermit.setDaemon(true);
             warmPermit.start();
             long inventoryStarted = android.os.SystemClock.elapsedRealtime();
-            DisplayInventoryClient.Inventory inventory;
+            final DisplayInventoryClient.Inventory inventory;
             try {
-                inventory = DisplayInventoryClient.fetchCached(activity, baseHost, address);
+                DisplayInventoryClient.Inventory loaded;
+                try {
+                    loaded = DisplayInventoryClient.fetchCached(activity, baseHost, address);
+                } catch (java.io.IOException firstError) {
+                    String msg = firstError.getMessage();
+                    if (msg != null && msg.contains("HTTP_403")) {
+                        // Wait briefly for in-flight warmLaunchPermit to finish authorizing this peer on 48011, then retry once.
+                        try {
+                            warmPermit.join(2500L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                        DisplayInventoryClient.invalidate(address);
+                        loaded = DisplayInventoryClient.fetch(activity, baseHost, address);
+                    } else {
+                        throw firstError;
+                    }
+                }
+                inventory = loaded;
                 LimeLog.info("PiuLink launch inventory ready in " +
                         (android.os.SystemClock.elapsedRealtime() - inventoryStarted) + " ms");
             }

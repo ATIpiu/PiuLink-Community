@@ -1,11 +1,11 @@
 ---
 name: piulink-release
-description: PiuLink 全平台统一版本发布标准手册（正向上线流程）。涵盖六端版本同步递增、本地预检、Windows/Android/Linux/macOS/iOS/HarmonyOS 及远程协助助手并行构建、统一 GitHub Release 上传、分块索引生成与离线 Ed25519 签名、官网（VPS + GitHub Pages + README）同步、夸克网盘归档以及用户文档/客服知识库同步。用户要求发布新版本、打包上传、同步官网或夸克网盘时触发。
+description: PiuLink 全平台统一版本发布标准手册（正向上线流程）。涵盖六端版本同步递增、本地预检、Windows/Android/Linux/macOS/iOS/HarmonyOS 及远程协助助手并行构建、统一 GitHub Release 上传、分块索引生成与离线 Ed25519 签名、官网（VPS + GitHub Pages + README）同步、夸克网盘归档、用户文档/客服知识库同步，以及全端同源正式安装包从零覆盖安装验收。用户要求发布新版本、打包上传、同步官网或夸克网盘时触发。
 ---
 
 # PiuLink 全平台标准发布手册
 
-本 Skill 提供 PiuLink 全端纯 Rust 跨平台版本的标准发布路径。按以下 6 个阶段顺序推进，即可一次性完成全平台构建、GitHub Release、增量更新签名、官网发布与夸克网盘归档。
+本 Skill 提供 PiuLink 全端纯 Rust 跨平台版本的标准发布路径。按以下 7 个阶段顺序推进，即可一次性完成全平台构建、GitHub Release、增量更新签名、官网发布、夸克网盘归档与全端同源安装包覆盖安装验收。
 
 ## 环境准备（一次性配齐 PATH）
 
@@ -147,9 +147,42 @@ gh release create vX.Y.Z @files -R ATIpiu/PiuLink-Community --target main --titl
      node tools/archive-quark-release.cjs "work\release-run-X.Y.Z\unified-vX.Y.Z"
      ```
    - 脚本会自动将新版上传至「00 最新版本」，并将旧版安全迁移至「01 历史版本/<平台>」。
-4. **测试机运行态回查与知识库同步**：
-   - 确认本地测试机已更新并运行最新版本：
-     - `mac`：核对 `/Applications/PiuLink.app` `CFBundleShortVersionString` 与 `PiuLinkHost` CPU 占用；
-     - `atipiu-home-lan`：核对 `~/.local/bin/piulink-linux-host --version` 与 `piulink-host.service`；
-     - `M367FC`：核对已安装 APK `versionName`。
+4. **用户文档与客服知识库同步**：
    - 如有功能或界面变化，同步更新 `docs/user-guide/` 与 `../piulink-support/knowledge/`，并部署最新知识库至 `192.168.1.30:~/piulink-support/knowledge/`。
+
+---
+
+## Step 7 — 全端同源正式安装包覆盖安装与运行态验收（必做）
+
+每次发布或提交发布时，**所有已接入平台必须直接取用本次发布同源的正式安装包（`work/release-run-X.Y.Z/unified-vX.Y.Z/`，与上传至 GitHub Release 及 `SHA256SUMS.txt` 完全一致的包），从零开始执行完整覆盖安装**，直接验证最终用户拿到的正式安装包安装与运行链路：
+
+1. **Windows（`ATIPIU-5090` 本机）**：
+   - 直接运行本次发布的 WiX Burn 整合包覆盖安装（含 Host MSI + Client MSI）：
+     ```powershell
+     Start-Process -Wait -FilePath "work\release-run-X.Y.Z\unified-vX.Y.Z\PiuLink-vX.Y.Z-win-x64.exe" -ArgumentList "/install", "/quiet", "/norestart"
+     ```
+   - 如本机当前处于交互验收场景，也可直接启动该安装包完成覆盖安装。完成后核验服务运行状态、安装目录文件版本与主界面显示版本均为 `X.Y.Z`。
+2. **Android（平板 `M367FC`）**：
+   - 直接覆盖安装本次发布的同源正式 APK：
+     ```powershell
+     adb -s 04029091C2A03540 install -r "work\release-run-X.Y.Z\unified-vX.Y.Z\PiuLink-vX.Y.Z-android-arm64-v8a.apk"
+     ```
+   - 核验 `adb -s 04029091C2A03540 shell dumpsys package com.piulink.client`（以实际包名为准）中的 `versionName` 为 `X.Y.Z`、启动无异常。
+3. **macOS（`mac` / `192.168.1.46`）**：
+   - 将本次发布的同源压缩包传至远端，退出旧进程后完整解压并覆盖安装 `/Applications/PiuLink.app`，再按标准 `LaunchAgent` / `open -W /Applications/PiuLink.app` 拉起：
+     ```bash
+     scp "work/release-run-X.Y.Z/unified-vX.Y.Z/PiuLink-vX.Y.Z-macos-arm64-unsigned.zip" mac:/tmp/
+     ssh mac 'set -e; rm -rf /tmp/piulink-install && mkdir -p /tmp/piulink-install; unzip -oq /tmp/PiuLink-vX.Y.Z-macos-arm64-unsigned.zip -d /tmp/piulink-install; pkill -f "/Applications/PiuLink.app" || true; rm -rf /Applications/PiuLink.app; ditto /tmp/piulink-install/PiuLink.app /Applications/PiuLink.app; open -W /Applications/PiuLink.app &'
+     ```
+   - 核对 `/Applications/PiuLink.app/Contents/Info.plist` 的 `CFBundleShortVersionString` 为 `X.Y.Z`，以及 `PiuLinkHost` 进程与 CPU 占用正常。
+4. **Linux（`atipiu-home-lan` / `192.168.1.30`）**：
+   - 将本次发布的同源 `.deb` 安装包传至远端并直接执行覆盖安装：
+     ```bash
+     scp "work/release-run-X.Y.Z/unified-vX.Y.Z/PiuLink-vX.Y.Z-linux-amd64.deb" atipiu-home-lan:/tmp/
+     ssh atipiu-home-lan 'sudo dpkg -i /tmp/PiuLink-vX.Y.Z-linux-amd64.deb && systemctl --user restart piulink-host.service'
+     ```
+   - 核对已安装 deb 包版本（`dpkg-query -W -f='${Version}\n' piulink-suite`）、可执行文件版本及 `piulink-host.service` 运行态均为 `X.Y.Z`。
+5. **iOS / HarmonyOS（当期已发版且设备或模拟器已接入时）**：
+   - 同样直接取用 `unified-vX.Y.Z/` 中的同源 `.ipa` / `.hap` 执行覆盖安装，并核验应用版本与启动状态。
+6. **签收核验**：
+   - 确认所有已接入端的运行态版本号与本次 Release 标签 `vX.Y.Z`、包内校验和（`SHA256SUMS.txt`）完全一致，并在发布结论中逐端列明实际安装的包名、版本号与运行状态。

@@ -53,7 +53,7 @@ final class DesktopRouteSelector {
                 if (now >= deadline || (alternate != null && (remaining == 0 || now >= lanDeadline)))
                     return alternate;
                 if (invite != null && (remaining == 0 || now >= punchAt)) {
-                    com.limelight.LimeLog.warning("[route-probe] submitting invite elapsedMs=" +
+                    com.limelight.LimeLog.info("[route-probe] submitting invite elapsedMs=" +
                             TimeUnit.NANOSECONDS.toMillis(now - start) + " remainingDirect=" + remaining);
                     completed.submit(invite);
                     invite = null;
@@ -68,7 +68,7 @@ final class DesktopRouteSelector {
                     ComputerDetails peer = reply.get();
                     if (peer != null) {
                         if (preferredLan.isEmpty() || preferredLan.contains(peer.activeAddress)) {
-                            com.limelight.LimeLog.warning("[route-probe] winner selected elapsedMs=" +
+                            com.limelight.LimeLog.info("[route-probe] winner selected elapsedMs=" +
                                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
                             return peer;
                         }
@@ -81,7 +81,7 @@ final class DesktopRouteSelector {
                             " err=" + (cause == null ? unavailable.getMessage() : cause.getClass().getSimpleName() + ": " + cause.getMessage()));
                 }
             }
-            com.limelight.LimeLog.warning("[route-probe] finished alternate=" + (alternate != null) +
+            com.limelight.LimeLog.info("[route-probe] finished alternate=" + (alternate != null) +
                     " totalMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
             return alternate;
         } finally {

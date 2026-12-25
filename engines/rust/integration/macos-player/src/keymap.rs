@@ -11,12 +11,14 @@ pub enum PlayerHotkey {
     ToggleStats,
     ToggleFullscreen,
     ToggleMouseCapture,
+    /// 0-based remote display index (`0..=8` for `Ctrl+Option+Shift+1..9`).
+    SelectDisplay(u8),
 }
 
-/// Detect Ctrl+Alt+Shift+{Q,S,F,Z} player hotkeys from macOS virtual keycodes.
+/// Detect `Ctrl+Option+Shift+{Q,S,F,Z,1..9}` player hotkeys from macOS virtual keycodes.
 pub fn detect_hotkey(keycode: u16, modifiers: i32) -> Option<PlayerHotkey> {
     let required = MOD_CTRL | MOD_ALT | MOD_SHIFT;
-    if (modifiers & required) != required {
+    if (modifiers & required) != required || (modifiers & MOD_META) != 0 {
         return None;
     }
     match keycode {
@@ -24,6 +26,15 @@ pub fn detect_hotkey(keycode: u16, modifiers: i32) -> Option<PlayerHotkey> {
         0x01 => Some(PlayerHotkey::ToggleStats),        // kVK_ANSI_S
         0x03 => Some(PlayerHotkey::ToggleFullscreen),   // kVK_ANSI_F
         0x06 => Some(PlayerHotkey::ToggleMouseCapture), // kVK_ANSI_Z
+        0x12 | 0x53 => Some(PlayerHotkey::SelectDisplay(0)), // kVK_ANSI_1 / Keypad1
+        0x13 | 0x54 => Some(PlayerHotkey::SelectDisplay(1)), // kVK_ANSI_2 / Keypad2
+        0x14 | 0x55 => Some(PlayerHotkey::SelectDisplay(2)), // kVK_ANSI_3 / Keypad3
+        0x15 | 0x56 => Some(PlayerHotkey::SelectDisplay(3)), // kVK_ANSI_4 / Keypad4
+        0x17 | 0x57 => Some(PlayerHotkey::SelectDisplay(4)), // kVK_ANSI_5 / Keypad5
+        0x16 | 0x58 => Some(PlayerHotkey::SelectDisplay(5)), // kVK_ANSI_6 / Keypad6
+        0x1A | 0x59 => Some(PlayerHotkey::SelectDisplay(6)), // kVK_ANSI_7 / Keypad7
+        0x1C | 0x5B => Some(PlayerHotkey::SelectDisplay(7)), // kVK_ANSI_8 / Keypad8
+        0x19 | 0x5C => Some(PlayerHotkey::SelectDisplay(8)), // kVK_ANSI_9 / Keypad9
         _ => None,
     }
 }
@@ -169,5 +180,39 @@ mod tests {
         assert_eq!(detect_hotkey(0x03, mods), Some(PlayerHotkey::ToggleFullscreen));
         assert_eq!(detect_hotkey(0x06, mods), Some(PlayerHotkey::ToggleMouseCapture));
         assert_eq!(detect_hotkey(0x0C, MOD_CTRL), None);
+    }
+
+    #[test]
+    fn detects_ctrl_option_shift_display_hotkeys_1_to_9_without_hijacking_regular_chords() {
+        let mods = MOD_CTRL | MOD_ALT | MOD_SHIFT;
+        let top_row = [
+            (0x12u16, 0u8),
+            (0x13, 1),
+            (0x14, 2),
+            (0x15, 3),
+            (0x17, 4),
+            (0x16, 5),
+            (0x1A, 6),
+            (0x1C, 7),
+            (0x19, 8),
+        ];
+        for (kc, expected_idx) in top_row {
+            assert_eq!(
+                detect_hotkey(kc, mods),
+                Some(PlayerHotkey::SelectDisplay(expected_idx))
+            );
+            // Regular remote shortcuts must pass straight through to the remote desktop.
+            assert_eq!(detect_hotkey(kc, 0), None);
+            assert_eq!(detect_hotkey(kc, MOD_CTRL), None);
+            assert_eq!(detect_hotkey(kc, MOD_ALT), None);
+            assert_eq!(detect_hotkey(kc, MOD_META), None);
+            assert_eq!(detect_hotkey(kc, MOD_CTRL | MOD_SHIFT), None);
+            assert_eq!(detect_hotkey(kc, mods | MOD_META), None);
+        }
+        // Numpad 1..9 also map cleanly when Ctrl+Option+Shift are held.
+        assert_eq!(detect_hotkey(0x53, mods), Some(PlayerHotkey::SelectDisplay(0)));
+        assert_eq!(detect_hotkey(0x5C, mods), Some(PlayerHotkey::SelectDisplay(8)));
+        // Digit 0 is not a 1..9 screen hotkey.
+        assert_eq!(detect_hotkey(0x1D, mods), None);
     }
 }

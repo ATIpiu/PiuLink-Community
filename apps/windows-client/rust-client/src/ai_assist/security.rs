@@ -136,6 +136,88 @@ fn is_safe_host_or_ip(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-'))
 }
 
+fn is_safe_saved_host_selector(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= 253
+        && !target.starts_with('-')
+        && !target.contains("://")
+        && !target.contains(['/', '\\', '%', '?', '#'])
+        && target
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | ':' | '-' | '_' | ' ' | '[' | ']'))
+}
+
+fn parse_safe_prefs_set_options(opts: &[String]) -> Result<Vec<String>, &'static str> {
+    if opts.is_empty() || opts.len() % 2 != 0 {
+        return Err("prefs set requires --option value pairs");
+    }
+    let mut out = Vec::with_capacity(opts.len());
+    let mut i = 0;
+    while i < opts.len() {
+        let flag = opts[i].as_str();
+        let val = opts[i + 1].as_str();
+        match flag {
+            "--codec" => {
+                if !matches!(
+                    val.to_ascii_lowercase().as_str(),
+                    "auto" | "h264" | "h.264" | "hevc" | "av1"
+                ) {
+                    return Err("invalid --codec value");
+                }
+            }
+            "--hdr" | "--vsync" | "--clipboard" | "--desktop-mouse" | "--play-audio-on-host" => {
+                if !matches!(val, "on" | "off") {
+                    return Err("invalid toggle value (must be on or off)");
+                }
+            }
+            "--auto-bitrate" => {
+                if !matches!(val, "balanced" | "stable" | "quality") {
+                    return Err("invalid --auto-bitrate preference");
+                }
+            }
+            "--display-mode" => {
+                if !matches!(val, "windowed" | "fullscreen" | "borderless") {
+                    return Err("invalid --display-mode value");
+                }
+            }
+            "--resolution" => {
+                let valid = matches!(val, "match_client" | "match_host")
+                    || val.split_once('x').is_some_and(|(w, h)| {
+                        w.parse::<u32>().is_ok_and(|v| (320..=8192).contains(&v) && v % 2 == 0)
+                            && h.parse::<u32>()
+                                .is_ok_and(|v| (240..=8192).contains(&v) && v % 2 == 0)
+                    });
+                if !valid {
+                    return Err("invalid --resolution value");
+                }
+            }
+            "--fps" => {
+                if !val.parse::<u16>().is_ok_and(|n| (15..=480).contains(&n)) {
+                    return Err("invalid --fps value");
+                }
+            }
+            "--bitrate" => {
+                if !val
+                    .parse::<u32>()
+                    .is_ok_and(|n| (500..=500_000).contains(&n))
+                {
+                    return Err("invalid --bitrate value");
+                }
+            }
+            "--audio" => {
+                if !matches!(val, "stereo" | "5.1-surround" | "7.1-surround") {
+                    return Err("invalid --audio value");
+                }
+            }
+            _ => return Err("unsupported prefs set option"),
+        }
+        out.push(flag.to_string());
+        out.push(val.to_string());
+        i += 2;
+    }
+    Ok(out)
+}
+
 fn parse_optional_lines_and_json(rest: &[String], max_lines: u16) -> Result<Vec<String>, &'static str> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -239,11 +321,57 @@ fn parse_allowlisted_command(command: &str) -> Result<(AllowlistedCommand, Comma
             let sub = raw_sub.to_ascii_lowercase();
             let rest = &clean_args[1..];
             let (mut tail, min_risk) = match sub.as_str() {
-                "status" | "doctor" | "check" | "summary" | "port" | "version" | "--version" | "help" | "--help" => {
+                "doctor" | "check" | "summary" => {
+                    if rest.len() > 1 || (rest.len() == 1 && rest[0] != "--strict-exit") {
+                        return Err("unsupported piulink-host flag");
+                    }
+                    (rest.to_vec(), CommandRisk::ReadOnly)
+                }
+                "status" | "port" | "version" | "--version" | "help" | "--help" => {
                     if !rest.is_empty() {
                         return Err("unsupported piulink-host flag");
                     }
                     (Vec::new(), CommandRisk::ReadOnly)
+                }
+                "lease" => {
+                    if rest.len() > 1 {
+                        return Err("too many lease arguments");
+                    }
+                    let action = rest.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "status".to_string());
+                    let risk = match action.as_str() {
+                        "status" => CommandRisk::ReadOnly,
+                        "reset" => CommandRisk::Service,
+                        _ => return Err("unsupported lease action"),
+                    };
+                    (vec![action], risk)
+                }
+                "prefs" => {
+                    if rest.is_empty() || (rest.len() == 1 && rest[0].eq_ignore_ascii_case("show")) {
+                        (vec!["show".to_string()], CommandRisk::ReadOnly)
+                    } else {
+                        return Err("unsupported host prefs arguments");
+                    }
+                }
+                "invite" => {
+                    if rest.is_empty() || (rest.len() == 1 && rest[0].eq_ignore_ascii_case("status")) {
+                        (vec!["status".to_string()], CommandRisk::ReadOnly)
+                    } else {
+                        return Err("unsupported host invite arguments");
+                    }
+                }
+                "devices" => {
+                    if rest.is_empty() || (rest.len() == 1 && rest[0].eq_ignore_ascii_case("list")) {
+                        (vec!["list".to_string()], CommandRisk::ReadOnly)
+                    } else {
+                        return Err("unsupported host devices arguments");
+                    }
+                }
+                "approvals" => {
+                    if rest.is_empty() || (rest.len() == 1 && rest[0].eq_ignore_ascii_case("status")) {
+                        (vec!["status".to_string()], CommandRisk::ReadOnly)
+                    } else {
+                        return Err("unsupported host approvals arguments");
+                    }
                 }
                 "displays" | "stream-log" => {
                     (parse_optional_lines_and_json(rest, 300)?, CommandRisk::ReadOnly)
@@ -319,12 +447,89 @@ fn parse_allowlisted_command(command: &str) -> Result<(AllowlistedCommand, Comma
             let sub = raw_sub.to_ascii_lowercase();
             let rest = &clean_args[1..];
             let (mut tail, min_risk) = match sub.as_str() {
-                "status" | "doctor" | "diagnose" | "tunnel" | "stream-stats" | "hosts"
+                "status" | "diagnose" | "tunnel" | "stream-stats" | "hosts"
                 | "discover" | "version" | "--version" => {
                     if !rest.is_empty() {
                         return Err("unsupported piulink flag");
                     }
                     (Vec::new(), CommandRisk::ReadOnly)
+                }
+                "doctor" => {
+                    if rest.len() > 1 {
+                        return Err("too many doctor arguments");
+                    }
+                    if let Some(flag) = rest.first() {
+                        if flag != "--strict-exit" {
+                            return Err("unsupported doctor flag");
+                        }
+                        (vec![flag.clone()], CommandRisk::ReadOnly)
+                    } else {
+                        (Vec::new(), CommandRisk::ReadOnly)
+                    }
+                }
+                "routes" => {
+                    let mut out = Vec::new();
+                    let mut host_seen = false;
+                    let mut probe_seen = false;
+                    for tok in rest {
+                        if tok == "--probe-all" {
+                            if probe_seen {
+                                return Err("duplicate --probe-all flag");
+                            }
+                            probe_seen = true;
+                            out.push(tok.clone());
+                        } else if !tok.starts_with('-') && !host_seen {
+                            if !is_safe_saved_host_selector(tok) {
+                                return Err("invalid routes host target");
+                            }
+                            host_seen = true;
+                            out.push(tok.clone());
+                        } else {
+                            return Err("unsupported routes argument");
+                        }
+                    }
+                    (out, CommandRisk::ReadOnly)
+                }
+                "prefs" => {
+                    if rest.is_empty() {
+                        (vec!["show".to_string()], CommandRisk::ReadOnly)
+                    } else {
+                        let action = rest[0].to_ascii_lowercase();
+                        let action_rest = &rest[1..];
+                        match action.as_str() {
+                            "show" => {
+                                if action_rest.len() > 1 {
+                                    return Err("too many prefs show arguments");
+                                }
+                                let mut out = vec!["show".to_string()];
+                                if let Some(target) = action_rest.first() {
+                                    if !is_safe_saved_host_selector(target) {
+                                        return Err("invalid prefs host target");
+                                    }
+                                    out.push(target.clone());
+                                }
+                                (out, CommandRisk::ReadOnly)
+                            }
+                            "reset" => {
+                                if action_rest.len() != 1 || !is_safe_saved_host_selector(&action_rest[0]) {
+                                    return Err("prefs reset requires a single saved host target");
+                                }
+                                (
+                                    vec!["reset".to_string(), action_rest[0].clone()],
+                                    CommandRisk::Config,
+                                )
+                            }
+                            "set" => {
+                                if action_rest.len() < 3 || !is_safe_saved_host_selector(&action_rest[0]) {
+                                    return Err("prefs set requires a saved host target and stream options");
+                                }
+                                let mut out = vec!["set".to_string(), action_rest[0].clone()];
+                                out.extend(parse_safe_prefs_set_options(&action_rest[1..])?);
+                                (out, CommandRisk::Config)
+                            }
+                            _ => return Err("unsupported prefs subcommand"),
+                        }
+                    }
                 }
                 "qos-probe" => {
                     if rest.len() > 1 {
@@ -1268,5 +1473,54 @@ LAN 192.168.1.30 and loopback 127.0.0.1 and WAN 47.93.41.226"#;
             "timeout cleanup took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn allows_doctor_strict_routes_and_prefs_while_blocking_invite_secrets_and_mcp() {
+        assert_eq!(
+            validate_single_line_command("piulink doctor --strict-exit --json"),
+            Ok(CommandRisk::ReadOnly)
+        );
+        assert_eq!(
+            validate_single_line_command("piulink routes --probe-all --json"),
+            Ok(CommandRisk::ReadOnly)
+        );
+        assert_eq!(
+            validate_single_line_command("piulink routes DeskPC --probe-all --json"),
+            Ok(CommandRisk::ReadOnly)
+        );
+        assert_eq!(
+            validate_single_line_command("piulink prefs show --json"),
+            Ok(CommandRisk::ReadOnly)
+        );
+        assert_eq!(
+            validate_single_line_command("piulink prefs show \"客厅电脑\" --json"),
+            Ok(CommandRisk::ReadOnly)
+        );
+        assert_eq!(
+            validate_single_line_command(
+                "piulink prefs set DeskPC --codec hevc --hdr off --auto-bitrate stable --fps 60 --json"
+            ),
+            Ok(CommandRisk::Config)
+        );
+        assert_eq!(
+            validate_single_line_command("piulink prefs reset DeskPC --json"),
+            Ok(CommandRisk::Config)
+        );
+
+        // Must never allow invite secret links, password flags, or persistent mcp server mode in AI assist.
+        assert!(validate_single_line_command(
+            "piulink parse-invite https://example.org/piulink/join#secret --json"
+        )
+        .is_err());
+        assert!(validate_single_line_command(
+            "piulink routes https://example.org/piulink/join#secret --json"
+        )
+        .is_err());
+        assert!(validate_single_line_command(
+            "piulink prefs set DeskPC --password secret --json"
+        )
+        .is_err());
+        assert!(validate_single_line_command("piulink mcp").is_err());
     }
 }

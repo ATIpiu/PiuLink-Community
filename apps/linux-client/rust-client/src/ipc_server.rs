@@ -94,12 +94,103 @@ struct ServerState {
     token: String,
     smoke_mode: bool,
     verify_all_buttons: bool,
-    players: PlayerManager,
+    players: Arc<PlayerManager>,
     active_p2p_tunnels: Mutex<HashMap<String, p2p_tunnel::P2pTunnelHandle>>,
     file_queue: Arc<FileQueueWorker>,
     picker_tokens: Mutex<HashMap<String, PathBuf>>,
     smoke_ack: Arc<Mutex<Option<SmokeAck>>>,
     on_smoke_ack: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+}
+
+fn build_set_displays_ipc_payload(
+    inv: &piulink_client_app::CompanionInventory,
+    active_device_id: Option<&str>,
+    active_index_override: Option<i32>,
+) -> Value {
+    let mut sorted: Vec<_> = inv.displays.iter().collect();
+    sorted.sort_by_key(|d| d.capture_index);
+    let any_selected = sorted.iter().any(|d| d.is_selected);
+    let items: Vec<Value> = sorted
+        .iter()
+        .enumerate()
+        .map(|(pos, d)| {
+            let idx = i32::try_from(d.capture_index).unwrap_or(pos as i32);
+            let current = if let Some(sel_idx) = active_index_override {
+                idx == sel_idx
+            } else if let Some(sel_id) = active_device_id.filter(|s| !s.is_empty()) {
+                d.device_id.eq_ignore_ascii_case(sel_id)
+            } else if any_selected {
+                d.is_selected
+            } else {
+                d.is_primary || pos == 0
+            };
+            json!({
+                "index": idx,
+                "title": d.name,
+                "primary": d.is_primary,
+                "current": current,
+                "virtual": d.is_virtual,
+                "width": d.width,
+                "height": d.height,
+            })
+        })
+        .collect();
+    json!({
+        "protocolVersion": 1,
+        "command": "setDisplays",
+        "displays": items,
+    })
+}
+
+fn push_remote_displays_snapshot_async(
+    players: Arc<PlayerManager>,
+    session_id: String,
+    host: String,
+    companion_port: u16,
+    identity: gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
+    active_device_id: Option<String>,
+    active_index_override: Option<i32>,
+) {
+    thread::spawn(move || {
+        let timeout = Duration::from_secs(6);
+        let inv = companion::fetch_companion_displays_http_mtls(
+            &host,
+            companion_port,
+            &identity,
+            pinned_fp,
+            timeout,
+        )
+        .or_else(|_| {
+            companion::fetch_companion_displays_mtls(
+                &host,
+                companion_port,
+                &identity,
+                pinned_fp,
+                timeout,
+            )
+        });
+        let Ok(inv) = inv else {
+            return;
+        };
+        let payload = build_set_displays_ipc_payload(
+            &inv,
+            active_device_id.as_deref(),
+            active_index_override,
+        );
+        // Retry briefly while player connects its Unix IPC socket on startup
+        for attempt in 0..8 {
+            if players
+                .send_stream_ipc_command(Some(&session_id), &payload)
+                .is_ok()
+            {
+                break;
+            }
+            if attempt < 7 {
+                thread::sleep(Duration::from_millis(120));
+            }
+        }
+    });
 }
 
 fn ct_token_eq(provided: &str, expected: &str) -> bool {
@@ -269,7 +360,7 @@ pub fn start_ipc_server_with_options(
     let on_smoke_ack: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> = Arc::new(Mutex::new(None));
 
     let file_queue = Arc::new(FileQueueWorker::default());
-    let players = PlayerManager::new();
+    let players = Arc::new(PlayerManager::new());
     let drop_paths = paths.clone();
     let drop_queue = Arc::clone(&file_queue);
     players.set_drop_handler(Arc::new(move |ev| {
@@ -368,6 +459,7 @@ pub fn start_ipc_server_with_options(
     }));
 
     let display_paths = paths.clone();
+    let display_players = Arc::clone(&players);
     players.set_display_select_handler(Arc::new(move |ev| {
         let Ok(reg) = load_registry(&display_paths) else {
             return;
@@ -388,10 +480,10 @@ pub fn start_ipc_server_with_options(
         let Some(rec) = rec else {
             return;
         };
-        let Some(host) = rec.preferred_address() else {
+        let Some(host) = rec.preferred_address().map(str::to_owned) else {
             return;
         };
-        if local_host::is_self_host_address(host) {
+        if local_host::is_self_host_address(&host) {
             return;
         }
         let Ok(pinned_fp) = crate::require_pinned_host_fp(rec) else {
@@ -404,8 +496,8 @@ pub fn start_ipc_server_with_options(
             return;
         };
         let companion_port = rec.companion_port.unwrap_or(DEFAULT_COMPANION_PORT);
-        if let Err(err) = companion::select_host_display_by_index(
-            host,
+        match companion::select_host_display_by_index(
+            &host,
             companion_port,
             &identity,
             pinned_fp,
@@ -413,10 +505,33 @@ pub fn start_ipc_server_with_options(
             ev.display_index,
             Duration::from_secs(8),
         ) {
-            crate::append_client_log(&format!(
-                "display-select[{}] idx={} failed: {err}",
-                ev.session_id, ev.display_index
-            ));
+            Ok(selected_device_id) => {
+                push_remote_displays_snapshot_async(
+                    Arc::clone(&display_players),
+                    ev.session_id.clone(),
+                    host,
+                    companion_port,
+                    identity,
+                    pinned_fp,
+                    Some(selected_device_id),
+                    Some(ev.display_index),
+                );
+            }
+            Err(err) => {
+                crate::append_client_log(&format!(
+                    "display-select[{}] idx={} failed: {err}",
+                    ev.session_id, ev.display_index
+                ));
+                let _ = display_players.send_stream_ipc_command(
+                    Some(&ev.session_id),
+                    &json!({
+                        "protocolVersion": 1,
+                        "error": "control_failed",
+                        "command": "selectDisplay",
+                        "detail": "host declined display switch",
+                    }),
+                );
+            }
         }
     }));
 
@@ -1215,6 +1330,16 @@ fn dispatch_api(
             let session = state
                 .players
                 .launch_for_host(&cfg, Some(uuid.to_string()))?;
+            push_remote_displays_snapshot_async(
+                Arc::clone(&state.players),
+                session.session_id.clone(),
+                host.to_string(),
+                companion_port,
+                identity,
+                pinned_fp,
+                prefs.preferred_display_id.clone(),
+                None,
+            );
             Ok(serde_json::to_value(session)?)
         }
         "stream/sessions" => {
@@ -2613,7 +2738,7 @@ mod tests {
             token: "test-token".to_string(),
             smoke_mode: false,
             verify_all_buttons: false,
-            players: PlayerManager::new(),
+            players: Arc::new(PlayerManager::new()),
             active_p2p_tunnels: Mutex::new(HashMap::new()),
             file_queue: Arc::new(FileQueueWorker::default()),
             picker_tokens: Mutex::new(HashMap::new()),

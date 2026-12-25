@@ -29,6 +29,8 @@ pub enum PlayerHotkey {
     ToggleStats,
     ToggleFullscreen,
     ToggleMouseCapture,
+    /// Switches to the 1-based remote display slot (`1..=9`).
+    SelectDisplay(u8),
 }
 
 /// Converts X11 `state` bitmask into Moonlight modifier flags.
@@ -63,6 +65,17 @@ pub fn detect_hotkey(keysym: u32, modifiers: u8) -> Option<PlayerHotkey> {
         0x0073 | 0x0053 => Some(PlayerHotkey::ToggleStats),        // s / S
         0x0066 | 0x0046 => Some(PlayerHotkey::ToggleFullscreen),   // f / F
         0x007A | 0x005A | 0x006D | 0x004D => Some(PlayerHotkey::ToggleMouseCapture), // z / Z / m / M
+        0x0031..=0x0039 => Some(PlayerHotkey::SelectDisplay((keysym - 0x0030) as u8)), // 1..=9
+        0xFFB1..=0xFFB9 => Some(PlayerHotkey::SelectDisplay((keysym - 0xFFB0) as u8)), // KP_1..=KP_9
+        0x0021 => Some(PlayerHotkey::SelectDisplay(1)), // ! (Shift+1)
+        0x0040 => Some(PlayerHotkey::SelectDisplay(2)), // @ (Shift+2)
+        0x0023 => Some(PlayerHotkey::SelectDisplay(3)), // # (Shift+3)
+        0x0024 => Some(PlayerHotkey::SelectDisplay(4)), // $ (Shift+4)
+        0x0025 => Some(PlayerHotkey::SelectDisplay(5)), // % (Shift+5)
+        0x005E => Some(PlayerHotkey::SelectDisplay(6)), // ^ (Shift+6)
+        0x0026 => Some(PlayerHotkey::SelectDisplay(7)), // & (Shift+7)
+        0x002A => Some(PlayerHotkey::SelectDisplay(8)), // * (Shift+8)
+        0x0028 => Some(PlayerHotkey::SelectDisplay(9)), // ( (Shift+9)
         _ => None,
     }
 }
@@ -213,6 +226,32 @@ mod tests {
         assert_eq!(detect_hotkey(b'q' as u32, MODIFIER_CTRL), None);
         assert_eq!(detect_hotkey(0xFFC8, 0), Some(PlayerHotkey::ToggleFullscreen));
         assert_eq!(detect_hotkey(0xFFC8, MODIFIER_CTRL), None);
+
+        for slot in 1u8..=9 {
+            assert_eq!(
+                detect_hotkey(u32::from(b'0' + slot), chord),
+                Some(PlayerHotkey::SelectDisplay(slot))
+            );
+            assert_eq!(
+                detect_hotkey(0xFFB0 + u32::from(slot), chord),
+                Some(PlayerHotkey::SelectDisplay(slot))
+            );
+            // Must NOT hijack ordinary Ctrl+1..9 or Ctrl+Shift+1..9 on the remote desktop
+            assert_eq!(detect_hotkey(u32::from(b'0' + slot), MODIFIER_CTRL), None);
+            assert_eq!(
+                detect_hotkey(u32::from(b'0' + slot), MODIFIER_CTRL | MODIFIER_SHIFT),
+                None
+            );
+        }
+        assert_eq!(detect_hotkey(b'0' as u32, chord), None);
+        assert_eq!(
+            detect_hotkey(b'!' as u32, chord),
+            Some(PlayerHotkey::SelectDisplay(1))
+        );
+        assert_eq!(
+            detect_hotkey(b'(' as u32, chord),
+            Some(PlayerHotkey::SelectDisplay(9))
+        );
     }
 
     #[test]

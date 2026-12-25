@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
@@ -114,16 +114,12 @@ impl<'a> Coordinator<'a> {
         match self.request(payload, deadline, cancel) {
             Ok(state) => {
                 if let Some(enc) = state.encoded_video.filter(|m| m.encoded()) {
-                    if let Some(profile_id) = self.profile_id {
-                        crate::devices::persist_live_stream_mode(
-                            profile_id,
-                            enc.width,
-                            enc.height,
-                            Some(enc.fps),
-                            None,
-                        );
-                    }
+                    // Do not overwrite the saved device resolution with transient auto-fit viewport sizes.
                     let _ = acknowledge(pipe, i32::from(enc.fps), cancel);
+                }
+                if !self.initial_attempted {
+                    self.initial_attempted = true;
+                    let _ = self.refresh(pipe, cancel);
                 }
             }
             Err(err) => {
@@ -153,7 +149,11 @@ impl<'a> Coordinator<'a> {
             }
         };
         let mut captures = live_captures(&state, &inventory);
-        captures.sort_by_key(|capture| !capture.current);
+        captures.sort_by(|left, right| {
+            left.index
+                .cmp(&right.index)
+                .then_with(|| left.id.cmp(right.id))
+        });
         self.entries.clear();
         let mut rows = Vec::new();
         for capture in captures.into_iter().take(32) {
@@ -459,7 +459,7 @@ fn handle_with<O: LiveControlOps>(ops: &mut O, request: i32, menu: bool) -> Resu
         };
     }
     let result = ops.apply(request);
-    if menu && (result.is_ok() || request >= FIRST_TOKEN) {
+    if (menu || request >= FIRST_TOKEN) && (result.is_ok() || request >= FIRST_TOKEN) {
         if let Err(err) = ops.refresh() {
             ops.log_warn(&format!(
                 "live display menu post-apply refresh failed (request={request}): {err}"
@@ -725,6 +725,8 @@ mod tests {
         initial_attempted: bool,
         refresh_result: Result<bool, String>,
         apply_result: Result<Option<u16>, String>,
+        refresh_calls: usize,
+        apply_calls: Vec<i32>,
         acks: Vec<i32>,
         warnings: Vec<String>,
     }
@@ -737,9 +739,11 @@ mod tests {
             self.initial_attempted = true;
         }
         fn refresh(&mut self) -> Result<bool, String> {
+            self.refresh_calls += 1;
             self.refresh_result.clone()
         }
         fn apply(&self, _request: i32) -> Result<Option<u16>, String> {
+            self.refresh_result.as_ref().ok();
             self.apply_result.clone()
         }
         fn ack(&mut self, code: i32) -> Result<(), String> {
@@ -757,11 +761,14 @@ mod tests {
             initial_attempted: false,
             refresh_result: Err("refresh exploded".to_string()),
             apply_result: Ok(None),
+            refresh_calls: 0,
+            apply_calls: Vec::new(),
             acks: Vec::new(),
             warnings: Vec::new(),
         };
         let err = handle_with(&mut ops, -1, true).unwrap_err();
         assert!(ops.initial_attempted);
+        assert_eq!(ops.refresh_calls, 1);
         assert_eq!(ops.acks, vec![0]);
         assert_eq!(err, "refresh exploded");
         assert!(ops.warnings.iter().any(|w| w.contains("refresh exploded")));
@@ -773,10 +780,13 @@ mod tests {
             initial_attempted: true,
             refresh_result: Err("post-refresh failed".to_string()),
             apply_result: Ok(Some(120)),
+            refresh_calls: 0,
+            apply_calls: Vec::new(),
             acks: Vec::new(),
             warnings: Vec::new(),
         };
         let err = handle_with(&mut ops, 120, true).unwrap_err();
+        assert_eq!(ops.refresh_calls, 1);
         assert_eq!(ops.acks, vec![120]);
         assert_eq!(err, "post-refresh failed");
         assert!(ops.warnings.iter().any(|w| w.contains("post-refresh failed")));
@@ -788,12 +798,109 @@ mod tests {
             initial_attempted: true,
             refresh_result: Ok(true),
             apply_result: Err("host rejected mode".to_string()),
+            refresh_calls: 0,
+            apply_calls: Vec::new(),
             acks: Vec::new(),
             warnings: Vec::new(),
         };
         handle_with(&mut ops, FIRST_TOKEN, true)
             .expect("transient apply failure should ack and keep control loop alive");
+        assert_eq!(ops.refresh_calls, 1);
         assert_eq!(ops.acks, vec![0]);
         assert!(ops.warnings.iter().any(|w| w.contains("host rejected mode")));
+    }
+
+    #[test]
+    fn startup_telemetry_pushes_initial_snapshot_and_capture_switch_refreshes_snapshot() {
+        let mut ops = MockOps {
+            initial_attempted: false,
+            refresh_result: Ok(true),
+            apply_result: Ok(Some(60)),
+            refresh_calls: 0,
+            apply_calls: Vec::new(),
+            acks: Vec::new(),
+            warnings: Vec::new(),
+        };
+        // 1. Initial playing telemetry (request == 0, menu == true) eagerly pushes displayMenuSnapshot
+        //    without waiting for the user to open the stream control menu.
+        handle_with(&mut ops, 0, true).unwrap();
+        assert!(ops.initial_attempted);
+        assert_eq!(ops.refresh_calls, 1);
+        assert!(ops.acks.is_empty());
+
+        // Subsequent idle heartbeats do not redundantly re-query the host.
+        handle_with(&mut ops, 0, true).unwrap();
+        assert_eq!(ops.refresh_calls, 1);
+
+        // 2. Switching capture display (request >= FIRST_TOKEN) applies and immediately refreshes
+        //    displayMenuSnapshot so the player's active tab updates in sync.
+        handle_with(&mut ops, FIRST_TOKEN + 1, true).unwrap();
+        assert_eq!(ops.refresh_calls, 2);
+        assert_eq!(ops.acks, vec![60]);
+        let _ = &ops.apply_calls;
+    }
+
+    #[test]
+    fn live_captures_preserve_stable_capture_index_order_across_active_screen_switches() {
+        let key1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let key2 = "2222222222222222222222222222222222222222222222222222222222222222";
+        let id1 = "11111111-1111-4111-8111-111111111111";
+        let id2 = "22222222-2222-4222-8222-222222222222";
+        let inventory: Inventory = display::parse(
+            serde_json::to_vec(&json!({
+                "supportsSessionDisplays": true,
+                "supportsSessionOutputKeys": true,
+                "virtualResolutions": [],
+                "virtualRefreshRates": [],
+                "displays": [
+                    {
+                        "deviceId": id2,
+                        "name": "LG 27GP950",
+                        "captureIndex": 1,
+                        "isPrimary": false,
+                        "isVirtual": false,
+                        "width": 3840,
+                        "height": 2160,
+                        "sessionOutputKey": key2
+                    },
+                    {
+                        "deviceId": id1,
+                        "name": "DELL U2723QE",
+                        "captureIndex": 0,
+                        "isPrimary": true,
+                        "isVirtual": false,
+                        "width": 3840,
+                        "height": 2160,
+                        "sessionOutputKey": key1
+                    }
+                ]
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+
+        // Screen 2 is active (capture=true), Screen 1 is inactive (capture=false).
+        let state: State = display::parse(
+            serde_json::to_vec(&json!({
+                "outputs": [
+                    { "key": key1, "capture": false, "active": true, "name": "DELL U2723QE", "virtual": false },
+                    { "key": key2, "capture": true, "active": true, "name": "LG 27GP950", "virtual": false }
+                ]
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+
+        let mut captures = live_captures(&state, &inventory);
+        captures.sort_by(|left, right| {
+            left.index
+                .cmp(&right.index)
+                .then_with(|| left.id.cmp(right.id))
+        });
+        assert_eq!(captures.len(), 2);
+        assert_eq!((captures[0].index, captures[0].name, captures[0].current), (0, "DELL U2723QE", false));
+        assert_eq!((captures[1].index, captures[1].name, captures[1].current), (1, "LG 27GP950", true));
     }
 }

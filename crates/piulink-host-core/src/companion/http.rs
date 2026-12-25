@@ -866,9 +866,15 @@ fn gpu_vendor_label(vendor: crate::models::GpuVendor) -> &'static str {
     }
 }
 
+pub const DEFAULT_DIAGNOSTICS_ENDPOINTS: [&str; 2] = [
+    "https://piulink.atipiu.org:8443/piulink/v1/diagnostics",
+    "https://atipiu.org:8443/piulink/v1/diagnostics",
+];
+
 const MAX_DIAG_LOG_TAIL_BYTES: u64 = 32 * 1024;
 const MAX_DIAG_LOG_EVENTS: usize = 64;
-const MAX_DIAG_LINE_CHARS: usize = 320;
+const MAX_DIAG_LINE_CHARS: usize = 240;
+const MAX_DIAG_DESCRIPTION_CHARS: usize = 500;
 
 fn enqueue_lease_repair(ctx: CompanionContext) {
     use std::sync::{Condvar, Mutex, OnceLock};
@@ -924,62 +930,442 @@ fn enqueue_lease_repair(ctx: CompanionContext) {
     pair.1.notify_one();
 }
 
-fn redact_diag_line(line: &str) -> String {
-    let mut out = String::with_capacity(line.len().min(MAX_DIAG_LINE_CHARS));
-    let mut char_count = 0usize;
-    for ch in line.chars() {
+fn has_diag_version_context(text: &str, start: usize) -> bool {
+    let prefix = &text[..start];
+    if prefix.ends_with('v') || prefix.ends_with('V') {
+        let before = prefix[..prefix.len() - 1].chars().next_back();
+        if before.is_none_or(|c| !c.is_ascii_alphanumeric()) {
+            return true;
+        }
+    }
+    let lower = prefix.trim_end_matches([' ', '=', ':']).to_ascii_lowercase();
+    lower.ends_with("version")
+        || lower.ends_with("ver")
+        || lower.ends_with("build")
+        || lower.ends_with("sdk")
+}
+
+fn scrub_urls(input: &str) -> String {
+    const SCHEMES: [&str; 6] = [
+        "https://",
+        "http://",
+        "piulink://",
+        "rtsp://",
+        "wss://",
+        "ws://",
+    ];
+    let mut out = input.to_string();
+    let mut pos = 0usize;
+    while pos < out.len() {
+        let lower = out[pos..].to_ascii_lowercase();
+        let mut best: Option<(usize, usize)> = None;
+        for scheme in SCHEMES {
+            if let Some(rel) = lower.find(scheme) {
+                let abs = pos + rel;
+                let at_boundary = abs == 0
+                    || !out[..abs]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric());
+                if at_boundary && best.is_none_or(|(b, _)| abs < b) {
+                    best = Some((abs, scheme.len()));
+                }
+            }
+        }
+        let Some((start, _)) = best else {
+            break;
+        };
+        let rest = &out[start..];
+        let len = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')'))
+            .unwrap_or(rest.len());
+        out.replace_range(start..start + len, "[url]");
+        pos = start + "[url]".len();
+    }
+    out
+}
+
+fn scrub_paths(input: &str) -> String {
+    let mut out = input.to_string();
+
+    // 1. Windows user paths: <Drive>:\Users\... or <Drive>:/Users/... or Documents and Settings
+    let mut pos = 0usize;
+    while pos < out.len() {
+        let lower = out[pos..].to_ascii_lowercase();
+        let mut found: Option<usize> = None;
+        for needle in [
+            ":\\users\\",
+            ":/users/",
+            ":\\documents and settings\\",
+            ":/documents and settings/",
+        ] {
+            if let Some(rel) = lower.find(needle) {
+                let colon_idx = pos + rel;
+                if colon_idx >= 1 && out.as_bytes()[colon_idx - 1].is_ascii_alphabetic() {
+                    let drive_idx = colon_idx - 1;
+                    let boundary_ok = drive_idx == 0
+                        || !out[..drive_idx]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_ascii_alphanumeric());
+                    if boundary_ok && found.is_none_or(|prev| drive_idx < prev) {
+                        found = Some(drive_idx);
+                    }
+                }
+            }
+        }
+        let Some(start) = found else {
+            break;
+        };
+        let rest = &out[start..];
+        let mut end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(rest.len());
+        // Handle spaces inside directory names (e.g. `C:\Users\John Doe\AppData\Local\ATIPiu Labs\host.log`)
+        while start + end < out.len() && out.as_bytes()[start + end] == b' ' {
+            let after_space = &out[start + end + 1..];
+            let next_stop = after_space
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+                .unwrap_or(after_space.len());
+            let token = &after_space[..next_stop];
+            if token.contains('\\') || token.contains('/') {
+                end += 1 + next_stop;
+            } else {
+                break;
+            }
+        }
+        out.replace_range(start..start + end, "[path]");
+        pos = start + "[path]".len();
+    }
+
+    // 2. Unix user paths
+    for prefix in [
+        "/Users/",
+        "/home/",
+        "/root/",
+        "/data/user/",
+        "/storage/emulated/",
+        "/var/mobile/",
+        "/private/var/",
+    ] {
+        let mut p = 0usize;
+        while p < out.len() {
+            let Some(rel) = out[p..].find(prefix) else {
+                break;
+            };
+            let start = p + rel;
+            let boundary_ok = start == 0
+                || !out[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == ':');
+            if !boundary_ok {
+                p = start + prefix.len();
+                continue;
+            }
+            let rest = &out[start..];
+            let len = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+                .unwrap_or(rest.len());
+            out.replace_range(start..start + len, "[path]");
+            p = start + "[path]".len();
+        }
+    }
+
+    // 3. UNC paths: \\server\share...
+    let mut u = 0usize;
+    while u < out.len() {
+        let Some(rel) = out[u..].find("\\\\") else {
+            break;
+        };
+        let start = u + rel;
+        let rest = &out[start..];
+        let len = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(rest.len());
+        if len > 2 {
+            out.replace_range(start..start + len, "[path]");
+            u = start + "[path]".len();
+        } else {
+            u = start + 2;
+        }
+    }
+
+    out
+}
+
+fn scrub_secrets(input: &str) -> String {
+    const SECRET_KEYS: [&str; 31] = [
+        "authorization",
+        "access_token",
+        "refresh_token",
+        "x-csrf-token",
+        "private_key",
+        "session_key",
+        "secret_key",
+        "session_id",
+        "set-cookie",
+        "x-meshauth",
+        "credential",
+        "signature",
+        "password",
+        "api_key",
+        "session",
+        "apikey",
+        "bearer",
+        "cookie",
+        "invite",
+        "passwd",
+        "permit",
+        "secret",
+        "ticket",
+        "token",
+        "proof",
+        "auth",
+        "hmac",
+        "jwt",
+        "pin",
+        "pwd",
+        "key",
+    ];
+    let mut out = input.to_string();
+
+    // 1. Bearer <token>
+    let mut pos = 0usize;
+    while pos < out.len() {
+        let lower = out[pos..].to_ascii_lowercase();
+        let Some(rel) = lower.find("bearer ") else {
+            break;
+        };
+        let start = pos + rel;
+        let boundary_ok = start == 0
+            || !out[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        let val_start = start + "bearer ".len();
+        if !boundary_ok {
+            pos = val_start;
+            continue;
+        }
+        let rest = &out[val_start..];
+        let val_len = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')'))
+            .unwrap_or(rest.len());
+        if val_len > 0 && &rest[..val_len] != "[redacted]" && &rest[..val_len] != "<redacted>" {
+            out.replace_range(val_start..val_start + val_len, "[redacted]");
+            pos = val_start + "[redacted]".len();
+        } else {
+            pos = val_start + val_len.max(1);
+        }
+    }
+
+    // 2. JSON `"key": "value"` and `key=value` / `key: value`
+    for key in SECRET_KEYS {
+        // Avoid over-matching bare `key=` on display keys like `session_output_key`; only match `key` in JSON `"key":`
+        let allow_kv = key != "key";
+
+        // JSON pattern: `"<key>"` followed by optional spaces, `:`, optional spaces, `"..."`
+        let quoted_key = format!("\"{key}\"");
+        let mut p = 0usize;
+        while p < out.len() {
+            let lower = out[p..].to_ascii_lowercase();
+            let Some(rel) = lower.find(&quoted_key) else {
+                break;
+            };
+            let k_end = p + rel + quoted_key.len();
+            let after_k = &out[k_end..];
+            let ws1 = after_k.len() - after_k.trim_start_matches(' ').len();
+            if after_k[ws1..].starts_with(':') {
+                let after_colon = &after_k[ws1 + 1..];
+                let ws2 = after_colon.len() - after_colon.trim_start_matches(' ').len();
+                if after_colon[ws2..].starts_with('"') {
+                    let val_start = k_end + ws1 + 1 + ws2 + 1;
+                    let rest = &out[val_start..];
+                    let mut val_len = 0usize;
+                    let mut escaped = false;
+                    for (idx, ch) in rest.char_indices() {
+                        if escaped {
+                            escaped = false;
+                            continue;
+                        }
+                        if ch == '\\' {
+                            escaped = true;
+                            continue;
+                        }
+                        if ch == '"' {
+                            val_len = idx;
+                            break;
+                        }
+                        val_len = rest.len();
+                    }
+                    if val_len > 0
+                        && &rest[..val_len] != "[redacted]"
+                        && &rest[..val_len] != "<redacted>"
+                    {
+                        out.replace_range(val_start..val_start + val_len, "[redacted]");
+                        p = val_start + "[redacted]".len() + 1;
+                    } else {
+                        p = val_start + val_len + 1;
+                    }
+                    continue;
+                }
+            }
+            p = k_end;
+        }
+
+        if !allow_kv {
+            continue;
+        }
+
+        for sep in ['=', ':'] {
+            let pat = format!("{key}{sep}");
+            let mut kp = 0usize;
+            while kp < out.len() {
+                let lower = out[kp..].to_ascii_lowercase();
+                let Some(rel) = lower.find(&pat) else {
+                    break;
+                };
+                let k_start = kp + rel;
+                let boundary_ok = k_start == 0
+                    || !out[..k_start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+                let val_start = k_start + pat.len();
+                if !boundary_ok {
+                    kp = val_start;
+                    continue;
+                }
+                let rest = &out[val_start..];
+                let ws = if sep == ':' {
+                    rest.len() - rest.trim_start_matches(' ').len()
+                } else {
+                    0
+                };
+                let actual_start = val_start + ws;
+                let val_rest = &out[actual_start..];
+                let val_len = val_rest
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"' | '\'' | ')')
+                    })
+                    .unwrap_or(val_rest.len());
+                if val_len > 0
+                    && &val_rest[..val_len] != "[redacted]"
+                    && &val_rest[..val_len] != "<redacted>"
+                {
+                    out.replace_range(actual_start..actual_start + val_len, "[redacted]");
+                    kp = actual_start + "[redacted]".len();
+                } else {
+                    kp = actual_start + val_len.max(1);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn parse_ipv4_at(bytes: &[u8], start: usize) -> Option<usize> {
+    if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'.') {
+        return None;
+    }
+    let mut idx = start;
+    for octet_i in 0..4 {
+        let oct_start = idx;
+        let mut val: u32 = 0;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() && idx - oct_start < 3 {
+            val = val * 10 + u32::from(bytes[idx] - b'0');
+            idx += 1;
+        }
+        if idx == oct_start || val > 255 {
+            return None;
+        }
+        if idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            return None;
+        }
+        if octet_i < 3 {
+            if idx >= bytes.len() || bytes[idx] != b'.' {
+                return None;
+            }
+            idx += 1;
+        }
+    }
+    if idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'.') {
+        return None;
+    }
+    // Optional `:port` suffix
+    if idx + 1 < bytes.len() && bytes[idx] == b':' && bytes[idx + 1].is_ascii_digit() {
+        let p_start = idx + 1;
+        let mut p_end = p_start;
+        while p_end < bytes.len() && bytes[p_end].is_ascii_digit() && p_end - p_start <= 5 {
+            p_end += 1;
+        }
+        if p_end - p_start <= 5
+            && (p_end == bytes.len() || !bytes[p_end].is_ascii_alphanumeric())
+        {
+            idx = p_end;
+        }
+    }
+    Some(idx - start)
+}
+
+fn scrub_ips(input: &str) -> String {
+    let mut out = input.to_string();
+    let mut i = 0usize;
+    while i < out.len() {
+        let bytes = out.as_bytes();
+        if bytes[i].is_ascii_digit() {
+            if let Some(len) = parse_ipv4_at(bytes, i) {
+                if has_diag_version_context(&out, i) {
+                    i += len;
+                    continue;
+                }
+                out.replace_range(i..i + len, "[ip]");
+                i += "[ip]".len();
+                continue;
+            }
+        }
+        i += out[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    out
+}
+
+fn redact_diag_text_inner(raw: &str, max_chars: usize, preserve_newlines: bool) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut last_space = false;
+    for ch in raw.trim().chars() {
+        if preserve_newlines && matches!(ch, '\n' | '\t') {
+            cleaned.push(ch);
+            last_space = false;
+            continue;
+        }
         if ch.is_control() {
             continue;
         }
-        out.push(ch);
-        char_count += 1;
-        if char_count >= MAX_DIAG_LINE_CHARS {
-            break;
-        }
-    }
-    let lowered = out.to_ascii_lowercase();
-    for key in [
-        "authorization: bearer ",
-        "bearer ",
-        "\"token\":\"",
-        "\"secret\":\"",
-        "\"password\":\"",
-        "\"apikey\":\"",
-        "\"api_key\":\"",
-        "\"invite\":\"",
-        "token=",
-        "secret=",
-        "password=",
-        "apikey=",
-        "api_key=",
-        "invite=",
-    ] {
-        if lowered.contains(key) {
-            let mut redacted = out.clone();
-            let mut search_from = 0usize;
-            while search_from < redacted.len() {
-                let lower_slice = redacted[search_from..].to_ascii_lowercase();
-                let Some(rel) = lower_slice.find(key) else {
-                    break;
-                };
-                let val_start = search_from + rel + key.len();
-                let is_quoted = key.ends_with('"');
-                let rest = &redacted[val_start..];
-                let val_len = if is_quoted {
-                    rest.find('"').unwrap_or(rest.len())
-                } else {
-                    rest.find(|c: char| {
-                        c.is_whitespace() || matches!(c, '&' | ';' | ',' | '"' | '\'' | ')')
-                    })
-                    .unwrap_or(rest.len())
-                };
-                redacted.replace_range(val_start..val_start + val_len, "<redacted>");
-                search_from = val_start + "<redacted>".len();
+        if !preserve_newlines && ch.is_whitespace() {
+            if !last_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                last_space = true;
             }
-            out = redacted;
+            continue;
         }
+        cleaned.push(ch);
+        last_space = false;
     }
-    out
+    let s = scrub_urls(&cleaned);
+    let s = scrub_secrets(&s);
+    let s = scrub_paths(&s);
+    let s = scrub_ips(&s);
+    s.trim().chars().take(max_chars).collect::<String>().trim().to_string()
+}
+
+pub fn redact_diag_line(line: &str) -> String {
+    redact_diag_text_inner(line, MAX_DIAG_LINE_CHARS, false)
+}
+
+pub fn redact_diag_description(description: &str) -> String {
+    redact_diag_text_inner(description, MAX_DIAG_DESCRIPTION_CHARS, true)
 }
 
 fn read_log_tail_lines(path: &std::path::Path, max_bytes: u64) -> Vec<String> {
@@ -1020,56 +1406,138 @@ fn infer_log_level(line: &str, is_crash: bool) -> &'static str {
     if lower.contains("error") || lower.contains("panic") || lower.contains("fatal") {
         "error"
     } else if lower.contains("warn") || lower.contains("fail") || lower.contains("timeout") {
-        "warn"
+        "warning"
     } else {
         "info"
     }
 }
 
-fn collect_host_log_tail_events(now_sec: u64) -> Vec<serde_json::Value> {
+fn push_unique_diag_candidate(
+    candidates: &mut Vec<(&'static str, std::path::PathBuf, bool)>,
+    label: &'static str,
+    path: std::path::PathBuf,
+    is_crash: bool,
+) {
+    if !candidates.iter().any(|(_, existing, _)| existing == &path) {
+        candidates.push((label, path, is_crash));
+    }
+}
+
+pub fn collect_host_log_tail_events_for_config(
+    config: &crate::config::HostConfig,
+    explicit_data_dir: bool,
+    now_sec: u64,
+) -> Vec<serde_json::Value> {
     let mut candidates: Vec<(&'static str, std::path::PathBuf, bool)> = Vec::new();
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(program_data) = std::env::var_os("ProgramData") {
-            let base = std::path::PathBuf::from(program_data).join("PiuLink");
-            candidates.push(("service-crash.log", base.join("service-crash.log"), true));
-            candidates.push((
-                "prelogin-host.log",
-                base.join("logs").join("prelogin-host.log"),
-                false,
-            ));
+    push_unique_diag_candidate(
+        &mut candidates,
+        "service-crash.log",
+        config.root_dir.join("service-crash.log"),
+        true,
+    );
+    push_unique_diag_candidate(
+        &mut candidates,
+        "service-crash.log",
+        config.root_dir.join("logs").join("service-crash.log"),
+        true,
+    );
+    push_unique_diag_candidate(
+        &mut candidates,
+        "prelogin-host.log",
+        config.root_dir.join("logs").join("prelogin-host.log"),
+        false,
+    );
+    push_unique_diag_candidate(
+        &mut candidates,
+        "stream-host.log",
+        config.root_dir.join("logs").join("stream-host.log"),
+        false,
+    );
+    push_unique_diag_candidate(
+        &mut candidates,
+        "stream-host.log",
+        config.root_dir.join("stream-host.log"),
+        false,
+    );
+    push_unique_diag_candidate(
+        &mut candidates,
+        "host.log",
+        config.root_dir.join("logs").join("host.log"),
+        false,
+    );
+    push_unique_diag_candidate(
+        &mut candidates,
+        "host.log",
+        config.root_dir.join("host.log"),
+        false,
+    );
+    push_unique_diag_candidate(
+        &mut candidates,
+        "display-recovery.log",
+        config.root_dir.join("display-recovery.log"),
+        false,
+    );
+
+    if !explicit_data_dir {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(program_data) = std::env::var_os("ProgramData") {
+                let base = std::path::PathBuf::from(program_data).join("PiuLink");
+                push_unique_diag_candidate(
+                    &mut candidates,
+                    "service-crash.log",
+                    base.join("service-crash.log"),
+                    true,
+                );
+                push_unique_diag_candidate(
+                    &mut candidates,
+                    "prelogin-host.log",
+                    base.join("logs").join("prelogin-host.log"),
+                    false,
+                );
+            }
+            if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+                let base = std::path::PathBuf::from(local_app_data)
+                    .join("ATIPiu Labs")
+                    .join("PiuLink Host")
+                    .join("logs");
+                push_unique_diag_candidate(
+                    &mut candidates,
+                    "stream-host.log",
+                    base.join("stream-host.log"),
+                    false,
+                );
+                push_unique_diag_candidate(&mut candidates, "host.log", base.join("host.log"), false);
+            }
         }
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            let base = std::path::PathBuf::from(local_app_data)
-                .join("ATIPiu Labs")
-                .join("PiuLink Host")
-                .join("logs");
-            candidates.push(("stream-host.log", base.join("stream-host.log"), false));
-            candidates.push(("host.log", base.join("host.log"), false));
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(home) = std::env::var_os("HOME") {
+                let base = std::path::PathBuf::from(home)
+                    .join("Library")
+                    .join("Logs")
+                    .join("PiuLink");
+                push_unique_diag_candidate(&mut candidates, "host.log", base.join("host.log"), false);
+                push_unique_diag_candidate(
+                    &mut candidates,
+                    "stream.log",
+                    base.join("stream.log"),
+                    false,
+                );
+            }
         }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME") {
-            let base = std::path::PathBuf::from(home)
-                .join("Library")
-                .join("Logs")
-                .join("PiuLink");
-            candidates.push(("host.log", base.join("host.log"), false));
-            candidates.push(("stream.log", base.join("stream.log"), false));
-        }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(state_home) = std::env::var_os("XDG_STATE_HOME") {
-            let base = std::path::PathBuf::from(state_home).join("piulink");
-            candidates.push(("host.log", base.join("host.log"), false));
-        } else if let Some(home) = std::env::var_os("HOME") {
-            let base = std::path::PathBuf::from(home)
-                .join(".local")
-                .join("state")
-                .join("piulink");
-            candidates.push(("host.log", base.join("host.log"), false));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Some(state_home) = std::env::var_os("XDG_STATE_HOME") {
+                let base = std::path::PathBuf::from(state_home).join("piulink");
+                push_unique_diag_candidate(&mut candidates, "host.log", base.join("host.log"), false);
+            } else if let Some(home) = std::env::var_os("HOME") {
+                let base = std::path::PathBuf::from(home)
+                    .join(".local")
+                    .join("state")
+                    .join("piulink");
+                push_unique_diag_candidate(&mut candidates, "host.log", base.join("host.log"), false);
+            }
         }
     }
 
@@ -1079,11 +1547,15 @@ fn collect_host_log_tail_events(now_sec: u64) -> Vec<serde_json::Value> {
         let take_n = lines.len().min(MAX_DIAG_LOG_EVENTS / 2);
         let skip_n = lines.len().saturating_sub(take_n);
         for line in lines.into_iter().skip(skip_n) {
+            let detail = format!("[{label}] {line}")
+                .chars()
+                .take(MAX_DIAG_LINE_CHARS)
+                .collect::<String>();
             events.push(serde_json::json!({
                 "time": now_sec,
                 "code": if is_crash { "host.crash" } else { "host.log" },
                 "level": infer_log_level(&line, is_crash),
-                "detail": format!("[{label}] {line}"),
+                "detail": detail,
             }));
         }
     }
@@ -1094,37 +1566,84 @@ fn collect_host_log_tail_events(now_sec: u64) -> Vec<serde_json::Value> {
     events
 }
 
-fn build_joint_diagnostics_payload(
-    now_sec: u64,
-    host_platform: &str,
-    correlation_id: &str,
-    client_platform: &str,
-    client_report_id: &str,
-    snapshot: &crate::models::HostSnapshot,
-) -> serde_json::Value {
-    build_joint_diagnostics_payload_with_logs(
-        now_sec,
-        host_platform,
-        correlation_id,
-        client_platform,
-        client_report_id,
-        snapshot,
-        Vec::new(),
-    )
+pub fn collect_host_log_tail_events(now_sec: u64) -> Vec<serde_json::Value> {
+    collect_host_log_tail_events_for_config(&crate::config::HostConfig::default(), false, now_sec)
 }
 
-fn build_joint_diagnostics_payload_with_logs(
+fn normalize_diag_version(raw: &str) -> String {
+    let mut v = raw.trim();
+    v = v
+        .strip_prefix('v')
+        .or_else(|| v.strip_prefix('V'))
+        .unwrap_or(v);
+    if let Some(idx) = v.find(['-', '+']) {
+        if idx > 0 {
+            v = &v[..idx];
+        }
+    }
+    let parts: Vec<&str> = v.split('.').collect();
+    let valid = parts.len() == 3
+        && (1..=4).contains(&parts[0].len())
+        && (1..=4).contains(&parts[1].len())
+        && (1..=5).contains(&parts[2].len())
+        && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()));
+    if valid {
+        v.to_string()
+    } else {
+        env!("CARGO_PKG_VERSION").to_string()
+    }
+}
+
+pub fn build_host_diagnostics_upload_payload(
     now_sec: u64,
     host_platform: &str,
-    correlation_id: &str,
-    client_platform: &str,
-    client_report_id: &str,
+    host_version: &str,
+    correlation_id: Option<&str>,
+    user_description: Option<&str>,
     snapshot: &crate::models::HostSnapshot,
     extra_events: Vec<serde_json::Value>,
 ) -> serde_json::Value {
-    let corr = sanitize_diag_token(correlation_id, "");
-    let client = sanitize_diag_token(client_platform, "unknown");
-    let report = sanitize_diag_token(client_report_id, &corr);
+    let corr = correlation_id
+        .map(|c| sanitize_diag_token(c, ""))
+        .unwrap_or_default();
+    let clean_desc = user_description
+        .map(redact_diag_description)
+        .unwrap_or_default();
+    let description_raw = match (!corr.is_empty(), !clean_desc.is_empty()) {
+        (true, true) => format!("[correlate={corr}] {clean_desc}"),
+        (true, false) => format!("host-upload correlation={corr}"),
+        (false, true) => clean_desc,
+        (false, false) => "host-cli-upload".to_string(),
+    };
+    let description: String = description_raw
+        .chars()
+        .take(MAX_DIAG_DESCRIPTION_CHARS)
+        .collect();
+    let snap_detail = if corr.is_empty() {
+        "host_cli_upload".to_string()
+    } else {
+        format!("host_cli_upload correlation={corr}")
+    };
+    build_diagnostics_payload_core(
+        now_sec,
+        host_platform,
+        &normalize_diag_version(host_version),
+        &description,
+        &snap_detail,
+        snapshot,
+        extra_events,
+    )
+}
+
+fn build_diagnostics_payload_core(
+    now_sec: u64,
+    host_platform: &str,
+    version: &str,
+    description: &str,
+    snapshot_detail: &str,
+    snapshot: &crate::models::HostSnapshot,
+    extra_events: Vec<serde_json::Value>,
+) -> serde_json::Value {
     let arch = sanitize_diag_token(&snapshot.architecture, "unknown");
     let engine_state = component_state_label(snapshot.sunshine.state);
     let endpoint_state = snapshot
@@ -1175,7 +1694,7 @@ fn build_joint_diagnostics_payload_with_logs(
             "time": now_sec,
             "code": "diag.snapshot",
             "level": "info",
-            "detail": format!("joint_upload correlation={} client={} client_report={}", corr, client, report),
+            "detail": snapshot_detail,
         }),
         serde_json::json!({
             "time": now_sec,
@@ -1197,15 +1716,142 @@ fn build_joint_diagnostics_payload_with_logs(
             ),
         }),
     ];
-    events.extend(extra_events);
+    events.extend(extra_events.into_iter().take(MAX_DIAG_LOG_EVENTS));
 
     serde_json::json!({
         "schema": 1,
         "platform": host_platform,
-        "version": env!("CARGO_PKG_VERSION"),
-        "description": format!("joint-upload correlation={} client={} clientReport={}", corr, client, report),
+        "version": version,
+        "description": description,
         "events": events,
     })
+}
+
+pub fn parse_diagnostics_receipt(raw_body: &str) -> anyhow::Result<String> {
+    let trimmed = raw_body.trim();
+    let is_valid_receipt = |s: &str| s.len() == 20 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_valid_receipt(trimmed) {
+        return Ok(trimmed.to_ascii_lowercase());
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        for key in ["receipt", "id"] {
+            if let Some(candidate) = val.get(key).and_then(|v| v.as_str()).map(str::trim) {
+                if is_valid_receipt(candidate) {
+                    return Ok(candidate.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    anyhow::bail!("Diagnostics service did not return a valid 20-character hex receipt ID")
+}
+
+pub fn upload_diagnostics_payload_to_endpoints(
+    payload_json: &str,
+    endpoints: &[&str],
+) -> anyhow::Result<String> {
+    if endpoints.is_empty() {
+        anyhow::bail!("No diagnostics upload endpoints configured");
+    }
+    let cfg = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .http_status_as_error(false)
+        .build();
+    let agent = ureq::Agent::new_with_config(cfg);
+    let mut last_failure: Option<String> = None;
+    for endpoint in endpoints {
+        match agent
+            .post(*endpoint)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "PiuLink-Host-Diag")
+            .send(payload_json)
+        {
+            Ok(mut resp) if resp.status().is_success() => {
+                let body = resp.body_mut().read_to_string().unwrap_or_default();
+                match parse_diagnostics_receipt(&body) {
+                    Ok(receipt) => return Ok(receipt),
+                    Err(err) => {
+                        last_failure = Some(format!("{err} ({endpoint})"));
+                    }
+                }
+            }
+            Ok(mut resp) => {
+                let status = resp.status();
+                let detail = resp
+                    .body_mut()
+                    .read_to_string()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if detail.is_empty() {
+                    last_failure = Some(format!("HTTP {status} from {endpoint}"));
+                } else {
+                    last_failure = Some(format!("HTTP {status} from {endpoint}: {detail}"));
+                }
+            }
+            Err(err) => {
+                last_failure = Some(format!("{err} ({endpoint})"));
+            }
+        }
+    }
+    anyhow::bail!(
+        "Failed to upload host diagnostics report: {}",
+        last_failure.unwrap_or_else(|| "unknown error".to_string())
+    )
+}
+
+pub fn upload_diagnostics_payload(payload_json: &str) -> anyhow::Result<String> {
+    upload_diagnostics_payload_to_endpoints(payload_json, &DEFAULT_DIAGNOSTICS_ENDPOINTS)
+}
+
+#[cfg(test)]
+fn build_joint_diagnostics_payload(
+    now_sec: u64,
+    host_platform: &str,
+    correlation_id: &str,
+    client_platform: &str,
+    client_report_id: &str,
+    snapshot: &crate::models::HostSnapshot,
+) -> serde_json::Value {
+    build_joint_diagnostics_payload_with_logs(
+        now_sec,
+        host_platform,
+        correlation_id,
+        client_platform,
+        client_report_id,
+        snapshot,
+        Vec::new(),
+    )
+}
+
+fn build_joint_diagnostics_payload_with_logs(
+    now_sec: u64,
+    host_platform: &str,
+    correlation_id: &str,
+    client_platform: &str,
+    client_report_id: &str,
+    snapshot: &crate::models::HostSnapshot,
+    extra_events: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let corr = sanitize_diag_token(correlation_id, "");
+    let client = sanitize_diag_token(client_platform, "unknown");
+    let report = sanitize_diag_token(client_report_id, &corr);
+    let snap_detail = format!(
+        "joint_upload correlation={} client={} client_report={}",
+        corr, client, report
+    );
+    let desc = format!(
+        "joint-upload correlation={} client={} clientReport={}",
+        corr, client, report
+    );
+    build_diagnostics_payload_core(
+        now_sec,
+        host_platform,
+        env!("CARGO_PKG_VERSION"),
+        &desc,
+        &snap_detail,
+        snapshot,
+        extra_events,
+    )
 }
 
 fn handle_joint_diagnostics_upload_route<S: Read + Write>(
@@ -1418,6 +2064,29 @@ mod tests {
         assert!(!serialized.contains("100.64.1.2"));
         assert!(!serialized.contains("C:\\Users\\secret"));
         assert!(!serialized.contains("RTX 4090"));
+    }
+
+    #[test]
+    fn redact_diag_line_and_receipt_parser_enforce_diagnostics_contract() {
+        let raw = r#"ERROR user=C:\Users\Alice\AppData\Local\ATIPiu Labs\PiuLink Host\host.log peer=192.168.1.88:48989 url=https://47.93.41.226:8443/piulink/join#secret token=mySecretTok123 version=0.7.7"#;
+        let clean = redact_diag_line(raw);
+        assert!(!clean.contains("Alice"), "leaked username: {clean}");
+        assert!(!clean.contains("192.168.1.88"), "leaked IP: {clean}");
+        assert!(!clean.contains("47.93.41.226"), "leaked URL IP: {clean}");
+        assert!(!clean.contains("mySecretTok123"), "leaked token: {clean}");
+        assert!(clean.contains("0.7.7"), "version should be preserved: {clean}");
+        assert!(clean.chars().count() <= 240);
+
+        assert_eq!(
+            parse_diagnostics_receipt("  0123456789ABCDEF0123\n").unwrap(),
+            "0123456789abcdef0123"
+        );
+        assert_eq!(
+            parse_diagnostics_receipt(r#"{"receipt":"abcdef0123456789abcd"}"#).unwrap(),
+            "abcdef0123456789abcd"
+        );
+        assert!(parse_diagnostics_receipt("too-short").is_err());
+        assert!(parse_diagnostics_receipt("zzzzzzzzzzzzzzzzzzzz").is_err());
     }
 }
 

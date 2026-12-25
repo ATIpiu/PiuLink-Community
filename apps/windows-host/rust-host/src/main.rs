@@ -5,6 +5,8 @@
 mod approval_dialog;
 #[cfg(windows)]
 mod cli;
+#[cfg(windows)]
+mod mcp;
 mod terminal;
 
 use anyhow::{bail, Result};

@@ -86,11 +86,34 @@ pub fn encode_control_error_event(command: &str, detail: &str) -> Option<Vec<u8>
     Some(line)
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayTabInfo {
+    pub index: i32,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, alias = "isPrimary")]
+    pub primary: bool,
+    #[serde(default, alias = "isSelected")]
+    pub current: bool,
+    #[serde(default, alias = "virtual")]
+    pub is_virtual: bool,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlMessage {
     pub protocol_version: Option<u8>,
+    #[serde(default)]
     pub command: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
     #[serde(default)]
     pub value: i32,
     #[serde(default)]
@@ -99,12 +122,16 @@ pub struct ControlMessage {
     pub vk: Option<u16>,
     #[serde(default)]
     pub modifiers: Option<u8>,
+    #[serde(default)]
+    pub displays: Option<Vec<DisplayTabInfo>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IpcCommand {
     SetBitrateKbps(i32),
     SetDisplay(i32),
+    SetDisplays(Vec<DisplayTabInfo>),
+    ControlFailed { command: String, detail: String },
     SetPrivacyScreen { enabled: bool },
     SetLockOnDisconnect { enabled: bool },
     SendKeyChord { vk: u16, modifiers: u8 },
@@ -123,9 +150,25 @@ pub fn parse_control_line(line: &[u8]) -> Option<IpcCommand> {
             return None;
         }
     }
+    if msg.error.as_deref() == Some("control_failed") {
+        let cmd = if msg.command.trim().is_empty() {
+            "selectDisplay".to_string()
+        } else {
+            msg.command
+        };
+        return Some(IpcCommand::ControlFailed {
+            command: cmd,
+            detail: msg.detail.unwrap_or_default(),
+        });
+    }
     match msg.command.as_str() {
         "setBitrateKbps" if msg.value >= 500 => Some(IpcCommand::SetBitrateKbps(msg.value)),
         "setDisplay" => Some(IpcCommand::SetDisplay(msg.value)),
+        "setDisplays" => Some(IpcCommand::SetDisplays(msg.displays.unwrap_or_default())),
+        "control_failed" | "controlFailed" => Some(IpcCommand::ControlFailed {
+            command: "selectDisplay".to_string(),
+            detail: msg.detail.unwrap_or_default(),
+        }),
         "setPrivacyScreen" => Some(IpcCommand::SetPrivacyScreen {
             enabled: msg.enabled.unwrap_or(msg.value != 0),
         }),
@@ -244,6 +287,10 @@ mod unix_ipc {
             }
         }
 
+        pub fn send_raw(&mut self, bytes: &[u8]) -> bool {
+            self.write_all_checked(bytes)
+        }
+
         pub fn send_telemetry(&mut self, msg: &TelemetryMessage) {
             if self.closed {
                 return;
@@ -323,6 +370,10 @@ mod unix_ipc {
                 std::io::ErrorKind::Unsupported,
                 "Unix domain sockets are unsupported on this platform",
             ))
+        }
+
+        pub fn send_raw(&mut self, _bytes: &[u8]) -> bool {
+            false
         }
 
         pub fn send_telemetry(&mut self, _msg: &TelemetryMessage) {}
@@ -405,6 +456,65 @@ mod tests {
             parse_control_line(br#"{"protocolVersion":1,"command":"toggleFullscreen"}"#),
             Some(IpcCommand::ToggleFullscreen)
         );
+    }
+
+    #[test]
+    fn parses_set_displays_and_control_failed_commands() {
+        let raw = r#"{
+            "protocolVersion": 1,
+            "command": "setDisplays",
+            "displays": [
+                {"index": 0, "title": "Screen 1 *", "primary": true, "current": true, "width": 2560, "height": 1440},
+                {"index": 1, "title": "屏幕 2 (虚拟屏)", "primary": false, "current": false, "isVirtual": true, "width": 1920, "height": 1080}
+            ]
+        }"#
+        .as_bytes();
+        assert_eq!(
+            parse_control_line(raw),
+            Some(IpcCommand::SetDisplays(vec![
+                DisplayTabInfo {
+                    index: 0,
+                    title: "Screen 1 *".to_string(),
+                    primary: true,
+                    current: true,
+                    is_virtual: false,
+                    width: Some(2560),
+                    height: Some(1440),
+                },
+                DisplayTabInfo {
+                    index: 1,
+                    title: "屏幕 2 (虚拟屏)".to_string(),
+                    primary: false,
+                    current: false,
+                    is_virtual: true,
+                    width: Some(1920),
+                    height: Some(1080),
+                },
+            ]))
+        );
+
+        assert_eq!(
+            parse_control_line(
+                br#"{"protocolVersion":1,"error":"control_failed","command":"selectDisplay","detail":"Companion timeout"}"#
+            ),
+            Some(IpcCommand::ControlFailed {
+                command: "selectDisplay".to_string(),
+                detail: "Companion timeout".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"control_failed","detail":"denied"}"#),
+            Some(IpcCommand::ControlFailed {
+                command: "selectDisplay".to_string(),
+                detail: "denied".to_string(),
+            })
+        );
+
+        let line = encode_display_select_event(2).expect("encode selectDisplay");
+        assert!(line.ends_with(b"\n"));
+        let val: serde_json::Value = serde_json::from_slice(&line).expect("valid json");
+        assert_eq!(val["protocolVersion"], 1);
+        assert_eq!(val["selectDisplay"]["displayIndex"], 2);
     }
 
     #[test]

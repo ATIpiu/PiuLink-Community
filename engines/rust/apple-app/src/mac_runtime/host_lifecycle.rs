@@ -306,11 +306,36 @@ impl MacRuntime {
         file
     }
 
+    pub fn probe_readonly_snapshot(&mut self, state: &mut AppleAppState) {
+        let name = local_machine_name();
+        state.machine_name = name.clone();
+        state.host_summary.machine_name = name;
+        state.host_settings.installed = self.paths.host_bin.exists();
+        state.host_summary.available = self.paths.host_bin.exists();
+        state.host_summary.can_start = self.paths.host_bin.exists() && self.paths.capture_bin.exists();
+        state.host_settings.inbox_path = file_inbox_dir().display().to_string();
+
+        let port = read_host_port(&host_profile_dir());
+        state.host_settings.port = port;
+        state.host_settings.custom_port_enabled = port != 48989;
+        state.host_settings.custom_port = (port != 48989).then_some(port);
+        state.host_settings.audio_sink = read_host_audio_sink(&host_profile_dir());
+        state.host_settings.super_screen_isolate =
+            read_host_super_screen_isolate(&host_profile_dir());
+        state.host_settings.awdl_suppress_enabled = awdl_flag_path().exists();
+        state.host_settings.auto_start = self.has_auto_start();
+
+        self.probe_helpers(state);
+        load_hosts_json(state);
+        state.rendezvous_servers = load_rendezvous_servers();
+        state.custom_port = load_custom_port();
+    }
+
     pub fn export_skill_zip(&self) -> Result<PathBuf, String> {
         let out_dir = home_dir().join("Downloads");
         fs::create_dir_all(&out_dir).map_err(|e| format!("创建 Skill 导出目录失败：{e}"))?;
         let out_path = out_dir.join("piulink-diagnose-skill.zip");
-        fs::write(&out_path, build_portable_skill_zip())
+        fs::write(&out_path, crate::cli::build_portable_skill_zip())
             .map_err(|e| format!("导出 AI 诊断 Skill 包失败：{e}"))?;
         Ok(out_path)
     }
@@ -1017,93 +1042,4 @@ mod tests {
         assert!(plist.contains("<string>/usr/bin/open</string><string>-a</string><string>/Applications/PiuLink.app</string>"));
         assert!(!plist.contains("Contents/MacOS/piulink-mac"));
     }
-}
-
-const EMBEDDED_SKILL_MD: &str =
-    include_str!("../../../../../skills/piulink-diagnose/SKILL.md");
-
-const EMBEDDED_SKILL_README: &str = "\
-PiuLink AI Diagnostic Skill Package (piulink-diagnose)
-======================================================
-
-Extract `piulink-diagnose/` into your AI agent's skills folder:
-- Claude Code / Codex / Antigravity: `~/.agents/skills/piulink-diagnose/` or `~/.claude/skills/piulink-diagnose/`
-- Cursor: `.cursor/skills/piulink-diagnose/`
-- Gemini CLI: `~/.gemini/skills/piulink-diagnose/`
-";
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if (crc & 1) != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
-fn build_portable_skill_zip() -> Vec<u8> {
-    let files = [
-        ("piulink-diagnose/SKILL.md", EMBEDDED_SKILL_MD.as_bytes()),
-        ("piulink-diagnose/README.txt", EMBEDDED_SKILL_README.as_bytes()),
-    ];
-    const DOS_TIME: u16 = 0;
-    const DOS_DATE: u16 = ((2026 - 1980) << 9) | (1 << 5) | 1;
-    const UTF8_FLAG: u16 = 0x0800;
-
-    let mut out = Vec::with_capacity(EMBEDDED_SKILL_MD.len() + EMBEDDED_SKILL_README.len() + 512);
-    let mut meta = Vec::with_capacity(files.len());
-    for (name, data) in files {
-        let offset = out.len() as u32;
-        let crc = crc32_ieee(data);
-        let len = data.len() as u32;
-        let nb = name.as_bytes();
-        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&UTF8_FLAG.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&DOS_TIME.to_le_bytes());
-        out.extend_from_slice(&DOS_DATE.to_le_bytes());
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(nb);
-        out.extend_from_slice(data);
-        meta.push((nb, len, crc, offset));
-    }
-    let cd_offset = out.len() as u32;
-    for &(nb, len, crc, offset) in &meta {
-        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&UTF8_FLAG.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&DOS_TIME.to_le_bytes());
-        out.extend_from_slice(&DOS_DATE.to_le_bytes());
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-        out.extend_from_slice(&[0u8; 10]);
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&offset.to_le_bytes());
-        out.extend_from_slice(nb);
-    }
-    let cd_size = out.len() as u32 - cd_offset;
-    let count = meta.len() as u16;
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&[0u8; 4]);
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out
 }

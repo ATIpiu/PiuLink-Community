@@ -1008,7 +1008,13 @@ impl HostRuntimeState {
                             .map(|p| p.to_string_lossy().to_string())
                             .unwrap_or_else(|| "https://blog.atipiu.org/piulink/web".to_string());
                         if self.allow_shell_launch {
-                            if let Err(err) = launch_shell_target(&target) {
+                            if let Some(exe_path) = host_ui.as_ref() {
+                                if let Err(err) = std::process::Command::new(exe_path).spawn() {
+                                    return WireReply::err(format!(
+                                        "Failed to open Web Access: {err}"
+                                    ));
+                                }
+                            } else if let Err(err) = launch_shell_target(&target) {
                                 return WireReply::err(format!("Failed to open Web Access: {err}"));
                             }
                             WireReply::ok_with_message(

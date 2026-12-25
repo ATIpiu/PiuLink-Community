@@ -251,9 +251,10 @@ fn build_server_info_xml(state: &HostState, local_ip: IpAddr, authenticated: boo
     let http_port = state.config.base_port;
     let https_port = http_port.saturating_sub(5);
     let companion_port = state.companion_port;
+    let hevc_mode = i32::from(state.hevc_supported.load(Ordering::Acquire));
     let codecs = CodecSupport {
-        hevc: 2,
-        av1: 1,
+        hevc: hevc_mode,
+        av1: 0,
         yuv444: [false; 3],
         yuv444_10: [false; 3],
         invalidate: false,

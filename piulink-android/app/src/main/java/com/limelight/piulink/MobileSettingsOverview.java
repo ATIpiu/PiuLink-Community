@@ -148,7 +148,7 @@ public final class MobileSettingsOverview extends LinearLayout {
 
     // Detail values & switches
     private final TextView codecValue, touchValue, soundValue, hwPadValue,
-            gamepadValue, hostValue, themeValue, autoUnlockValue, rendezvousValue, versionValue;
+            gamepadValue, hostValue, themeValue, phoneHostValue, autoUnlockValue, rendezvousValue, versionValue;
     private final CheckBox perfSwitch, pipSwitch;
     private final View perfRow, pipRow;
     private final String[] modeValues;
@@ -546,6 +546,8 @@ public final class MobileSettingsOverview extends LinearLayout {
         rightColumn.addView(toolsGroup, new LayoutParams(-1, -2));
         addSectionHeading(toolsGroup, R.string.settings_group_tools, true);
         LinearLayout toolsCard = createGroupCard(toolsGroup);
+        phoneHostValue = addActionRow(toolsCard, R.string.nav_phone_host, true, true,
+                () -> activity.startActivity(new Intent(activity, com.limelight.piulink.host.PhoneHostActivity.class)));
         autoUnlockValue = addActionRow(toolsCard, R.string.settings_auto_unlock_title, true, true,
                 () -> AutoUnlockDialog.showForSavedHosts(activity, () -> refresh(false)));
         rendezvousValue = addActionRow(toolsCard, R.string.title_rendezvous_servers, true, true,
@@ -717,6 +719,10 @@ public final class MobileSettingsOverview extends LinearLayout {
                     + activity.getString(checked ? R.string.settings_on_state : R.string.settings_off_state));
         }
 
+        if (phoneHostValue != null) {
+            boolean hostRunning = com.limelight.piulink.host.PhoneHostService.isServiceRunning();
+            phoneHostValue.setText(hostRunning ? R.string.settings_on_state : R.string.settings_off_state);
+        }
         if (autoUnlockValue != null) {
             autoUnlockValue.setText(AutoUnlockDialog.shortSummary(activity));
         }

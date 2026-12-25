@@ -1341,6 +1341,398 @@ pub fn prepare_companion_display(
     Ok(request_id)
 }
 
+pub fn build_display_tabs_from_companion_json(
+    inventory: &serde_json::Value,
+    session_resp: Option<&serde_json::Value>,
+    override_active_id: Option<&str>,
+    fallback_preferred_id: Option<&str>,
+) -> Vec<crate::ipc::DisplayTabItem> {
+    struct RawEntry {
+        orig_pos: usize,
+        capture_index: Option<u32>,
+        device_id: String,
+        session_key: String,
+        name: String,
+        width: u32,
+        height: u32,
+        is_primary: bool,
+        is_virtual: bool,
+        is_selected: bool,
+    }
+
+    let inv_root = inventory.get("inventory").unwrap_or(inventory);
+    let inv_items = inv_root
+        .get("displays")
+        .or_else(|| inv_root.get("outputs"))
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| inv_root.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let bool_any = |item: &serde_json::Value, keys: &[&str], default_val: bool| -> bool {
+        for k in keys {
+            if let Some(b) = item.get(*k).and_then(serde_json::Value::as_bool) {
+                return b;
+            }
+        }
+        default_val
+    };
+    let str_any = |item: &serde_json::Value, keys: &[&str]| -> String {
+        for k in keys {
+            if let Some(v) = item.get(*k) {
+                if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    return s.to_owned();
+                }
+                if let Some(n) = v.as_u64() {
+                    return n.to_string();
+                }
+            }
+        }
+        String::new()
+    };
+
+    let mut entries: Vec<RawEntry> = Vec::new();
+    for (pos, item) in inv_items.iter().enumerate() {
+        let active = bool_any(item, &["active"], true) && bool_any(item, &["captureAllowed"], true);
+        if !active {
+            continue;
+        }
+        let device_id = str_any(item, &["deviceId", "id", "key"]);
+        let session_key = str_any(item, &["sessionOutputKey", "key"]);
+        if device_id.is_empty() && session_key.is_empty() {
+            continue;
+        }
+        let capture_index = item
+            .get("captureIndex")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let name = str_any(item, &["name", "friendlyName", "windowsName"]);
+        let width = item
+            .get("width")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as u32;
+        let height = item
+            .get("height")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as u32;
+        entries.push(RawEntry {
+            orig_pos: pos,
+            capture_index,
+            device_id,
+            session_key,
+            name,
+            width,
+            height,
+            is_primary: bool_any(item, &["isPrimary", "primary", "main"], false),
+            is_virtual: bool_any(item, &["isVirtual", "virtual"], false),
+            is_selected: bool_any(item, &["isSelected", "selected", "capture"], false),
+        });
+    }
+
+    if let Some(sess_outputs) = session_resp
+        .and_then(|v| v.get("outputs"))
+        .and_then(serde_json::Value::as_array)
+    {
+        let any_sess_captured = sess_outputs
+            .iter()
+            .any(|o| bool_any(o, &["capture"], false) && bool_any(o, &["active"], true));
+        if any_sess_captured {
+            for e in &mut entries {
+                e.is_selected = false;
+            }
+        }
+        for (pos, out) in sess_outputs.iter().enumerate() {
+            let active =
+                bool_any(out, &["active"], true) && bool_any(out, &["captureAllowed"], true);
+            if !active {
+                continue;
+            }
+            let out_key = str_any(out, &["key", "id", "deviceId"]);
+            if out_key.is_empty() {
+                continue;
+            }
+            let out_capture = bool_any(out, &["capture"], false);
+            if let Some(existing) = entries.iter_mut().find(|e| {
+                (!e.session_key.is_empty() && e.session_key.eq_ignore_ascii_case(&out_key))
+                    || (!e.device_id.is_empty() && e.device_id.eq_ignore_ascii_case(&out_key))
+            }) {
+                if existing.session_key.is_empty() {
+                    existing.session_key = out_key;
+                }
+                if out_capture {
+                    existing.is_selected = true;
+                }
+                if existing.name.is_empty() {
+                    existing.name = str_any(out, &["name"]);
+                }
+            } else {
+                let next_pos = entries.len() + pos;
+                entries.push(RawEntry {
+                    orig_pos: next_pos,
+                    capture_index: None,
+                    device_id: out_key.clone(),
+                    session_key: out_key,
+                    name: str_any(out, &["name"]),
+                    width: 0,
+                    height: 0,
+                    is_primary: bool_any(out, &["isPrimary", "primary", "main"], false),
+                    is_virtual: bool_any(out, &["isVirtual", "virtual"], false),
+                    is_selected: out_capture,
+                });
+            }
+        }
+    }
+
+    entries.sort_by_key(|e| (e.capture_index.unwrap_or(u32::MAX), e.orig_pos));
+
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
+    let matches_id = |e: &RawEntry, target: &str| -> bool {
+        let t = target.trim();
+        !t.is_empty()
+            && ((!e.device_id.is_empty() && e.device_id.eq_ignore_ascii_case(t))
+                || (!e.session_key.is_empty() && e.session_key.eq_ignore_ascii_case(t)))
+    };
+
+    let active_idx = override_active_id
+        .and_then(|id| entries.iter().position(|e| matches_id(e, id)))
+        .or_else(|| entries.iter().position(|e| e.is_selected))
+        .or_else(|| {
+            fallback_preferred_id.and_then(|id| entries.iter().position(|e| matches_id(e, id)))
+        })
+        .or_else(|| entries.iter().position(|e| e.is_primary && !e.is_virtual))
+        .or_else(|| entries.iter().position(|e| !e.is_virtual))
+        .unwrap_or(0);
+
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(idx, e)| {
+            let id = if !e.device_id.is_empty() {
+                e.device_id
+            } else {
+                e.session_key
+            };
+            let title = crate::ipc::format_display_tab_title(
+                idx,
+                &e.name,
+                e.width,
+                e.height,
+                e.is_virtual,
+            );
+            crate::ipc::DisplayTabItem {
+                index: idx as u32,
+                id,
+                title,
+                is_primary: e.is_primary,
+                current: idx == active_idx,
+            }
+        })
+        .collect()
+}
+
+fn companion_post_json(
+    host: &str,
+    companion_port: u16,
+    path: &str,
+    body_val: &serde_json::Value,
+    identity: &ClientIdentity,
+    expected_host_pin: &str,
+    timeout: Duration,
+) -> Result<(u16, serde_json::Value)> {
+    let body = body_val.to_string();
+    let tls_cfg = identity.rustls_config_pinned(Some(expected_host_pin))?;
+    let tcp = connect_with_timeout(host, companion_port, timeout)?;
+    tcp.set_read_timeout(Some(timeout))?;
+    tcp.set_write_timeout(Some(timeout))?;
+    let server_name = ServerName::try_from("localhost".to_owned())
+        .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
+    let conn = rustls::ClientConnection::new(tls_cfg, server_name)?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}:{companion_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    tls.write_all(req.as_bytes())?;
+    tls.flush()?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match tls.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len() + n > 256 * 1024 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| anyhow::anyhow!("companion {path} returned no headers"))?;
+    let status_code: u16 = head
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let parsed = serde_json::from_str(resp_body.trim()).unwrap_or(serde_json::Value::Null);
+    Ok((status_code, parsed))
+}
+
+pub fn fetch_companion_display_tabs(
+    cfg: &PlayerConfig,
+    timeout: Duration,
+) -> Result<Vec<crate::ipc::DisplayTabItem>> {
+    let host = cfg.target_host();
+    if host.trim().is_empty() {
+        bail!("empty target host");
+    }
+    let store_key = pinned_host_store_key(&host, None);
+    let host_pin = resolve_host_pin_from(
+        &pinned_hosts_path(),
+        &host,
+        store_key.as_deref(),
+        cfg.host_pin.as_deref(),
+    )?;
+    let identity = ClientIdentity::load_or_create()?;
+    let inv = companion_get_inventory(&host, 48011, &identity, &host_pin, timeout)?;
+    let sess = cfg
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|sid| {
+            companion_post_json(
+                &host,
+                48011,
+                "/v1/displays/session",
+                &serde_json::json!({ "sessionId": sid, "action": "list" }),
+                &identity,
+                &host_pin,
+                timeout,
+            )
+            .ok()
+            .filter(|(code, _)| (200..300).contains(code))
+            .map(|(_, val)| val)
+        });
+    let preferred = std::env::var("PIULINK_DISPLAY_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    Ok(build_display_tabs_from_companion_json(
+        &inv,
+        sess.as_ref(),
+        None,
+        preferred.as_deref(),
+    ))
+}
+
+pub fn switch_companion_display_tab(
+    cfg: &PlayerConfig,
+    display_index: u32,
+    display_id: &str,
+    timeout: Duration,
+) -> Result<Vec<crate::ipc::DisplayTabItem>> {
+    let host = cfg.target_host();
+    if host.trim().is_empty() {
+        bail!("empty target host");
+    }
+    let store_key = pinned_host_store_key(&host, None);
+    let host_pin = resolve_host_pin_from(
+        &pinned_hosts_path(),
+        &host,
+        store_key.as_deref(),
+        cfg.host_pin.as_deref(),
+    )?;
+    let identity = ClientIdentity::load_or_create()?;
+
+    let mut target_id = display_id.trim().to_owned();
+    if target_id.is_empty() {
+        let inv = companion_get_inventory(&host, 48011, &identity, &host_pin, timeout)?;
+        let tabs = build_display_tabs_from_companion_json(&inv, None, None, None);
+        if let Some(found) = tabs.get(display_index as usize) {
+            target_id = found.id.clone();
+        }
+    }
+    if target_id.is_empty() {
+        bail!("未找到目标屏幕标识");
+    }
+
+    let mut session_capture_resp: Option<serde_json::Value> = None;
+    let mut switched = false;
+    if let Some(sid) = cfg
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (code, resp) = companion_post_json(
+            &host,
+            48011,
+            "/v1/displays/session",
+            &serde_json::json!({
+                "sessionId": sid,
+                "action": "capture",
+                "key": target_id,
+            }),
+            &identity,
+            &host_pin,
+            timeout,
+        )?;
+        if (200..300).contains(&code) {
+            switched = true;
+            session_capture_resp = Some(resp);
+        } else {
+            let err_code = resp.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            if err_code != "unsupported_session_action" && code != 404 {
+                bail!("热切屏失败（{code}）：{err_code}");
+            }
+        }
+    }
+
+    if !switched {
+        let req_id = cfg
+            .session_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let payload = build_display_select_payload(&req_id, Some(&target_id), 0, false, "");
+        let (code, resp) = companion_post_json(
+            &host,
+            48011,
+            "/v1/displays/select",
+            &payload,
+            &identity,
+            &host_pin,
+            timeout,
+        )?;
+        if !(200..300).contains(&code) {
+            let err_msg = resp
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("select_failed");
+            bail!("切屏请求未成功（{code}）：{err_msg}");
+        }
+    }
+
+    let inv = companion_get_inventory(&host, 48011, &identity, &host_pin, timeout)
+        .unwrap_or(serde_json::Value::Null);
+    Ok(build_display_tabs_from_companion_json(
+        &inv,
+        session_capture_resp.as_ref(),
+        Some(&target_id),
+        None,
+    ))
+}
+
 #[cfg(test)]
 mod pinned_verifier_tests {
     use super::*;
@@ -1671,5 +2063,55 @@ mod display_select_tests {
             pick_display_id_from_inventory(&serde_json::Value::Null, Some("phys-2")).as_deref(),
             Some("phys-2")
         );
+    }
+
+    #[test]
+    fn build_display_tabs_preserves_stable_capture_order_and_overlays_session_capture() {
+        let inventory: serde_json::Value = serde_json::from_str(
+            r#"{"displays":[
+                {"captureIndex":1,"deviceId":"\\\\.\\DISPLAY2","name":"LG UltraGear","width":2560,"height":1440,"isPrimary":false,"isVirtual":false,"isSelected":true,"sessionOutputKey":"bbbb"},
+                {"captureIndex":0,"deviceId":"\\\\.\\DISPLAY1","name":"DELL U2723QE","width":3840,"height":2160,"isPrimary":true,"isVirtual":false,"isSelected":false,"sessionOutputKey":"aaaa"}
+            ]}"#,
+        )
+        .unwrap();
+        let session_resp: serde_json::Value = serde_json::from_str(
+            r#"{"outputs":[
+                {"key":"aaaa","name":"DELL U2723QE","active":true,"captureAllowed":true,"capture":true},
+                {"key":"bbbb","name":"LG UltraGear","active":true,"captureAllowed":true,"capture":false},
+                {"key":"cccc","name":"Disabled VDD","active":false,"captureAllowed":false,"capture":false}
+            ]}"#,
+        )
+        .unwrap();
+
+        let tabs = build_display_tabs_from_companion_json(
+            &inventory,
+            Some(&session_resp),
+            None,
+            None,
+        );
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].index, 0);
+        assert_eq!(tabs[0].id, r"\\.\DISPLAY1");
+        assert_eq!(tabs[0].title, "1 · DELL U2723QE");
+        assert!(tabs[0].is_primary);
+        assert!(tabs[0].current);
+
+        assert_eq!(tabs[1].index, 1);
+        assert_eq!(tabs[1].id, r"\\.\DISPLAY2");
+        assert_eq!(tabs[1].title, "2 · LG UltraGear");
+        assert!(!tabs[1].is_primary);
+        assert!(!tabs[1].current);
+
+        // Switching active display keeps tab order 0 and 1 identical.
+        let switched = build_display_tabs_from_companion_json(
+            &inventory,
+            None,
+            Some(r"\\.\DISPLAY2"),
+            None,
+        );
+        assert_eq!(switched[0].id, r"\\.\DISPLAY1");
+        assert!(!switched[0].current);
+        assert_eq!(switched[1].id, r"\\.\DISPLAY2");
+        assert!(switched[1].current);
     }
 }

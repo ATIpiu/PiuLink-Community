@@ -6,6 +6,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -19,6 +20,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
@@ -27,6 +29,9 @@ import android.widget.Toast;
 
 import androidx.core.content.ContextCompat;
 
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.common.BitMatrix;
+import com.google.zxing.qrcode.QRCodeWriter;
 import com.limelight.R;
 import com.limelight.utils.FluidMotion;
 
@@ -179,14 +184,14 @@ public final class PhoneHostPanel extends ScrollView {
 
         addressValue = addCopyableInfoRow(activeDetailsBox, "局域网地址", () -> {
             copyText("本机地址", formatAddress(currentSnapshot));
-        });
+        }, null, null);
         passwordValue = addCopyableInfoRow(activeDetailsBox, "连接密码", () -> {
             copyText("连接密码", currentAccessPassword);
-        });
+        }, "更换", this::rotateAccessPassword);
         fingerprintValue = addCopyableInfoRow(activeDetailsBox, "设备指纹", () -> {
             String fp = currentSnapshot != null ? currentSnapshot.fingerprint : "";
             copyText("设备指纹", fp);
-        });
+        }, null, null);
 
         // Inline Approval bar (only visible when a client requests owner approval via Device Access v1)
         approvalBar = new LinearLayout(activity);
@@ -315,9 +320,15 @@ public final class PhoneHostPanel extends ScrollView {
         ciLp.rightMargin = dp(8);
         inviteActionsRow.addView(copyInvBtn, ciLp);
 
+        TextView qrInvBtn = createPillButton("二维码", false);
+        qrInvBtn.setOnClickListener(v -> showInviteQrDialog());
+        LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(dp(72), dp(36));
+        qrLp.rightMargin = dp(8);
+        inviteActionsRow.addView(qrInvBtn, qrLp);
+
         TextView rotateInvBtn = createPillButton("更换链接", false);
         rotateInvBtn.setOnClickListener(v -> updateInvite("rotate"));
-        inviteActionsRow.addView(rotateInvBtn, new LinearLayout.LayoutParams(dp(92), dp(36)));
+        inviteActionsRow.addView(rotateInvBtn, new LinearLayout.LayoutParams(dp(84), dp(36)));
 
         // ================= 3. Grouped Access & Control List =================
         LinearLayout groupCard = createCard();
@@ -400,6 +411,88 @@ public final class PhoneHostPanel extends ScrollView {
                 Toast.makeText(activity, allow ? "已批准连接" : "已拒绝连接", Toast.LENGTH_SHORT).show();
                 refreshNativeExtrasAsync();
                 refreshPeersAsync();
+            });
+        });
+    }
+
+    private void rotateAccessPassword() {
+        if (!HostNativeBridge.isLoaded()) return;
+        bgExecutor.execute(() -> {
+            String raw = HostNativeBridge.rotatePassword();
+            String nextPwd = "";
+            try {
+                JSONObject obj = new JSONObject(raw);
+                if (obj.optBoolean("ok", false)) {
+                    nextPwd = obj.optString("access_password", "");
+                }
+            } catch (Exception ignored) {
+            }
+            final String updated = nextPwd;
+            mainHandler.post(() -> {
+                if (!TextUtils.isEmpty(updated)) {
+                    currentAccessPassword = updated;
+                    renderSnapshot(currentSnapshot);
+                    Toast.makeText(activity, "已更换连接密码", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(activity, "更换密码失败，请确认服务已开启", Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
+    }
+
+    private void showInviteQrDialog() {
+        if (TextUtils.isEmpty(currentInviteCode)) {
+            Toast.makeText(activity, "暂无可用邀请链接", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String invite = currentInviteCode;
+        bgExecutor.execute(() -> {
+            Bitmap bmp = null;
+            try {
+                int size = 640;
+                BitMatrix matrix = new QRCodeWriter().encode(invite, BarcodeFormat.QR_CODE, size, size);
+                int[] pixels = new int[size * size];
+                for (int y = 0; y < size; y++) {
+                    int rowOffset = y * size;
+                    for (int x = 0; x < size; x++) {
+                        pixels[rowOffset + x] = matrix.get(x, y) ? 0xFF0F172A : 0xFFFFFFFF;
+                    }
+                }
+                bmp = Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888);
+            } catch (Throwable ignored) {
+            }
+            final Bitmap qrBitmap = bmp;
+            mainHandler.post(() -> {
+                if (qrBitmap == null) {
+                    Toast.makeText(activity, "生成二维码失败", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                LinearLayout box = new LinearLayout(activity);
+                box.setOrientation(LinearLayout.VERTICAL);
+                box.setGravity(Gravity.CENTER_HORIZONTAL);
+                box.setPadding(dp(20), dp(16), dp(20), dp(8));
+
+                ImageView iv = new ImageView(activity);
+                iv.setImageBitmap(qrBitmap);
+                iv.setBackground(roundRect(0xFFFFFFFF, color(R.color.airbuddy_glass_rim_subtle), dp(12), dp(1)));
+                iv.setPadding(dp(10), dp(10), dp(10), dp(10));
+                box.addView(iv, new LinearLayout.LayoutParams(dp(230), dp(230)));
+
+                TextView hint = new TextView(activity);
+                hint.setText("在主控端使用 PiuLink 扫码或粘贴邀请链接即可直连");
+                hint.setTextSize(12.5f);
+                hint.setGravity(Gravity.CENTER);
+                hint.setTextColor(color(R.color.piulink_text_secondary));
+                LinearLayout.LayoutParams hLp = matchWrap();
+                hLp.topMargin = dp(12);
+                box.addView(hint, hLp);
+
+                new AlertDialog.Builder(activity)
+                        .setTitle("远程邀请二维码")
+                        .setView(box)
+                        .setPositiveButton("复制链接", (d, w) -> copyText("邀请链接", invite))
+                        .setNegativeButton("关闭", null)
+                        .show();
             });
         });
     }
@@ -659,7 +752,12 @@ public final class PhoneHostPanel extends ScrollView {
         }
     }
 
-    private TextView addCopyableInfoRow(LinearLayout parent, String label, Runnable onCopy) {
+    private TextView addCopyableInfoRow(
+            LinearLayout parent,
+            String label,
+            Runnable onCopy,
+            String extraActionText,
+            Runnable onExtraAction) {
         LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -680,11 +778,22 @@ public final class PhoneHostPanel extends ScrollView {
         v.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         row.addView(v, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        if (!TextUtils.isEmpty(extraActionText) && onExtraAction != null) {
+            TextView extra = new TextView(activity);
+            extra.setText(extraActionText);
+            extra.setTextSize(12.5f);
+            extra.setTextColor(color(R.color.piulink_text_secondary));
+            extra.setPadding(dp(8), dp(2), dp(2), dp(2));
+            extra.setOnClickListener(view -> onExtraAction.run());
+            row.addView(extra, wrapContent());
+        }
+
         TextView copy = new TextView(activity);
         copy.setText("复制");
         copy.setTextSize(12.5f);
         copy.setTextColor(color(R.color.piulink_blue));
         copy.setPadding(dp(10), dp(2), 0, dp(2));
+        copy.setOnClickListener(view -> onCopy.run());
         row.addView(copy, wrapContent());
 
         parent.addView(row, matchWrap());

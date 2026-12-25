@@ -5,8 +5,10 @@ use super::MacRuntime;
 use crate::client_companion::{
     self, active_p2p_host_pin, call_companion_session_display, companion_transfer_download,
     companion_transfer_list, companion_transfer_roots, companion_transfer_upload,
-    fetch_applist_via_stream_pinned, fetch_companion_displays, request_companion_lease,
-    sync_companion_clipboard, CompanionDisplayItem, LiveStreamIpc,
+    fetch_applist_via_stream_pinned, fetch_companion_displays, query_companion_display_tabs,
+    request_companion_lease, switch_companion_display_and_build_tabs, sync_companion_clipboard,
+    sync_companion_display_tabs_with_session, CompanionDisplayItem, LiveStreamIpc,
+    LiveStreamIpcSender,
 };
 use crate::state::{extract_invite_host_pin_and_id, DeviceEntry, LiveTelemetry, StreamSettingsState};
 use serde_json::{json, Value};
@@ -552,45 +554,103 @@ impl MacRuntime {
         );
 
         let shared_ipc = Arc::clone(&self.shared);
+        let ipc_sender_slot: Arc<std::sync::Mutex<Option<LiveStreamIpcSender>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let ipc_sender_for_cb = Arc::clone(&ipc_sender_slot);
+        let host_for_ipc_cb = host_only.clone();
         let ipc = LiveStreamIpc::start(move |line| {
             if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                let mut g = shared_ipc.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(sid) = val
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
+                let mut select_req: Option<(u32, String, Option<String>)> = None;
                 {
-                    g.live_session_id = Some(sid.trim().to_owned());
-                    g.dirty = true;
+                    let mut g = shared_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(sid) = val
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        g.live_session_id = Some(sid.trim().to_owned());
+                        g.dirty = true;
+                    }
+                    if let Some(fps) = val.get("fps").and_then(Value::as_f64) {
+                        let rendered_fps = val
+                            .get("renderedFps")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(fps);
+                        let received_mbps = val
+                            .get("receivedMbps")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0);
+                        let loss_percent = val
+                            .get("lossPercent")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0);
+                        let rtt_ms = val
+                            .get("rttMs")
+                            .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
+                            .unwrap_or(0.0);
+                        g.live_telemetry = Some(LiveTelemetry {
+                            fps,
+                            rendered_fps,
+                            received_mbps,
+                            loss_percent,
+                            rtt_ms,
+                        });
+                        g.dirty = true;
+                    }
+                    if let Some(sel) = val.get("selectDisplay") {
+                        let disp_idx = sel
+                            .get("displayIndex")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as u32;
+                        let disp_id = sel
+                            .get("displayId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        select_req = Some((disp_idx, disp_id, g.live_session_id.clone()));
+                    }
                 }
-                if let Some(fps) = val.get("fps").and_then(Value::as_f64) {
-                    let rendered_fps = val
-                        .get("renderedFps")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(fps);
-                    let received_mbps = val
-                        .get("receivedMbps")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0);
-                    let loss_percent = val
-                        .get("lossPercent")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0);
-                    let rtt_ms = val
-                        .get("rttMs")
-                        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)))
-                        .unwrap_or(0.0);
-                    g.live_telemetry = Some(LiveTelemetry {
-                        fps,
-                        rendered_fps,
-                        received_mbps,
-                        loss_percent,
-                        rtt_ms,
-                    });
-                    g.dirty = true;
+                if let Some((disp_idx, disp_id, session_id)) = select_req {
+                    let sender_opt = ipc_sender_for_cb
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(sender) = sender_opt {
+                        let host_sw = host_for_ipc_cb.clone();
+                        thread::spawn(move || {
+                            match switch_companion_display_and_build_tabs(
+                                &host_sw,
+                                48011,
+                                session_id.as_deref(),
+                                disp_idx,
+                                &disp_id,
+                            ) {
+                                Ok(tabs) => {
+                                    let _ = sender.send_command(&json!({
+                                        "protocolVersion": 1,
+                                        "command": "setDisplays",
+                                        "displays": tabs,
+                                        "switched": true,
+                                    }));
+                                }
+                                Err(err) => {
+                                    let _ = sender.send_command(&json!({
+                                        "protocolVersion": 1,
+                                        "command": "setDisplayFailed",
+                                        "error": err,
+                                    }));
+                                }
+                            }
+                        });
+                    }
                 }
             }
         });
+        if let Some(ref live) = ipc {
+            *ipc_sender_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(live.command_sender());
+        }
         let ipc_path = ipc.as_ref().map(|i| i.socket_path().display().to_string());
         self.live_ipc = ipc;
 
@@ -747,6 +807,40 @@ impl MacRuntime {
             });
         }
         self.stream_child = Some(child);
+        if let Some(ref live) = self.live_ipc {
+            let sender = live.command_sender();
+            let host_init = host_only.clone();
+            let shared_init = Arc::clone(&self.shared);
+            let initial_pref = (!stream.display_id.is_empty()).then(|| stream.display_id.clone());
+            thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                while !sender.is_connected() {
+                    if sender.is_stopped() || std::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(60));
+                }
+                let sid = shared_init
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .live_session_id
+                    .clone();
+                if let Ok(tabs) = query_companion_display_tabs(
+                    &host_init,
+                    48011,
+                    sid.as_deref(),
+                    initial_pref.as_deref(),
+                ) {
+                    if !tabs.is_empty() {
+                        let _ = sender.send_command(&json!({
+                            "protocolVersion": 1,
+                            "command": "setDisplays",
+                            "displays": tabs,
+                        }));
+                    }
+                }
+            });
+        }
         if stream.share_clipboard && stream.mac_clipboard {
             let cancel = Arc::new(AtomicBool::new(false));
             self.clipboard_cancel = Arc::clone(&cancel);
@@ -812,7 +906,31 @@ impl MacRuntime {
             .map(ToOwned::to_owned)
             .or_else(|| self.active_session_id())
             .ok_or_else(|| "当前串流尚未建立伴随会话 sessionId。".to_owned())?;
-        call_companion_session_display(&host, 48011, &session_id, action_payload)
+        let is_switch = action_payload
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a == "capture");
+        let resp = call_companion_session_display(&host, 48011, &session_id, action_payload)?;
+        if let Some(ref live) = self.live_ipc {
+            if resp.get("outputs").is_some() {
+                let sender = live.command_sender();
+                let host_sync = host.clone();
+                let resp_clone = resp.clone();
+                thread::spawn(move || {
+                    let tabs =
+                        sync_companion_display_tabs_with_session(&host_sync, 48011, &resp_clone);
+                    if !tabs.is_empty() {
+                        let _ = sender.send_command(&json!({
+                            "protocolVersion": 1,
+                            "command": "setDisplays",
+                            "displays": tabs,
+                            "switched": is_switch,
+                        }));
+                    }
+                });
+            }
+        }
+        Ok(resp)
     }
 
     pub fn transfer_roots(&self, device: &DeviceEntry) -> Result<Value, String> {

@@ -7,7 +7,7 @@ use piulink_linux_player::{
     bridge::{is_retryable_error, is_retryable_termination, LinuxPlatformBridge},
     config::{parse_cli_args, CliAction, PlayerConfig},
     ffmpeg::{probe_ffmpeg, DecodedFrame},
-    ipc::{IpcBridge, IpcCommand, TelemetryMessage},
+    ipc::{DisplayTabInfo, IpcBridge, IpcCommand, TelemetryMessage},
     keymap::{
         encode_moonlight_key, PlayerHotkey, BUTTON_ACTION_PRESS, BUTTON_ACTION_RELEASE,
         BUTTON_LEFT, KEY_ACTION_DOWN, KEY_ACTION_UP, KEY_PREFIX, MODIFIER_ALT, MODIFIER_CTRL,
@@ -15,8 +15,9 @@ use piulink_linux_player::{
     },
     x11::{probe_x11, WindowEvent, X11Window},
     yuv::{
-        draw_floating_bar_overlay, draw_stats_banner, draw_toast_pill, hit_test_floating_bar,
-        is_in_floating_bar_hot_zone, scale_bgrx_bilinear, FloatingBarAction,
+        docked_top_bar_height, draw_multi_display_bar_overlay, draw_stats_banner_with_top_offset,
+        draw_toast_pill, hit_test_multi_display_bar, is_in_multi_display_bar_hot_zone,
+        scale_bgrx_bilinear_with_top_bar, FloatingBarAction,
     },
 };
 use serde::Serialize;
@@ -79,7 +80,8 @@ fn print_help() {
            F11 / Ctrl+Alt+Shift+F     Toggle fullscreen\n\
            Ctrl+Alt+Shift+Q           Quit stream\n\
            Ctrl+Alt+Shift+S           Toggle stats HUD overlay\n\
-           Ctrl+Alt+Shift+Z           Toggle relative mouse capture"
+           Ctrl+Alt+Shift+Z           Toggle relative mouse capture\n\
+           Ctrl+Alt+Shift+1..9        Switch remote display 1..9"
     );
 }
 
@@ -331,6 +333,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut bar_hovered = false;
     let mut hovered_action: Option<FloatingBarAction> = None;
     let mut local_press_consumed = false;
+    let mut remote_displays: Vec<DisplayTabInfo> = Vec::new();
+    let mut pending_display: Option<(i32, Instant)> = None;
     let mut held_keys: std::collections::HashSet<i16> = std::collections::HashSet::new();
     let mut held_mouse_buttons: std::collections::HashSet<i8> = std::collections::HashSet::new();
     let mut last_cursor_shape = 0i32;
@@ -405,8 +409,9 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     }
                     IpcCommand::SetDisplay(idx) => {
                         if ipc_bridge.send_display_select(idx) {
+                            pending_display = Some((idx, Instant::now()));
                             active_toast = Some((
-                                format!("SWITCHING DISPLAY #{idx}..."),
+                                format!("SWITCHING DISPLAY #{}...", idx + 1),
                                 Instant::now() + Duration::from_millis(2200),
                             ));
                         } else {
@@ -417,6 +422,35 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                 "setDisplay",
                                 "IPC channel closed or failed writing display selection",
                             );
+                        }
+                    }
+                    IpcCommand::SetDisplays(mut list) => {
+                        list.sort_by_key(|d| d.index);
+                        let was_pending = pending_display.take().map(|(idx, _)| idx);
+                        if let Some(target_idx) = was_pending {
+                            if list.iter().any(|d| d.index == target_idx && d.current) {
+                                active_toast = Some((
+                                    format!("DISPLAY #{} HOT-APPLIED", target_idx + 1),
+                                    Instant::now() + Duration::from_millis(1800),
+                                ));
+                                session::request_idr();
+                            }
+                        }
+                        remote_displays = list;
+                        if let Some(ref mut win) = window {
+                            win.set_top_bar_height(docked_top_bar_height(
+                                win.is_fullscreen(),
+                                remote_displays.len(),
+                            ));
+                        }
+                    }
+                    IpcCommand::ControlFailed { command, detail } => {
+                        if command == "selectDisplay" || command == "setDisplay" {
+                            pending_display = None;
+                            active_toast = Some((
+                                format!("DISPLAY SWITCH FAILED: {}", detail.to_ascii_uppercase()),
+                                Instant::now() + Duration::from_millis(2600),
+                            ));
                         }
                     }
                     IpcCommand::SetPrivacyScreen { enabled } => {
@@ -501,6 +535,10 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     IpcCommand::ToggleFullscreen => {
                         if let Some(ref mut win) = window {
                             win.toggle_fullscreen();
+                            win.set_top_bar_height(docked_top_bar_height(
+                                win.is_fullscreen(),
+                                remote_displays.len(),
+                            ));
                             guide_until = if win.is_fullscreen() {
                                 Some(Instant::now() + Duration::from_secs(6))
                             } else {
@@ -577,11 +615,37 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         }
                         PlayerHotkey::ToggleFullscreen => {
                             win.toggle_fullscreen();
+                            win.set_top_bar_height(docked_top_bar_height(
+                                win.is_fullscreen(),
+                                remote_displays.len(),
+                            ));
                             guide_until = if win.is_fullscreen() {
                                 Some(Instant::now() + Duration::from_secs(6))
                             } else {
                                 None
                             };
+                        }
+                        PlayerHotkey::SelectDisplay(slot) => {
+                            let idx_zero = (slot as usize).saturating_sub(1);
+                            let target_idx = remote_displays
+                                .get(idx_zero)
+                                .map(|d| d.index)
+                                .unwrap_or(idx_zero as i32);
+                            let already_current = pending_display.is_none()
+                                && remote_displays
+                                    .iter()
+                                    .any(|d| d.index == target_idx && d.current);
+                            if !already_current {
+                                if let Some(ref mut ipc_bridge) = ipc {
+                                    if ipc_bridge.send_display_select(target_idx) {
+                                        pending_display = Some((target_idx, Instant::now()));
+                                        active_toast = Some((
+                                            format!("SWITCHING TO SCREEN #{slot}..."),
+                                            Instant::now() + Duration::from_millis(2200),
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         PlayerHotkey::ToggleMouseCapture => {
                             win.toggle_mouse_capture();
@@ -616,14 +680,54 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     }
                     WindowEvent::MouseButton { button, action, x, y } => {
                         let (win_w, win_h) = win.size();
+                        let cur_pending = pending_display.map(|(idx, _)| idx);
+                        let in_docked_strip = !is_fs
+                            && remote_displays.len() >= 2
+                            && y >= 0
+                            && (y as usize) < win.effective_top_bar_height();
                         if button == BUTTON_LEFT && action == BUTTON_ACTION_PRESS {
-                            if let Some(act) = hit_test_floating_bar(
-                                win_w, win_h, x, y, is_fs, show_bar, show_guide,
+                            if let Some(act) = hit_test_multi_display_bar(
+                                win_w,
+                                win_h,
+                                x,
+                                y,
+                                is_fs,
+                                show_bar,
+                                show_guide,
+                                &remote_displays,
+                                cur_pending,
                             ) {
                                 local_press_consumed = true;
                                 match act {
+                                    FloatingBarAction::SelectDisplay(target_idx) => {
+                                        let already_current = pending_display.is_none()
+                                            && remote_displays
+                                                .iter()
+                                                .any(|d| d.index == target_idx && d.current);
+                                        if !already_current {
+                                            if let Some(ref mut ipc_bridge) = ipc {
+                                                if ipc_bridge.send_display_select(target_idx) {
+                                                    pending_display =
+                                                        Some((target_idx, Instant::now()));
+                                                    let slot_no = remote_displays
+                                                        .iter()
+                                                        .position(|d| d.index == target_idx)
+                                                        .map(|p| p + 1)
+                                                        .unwrap_or((target_idx + 1) as usize);
+                                                    active_toast = Some((
+                                                        format!("SWITCHING TO SCREEN #{slot_no}..."),
+                                                        Instant::now() + Duration::from_millis(2200),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
                                     FloatingBarAction::ToggleFullscreen => {
                                         win.toggle_fullscreen();
+                                        win.set_top_bar_height(docked_top_bar_height(
+                                            win.is_fullscreen(),
+                                            remote_displays.len(),
+                                        ));
                                         guide_until = if win.is_fullscreen() {
                                             Some(Instant::now() + Duration::from_secs(6))
                                         } else {
@@ -651,8 +755,14 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                 }
                                 continue;
                             }
+                            if in_docked_strip {
+                                local_press_consumed = true;
+                                continue;
+                            }
                         } else if button == BUTTON_LEFT && local_press_consumed {
                             local_press_consumed = false;
+                            continue;
+                        } else if in_docked_strip && action == BUTTON_ACTION_PRESS {
                             continue;
                         }
                         if action == BUTTON_ACTION_PRESS {
@@ -676,7 +786,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         win_y,
                     } => {
                         let (win_w, win_h) = win.size();
-                        bar_hovered = is_in_floating_bar_hot_zone(
+                        let cur_pending = pending_display.map(|(idx, _)| idx);
+                        bar_hovered = is_in_multi_display_bar_hot_zone(
                             win_w,
                             win_h,
                             win_x,
@@ -684,9 +795,10 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             show_bar,
                             is_fs,
                             show_guide,
+                            &remote_displays,
                         );
                         let active_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
-                        hovered_action = hit_test_floating_bar(
+                        hovered_action = hit_test_multi_display_bar(
                             win_w,
                             win_h,
                             win_x,
@@ -694,6 +806,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             is_fs,
                             active_bar,
                             show_guide,
+                            &remote_displays,
+                            cur_pending,
                         );
                         if !view_only && !bar_hovered {
                             session::send_mouse_position(x, y, ref_w, ref_h);
@@ -705,12 +819,12 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         }
                     }
                     WindowEvent::ScrollVertical(delta) => {
-                        if !view_only {
+                        if !view_only && !bar_hovered {
                             session::send_high_res_scroll(delta);
                         }
                     }
                     WindowEvent::ScrollHorizontal(delta) => {
-                        if !view_only {
+                        if !view_only && !bar_hovered {
                             session::send_high_res_hscroll(delta);
                         }
                     }
@@ -778,11 +892,18 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                 }
             }
             if let Some(mut frame) = latest {
+                if pending_display
+                    .is_some_and(|(_, since)| since.elapsed() >= Duration::from_secs(10))
+                {
+                    pending_display = None;
+                }
                 presented = true;
                 last_present = Instant::now();
                 win.set_video_size(frame.width, frame.height);
+                let top_bar_h = win.effective_top_bar_height();
+                let cur_pending = pending_display.map(|(idx, _)| idx);
                 let (win_w, win_h) = win.size();
-                if frame.width == win_w && frame.height == win_h {
+                if top_bar_h == 0 && frame.width == win_w && frame.height == win_h {
                     if hud_mode.is_visible() {
                         let rtt = current_rtt_ms();
                         let hud = if hud_mode.should_log_detailed() {
@@ -821,11 +942,17 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                 measured_fps, rtt, frame.width, frame.height
                             )
                         };
-                        draw_stats_banner(&mut frame.bgrx, frame.width, frame.height, &hud);
+                        draw_stats_banner_with_top_offset(
+                            &mut frame.bgrx,
+                            frame.width,
+                            frame.height,
+                            &hud,
+                            0,
+                        );
                     }
                     let show_guide = guide_until.is_some_and(|until| Instant::now() < until);
                     let show_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
-                    draw_floating_bar_overlay(
+                    draw_multi_display_bar_overlay(
                         &mut frame.bgrx,
                         frame.width,
                         frame.height,
@@ -833,6 +960,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         show_bar,
                         show_guide,
                         hovered_action,
+                        &remote_displays,
+                        cur_pending,
                     );
                     if let Some((ref msg, until)) = active_toast {
                         if Instant::now() < until {
@@ -843,12 +972,13 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     }
                     win.present_bgrx(&frame.bgrx, frame.width, frame.height);
                 } else {
-                    scale_bgrx_bilinear(
+                    scale_bgrx_bilinear_with_top_bar(
                         &frame.bgrx,
                         frame.width,
                         frame.height,
                         win_w,
                         win_h,
+                        top_bar_h,
                         &mut scaled_buf,
                     );
                     if hud_mode.is_visible() {
@@ -889,11 +1019,17 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                 measured_fps, rtt, frame.width, frame.height
                             )
                         };
-                        draw_stats_banner(&mut scaled_buf, win_w, win_h, &hud);
+                        draw_stats_banner_with_top_offset(
+                            &mut scaled_buf,
+                            win_w,
+                            win_h,
+                            &hud,
+                            top_bar_h,
+                        );
                     }
                     let show_guide = guide_until.is_some_and(|until| Instant::now() < until);
                     let show_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
-                    draw_floating_bar_overlay(
+                    draw_multi_display_bar_overlay(
                         &mut scaled_buf,
                         win_w,
                         win_h,
@@ -901,6 +1037,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         show_bar,
                         show_guide,
                         hovered_action,
+                        &remote_displays,
+                        cur_pending,
                     );
                     if let Some((ref msg, until)) = active_toast {
                         if Instant::now() < until {

@@ -3,7 +3,7 @@ use std::{
     collections::VecDeque,
     env,
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{BufReader, Write},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
     process::{Child, ChildStderr, Command, ExitStatus, Stdio},

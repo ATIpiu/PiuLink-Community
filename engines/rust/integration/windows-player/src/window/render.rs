@@ -32,6 +32,7 @@ pub(super) struct ChromeLayout {
     target: Option<[i32; 4]>,
     overlays: [Option<[i32; 4]>; 4],
     fullscreen: bool,
+    display_revision: u64,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -334,6 +335,7 @@ impl State {
             target: Some(rect_key(target)),
             overlays: overlays.map(|o| o.map(rect_key)),
             fullscreen,
+            display_revision: crate::stream_bar::display_state_revision(),
         };
         drop(chrome);
         let on_gpu = self.draw_surface(window, &frame, target, overlays);
@@ -532,6 +534,7 @@ impl State {
                     target: Some(rect_key(target)),
                     overlays: overlays.map(|o| o.map(rect_key)),
                     fullscreen,
+                    display_revision: crate::stream_bar::display_state_revision(),
                 }));
             }
         } else {

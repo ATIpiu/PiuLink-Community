@@ -394,6 +394,217 @@ pub(crate) fn list(profile_id: &str) -> Result<(Vec<RouteInfo>, bool), String> {
     Ok((history.public()?, history.is_fixed()))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RouteCandidateSnapshot {
+    pub id: Option<String>,
+    pub label: String,
+    pub kind: &'static str,
+    pub network_type: &'static str,
+    pub address: Option<String>,
+    pub active: bool,
+    pub last_used: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostRoutesSnapshot {
+    pub profile_id: String,
+    pub name: String,
+    pub primary_address: String,
+    pub fixed: bool,
+    pub candidates: Vec<RouteCandidateSnapshot>,
+}
+
+pub(crate) fn classify_endpoint_network(address: &str) -> &'static str {
+    let Ok(endpoint) = Endpoint::parse_persisted(address) else {
+        return "unknown";
+    };
+    let host_no_zone = endpoint.host.split('%').next().unwrap_or(&endpoint.host);
+    match host_no_zone.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let [a, b, _, _] = v4.octets();
+            if a == 100 && (64..=127).contains(&b) {
+                "tailscale"
+            } else if v4.is_private() || v4.is_loopback() || v4.is_link_local() {
+                "lan_ipv4"
+            } else {
+                "wan_ipv4"
+            }
+        }
+        Ok(std::net::IpAddr::V6(_)) => "ipv6",
+        Err(_) => "hostname",
+    }
+}
+
+pub(crate) fn inspect_host_routes(target: Option<&str>) -> Result<Vec<HostRoutesSnapshot>, String> {
+    let profiles = Repository::local()?.load()?;
+    inspect_profiles_routes(&profiles, target)
+}
+
+fn inspect_profiles_routes(
+    profiles: &[Profile],
+    target: Option<&str>,
+) -> Result<Vec<HostRoutesSnapshot>, String> {
+    if let Some(raw) = target {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains("://") {
+            return Err("请选择已保存的设备或输入直连网络地址。".into());
+        }
+        if let Some(profile) = super::repository::find(profiles, trimmed)? {
+            return Ok(vec![snapshot_profile_routes(profile)?]);
+        }
+        if trimmed.parse::<std::net::IpAddr>().is_ok()
+            || trimmed.contains(':')
+            || trimmed.contains('.')
+        {
+            let ep = Endpoint::parse(trimmed)?;
+            let canonical = ep.moonlight_target();
+            let network_type = classify_endpoint_network(&canonical);
+            return Ok(vec![HostRoutesSnapshot {
+                profile_id: "adhoc".into(),
+                name: ep.host,
+                primary_address: canonical.clone(),
+                fixed: true,
+                candidates: vec![RouteCandidateSnapshot {
+                    id: None,
+                    label: "直接连接".into(),
+                    kind: "direct",
+                    network_type,
+                    address: Some(canonical),
+                    active: true,
+                    last_used: None,
+                }],
+            }]);
+        }
+        return Err(MISSING.into());
+    }
+    profiles.iter().map(snapshot_profile_routes).collect()
+}
+
+fn snapshot_profile_routes(profile: &Profile) -> Result<HostRoutesSnapshot, String> {
+    let id = profile.id().ok_or(INVALID)?.to_string();
+    let device = profile.device()?;
+    let history = History::load(profile)?;
+    let fixed = history.is_fixed();
+
+    // Order stored routes consistently with History::public() (active first, then latest verified use).
+    let mut ordered_indices: Vec<usize> = (0..history.routes.len()).collect();
+    ordered_indices.sort_by_cached_key(|&idx| {
+        let r = &history.routes[idx];
+        let is_active = r.id == history.active;
+        std::cmp::Reverse((is_active, r.verified_last_used()))
+    });
+
+    let mut seen_direct = HashSet::new();
+    let mut candidates = Vec::new();
+
+    for idx in ordered_indices {
+        let stored = &history.routes[idx];
+        let is_active = stored.id == history.active;
+        let last_used = stored.verified_last_used().and_then(|_| stored.last_used.clone());
+        match &stored.destination {
+            Destination::Direct { address } => {
+                let canonical = Endpoint::parse_persisted(address)?.moonlight_target();
+                seen_direct.insert(canonical.to_ascii_lowercase());
+                let label = if stored.label.is_empty() {
+                    "直接连接".to_owned()
+                } else {
+                    stored.label.clone()
+                };
+                let network_type = classify_endpoint_network(&canonical);
+                candidates.push(RouteCandidateSnapshot {
+                    id: Some(stored.id.clone()),
+                    label,
+                    kind: "direct",
+                    network_type,
+                    address: Some(canonical),
+                    active: is_active,
+                    last_used,
+                });
+            }
+            Destination::Invite {
+                link,
+                cached_address,
+            } => {
+                let label = if stored.label.is_empty() {
+                    "PiuLink 邀请".to_owned()
+                } else {
+                    stored.label.clone()
+                };
+                candidates.push(RouteCandidateSnapshot {
+                    id: Some(stored.id.clone()),
+                    label,
+                    kind: "invite",
+                    network_type: "invite",
+                    address: None,
+                    active: is_active,
+                    last_used,
+                });
+                if !cached_address.trim().is_empty() {
+                    if let Ok(ep) = Endpoint::parse_persisted(cached_address) {
+                        let canonical = ep.moonlight_target();
+                        if seen_direct.insert(canonical.to_ascii_lowercase()) {
+                            let network_type = classify_endpoint_network(&canonical);
+                            candidates.push(RouteCandidateSnapshot {
+                                id: None,
+                                label: "邀请缓存直连".into(),
+                                kind: "invite_cached",
+                                network_type,
+                                address: Some(canonical),
+                                active: false,
+                                last_used: None,
+                            });
+                        }
+                    }
+                }
+                if let Ok(inv) = Invite::parse(link) {
+                    for hint_target in inv.hint_targets() {
+                        if seen_direct.insert(hint_target.to_ascii_lowercase()) {
+                            let network_type = classify_endpoint_network(&hint_target);
+                            candidates.push(RouteCandidateSnapshot {
+                                id: None,
+                                label: "邀请内网/组网候选".into(),
+                                kind: "invite_hint",
+                                network_type,
+                                address: Some(hint_target),
+                                active: false,
+                                last_used: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !device.address.trim().is_empty() {
+        if let Ok(ep) = Endpoint::parse_persisted(&device.address) {
+            let canonical = ep.moonlight_target();
+            if seen_direct.insert(canonical.to_ascii_lowercase()) {
+                let network_type = classify_endpoint_network(&canonical);
+                candidates.push(RouteCandidateSnapshot {
+                    id: None,
+                    label: "主记录直连".into(),
+                    kind: "direct",
+                    network_type,
+                    address: Some(canonical),
+                    active: false,
+                    last_used: None,
+                });
+            }
+        }
+    }
+
+    Ok(HostRoutesSnapshot {
+        profile_id: id,
+        name: device.name,
+        primary_address: device.address,
+        fixed,
+        candidates,
+    })
+}
+
 pub(crate) fn set_fixed(
     profile_id: &str,
     fixed: bool,
@@ -1371,5 +1582,41 @@ mod tests {
             }
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn inspect_profiles_routes_classifies_candidates_and_never_exposes_invite_link() {
+        let room = "a".repeat(64);
+        let key = "B".repeat(64);
+        let secret = "C".repeat(64);
+        let host_id = "2ada6f80-d8de-4aa3-9dda-6d586923f155";
+        let link = format!(
+            "https://example.org:8443/piulink/join#{room}.{host_id}.{key}.{secret}.192.168.1.42~100.105.12.9~fd00::8"
+        );
+        let mut profile = Profile::new("StudioMac", "192.168.1.42", Some(&link), None).unwrap();
+        merge_route(
+            &mut profile,
+            "100.105.12.9",
+            None,
+            host_id.parse().unwrap(),
+        )
+        .unwrap();
+
+        let snapshots = inspect_profiles_routes(&[profile], Some("StudioMac")).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        let snap = &snapshots[0];
+        assert_eq!(snap.name, "StudioMac");
+
+        let serialized = serde_json::to_string(snap).unwrap();
+        assert!(!serialized.contains(&room));
+        assert!(!serialized.contains(&key));
+        assert!(!serialized.contains(&secret));
+        assert!(!serialized.contains("/piulink/join"));
+
+        let net_types: Vec<&str> = snap.candidates.iter().map(|c| c.network_type).collect();
+        assert!(net_types.contains(&"invite"));
+        assert!(net_types.contains(&"lan_ipv4"));
+        assert!(net_types.contains(&"tailscale"));
+        assert!(net_types.contains(&"ipv6"));
     }
 }

@@ -576,7 +576,36 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                         }
                                     }
                                     if !diag_res.is_empty() {
-                                        p { class: "p-note", style: "margin-top: 10px;", "{diag_res}" }
+                                        div {
+                                            class: "p-inline-actions",
+                                            style: "margin-top: 10px; align-items: center; gap: 10px; flex-wrap: wrap;",
+                                            p { class: "p-note", style: "margin: 0; user-select: text;", "{diag_res}" }
+                                            if let Some(receipt) = diag_res
+                                                .split_once("回执编号：")
+                                                .map(|(_, r)| r.trim().to_owned())
+                                                .filter(|r| !r.is_empty())
+                                            {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "p-btn v6-sm",
+                                                    onclick: move |_| {
+                                                        if super::actions::copy_text(&receipt) {
+                                                            super::actions::announce(
+                                                                state,
+                                                                format!("已复制回执编号：{receipt}"),
+                                                            );
+                                                        } else {
+                                                            super::actions::announce(
+                                                                state,
+                                                                "复制失败，请手动选中复制",
+                                                            );
+                                                        }
+                                                    },
+                                                    Icon { kind: IconKind::Copy, size: 14 }
+                                                    span { "复制回执编号" }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }

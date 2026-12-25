@@ -1154,6 +1154,7 @@ private struct Capture {
         configuration.queueDepth = 2
         configuration.pixelFormat = options.codec.capturePixelFormat
         configuration.showsCursor = options.showsCursor
+        configuration.scalesToFit = true
 
         let (events, completion) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let output = try CaptureOutput(
@@ -1230,6 +1231,7 @@ private struct Capture {
                                         newConfig.queueDepth = configuration.queueDepth
                                         newConfig.pixelFormat = configuration.pixelFormat
                                         newConfig.showsCursor = configuration.showsCursor
+                                        newConfig.scalesToFit = true
                                         newConfig.colorSpaceName = configuration.colorSpaceName
                                         if !options.codec.fullChroma {
                                             newConfig.colorMatrix = configuration.colorMatrix
@@ -1237,6 +1239,7 @@ private struct Capture {
                                         configuration.width = newW
                                         configuration.height = newH
                                         configuration.minimumFrameInterval = newConfig.minimumFrameInterval
+                                        configuration.scalesToFit = true
                                         stream.updateConfiguration(newConfig) { error in
                                             if let error {
                                                 FileHandle.standardError.write(

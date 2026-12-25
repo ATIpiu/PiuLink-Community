@@ -17,7 +17,7 @@
 | **远程终端** | ✅ 内置 `piulink-terminal-v1`（ConPTY）+ OpenSSH 密钥管理 | ⚠️ 依赖系统/SSH 管理 | ✅ Client 内置 SSH 管理 + Host 公钥审批 | ✅ 全纯 Rust 持久化终端（`piulink-terminal-v1`）+ `russh` Ed25519 SSH（已移除 JSch） | ⚠️ 仅唤起外部 `ssh://` App | ⚠️ 仅查 `/v1/ssh` 状态并复制命令 |
 | **自定义多打洞服务器** | ✅ 正式支持 | ❌ 仅解析完整邀请 | ✅ 多行配置并发竞速 | ✅ `打洞服务器列表` | ❌ 无配置 UI | ❌ 硬编码双默认节点 |
 | **3 态性能 HUD + 自动日志（4 MiB 上限）** | ✅ 关/简单/详细（含主机编码/客户端解码/排队/E2E） | ✅ 关/简单/详细（自动启停详细日志） | ✅ 关/简单/详细（自动启停详细日志） | ✅ 关/简单/详细（点击 HUD 或菜单循环切换） | ✅ 关/简单/详细（自动启停详细日志） | ✅ 关/简单/详细（自动启停详细日志） |
-| **诊断回执与双端联合上传（20 位 hex）** | ✅ 支持 + 双端联合上传 + 导出 AI 诊断 Skill | ✅ 支持 + 双端联合上传 + 导出 AI 诊断 Skill | ⚠️ 暂不支持一键上传（支持复制 JSON / CLI，Host 已支持联合上传接口） | ✅ 支持 + 自动触发在线主机联合上传 | ✅ 支持（含 MetricKit 崩溃栈） | ✅ 支持 + 自动触发在线主机联合上传 |
+| **诊断回执与 AI 诊断体系（Bundle / QoS / MCP / Skill）** | ✅ 20 位回执 + 双端联合上传 + 离线一键诊断包（`piulink bundle`）+ 24 包真 UDP `qos-probe` + 内置 `mcp` 服务 + 导出 `piulink-diagnose-skill.zip` / `skill install` | ✅ 20 位回执 + 双端联合上传 + `--cli` 健康自检 + 统一导出 `piulink-diagnose-skill.zip` / `--cli skill install` | ⚠️ 支持 `--json diagnose` / `parse-invite` / `--headless-frames` 验收，Host 已支持响应在线联合上传 | ✅ 20 位回执 + 自动触发在线主机联合上传 | ✅ 20 位回执（含 MetricKit 崩溃栈）+ 联合上传 | ✅ 20 位回执 + 自动触发在线主机联合上传 |
 | **隐私屏（隐藏被控端） / 断开锁屏** | ✅ 正式支持 | ✅ 串流栏支持隐私屏 | ✅ 串流栏支持隐私屏 / 断开锁屏 | ✅ 均支持并持久化 | ✅ 支持息屏（待真机验收） | ✅ 均支持 |
 | **一次性网页端（`/piulink/web`）** | ✅ 仅 Windows Host | ❌ 不支持 | ❌ 不支持 | ❌ 不支持 | ❌ 不支持 | ❌ 不支持 |
 
@@ -57,7 +57,7 @@
   - *音频与输入*：窗口模式（默认 `fullscreen` / 窗口 / 无边框全屏）、声道（默认 `stereo` / 5.1 / 7.1）、VSync（默认 `false`）、Frame Pacing（默认 `false`）、两端同时播音（默认 `false`）、失焦静音（默认 `false`）、桌面绝对鼠标（默认 `true`）、捕获系统快捷键（默认 `fullscreen` / 从不 / 始终）、麦克风方式（自动 / WASAPI / USB-IP）、按需自动开麦（默认 `false`）、模拟手柄（沿用主机 / 自动 / Xbox 360 / DualShock 4 / DualSense USB-IP，支持 XInput 震动）、多手柄（默认 `true`）、后台响应手柄（默认 `false`）、交换 AB/XY（默认 `false`）、摇杆死区（默认 `7%`）、虚拟手柄（默认 `false`）、性能浮层（默认 `true`）。
   - *办公与剪贴板*：文本剪贴板同步（默认 `true`，4 层防回环）、**剪贴板隐私保护**（默认 `true`，忽略密码管理器敏感内容）、**虚拟文件跨屏延迟拖拽**（默认 `true`）。
   - *高级网络*：自定义连接与扫描端口（默认 `48989`）、多打洞服务器配置。
-- **其余 Tab**：`外观体验`（浅色/深色/跟随系统、透明效果、减少动效）、`日志与诊断`（JSONL 日志 7 天/64 MiB 轮转、导出 AI 诊断 Skill、上传脱敏摘要拿 20 位回执）、`版本与更新`、`社区与反馈`。
+- **其余 Tab**：`外观体验`（浅色/深色/跟随系统、透明效果、减少动效）、`日志与诊断`（JSONL 日志 7 天/64 MiB 轮转、导出便携式 `piulink-diagnose-skill.zip`、上传脱敏摘要拿 20 位回执；命令行同步提供 `piulink bundle` 离线一键聚合包、`piulink qos-probe` 24 包真 STUN UDP 丢包抖动探测与内置 `piulink mcp` / `piulink-host mcp` 零配置 AI 接入）、`版本与更新`、`社区与反馈`。
 
 ### C. Windows 串流内完整快捷键与悬浮条
 全部快捷键前缀为 **`Ctrl + Alt + Shift + <键>`**（以播放器实际绑定为准）：
@@ -69,7 +69,9 @@
 | `M` | 切换鼠标模式（绝对 ↔ 相对） | `C` | 切换本地/远端光标（绝对鼠标下） |
 | `L` | 锁定 / 释放鼠标指针区域 | `V` | 将本地剪贴板文本键入远端 |
 | `S` | 开关性能 HUD | `D` | 最小化串流窗口 |
+| `1`–`9` | 无中断热切换至第 1–9 块远端屏幕 | `O` | 打开串流控制面板 |
 
+> **多屏一体化 Tab 栏**：当远端被控主机屏幕数 ≥ 2 时，Windows 自定义标题栏自动展开 Windows Terminal 风格相连多屏叶签，全屏顶部悬浮控制舱内嵌 UU 远程风格多屏分段胶囊，支持点击或 `Ctrl + Alt + Shift + 1..9` 一键秒切；单屏时自动隐藏。
 > 注：旧版本界面提示文案曾误写 `Z 释放鼠标`，播放器源码实际绑定为 **`L`** 与 **`M`**。
 
 **串流悬浮条菜单**：`屏幕`（分辨率/帧率/切屏/刷新/隐私屏（隐藏被控端）/全屏/最小化/小窗）、`输入`（观看模式/本地光标/完整按键透传/发送 `Ctrl+Alt+Del`）、`连接`（码率/性能数据）、`会话`（静音/麦克风/断开后锁定主机/退出串流）。
@@ -79,14 +81,14 @@
 ## 三、macOS 端（`0.7.0` 纯 Rust）设置与边界
 
 - **纯 Rust 架构**：主壳 `piulink-mac`（Cocoa + WKWebView）、播放器 `PiuLinkStream`（VideoToolbox + CoreAudio + Cocoa）、主机 `PiuLinkHost`（ScreenCaptureKit + VideoToolbox + SVT-AV1 + CoreAudio）、隧道 `piulink-direct`，零 `.NET / Avalonia / Qt / FFmpeg` 依赖。
-- **控制端**：外观（默认 `light` 浅色、雾面玻璃 `true`、减少动效 `false`）；单主机偏好支持自定义分辨率与 **`match_client` 自适应客户端分辨率**、自动码率（`balanced`）、全屏、VSync、编码 `auto`、**3 态性能 HUD（关 / 简单 / 详细）**、**macOS 剪贴板默认关闭（需显式开启）**、手柄死区 `7%`；串流控制栏内置快捷组合键、隐私屏（隐藏被控端）、Companion mTLS 双向文件传输与 `PiuLinkMicrophoneCapture` 麦克风回传。
-- **被控端（macOS 13+）**：登录后打开 PiuLink（默认 `false`）、启动时开启主机（默认 `false`）、会话守护（默认 `true`）、端口 `48989`（范围 `1029–65514`）、外部 P2P（默认 `false`，强制 `48989` 且需访问密码，邀请有效 **2 分钟**）、允许客户端共享纯文本剪贴板（默认 `false`）、麦克风回传（默认 `false`，依赖 **BlackHole 2ch**）、虚拟屏幕助手（默认直接分发构建内置，最多 4 块 30–120Hz ≤4K）、支持 `POST /v1/diagnostics/upload` 双端联合日志上传。
+- **控制端**：外观（默认 `light` 浅色、雾面玻璃 `true`、减少动效 `false`）；单主机偏好支持自定义分辨率与 **`match_client` 自适应客户端分辨率**、自动码率（`balanced`）、全屏、VSync、编码 `auto`、**3 态性能 HUD（关 / 简单 / 详细）**、**macOS 剪贴板默认关闭（需显式开启）**、手柄死区 `7%`；当被控主机拥有多块屏幕（`>= 2`）时，窗口顶沿与全屏顶部悬浮舱自动呈现 **原生毛玻璃多屏 Tab 栏**（支持点击秒切与 `Ctrl + Option + Shift + 1..9` 快捷键，单屏自动退化为极简细把手）；串流控制栏内置快捷组合键、隐私屏（隐藏被控端）、Companion mTLS 双向文件传输与 `PiuLinkMicrophoneCapture` 麦克风回传。
+- **被控端（macOS 13+）**：登录后打开 PiuLink（默认 `false`）、启动时开启主机（默认 `false`）、会话守护（默认 `true`）、端口 `48989`（范围 `1029–65514`）、外部 P2P（默认 `false`，强制 `48989` 且需访问密码，邀请有效 **2 分钟**）、允许客户端共享纯文本剪贴板（默认 `false`）、麦克风回传（默认 `false`，依赖 **BlackHole 2ch**）、虚拟屏幕助手（默认直接分发构建内置，最多 4 块 30–120Hz ≤4K）、支持 `POST /v1/diagnostics/upload` 双端联合日志上传、与 Windows 统一支持导出便携式 **`piulink-diagnose-skill.zip`** 及 `piulink-mac --cli doctor/check/logs/port/skill` 命令行自检。
 
 ---
 
 ## 四、Linux 端（`0.7.0`）设置与边界
 
-- **控制端（GTK3 + WebKit2GTK，播放器需 X11/XWayland）**：默认 `1920×1080` / `60 FPS` / `20000 Kbps`、编码 `auto`、声道 `stereo`、帧节奏 `balanced`、HDR `false`（禁与 H.264 同开）；支持多行打洞服务器并发竞速、多窗口串流、SSH 终端管理；已接入 Companion mTLS **双向文件传输（上传 + 远程目录浏览下载）** 与 **串流内会话控制栏**（隐私屏、断开锁屏、快捷组合键与自定义快捷键、码率/静音/仅观看/全屏/文件传输入口）。剪贴板需 `wl-clipboard` / `xclip` / `xsel`。
+- **控制端（GTK3 + WebKit2GTK，播放器需 X11/XWayland）**：默认 `1920×1080` / `60 FPS` / `20000 Kbps`、编码 `auto`、声道 `stereo`、帧节奏 `balanced`、HDR `false`（禁与 H.264 同开）；支持多行打洞服务器并发竞速、多窗口串流、SSH 终端管理；当被控主机拥有多块屏幕（`>= 2`）时，播放器窗口顶部自动启用 **`36 px` 零遮挡停靠式多屏 Tab 栏**（全屏顶部悬浮舱同步提供多屏分段胶囊，支持点击秒切与 `Ctrl + Alt + Shift + 1..9` 快捷键）；已接入 Companion mTLS **双向文件传输（上传 + 远程目录浏览下载）** 与 **串流内会话控制栏**（隐私屏、断开锁屏、快捷组合键与自定义快捷键、码率/静音/仅观看/全屏/文件传输入口）。剪贴板需 `wl-clipboard` / `xclip` / `xsel`。
 - **被控端（`piulink-linux-host`）**：会话模式 `desktop`（默认）| `niri` | `headless`（默认 `1920×1080`，`≤32MP`）；端口 `48989`（`1024–65514`）；`access-password`（已弃用 4 位 PIN）；`public-direct`（默认 `false`）；虚拟手柄 `auto` / `xone` / `ds5` / `switch` / `off`；虚拟麦克风默认关（`pactl` 16kHz mono）；`loginctl` 自动解锁与 `systemd-inhibit` 防休眠；OpenSSH 公钥审批。
 
 ---
@@ -125,7 +127,8 @@
   - Windows Host 打开虚拟麦克风时自动解除静音并保底音量，退出时恢复，修复 `usbip` 探测缓存锁死与 `Connection: keep-alive, Upgrade` 头兼容。
   - Windows 控制端修复无 display lease 时误回退至不支持的 UDP 通道（改为自动生成 UUID 直连 `/v1/microphone`），且 `eCommunications` 静音时自动回退至 `eConsole` / `eMultimedia`。
   - Android 修复缺 `EXTRA_DISPLAY_PREPARATION` 时按钮不可用、延长首次 ACK 超时至 12s 并支持 `VOICE_COMMUNICATION` → `MIC` 自动回退；HarmonyOS 改为同时支持 `wasapi` 与 `usbip`；iOS 修复菜单页弹出时触发中断；macOS 接通 `PiuLinkMicrophoneCapture` 到 `/v1/microphone`。
-- **全 6 端统一 3 态性能 HUD、双端联合日志上传与 `match_client` 分辨率**：
+- **全 6 端统一 3 态性能 HUD、双端联合日志上传、离线一键诊断包与内置 MCP / Skill 体系**：
   - 全 6 端统一 `关闭 → 简单 → 详细 → 关闭` 3 态 HUD：详细模式展示主机编码耗时、客户端解码耗时、排队/渲染耗时、端到端估算延迟、RTT/抖动与丢帧率，并自动每秒记录诊断日志；切离详细模式或退出串流立即停写，全局日志文件固定上限 **4 MiB** 自动滚动覆盖。
-  - 客户端上传诊断日志时，若被控主机在线且已配对，自动经 `48011` mTLS 调用 `POST /v1/diagnostics/upload` 触发双端联合上传（共享同一 `correlationId`）。
+  - 客户端上传诊断日志时，若被控主机在线且已配对，自动经 `48011` mTLS 调用 `POST /v1/diagnostics/upload` 触发双端联合上传（共享同一 `correlationId`）；无头 Windows 主机亦可单独运行 `piulink-host upload-logs --dry-run --json` → `--yes` 两阶段上传。
+  - Windows 控制端提供离线一键聚合诊断包（`piulink bundle --with-local-host --json`）与 24 包真 STUN UDP 丢包/抖动探测（`piulink qos-probe --json`）；Windows 与 macOS 统一支持导出便携式 **`piulink-diagnose-skill.zip`** 及 CLI 一键安装（`skill install` across `claude|codex|cursor|gemini|agents|all`），同时 `piulink mcp` 与 `piulink-host mcp` 提供零依赖内置 `stdio` MCP 服务供 Claude Code / Codex / Cursor / Gemini CLI 即插即用。
   - 全平台支持 `match_client` 自适应客户端分辨率模式，并修复设备与路由重命名同步。

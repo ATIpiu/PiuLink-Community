@@ -1052,6 +1052,7 @@ fn control(
                                 cleanup_staged_drop_paths(&paths);
                             });
                         } else if !paths.is_empty() {
+                            prompts.notify_toast("远端文件传输端口尚未就绪，暂无法拖入发送");
                             cleanup_staged_drop_paths(&paths);
                         }
                     }

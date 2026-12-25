@@ -1,4 +1,4 @@
-use crate::loading;
+use crate::{loading, stream_bar::DisplayItem};
 use std::ptr::null_mut;
 use windows_sys::Win32::{
     Foundation::{ERROR_SUCCESS, HWND, RECT},
@@ -29,7 +29,17 @@ const DANGER_PILL: u32 = rgb(54, 32, 32);
 const DANGER_PRESSED: u32 = rgb(78, 38, 38);
 const FG: u32 = rgb(244, 244, 246);
 const MUTED: u32 = rgb(158, 159, 167);
+const TAB_ACTIVE_BG: u32 = rgb(34, 39, 46);
+const TAB_ACTIVE_BORDER: u32 = rgb(58, 65, 76);
+const TAB_HOVER_BG: u32 = rgb(29, 34, 41);
+const TAB_HOVER_FG: u32 = rgb(226, 229, 236);
+const TAB_DIVIDER: u32 = rgb(46, 49, 56);
+const TAB_PENDING_BG: u32 = rgb(24, 39, 48);
+const GLACIER: u32 = rgb(142, 197, 208);
+const ON_GLACIER: u32 = rgb(15, 28, 34);
+const FS_TRACK_BG: u32 = rgb(18, 20, 24);
 const TITLE_HEIGHT: i32 = 44;
+const MAX_VISIBLE_DISPLAY_SLOTS: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Button {
@@ -42,6 +52,46 @@ pub enum Button {
     Controls,
     ExitFullscreen,
     DismissGuide,
+    DisplayTab(i32),
+    MoreDisplays,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TabDensity {
+    Full,
+    Short,
+    Compact,
+}
+
+#[derive(Clone)]
+pub(crate) struct ScreenTabSlot {
+    pub button: Button,
+    pub bounds: RECT,
+    pub label: String,
+    #[allow(dead_code)]
+    pub ordinal: usize,
+    pub active: bool,
+    pub pending: bool,
+    pub show_icon: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct TitleTabsLayout {
+    pub show_brand_subtitle: bool,
+    #[allow(dead_code)]
+    pub density: TabDensity,
+    pub slots: Vec<ScreenTabSlot>,
+}
+
+#[derive(Clone)]
+pub(crate) struct FullscreenBarLayout {
+    pub panel: RECT,
+    pub tab_track: Option<RECT>,
+    pub tab_slots: Vec<ScreenTabSlot>,
+    pub divider_x: Option<i32>,
+    pub exit_fullscreen: RECT,
+    pub controls: RECT,
+    pub disconnect: RECT,
 }
 
 pub struct Chrome {
@@ -146,11 +196,37 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
     pub fn button(
         &self,
         area: RECT,
+        point: (i32, i32),
+        fullscreen: bool,
+        loading: bool,
+        show_toolbar: bool,
+        show_guide: bool,
+    ) -> Button {
+        let screens = crate::stream_bar::capture_display_items();
+        let pending = crate::stream_bar::pending_capture_target();
+        self.button_with_displays(
+            area,
+            point,
+            fullscreen,
+            loading,
+            show_toolbar,
+            show_guide,
+            &screens,
+            pending,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn button_with_displays(
+        &self,
+        area: RECT,
         (x, y): (i32, i32),
         fullscreen: bool,
         loading: bool,
         show_toolbar: bool,
         show_guide: bool,
+        screens: &[DisplayItem],
+        pending: Option<(Option<usize>, i32)>,
     ) -> Button {
         if !fullscreen && (0..self.s(TITLE_HEIGHT)).contains(&y) {
             for button in [Button::Close, Button::Maximize, Button::Minimize] {
@@ -158,21 +234,35 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
                     return button;
                 }
             }
-            if !loading && inside(self.title_controls(area), x, y) {
-                return Button::Controls;
+            if !loading {
+                if inside(self.title_controls(area), x, y) {
+                    return Button::Controls;
+                }
+                let tabs = self.title_tabs_layout(area, true, screens, pending);
+                for slot in &tabs.slots {
+                    if inside(slot.bounds, x, y) {
+                        return slot.button;
+                    }
+                }
             }
         }
         let viewport = self.viewport(area, fullscreen);
-        let toolbar = (fullscreen && !loading && show_toolbar).then(|| self.fullscreen_panel(viewport));
-        if fullscreen && !loading && show_toolbar {
-            let (exit_fullscreen, controls, disconnect) = self.fullscreen_buttons(viewport);
-            if inside(exit_fullscreen, x, y) {
+        let fs_layout =
+            (fullscreen && !loading && show_toolbar).then(|| self.fullscreen_layout(viewport, screens, pending));
+        let toolbar = fs_layout.as_ref().map(|layout| layout.panel);
+        if let Some(layout) = &fs_layout {
+            for slot in &layout.tab_slots {
+                if inside(slot.bounds, x, y) {
+                    return slot.button;
+                }
+            }
+            if inside(layout.exit_fullscreen, x, y) {
                 return Button::ExitFullscreen;
             }
-            if inside(controls, x, y) {
+            if inside(layout.controls, x, y) {
                 return Button::Controls;
             }
-            if inside(disconnect, x, y) {
+            if inside(layout.disconnect, x, y) {
                 return Button::Close;
             }
         }
@@ -197,6 +287,23 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         fullscreen: bool,
         maximized: bool,
         playing: bool,
+    ) -> i32 {
+        let screens = crate::stream_bar::capture_display_items();
+        let pending = crate::stream_bar::pending_capture_target();
+        self.hit_with_displays(area, x, y, fullscreen, maximized, playing, &screens, pending)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hit_with_displays(
+        &self,
+        area: RECT,
+        x: i32,
+        y: i32,
+        fullscreen: bool,
+        maximized: bool,
+        playing: bool,
+        screens: &[DisplayItem],
+        pending: Option<(Option<usize>, i32)>,
     ) -> i32 {
         if fullscreen {
             return HTCLIENT as i32;
@@ -229,10 +336,284 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
                 _ => {}
             }
         }
-        match self.button(area, (x, y), false, !playing, false, false) {
+        match self.button_with_displays(area, (x, y), false, !playing, false, false, screens, pending) {
             Button::Maximize => HTMAXBUTTON as i32,
             Button::None if y < self.s(TITLE_HEIGHT) => HTCAPTION as i32,
             _ => HTCLIENT as i32,
+        }
+    }
+
+    pub(crate) fn title_tabs_layout(
+        &self,
+        area: RECT,
+        playing: bool,
+        screens: &[DisplayItem],
+        pending: Option<(Option<usize>, i32)>,
+    ) -> TitleTabsLayout {
+        let s = |n| self.s(n);
+        let controls = self.title_controls(area);
+        if !playing {
+            let show_brand_subtitle = self.title_button(area, Button::Minimize).left >= s(192);
+            return TitleTabsLayout {
+                show_brand_subtitle,
+                density: TabDensity::Full,
+                slots: Vec::new(),
+            };
+        }
+        if screens.len() < 2 {
+            return TitleTabsLayout {
+                show_brand_subtitle: controls.left >= s(192),
+                density: TabDensity::Full,
+                slots: Vec::new(),
+            };
+        }
+
+        let win_w = area.right - area.left;
+        let drag_gap = if win_w >= s(640) {
+            s(36)
+        } else if win_w >= s(410) {
+            s(18)
+        } else {
+            s(12)
+        };
+        let visible_goal = screens.len().min(MAX_VISIBLE_DISPLAY_SLOTS) as i32;
+        let show_brand_subtitle = controls.left >= s(198) + drag_gap + visible_goal * s(76);
+        let start_x = if show_brand_subtitle { s(200) } else { s(112) };
+        let avail_w = controls.left - drag_gap - start_x;
+        let tab_top = s(8);
+        let tab_h = (s(TITLE_HEIGHT) - tab_top).max(1);
+        let min_tab_w = s(34);
+        let overflow_w = s(34);
+        if avail_w < overflow_w {
+            return TitleTabsLayout {
+                show_brand_subtitle,
+                density: TabDensity::Compact,
+                slots: Vec::new(),
+            };
+        }
+
+        let focus_idx = focus_screen_index(screens, pending);
+        let has_overflow = screens.len() > MAX_VISIBLE_DISPLAY_SLOTS
+            || (screens.len() as i32) * min_tab_w > avail_w;
+
+        let mut slots = Vec::new();
+        if !has_overflow {
+            let count = screens.len() as i32;
+            let unit_w = avail_w / count;
+            let (density, tab_w, show_icon) = if unit_w >= s(114) {
+                (TabDensity::Full, unit_w.min(s(152)), true)
+            } else if unit_w >= s(72) {
+                (TabDensity::Short, unit_w, true)
+            } else {
+                (TabDensity::Compact, unit_w.min(s(52)).max(min_tab_w), false)
+            };
+            let mut cur_x = start_x;
+            for (idx, item) in screens.iter().enumerate() {
+                let ordinal = idx + 1;
+                let is_pending = is_tab_pending(idx, item.token, pending);
+                slots.push(ScreenTabSlot {
+                    button: Button::DisplayTab(item.token),
+                    bounds: rect(cur_x, tab_top, tab_w, tab_h),
+                    label: format_display_tab_label(&item.title, ordinal, density),
+                    ordinal,
+                    active: item.current,
+                    pending: is_pending,
+                    show_icon,
+                });
+                cur_x += tab_w;
+            }
+            return TitleTabsLayout {
+                show_brand_subtitle,
+                density,
+                slots,
+            };
+        }
+
+        let max_tabs = (((avail_w - overflow_w) / min_tab_w).max(0) as usize)
+            .min(MAX_VISIBLE_DISPLAY_SLOTS - 1);
+        if max_tabs == 0 {
+            slots.push(ScreenTabSlot {
+                button: Button::MoreDisplays,
+                bounds: rect(start_x, tab_top, overflow_w, tab_h),
+                label: "⋯".to_owned(),
+                ordinal: 0,
+                active: false,
+                pending: false,
+                show_icon: false,
+            });
+            return TitleTabsLayout {
+                show_brand_subtitle,
+                density: TabDensity::Compact,
+                slots,
+            };
+        }
+
+        let indices = select_visible_screen_indices(screens.len(), max_tabs, focus_idx);
+        let rem_w = avail_w - overflow_w;
+        let unit_w = rem_w / (indices.len() as i32);
+        let (density, tab_w, show_icon) = if unit_w >= s(114) {
+            (TabDensity::Full, unit_w.min(s(152)), true)
+        } else if unit_w >= s(72) {
+            (TabDensity::Short, unit_w, true)
+        } else {
+            (TabDensity::Compact, unit_w.min(s(52)).max(min_tab_w), false)
+        };
+        let mut cur_x = start_x;
+        for idx in indices {
+            let item = &screens[idx];
+            let ordinal = idx + 1;
+            let is_pending = is_tab_pending(idx, item.token, pending);
+            slots.push(ScreenTabSlot {
+                button: Button::DisplayTab(item.token),
+                bounds: rect(cur_x, tab_top, tab_w, tab_h),
+                label: format_display_tab_label(&item.title, ordinal, density),
+                ordinal,
+                active: item.current,
+                pending: is_pending,
+                show_icon,
+            });
+            cur_x += tab_w;
+        }
+        slots.push(ScreenTabSlot {
+            button: Button::MoreDisplays,
+            bounds: rect(cur_x, tab_top, overflow_w, tab_h),
+            label: "⋯".to_owned(),
+            ordinal: 0,
+            active: false,
+            pending: false,
+            show_icon: false,
+        });
+        TitleTabsLayout {
+            show_brand_subtitle,
+            density,
+            slots,
+        }
+    }
+
+    pub(crate) fn fullscreen_layout(
+        &self,
+        area: RECT,
+        screens: &[DisplayItem],
+        pending: Option<(Option<usize>, i32)>,
+    ) -> FullscreenBarLayout {
+        let s = |n| self.s(n);
+        if screens.len() < 2 {
+            let width = s(324).min((area.right - area.left - s(16)).max(s(220)));
+            let panel = rect((area.left + area.right - width) / 2, s(6), width, s(42));
+            let pad = s(8);
+            let gap = s(8);
+            let inner_w = (panel.right - panel.left - pad * 2 - gap * 2).max(s(180));
+            let btn_w = inner_w / 3;
+            let top = panel.top + s(6);
+            let height = s(29);
+            let first = rect(panel.left + pad, top, btn_w, height);
+            let second = rect(first.right + gap, top, btn_w, height);
+            let third = rect(panel.right - pad - btn_w, top, btn_w, height);
+            return FullscreenBarLayout {
+                panel,
+                tab_track: None,
+                tab_slots: Vec::new(),
+                divider_x: None,
+                exit_fullscreen: first,
+                controls: second,
+                disconnect: third,
+            };
+        }
+
+        let avail_outer = (area.right - area.left - s(16)).max(s(260));
+        let pad = s(8);
+        let gap = s(8);
+        let top = s(6);
+        let panel_h = s(42);
+        let row_top = top + s(6);
+        let row_h = s(30);
+        let has_overflow = screens.len() > MAX_VISIBLE_DISPLAY_SLOTS;
+        let max_tabs = if has_overflow {
+            MAX_VISIBLE_DISPLAY_SLOTS - 1
+        } else {
+            screens.len()
+        };
+        let focus_idx = focus_screen_index(screens, pending);
+        let indices = select_visible_screen_indices(screens.len(), max_tabs, focus_idx);
+        let total_pills = indices.len() + usize::from(has_overflow);
+
+        let use_short_label = !has_overflow && screens.len() <= 3 && avail_outer >= s(490);
+        let density = if use_short_label {
+            TabDensity::Short
+        } else {
+            TabDensity::Compact
+        };
+        let pill_w = if use_short_label {
+            s(64)
+        } else if avail_outer >= s(430) {
+            s(32)
+        } else {
+            s(26)
+        };
+        let overflow_pill_w = if avail_outer >= s(430) { s(30) } else { s(24) };
+        let track_pad = s(3);
+        let pill_gap = s(2);
+        let pills_sum_w = (indices.len() as i32) * pill_w
+            + if has_overflow { overflow_pill_w } else { 0 }
+            + (total_pills.saturating_sub(1) as i32) * pill_gap;
+        let track_w = pills_sum_w + track_pad * 2;
+        let divider_span = s(17);
+        let ideal_btn_w = s(96);
+        let ideal_total_w = pad * 2 + track_w + divider_span + ideal_btn_w * 3 + gap * 2;
+        let panel_w = ideal_total_w.min(avail_outer);
+        let panel_left = (area.left + area.right - panel_w) / 2;
+        let panel = rect(panel_left, top, panel_w, panel_h);
+        let track = rect(panel.left + pad, row_top, track_w, row_h);
+
+        let pill_top = track.top + track_pad;
+        let pill_h = (row_h - track_pad * 2).max(1);
+        let mut cur_x = track.left + track_pad;
+        let mut tab_slots = Vec::with_capacity(total_pills);
+        for idx in indices {
+            let item = &screens[idx];
+            let ordinal = idx + 1;
+            let is_pending = is_tab_pending(idx, item.token, pending);
+            tab_slots.push(ScreenTabSlot {
+                button: Button::DisplayTab(item.token),
+                bounds: rect(cur_x, pill_top, pill_w, pill_h),
+                label: format_display_tab_label(&item.title, ordinal, density),
+                ordinal,
+                active: item.current,
+                pending: is_pending,
+                show_icon: false,
+            });
+            cur_x += pill_w + pill_gap;
+        }
+        if has_overflow {
+            tab_slots.push(ScreenTabSlot {
+                button: Button::MoreDisplays,
+                bounds: rect(cur_x, pill_top, overflow_pill_w, pill_h),
+                label: "⋯".to_owned(),
+                ordinal: 0,
+                active: false,
+                pending: false,
+                show_icon: false,
+            });
+        }
+
+        let div_x = track.right + s(8);
+        let actions_left = div_x + 1 + s(8);
+        let actions_avail = (panel.right - pad - actions_left - gap * 2).max(s(144));
+        let btn_w = actions_avail / 3;
+        let act_top = panel.top + s(6);
+        let act_h = s(29);
+        let first = rect(actions_left, act_top, btn_w, act_h);
+        let second = rect(first.right + gap, act_top, btn_w, act_h);
+        let third = rect(panel.right - pad - btn_w, act_top, btn_w, act_h);
+
+        FullscreenBarLayout {
+            panel,
+            tab_track: Some(track),
+            tab_slots,
+            divider_x: Some(div_x),
+            exit_fullscreen: first,
+            controls: second,
+            disconnect: third,
         }
     }
 
@@ -245,8 +626,29 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         maximized: bool,
         playing: bool,
     ) {
+        let screens = crate::stream_bar::capture_display_items();
+        let pending = crate::stream_bar::pending_capture_target();
+        self.paint_title_with_displays(
+            dc, area, hovered, pressed, maximized, playing, &screens, pending,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn paint_title_with_displays(
+        &self,
+        dc: HDC,
+        area: RECT,
+        hovered: Button,
+        pressed: Button,
+        maximized: bool,
+        playing: bool,
+        screens: &[DisplayItem],
+        pending: Option<(Option<usize>, i32)>,
+    ) {
         let s = |n| self.s(n);
         let bottom = s(TITLE_HEIGHT);
+        let tabs_layout = self.title_tabs_layout(area, playing, screens, pending);
+
         fill(dc, RECT { bottom, ..area }, TITLE);
         line(dc, (area.left, bottom - 1), (area.right, bottom - 1), BORDER);
         monitor_colored(dc, rect(s(16), s(12), s(20), s(20)), s(7), ACCENT, ON_ACCENT);
@@ -259,12 +661,7 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
             DT_LEFT,
         );
         let controls = self.title_controls(area);
-        let content_right = if playing {
-            controls.left
-        } else {
-            self.title_button(area, Button::Minimize).left
-        };
-        if content_right >= s(192) {
+        if tabs_layout.show_brand_subtitle {
             if playing {
                 dot(dc, s(115), bottom / 2, s(3).max(2), EMERALD);
                 text(
@@ -285,6 +682,9 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
                     DT_LEFT,
                 );
             }
+        }
+        if playing && !tabs_layout.slots.is_empty() {
+            self.paint_title_tabs(dc, &tabs_layout, hovered, pressed);
         }
         if playing {
             self.action(dc, controls, "串流控制", hovered == Button::Controls, true, false);
@@ -341,6 +741,147 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         }
     }
 
+    unsafe fn paint_title_tabs(
+        &self,
+        dc: HDC,
+        layout: &TitleTabsLayout,
+        hovered: Button,
+        pressed: Button,
+    ) {
+        let s = |n| self.s(n);
+        let bar_h = s(2).max(2);
+        let top_radius = s(8);
+        let divider_h = s(14).max(4);
+
+        let is_visually_framed = |slot: &ScreenTabSlot| {
+            slot.active || slot.pending || hovered == slot.button || pressed == slot.button
+        };
+
+        // Pass 1: 1px × 14px hairline dividers between adjacent frameless inactive tabs.
+        for pair in layout.slots.windows(2) {
+            if !is_visually_framed(&pair[0]) && !is_visually_framed(&pair[1]) {
+                let x = pair[1].bounds.left;
+                let mid_y = (pair[0].bounds.top + pair[0].bounds.bottom) / 2;
+                line(
+                    dc,
+                    (x, mid_y - divider_h / 2),
+                    (x, mid_y + (divider_h + 1) / 2),
+                    TAB_DIVIDER,
+                );
+            }
+        }
+
+        // Pass 2: paint each tab slot (inactive/hover, pending pulse frame, or active leaf tab).
+        for slot in &layout.slots {
+            let is_hover = hovered == slot.button;
+            let is_press = pressed == slot.button;
+            let bounds = slot.bounds;
+            if slot.active {
+                leaf_tab_top_rounded(
+                    dc,
+                    bounds,
+                    top_radius,
+                    TAB_ACTIVE_BG,
+                    if slot.pending { GLACIER } else { TAB_ACTIVE_BORDER },
+                    Some((GLACIER, bar_h)),
+                );
+            } else if slot.pending {
+                // Pending switch target: Glacier Cyan pulse border + bottom indicator bar.
+                let pending_box = RECT {
+                    left: bounds.left + s(1),
+                    top: bounds.top + s(1),
+                    right: bounds.right - s(1),
+                    bottom: bounds.bottom - s(3),
+                };
+                rounded(dc, pending_box, s(7), TAB_PENDING_BG, Some(GLACIER));
+                let indicator = RECT {
+                    left: pending_box.left + s(6),
+                    top: pending_box.bottom - bar_h,
+                    right: pending_box.right - s(6),
+                    bottom: pending_box.bottom,
+                };
+                if indicator.right > indicator.left {
+                    fill(dc, indicator, GLACIER);
+                }
+            } else if is_hover || is_press {
+                let hover_box = RECT {
+                    left: bounds.left + s(2),
+                    top: bounds.top + s(2),
+                    right: bounds.right - s(2),
+                    bottom: bounds.bottom - s(4),
+                };
+                let bg = if is_press { CARD_ACTIVE } else { TAB_HOVER_BG };
+                rounded(dc, hover_box, s(7), bg, None);
+            }
+
+            let fg = if slot.active {
+                FG
+            } else if slot.pending {
+                GLACIER
+            } else if is_hover || is_press {
+                TAB_HOVER_FG
+            } else {
+                MUTED
+            };
+            let icon_color = if slot.active || slot.pending {
+                GLACIER
+            } else {
+                fg
+            };
+            let font = if slot.active || slot.pending || slot.button == Button::MoreDisplays {
+                self.title
+            } else {
+                self.body
+            };
+
+            let icon_bg = if slot.active {
+                TAB_ACTIVE_BG
+            } else if slot.pending {
+                TAB_PENDING_BG
+            } else if is_press {
+                CARD_ACTIVE
+            } else if is_hover {
+                TAB_HOVER_BG
+            } else {
+                TITLE
+            };
+
+            if slot.show_icon {
+                let pad_x = s(10);
+                let icon_w = s(13).max(8);
+                let icon_h = s(11).max(7);
+                let mid_y = (bounds.top + bounds.bottom - s(1)) / 2;
+                let icon_rect = rect(bounds.left + pad_x, mid_y - icon_h / 2, icon_w, icon_h);
+                mini_monitor_glyph(dc, icon_rect, icon_bg, icon_color, self.dpi);
+
+                let right_pad = if slot.pending { s(14) } else { s(8) };
+                let text_rect = RECT {
+                    left: icon_rect.right + s(6),
+                    top: bounds.top,
+                    right: (bounds.right - right_pad).max(icon_rect.right + s(6)),
+                    bottom: bounds.bottom - s(1),
+                };
+                text(dc, text_rect, font, &slot.label, fg, DT_LEFT);
+                if slot.pending {
+                    dot(
+                        dc,
+                        bounds.right - s(8),
+                        (bounds.top + bounds.bottom - s(2)) / 2,
+                        s(2).max(2),
+                        GLACIER,
+                    );
+                }
+            } else {
+                let text_rect = RECT {
+                    top: bounds.top,
+                    bottom: bounds.bottom - s(1),
+                    ..bounds
+                };
+                text(dc, text_rect, font, &slot.label, fg, DT_CENTER);
+            }
+        }
+    }
+
     pub fn fullscreen_hover(&self, area: RECT, (x, y): (i32, i32), shown: bool) -> bool {
         let panel = self.fullscreen_panel(area);
         let bottom = if shown {
@@ -360,13 +901,56 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
     }
 
     pub unsafe fn paint_fullscreen_controls(&self, dc: HDC, area: RECT, hovered: Button) {
-        let panel = self.fullscreen_panel(area);
-        let pill = (panel.bottom - panel.top).max(2);
-        rounded(dc, panel, pill, CARD, Some(BORDER));
-        let (exit_fullscreen, controls, disconnect) = self.fullscreen_buttons(area);
+        let screens = crate::stream_bar::capture_display_items();
+        let pending = crate::stream_bar::pending_capture_target();
+        self.paint_fullscreen_controls_with_displays(dc, area, hovered, &screens, pending);
+    }
+
+    pub(crate) unsafe fn paint_fullscreen_controls_with_displays(
+        &self,
+        dc: HDC,
+        area: RECT,
+        hovered: Button,
+        screens: &[DisplayItem],
+        pending: Option<(Option<usize>, i32)>,
+    ) {
+        let layout = self.fullscreen_layout(area, screens, pending);
+        let pill = (layout.panel.bottom - layout.panel.top).max(2);
+        rounded(dc, layout.panel, pill, CARD, Some(BORDER));
+
+        if let Some(track) = layout.tab_track {
+            let track_pill = (track.bottom - track.top).max(2);
+            rounded(dc, track, track_pill, FS_TRACK_BG, Some(BORDER));
+            for slot in &layout.tab_slots {
+                let is_hover = hovered == slot.button;
+                let item_pill = (slot.bounds.bottom - slot.bounds.top).max(2);
+                let (fg, font) = if slot.active {
+                    rounded(dc, slot.bounds, item_pill, GLACIER, None);
+                    (ON_GLACIER, self.title)
+                } else if slot.pending {
+                    rounded(dc, slot.bounds, item_pill, TAB_PENDING_BG, Some(GLACIER));
+                    (GLACIER, self.title)
+                } else if is_hover {
+                    rounded(dc, slot.bounds, item_pill, CARD_ACTIVE, None);
+                    (FG, self.title)
+                } else {
+                    (MUTED, self.body)
+                };
+                text(dc, slot.bounds, font, &slot.label, fg, DT_CENTER);
+            }
+        }
+        if let Some(div_x) = layout.divider_x {
+            line(
+                dc,
+                (div_x, layout.panel.top + self.s(11)),
+                (div_x, layout.panel.bottom - self.s(11)),
+                BORDER,
+            );
+        }
+
         self.action(
             dc,
-            exit_fullscreen,
+            layout.exit_fullscreen,
             "退出全屏",
             hovered == Button::ExitFullscreen,
             false,
@@ -374,7 +958,7 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         );
         self.action(
             dc,
-            controls,
+            layout.controls,
             "串流控制",
             hovered == Button::Controls,
             true,
@@ -382,7 +966,7 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         );
         self.action(
             dc,
-            disconnect,
+            layout.disconnect,
             "断开连接",
             hovered == Button::Close,
             false,
@@ -441,13 +1025,9 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
     }
 
     pub fn fullscreen_panel(&self, area: RECT) -> RECT {
-        let width = self.s(324).min((area.right - area.left - self.s(16)).max(self.s(220)));
-        rect(
-            (area.left + area.right - width) / 2,
-            self.s(6),
-            width,
-            self.s(42),
-        )
+        let screens = crate::stream_bar::capture_display_items();
+        let pending = crate::stream_bar::pending_capture_target();
+        self.fullscreen_layout(area, &screens, pending).panel
     }
 
     pub fn guide_panel(
@@ -621,17 +1201,10 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
     }
 
     fn fullscreen_buttons(&self, area: RECT) -> (RECT, RECT, RECT) {
-        let panel = self.fullscreen_panel(area);
-        let pad = self.s(8);
-        let gap = self.s(8);
-        let inner_w = (panel.right - panel.left - pad * 2 - gap * 2).max(self.s(180));
-        let width = inner_w / 3;
-        let top = panel.top + self.s(6);
-        let height = self.s(29);
-        let first = rect(panel.left + pad, top, width, height);
-        let second = rect(first.right + gap, top, width, height);
-        let third = rect(panel.right - pad - width, top, width, height);
-        (first, second, third)
+        let screens = crate::stream_bar::capture_display_items();
+        let pending = crate::stream_bar::pending_capture_target();
+        let layout = self.fullscreen_layout(area, &screens, pending);
+        (layout.exit_fullscreen, layout.controls, layout.disconnect)
     }
 
     pub unsafe fn paint_wait(
@@ -797,6 +1370,238 @@ pub(super) unsafe fn fill(dc: HDC, rect: RECT, color: u32) {
     let brush = CreateSolidBrush(color);
     FillRect(dc, &rect, brush);
     DeleteObject(brush);
+}
+
+fn is_tab_pending(idx: usize, token: i32, pending: Option<(Option<usize>, i32)>) -> bool {
+    match pending {
+        Some((_, target_token)) if target_token == token => true,
+        Some((Some(target_idx), _)) if target_idx == idx => true,
+        _ => false,
+    }
+}
+
+fn focus_screen_index(
+    screens: &[DisplayItem],
+    pending: Option<(Option<usize>, i32)>,
+) -> Option<usize> {
+    if let Some((idx_opt, token)) = pending {
+        if let Some(by_token) = screens.iter().position(|item| item.token == token) {
+            return Some(by_token);
+        }
+        if let Some(idx) = idx_opt.filter(|&i| i < screens.len()) {
+            return Some(idx);
+        }
+    }
+    screens.iter().position(|item| item.current)
+}
+
+pub(crate) fn select_visible_screen_indices(
+    total: usize,
+    max_tabs: usize,
+    focus_idx: Option<usize>,
+) -> Vec<usize> {
+    if max_tabs == 0 || total == 0 {
+        return Vec::new();
+    }
+    if total <= max_tabs {
+        return (0..total).collect();
+    }
+    let mut indices: Vec<usize> = (0..max_tabs).collect();
+    if let Some(focus) = focus_idx.filter(|&i| i < total && i >= max_tabs) {
+        if let Some(last) = indices.last_mut() {
+            *last = focus;
+        }
+    }
+    indices
+}
+
+pub(crate) fn format_display_tab_label(
+    raw_title: &str,
+    ordinal: usize,
+    density: TabDensity,
+) -> String {
+    match density {
+        TabDensity::Compact => ordinal.to_string(),
+        TabDensity::Short => format!("屏幕 {ordinal}"),
+        TabDensity::Full => {
+            let trimmed = raw_title.trim();
+            let stripped = strip_numeric_prefix(trimmed);
+            if is_generic_display_name(stripped) {
+                return format!("屏幕 {ordinal}");
+            }
+            if is_virtual_display_name(stripped) {
+                return format!("屏幕 {ordinal} · 虚拟");
+            }
+            let clipped = truncate_chars(stripped, 14);
+            format!("{ordinal} · {clipped}")
+        }
+    }
+}
+
+fn strip_numeric_prefix(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && bytes[i] == b'.' {
+        s[i + 1..].trim()
+    } else {
+        s
+    }
+}
+
+fn is_virtual_display_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "虚拟屏幕" | "虚拟显示器" | "virtual display" | "virtual screen" | "piulink virtual display"
+    )
+}
+
+fn is_generic_display_name(name: &str) -> bool {
+    let n = name.trim();
+    if n.is_empty() {
+        return true;
+    }
+    let lower = n.to_ascii_lowercase();
+    if lower.starts_with(r"\\.\display")
+        || matches!(
+            lower.as_str(),
+            "display"
+                | "screen"
+                | "monitor"
+                | "generic pnp monitor"
+                | "通用即插即用监视器"
+                | "显示器"
+                | "屏幕"
+        )
+    {
+        return true;
+    }
+    for prefix in ["display", "screen", "monitor", "屏幕", "显示器"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let rest = rest.trim_start_matches([' ', '#', '-', '_', '&']);
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Paints a Windows Terminal-style top-rounded leaf tab whose bottom merges seamlessly
+/// into the title-bar bottom edge, topped off with an optional 2px Glacier active indicator.
+unsafe fn leaf_tab_top_rounded(
+    dc: HDC,
+    rect: RECT,
+    top_radius: i32,
+    fill_color: u32,
+    border_color: u32,
+    bottom_bar: Option<(u32, i32)>,
+) {
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let half_w = w as f32 * 0.5;
+    let r = (top_radius as f32).min(half_w).min(h as f32).max(0.0);
+    let ext_h = h as f32 + r + 4.0;
+    let half_ext_h = ext_h * 0.5;
+    let (fr, fg, fb) = (
+        (fill_color & 0xff) as f32,
+        ((fill_color >> 8) & 0xff) as f32,
+        ((fill_color >> 16) & 0xff) as f32,
+    );
+    let (br, bg, bb) = (
+        (border_color & 0xff) as f32,
+        ((border_color >> 8) & 0xff) as f32,
+        ((border_color >> 16) & 0xff) as f32,
+    );
+    let bar_pixel = bottom_bar.map(|(c, bh)| {
+        let px = premul_pixel(
+            (c & 0xff) as f32,
+            ((c >> 8) & 0xff) as f32,
+            ((c >> 16) & 0xff) as f32,
+            1.0,
+        );
+        (px, bh.clamp(1, h))
+    });
+    if alpha_blit(dc, rect.left, rect.top, w, h, |pixels| {
+        let bx = half_w - r;
+        let by = half_ext_h - r;
+        for py in 0..h {
+            let row = (py * w) as usize;
+            let cy = (py as f32 + 0.5 - half_ext_h).abs();
+            let qy = cy - by;
+            for px in 0..w {
+                let cx = (px as f32 + 0.5 - half_w).abs();
+                let qx = cx - bx;
+                let out_d = if qx > 0.0 && qy > 0.0 {
+                    (qx * qx + qy * qy).sqrt()
+                } else {
+                    qx.max(0.0) + qy.max(0.0)
+                };
+                let d = out_d + qx.max(qy).min(0.0) - r;
+                let outer_a = (0.5 - d).clamp(0.0, 1.0);
+                if outer_a <= 0.0 {
+                    continue;
+                }
+                let inner_a = (0.5 - (d + 1.0)).clamp(0.0, 1.0);
+                pixels[row + px as usize] = premul_pixel(
+                    br + (fr - br) * inner_a,
+                    bg + (fg - bg) * inner_a,
+                    bb + (fb - bb) * inner_a,
+                    outer_a,
+                );
+            }
+            if let Some((bar_px, bh)) = bar_pixel {
+                if py >= h - bh && w > 2 {
+                    pixels[row + 1..row + (w - 1) as usize].fill(bar_px);
+                }
+            }
+        }
+    }) {
+        return;
+    }
+    fill(dc, rect, fill_color);
+    if let Some((bar_c, bh)) = bottom_bar {
+        fill(
+            dc,
+            RECT {
+                top: (rect.bottom - bh).max(rect.top),
+                ..rect
+            },
+            bar_c,
+        );
+    }
+}
+
+unsafe fn mini_monitor_glyph(dc: HDC, bounds: RECT, bg_color: u32, color: u32, dpi: i32) {
+    let w = bounds.right - bounds.left;
+    let h = bounds.bottom - bounds.top;
+    if w < 6 || h < 5 {
+        return;
+    }
+    let stand_gap = scale(dpi, 2).max(2);
+    let screen_h = (h - stand_gap).max(4);
+    let screen = rect(bounds.left, bounds.top, w, screen_h);
+    rounded(dc, screen, scale(dpi, 2).max(2), bg_color, Some(color));
+    let mid_x = (bounds.left + bounds.right) / 2;
+    let base_half = (w / 4).max(2);
+    let base_y = bounds.bottom - 1;
+    line(dc, (mid_x - base_half, base_y), (mid_x + base_half + 1, base_y), color);
 }
 
 fn premul_pixel(r: f32, g: f32, b: f32, alpha: f32) -> u32 {
@@ -1058,6 +1863,9 @@ mod tests {
 
     #[test]
     fn chrome_keeps_window_commands_and_video_separate_at_supported_scales() {
+        let _guard = crate::stream_bar::DISPLAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for dpi in [96, 144, 192] {
             let chrome = Chrome {
                 dpi,
@@ -1106,6 +1914,9 @@ mod tests {
 
     #[test]
     fn fullscreen_toolbar_and_entry_guide_hit_testing() {
+        let _guard = crate::stream_bar::DISPLAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let chrome = Chrome {
             dpi: 96,
             title: null_mut(),
@@ -1172,5 +1983,392 @@ mod tests {
             Chrome::format_drop_hover_label(3),
             "松开复制到远端当前位置（3 个项目）"
         );
+    }
+
+    fn make_screens(names: &[(&str, bool)]) -> Vec<DisplayItem> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(idx, (title, current))| DisplayItem {
+                token: 1000 + idx as i32,
+                desktop: false,
+                current: *current,
+                title: (*title).to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn single_screen_or_waiting_state_hides_display_tabs_cleanly() {
+        let chrome = Chrome {
+            dpi: 96,
+            title: null_mut(),
+            body: null_mut(),
+            heading: null_mut(),
+            waiting: loading::Palette::new(true),
+        };
+        let area = rect(0, 0, 1280, 720);
+        let single = make_screens(&[("1. DELL U2723QE", true)]);
+        assert!(chrome
+            .title_tabs_layout(area, true, &single, None)
+            .slots
+            .is_empty());
+        assert!(chrome
+            .fullscreen_layout(area, &single, None)
+            .tab_slots
+            .is_empty());
+
+        let dual = make_screens(&[("1. DELL U2723QE", true), ("2. LG 27GP950", false)]);
+        // Not yet playing -> no title tabs rendered or hit-tested.
+        assert!(chrome
+            .title_tabs_layout(area, false, &dual, None)
+            .slots
+            .is_empty());
+        assert_eq!(
+            chrome.hit_with_displays(area, 260, 22, false, false, false, &dual, None) as u32,
+            HTCAPTION
+        );
+    }
+
+    #[test]
+    fn smart_tab_label_condenses_generic_and_preserves_model_names() {
+        assert_eq!(
+            format_display_tab_label("1. Display 1", 1, TabDensity::Full),
+            "屏幕 1"
+        );
+        assert_eq!(
+            format_display_tab_label(r"2. \\.\DISPLAY2", 2, TabDensity::Full),
+            "屏幕 2"
+        );
+        assert_eq!(
+            format_display_tab_label("2. 虚拟屏幕", 2, TabDensity::Full),
+            "屏幕 2 · 虚拟"
+        );
+        assert_eq!(
+            format_display_tab_label("1. DELL U2723QE", 1, TabDensity::Full),
+            "1 · DELL U2723QE"
+        );
+        assert_eq!(
+            format_display_tab_label("1. DELL U2723QE", 1, TabDensity::Short),
+            "屏幕 1"
+        );
+        assert_eq!(
+            format_display_tab_label("1. DELL U2723QE", 1, TabDensity::Compact),
+            "1"
+        );
+    }
+
+    #[test]
+    fn title_tabs_return_htclient_while_preserving_htcaption_drag_and_resize_borders() {
+        for dpi in [96, 144, 192] {
+            let chrome = Chrome {
+                dpi,
+                title: null_mut(),
+                body: null_mut(),
+                heading: null_mut(),
+                waiting: loading::Palette::new(true),
+            };
+            let s = |v| scale(dpi, v);
+            let area = rect(0, 0, s(1280), s(720));
+            let screens = make_screens(&[
+                ("1. DELL U2723QE", true),
+                ("2. LG 27GP950", false),
+                ("3. 虚拟屏幕", false),
+            ]);
+            let layout = chrome.title_tabs_layout(area, true, &screens, Some((Some(1), 1001)));
+            assert_eq!(layout.density, TabDensity::Full);
+            assert_eq!(layout.slots.len(), 3);
+            assert!(layout.slots[0].active);
+            assert!(!layout.slots[0].pending);
+            assert!(layout.slots[1].pending);
+            assert_eq!(layout.slots[0].ordinal, 1);
+            assert_eq!(layout.slots[1].ordinal, 2);
+
+            let center = |b: RECT| ((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+
+            // Clicking/hovering inside any screen tab returns HTCLIENT and maps to DisplayTab(token).
+            for (idx, slot) in layout.slots.iter().enumerate() {
+                let pt = center(slot.bounds);
+                assert_eq!(
+                    chrome.hit_with_displays(area, pt.0, pt.1, false, false, true, &screens, None)
+                        as u32,
+                    HTCLIENT
+                );
+                assert_eq!(
+                    chrome.button_with_displays(
+                        area, pt, false, false, false, false, &screens, None
+                    ),
+                    Button::DisplayTab(1000 + idx as i32)
+                );
+            }
+
+            // Blank title bar space between the last screen tab and "串流控制" MUST stay HTCAPTION!
+            let last_tab_right = layout.slots.last().unwrap().bounds.right;
+            let controls_left = chrome.title_controls(area).left;
+            assert!(
+                controls_left - last_tab_right >= s(36),
+                "expected generous draggable HTCAPTION zone between tabs and controls"
+            );
+            let drag_x = (last_tab_right + controls_left) / 2;
+            let drag_y = s(22);
+            assert_eq!(
+                chrome.hit_with_displays(area, drag_x, drag_y, false, false, true, &screens, None)
+                    as u32,
+                HTCAPTION
+            );
+
+            // Brand area on the left also stays HTCAPTION.
+            assert_eq!(
+                chrome.hit_with_displays(area, s(60), s(22), false, false, true, &screens, None)
+                    as u32,
+                HTCAPTION
+            );
+
+            // Top 7px border when unmaximized stays HTTOP for native top-edge resize,
+            // and becomes HTCAPTION when maximized for Fitts's law top-edge window drag.
+            let tab0_cx = center(layout.slots[0].bounds).0;
+            assert_eq!(
+                chrome.hit_with_displays(area, tab0_cx, s(3), false, false, true, &screens, None)
+                    as u32,
+                HTTOP
+            );
+            assert_eq!(
+                chrome.hit_with_displays(area, tab0_cx, s(3), false, true, true, &screens, None)
+                    as u32,
+                HTCAPTION
+            );
+        }
+    }
+
+    #[test]
+    fn title_tabs_shrink_responsively_and_overflow_to_more_displays_button() {
+        let chrome = Chrome {
+            dpi: 96,
+            title: null_mut(),
+            body: null_mut(),
+            heading: null_mut(),
+            waiting: loading::Palette::new(true),
+        };
+        let dual = make_screens(&[("1. DELL U2723QE", true), ("2. LG 27GP950", false)]);
+
+        // Wide window (1280px): Full labels + brand subtitle shown.
+        let wide = chrome.title_tabs_layout(rect(0, 0, 1280, 720), true, &dual, None);
+        assert!(wide.show_brand_subtitle);
+        assert_eq!(wide.density, TabDensity::Full);
+        assert_eq!(wide.slots[0].label, "1 · DELL U2723QE");
+
+        // Medium-narrow window (540px): collapses brand subtitle, switches to Short ("屏幕 1").
+        let medium = chrome.title_tabs_layout(rect(0, 0, 540, 480), true, &dual, None);
+        assert!(!medium.show_brand_subtitle);
+        assert_eq!(medium.density, TabDensity::Short);
+        assert_eq!(medium.slots[0].label, "屏幕 1");
+        assert_eq!(medium.slots[1].label, "屏幕 2");
+
+        // Compact PiP width (420px): shrinks to Compact numeric pills ("1", "2").
+        let compact = chrome.title_tabs_layout(rect(0, 0, 420, 300), true, &dual, None);
+        assert_eq!(compact.density, TabDensity::Compact);
+        assert_eq!(compact.slots.len(), 2);
+        assert_eq!(compact.slots[0].label, "1");
+        assert_eq!(compact.slots[1].label, "2");
+
+        // 6 screens (with Screen 6 active): caps at 5 visible slots (4 screen tabs + `⋯` MoreDisplays),
+        // keeping active Screen 6 visible in the 4th tab slot.
+        let six = make_screens(&[
+            ("1. Screen 1", false),
+            ("2. Screen 2", false),
+            ("3. Screen 3", false),
+            ("4. Screen 4", false),
+            ("5. Screen 5", false),
+            ("6. Screen 6", true),
+        ]);
+        let overflow = chrome.title_tabs_layout(rect(0, 0, 1280, 720), true, &six, None);
+        assert_eq!(overflow.slots.len(), 5);
+        assert_eq!(overflow.slots[0].button, Button::DisplayTab(1000));
+        assert_eq!(overflow.slots[1].button, Button::DisplayTab(1001));
+        assert_eq!(overflow.slots[2].button, Button::DisplayTab(1002));
+        assert_eq!(overflow.slots[3].button, Button::DisplayTab(1005));
+        assert!(overflow.slots[3].active);
+        assert_eq!(overflow.slots[4].button, Button::MoreDisplays);
+        assert_eq!(overflow.slots[4].label, "⋯");
+        let more_pt = (
+            (overflow.slots[4].bounds.left + overflow.slots[4].bounds.right) / 2,
+            (overflow.slots[4].bounds.top + overflow.slots[4].bounds.bottom) / 2,
+        );
+        assert_eq!(
+            chrome.hit_with_displays(rect(0, 0, 1280, 720), more_pt.0, more_pt.1, false, false, true, &six, None)
+                as u32,
+            HTCLIENT
+        );
+    }
+
+    #[test]
+    fn fullscreen_floating_pod_embeds_multiscreen_capsules_and_hits_all_actions() {
+        let chrome = Chrome {
+            dpi: 96,
+            title: null_mut(),
+            body: null_mut(),
+            heading: null_mut(),
+            waiting: loading::Palette::new(true),
+        };
+        let area = rect(0, 0, 1920, 1080);
+        let single_layout = chrome.fullscreen_layout(area, &[], None);
+        let screens = make_screens(&[
+            ("1. 主显示器", false),
+            ("2. 副显示器", true),
+            ("3. 扩展屏", false),
+        ]);
+        let multi_layout = chrome.fullscreen_layout(area, &screens, Some((Some(0), 1000)));
+        assert!(
+            multi_layout.panel.right - multi_layout.panel.left
+                > single_layout.panel.right - single_layout.panel.left,
+            "fullscreen pod should widen cleanly to embed multi-screen capsule strip"
+        );
+        assert!(multi_layout.tab_track.is_some());
+        assert_eq!(multi_layout.tab_slots.len(), 3);
+        assert!(multi_layout.tab_slots[0].pending);
+        assert!(multi_layout.tab_slots[1].active);
+        assert_eq!(multi_layout.tab_slots[0].label, "屏幕 1");
+
+        let center = |b: RECT| ((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+        for (idx, slot) in multi_layout.tab_slots.iter().enumerate() {
+            assert_eq!(
+                chrome.button_with_displays(
+                    area,
+                    center(slot.bounds),
+                    true,
+                    false,
+                    true,
+                    false,
+                    &screens,
+                    None,
+                ),
+                Button::DisplayTab(1000 + idx as i32)
+            );
+        }
+        assert_eq!(
+            chrome.button_with_displays(
+                area,
+                center(multi_layout.exit_fullscreen),
+                true,
+                false,
+                true,
+                false,
+                &screens,
+                None,
+            ),
+            Button::ExitFullscreen
+        );
+        assert_eq!(
+            chrome.button_with_displays(
+                area,
+                center(multi_layout.controls),
+                true,
+                false,
+                true,
+                false,
+                &screens,
+                None,
+            ),
+            Button::Controls
+        );
+        assert_eq!(
+            chrome.button_with_displays(
+                area,
+                center(multi_layout.disconnect),
+                true,
+                false,
+                true,
+                false,
+                &screens,
+                None,
+            ),
+            Button::Close
+        );
+    }
+
+    #[test]
+    fn leaf_tab_and_fullscreen_capsule_gdi_rendering_paints_glacier_accent_and_active_surface() {
+        let screens = make_screens(&[("1. DELL U2723QE", true), ("2. LG 27GP950", false)]);
+        let pending = Some((Some(1), 1001));
+
+        let chrome = Chrome {
+            dpi: 96,
+            title: null_mut(),
+            body: null_mut(),
+            heading: null_mut(),
+            waiting: loading::Palette::new(true),
+        };
+        let w = 900i32;
+        let h = 60i32;
+        unsafe {
+            let mem_dc = CreateCompatibleDC(null_mut());
+            assert!(!mem_dc.is_null());
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = null_mut();
+            let dib = CreateDIBSection(mem_dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!dib.is_null() && !bits.is_null());
+            let old = SelectObject(mem_dc, dib);
+
+            let area = rect(0, 0, w, 600);
+            chrome.paint_title_with_displays(
+                mem_dc,
+                area,
+                Button::DisplayTab(1001),
+                Button::None,
+                false,
+                true,
+                &screens,
+                pending,
+            );
+            let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), (w * h) as usize);
+            let to_bgra = |c: u32| {
+                let r = c & 0xff;
+                let g = (c >> 8) & 0xff;
+                let b = (c >> 16) & 0xff;
+                (r << 16) | (g << 8) | b
+            };
+            let active_bg_bgra = to_bgra(TAB_ACTIVE_BG);
+            let glacier_bgra = to_bgra(GLACIER);
+            assert!(
+                pixels.iter().any(|&p| (p & 0x00ff_ffff) == active_bg_bgra),
+                "expected active leaf tab #22272E surface pixel"
+            );
+            assert!(
+                pixels.iter().any(|&p| (p & 0x00ff_ffff) == glacier_bgra),
+                "expected 2px Glacier #8EC5D0 active indicator pixel"
+            );
+
+            // Fullscreen pod rendering also paints Glacier active capsule.
+            fill(mem_dc, rect(0, 0, w, h), 0);
+            chrome.paint_fullscreen_controls_with_displays(
+                mem_dc,
+                area,
+                Button::DisplayTab(1001),
+                &screens,
+                pending,
+            );
+            let fs_pixels = std::slice::from_raw_parts(bits.cast::<u32>(), (w * h) as usize);
+            assert!(
+                fs_pixels
+                    .iter()
+                    .any(|&p| (p & 0x00ff_ffff) == glacier_bgra),
+                "expected Glacier #8EC5D0 active screen capsule in fullscreen pod"
+            );
+
+            SelectObject(mem_dc, old);
+            DeleteObject(dib);
+            DeleteDC(mem_dc);
+        }
     }
 }

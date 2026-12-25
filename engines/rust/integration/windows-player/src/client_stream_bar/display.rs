@@ -1,7 +1,10 @@
 use std::{
     ffi::c_char,
     slice,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -37,9 +40,24 @@ use super::{
 
 const DISPLAY_PENDING_TIMEOUT: Duration = Duration::from_secs(10);
 
+static DISPLAY_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn bump_display_revision() {
+    DISPLAY_REVISION.fetch_add(1, Ordering::Release);
+}
+
+pub(crate) fn display_state_revision() -> u64 {
+    DISPLAY_REVISION.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) static DISPLAY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Default)]
 struct DisplayState {
     request: i32,
+    pending_target: i32,
+    pending_capture_idx: Option<usize>,
     status: i32,
     pending_since: Option<Instant>,
 }
@@ -52,13 +70,18 @@ impl DisplayState {
                 .is_some_and(|since| since.elapsed() >= DISPLAY_PENDING_TIMEOUT)
         {
             self.status = DISPLAY_FAILED;
+            self.pending_target = 0;
+            self.pending_capture_idx = None;
             self.pending_since = None;
+            bump_display_revision();
         }
     }
 }
 
 static DISPLAY_STATE: Mutex<DisplayState> = Mutex::new(DisplayState {
     request: 0,
+    pending_target: 0,
+    pending_capture_idx: None,
     status: 0,
     pending_since: None,
 });
@@ -77,6 +100,33 @@ pub(crate) fn display_items_snapshot() -> Vec<DisplayItem> {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone()
+}
+
+pub(crate) fn capture_display_items() -> Vec<DisplayItem> {
+    DISPLAY_ITEMS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .filter(|item| !item.desktop)
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn pending_capture_target() -> Option<(Option<usize>, i32)> {
+    let mut state = DISPLAY_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.expire_stale_pending();
+    (state.status == DISPLAY_PENDING && state.pending_target >= FIRST_DISPLAY_TOKEN)
+        .then_some((state.pending_capture_idx, state.pending_target))
+}
+
+#[cfg(test)]
+pub(crate) fn set_display_items_for_test(items: Vec<DisplayItem>) {
+    *DISPLAY_ITEMS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = items;
+    bump_display_revision();
 }
 
 pub(super) fn parse_display_items(payload: &[u8]) -> Option<Vec<DisplayItem>> {
@@ -129,6 +179,8 @@ pub extern "C" fn pl_client_stream_display_reset() {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     state.request = 0;
+    state.pending_target = 0;
+    state.pending_capture_idx = None;
     state.status = 0;
     state.pending_since = None;
     drop(state);
@@ -136,6 +188,7 @@ pub extern "C" fn pl_client_stream_display_reset() {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
+    bump_display_revision();
 }
 
 /// Installs one complete snapshot from the owner of the local engine pipe.
@@ -153,16 +206,25 @@ pub unsafe extern "C" fn pl_client_stream_display_menu_update(data: *const u8, l
     *DISPLAY_ITEMS
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = items;
+    bump_display_revision();
     true
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_stream_display_queue(value: i32) {
-    if (SIZE_EDGES.iter().any(|&edge| value == -edge)
+    if SIZE_EDGES.iter().any(|&edge| value == -edge)
         || FRAME_RATES.contains(&value)
         || value == REFRESH_DISPLAY_MENU
-        || value >= FIRST_DISPLAY_TOKEN)
+        || value >= FIRST_DISPLAY_TOKEN
     {
+        let capture_idx = (value >= FIRST_DISPLAY_TOKEN).then(|| {
+            DISPLAY_ITEMS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+                .filter(|item| !item.desktop)
+                .position(|item| item.token == value)
+        }).flatten();
         // Hold the state lock across status and request updates so no reader can
         // observe DISPLAY_PENDING without the corresponding request value.
         let mut state = DISPLAY_STATE
@@ -172,7 +234,10 @@ pub extern "C" fn pl_client_stream_display_queue(value: i32) {
         if state.status != DISPLAY_PENDING {
             state.status = DISPLAY_PENDING;
             state.request = value;
+            state.pending_target = value;
+            state.pending_capture_idx = capture_idx;
             state.pending_since = Some(Instant::now());
+            bump_display_revision();
         }
     }
 }
@@ -197,7 +262,10 @@ pub extern "C" fn pl_client_stream_display_finish(applied: bool) -> bool {
             } else {
                 DISPLAY_FAILED
             };
+            state.pending_target = 0;
+            state.pending_capture_idx = None;
             state.pending_since = None;
+            bump_display_revision();
             true
         } else {
             false

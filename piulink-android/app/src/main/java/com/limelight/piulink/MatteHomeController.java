@@ -117,7 +117,7 @@ public final class MatteHomeController {
     private String activePairingJson;
     private volatile boolean noticesInFlight;
     private long lastNoticesFetchMs;
-    private static final boolean PHONE_HOST_BRIDGE_ENABLED = false;
+    private static final boolean PHONE_HOST_BRIDGE_ENABLED = true;
     private volatile String lastAnnouncementsJson = "[]";
     private volatile String lastUpdateJson = "null";
     private final com.limelight.piulink.host.PhoneHostService.StatusListener phoneHostListener = snapshot -> pushPhoneHostState(snapshot);

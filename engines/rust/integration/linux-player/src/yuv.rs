@@ -543,6 +543,18 @@ pub struct VideoViewportRect {
     pub fit_h: usize,
 }
 
+/// Height of the Windows Terminal / UU-style docked multi-display top tab bar in windowed mode.
+pub const DOCKED_TOP_BAR_HEIGHT: usize = 36;
+
+/// Returns the active docked top bar height (`36px` in windowed mode when `display_count >= 2`, `0` otherwise).
+pub fn docked_top_bar_height(fullscreen: bool, display_count: usize) -> usize {
+    if !fullscreen && display_count >= 2 {
+        DOCKED_TOP_BAR_HEIGHT
+    } else {
+        0
+    }
+}
+
 /// Computes the aspect-preserving fitted video rectangle `(off_x, off_y, fit_w, fit_h)`
 /// for placing a `src_w x src_h` frame inside a `dst_w x dst_h` window.
 pub fn compute_video_viewport(
@@ -551,24 +563,37 @@ pub fn compute_video_viewport(
     dst_w: usize,
     dst_h: usize,
 ) -> VideoViewportRect {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+    compute_video_viewport_with_top_bar(src_w, src_h, dst_w, dst_h, 0)
+}
+
+/// Computes the aspect-preserving fitted video rectangle inside the region below `top_bar_h`.
+pub fn compute_video_viewport_with_top_bar(
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    top_bar_h: usize,
+) -> VideoViewportRect {
+    let clamped_bar = top_bar_h.min(dst_h.saturating_sub(1));
+    let avail_h = dst_h.saturating_sub(clamped_bar);
+    if src_w == 0 || src_h == 0 || dst_w == 0 || avail_h == 0 {
         return VideoViewportRect {
             off_x: 0,
-            off_y: 0,
+            off_y: clamped_bar,
             fit_w: dst_w,
-            fit_h: dst_h,
+            fit_h: avail_h,
         };
     }
-    let (fit_w, fit_h) = if src_w.saturating_mul(dst_h) >= dst_w.saturating_mul(src_h) {
+    let (fit_w, fit_h) = if src_w.saturating_mul(avail_h) >= dst_w.saturating_mul(src_h) {
         let fh = (dst_w.saturating_mul(src_h) / src_w).max(1);
-        (dst_w, fh.min(dst_h))
+        (dst_w, fh.min(avail_h))
     } else {
-        let fw = (dst_h.saturating_mul(src_w) / src_h).max(1);
-        (fw.min(dst_w), dst_h)
+        let fw = (avail_h.saturating_mul(src_w) / src_h).max(1);
+        (fw.min(dst_w), avail_h)
     };
     VideoViewportRect {
         off_x: (dst_w - fit_w) / 2,
-        off_y: (dst_h - fit_h) / 2,
+        off_y: clamped_bar + (avail_h - fit_h) / 2,
         fit_w,
         fit_h,
     }
@@ -673,6 +698,19 @@ pub fn scale_bgrx_bilinear(
     dst_h: usize,
     out: &mut Vec<u8>,
 ) {
+    scale_bgrx_bilinear_with_top_bar(src, src_w, src_h, dst_w, dst_h, 0, out);
+}
+
+/// Bilinear aspect-preserving BGRX32 scaler reserving `top_bar_h` pixels at the top of `out`.
+pub fn scale_bgrx_bilinear_with_top_bar(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    top_bar_h: usize,
+    out: &mut Vec<u8>,
+) {
     let Some(src_bytes) = src_w.checked_mul(src_h).and_then(|n| n.checked_mul(4)) else {
         out.clear();
         return;
@@ -685,13 +723,13 @@ pub fn scale_bgrx_bilinear(
         out.clear();
         return;
     }
-    if src_w == dst_w && src_h == dst_h {
+    if top_bar_h == 0 && src_w == dst_w && src_h == dst_h {
         out.resize(src_bytes, 0);
         out.copy_from_slice(&src[..src_bytes]);
         return;
     }
     out.resize(dst_bytes, 0);
-    let vp = compute_video_viewport(src_w, src_h, dst_w, dst_h);
+    let vp = compute_video_viewport_with_top_bar(src_w, src_h, dst_w, dst_h, top_bar_h);
     clear_letterbox_bars(out, dst_w, dst_h, vp);
     let fit_w = vp.fit_w;
     let fit_h = vp.fit_h;
@@ -750,7 +788,18 @@ pub fn scale_bgrx_bilinear(
 
 /// Draws a dark translucent banner in the top-left corner of a BGRX32 buffer for the stats HUD.
 pub fn draw_stats_banner(buf: &mut [u8], width: usize, height: usize, text: &str) {
-    if width < 64 || height < 24 {
+    draw_stats_banner_with_top_offset(buf, width, height, text, 0);
+}
+
+/// Draws the stats HUD banner shifted below `top_offset` so docked multi-display tabs never overlap.
+pub fn draw_stats_banner_with_top_offset(
+    buf: &mut [u8],
+    width: usize,
+    height: usize,
+    text: &str,
+    top_offset: usize,
+) {
+    if width < 64 || height <= top_offset + 24 {
         return;
     }
     let scale = 2usize;
@@ -758,9 +807,9 @@ pub fn draw_stats_banner(buf: &mut [u8], width: usize, height: usize, text: &str
     let char_h = 8 * scale;
     let pad = 8usize;
     let box_w = (text.len() * char_w + pad * 2).min(width.saturating_sub(16));
-    let box_h = (char_h + pad * 2).min(height.saturating_sub(16));
+    let box_h = (char_h + pad * 2).min(height.saturating_sub(top_offset + 16));
     let ox = 12usize;
-    let oy = 12usize;
+    let oy = top_offset + 12;
 
     // Darken background box (alpha blend 75% dark slate)
     for y in oy..(oy + box_h).min(height) {
@@ -849,12 +898,17 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
         '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
         ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
+        '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
         _ => [0x00; 7],
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FloatingBarAction {
+    SelectDisplay(i32),
     ToggleFullscreen,
     ToggleHud,
     Disconnect,
@@ -1294,6 +1348,752 @@ pub fn draw_toast_pill(buf: &mut [u8], width: usize, height: usize, text: &str) 
     draw_ascii_text_centered(buf, width, height, pill, text, 1, [0xF9, 0xF5, 0xF1]);
 }
 
+#[derive(Clone, Debug)]
+pub struct MultiDisplayTabSlot {
+    pub display_index: i32,
+    pub rect: OverlayRect,
+    pub label: String,
+    pub active: bool,
+    pub primary: bool,
+    pub pending: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MultiDisplayBarLayout {
+    pub docked: bool,
+    pub bar: OverlayRect,
+    pub capsule_track: Option<OverlayRect>,
+    pub tabs: Vec<MultiDisplayTabSlot>,
+    pub fullscreen_btn: OverlayRect,
+    pub hud_btn: OverlayRect,
+    pub disconnect_btn: OverlayRect,
+    pub guide: Option<OverlayRect>,
+    pub dismiss_btn: Option<OverlayRect>,
+}
+
+fn format_display_tab_label(
+    slot_num: usize,
+    tab: &crate::ipc::DisplayTabInfo,
+    tier: u8,
+) -> String {
+    let star = if tab.primary { "*" } else { "" };
+    match tier {
+        0 => {
+            if let (Some(w), Some(h)) = (tab.width, tab.height) {
+                format!("SCREEN {slot_num}{star} {w}X{h}")
+            } else if tab.is_virtual {
+                format!("SCREEN {slot_num}{star} VIRT")
+            } else {
+                format!("SCREEN {slot_num}{star}")
+            }
+        }
+        1 => format!("SCREEN {slot_num}{star}"),
+        _ => format!("{slot_num}{star}"),
+    }
+}
+
+pub fn compute_multi_display_bar_layout(
+    width: usize,
+    height: usize,
+    fullscreen: bool,
+    show_guide: bool,
+    displays: &[crate::ipc::DisplayTabInfo],
+    pending_display: Option<i32>,
+) -> Option<MultiDisplayBarLayout> {
+    if width < 320 || height < 120 || displays.len() < 2 {
+        return None;
+    }
+    let visible_count = displays.len().min(9);
+    if !fullscreen {
+        let bar = OverlayRect {
+            x: 0,
+            y: 0,
+            w: width,
+            h: DOCKED_TOP_BAR_HEIGHT,
+        };
+        let right_pad = 8usize;
+        let btn_gap = 6usize;
+        let btn_h = 24usize;
+        let btn_y = (DOCKED_TOP_BAR_HEIGHT - btn_h) / 2;
+        let disc_w = if width >= 620 { 84usize } else { 62usize };
+        let hud_w = if width >= 620 { 44usize } else { 36usize };
+        let fs_w = if width >= 620 { 84usize } else { 52usize };
+        let disconnect_btn = OverlayRect {
+            x: width.saturating_sub(right_pad + disc_w),
+            y: btn_y,
+            w: disc_w,
+            h: btn_h,
+        };
+        let hud_btn = OverlayRect {
+            x: disconnect_btn.x.saturating_sub(btn_gap + hud_w),
+            y: btn_y,
+            w: hud_w,
+            h: btn_h,
+        };
+        let fullscreen_btn = OverlayRect {
+            x: hud_btn.x.saturating_sub(btn_gap + fs_w),
+            y: btn_y,
+            w: fs_w,
+            h: btn_h,
+        };
+
+        let brand_w = if width >= 720 { 92usize } else { 14usize };
+        let tabs_end = fullscreen_btn.x.saturating_sub(10);
+        let avail_tabs_w = tabs_end.saturating_sub(brand_w);
+        let per_tab = avail_tabs_w / visible_count.max(1);
+        if per_tab < 28 {
+            return None;
+        }
+        let tier = if per_tab >= 156 {
+            0
+        } else if per_tab >= 92 {
+            1
+        } else {
+            2
+        };
+        let tab_w = per_tab.min(if tier == 0 { 184 } else if tier == 1 { 122 } else { 56 });
+        let mut tabs = Vec::with_capacity(visible_count);
+        for (idx, d) in displays.iter().take(visible_count).enumerate() {
+            let tx = brand_w + idx * (tab_w + 2);
+            if tx + tab_w > tabs_end {
+                break;
+            }
+            let is_pending = pending_display == Some(d.index);
+            let is_active = if let Some(p) = pending_display {
+                p == d.index
+            } else {
+                d.current
+            };
+            tabs.push(MultiDisplayTabSlot {
+                display_index: d.index,
+                rect: OverlayRect {
+                    x: tx,
+                    y: 5,
+                    w: tab_w,
+                    h: DOCKED_TOP_BAR_HEIGHT - 5,
+                },
+                label: format_display_tab_label(idx + 1, d, tier),
+                active: is_active,
+                primary: d.primary,
+                pending: is_pending,
+            });
+        }
+        let (guide, dismiss_btn) = if show_guide && height >= DOCKED_TOP_BAR_HEIGHT + 44 {
+            let gw = 384usize.min(width.saturating_sub(16));
+            let gh = 28usize;
+            let gx = (width - gw) / 2;
+            let gy = DOCKED_TOP_BAR_HEIGHT + 8;
+            let d = OverlayRect {
+                x: gx + gw - 44,
+                y: gy + 4,
+                w: 38,
+                h: 20,
+            };
+            (
+                Some(OverlayRect {
+                    x: gx,
+                    y: gy,
+                    w: gw,
+                    h: gh,
+                }),
+                Some(d),
+            )
+        } else {
+            (None, None)
+        };
+        return Some(MultiDisplayBarLayout {
+            docked: true,
+            bar,
+            capsule_track: None,
+            tabs,
+            fullscreen_btn,
+            hud_btn,
+            disconnect_btn,
+            guide,
+            dismiss_btn,
+        });
+    }
+
+    // Fullscreen: widened Mist-Teal glass floating bar with UU-style segmented display capsule
+    let tier = if width >= 860 && visible_count <= 3 { 1 } else { 2 };
+    let chip_w = if tier == 1 { 78usize } else { 36usize };
+    let track_pad = 3usize;
+    let chip_gap = 3usize;
+    let track_w = track_pad * 2 + visible_count * chip_w + visible_count.saturating_sub(1) * chip_gap;
+    let controls_w = 278usize;
+    let pad = 6usize;
+    let gap = 6usize;
+    let bar_w = (pad * 2 + track_w + gap + controls_w).min(width.saturating_sub(16));
+    let bar_h = 36usize;
+    let bar_x = (width - bar_w) / 2;
+    let bar_y = 8usize;
+    let bar = OverlayRect {
+        x: bar_x,
+        y: bar_y,
+        w: bar_w,
+        h: bar_h,
+    };
+    let actual_track_w = track_w.min(bar_w.saturating_sub(pad * 2 + 180));
+    let track = OverlayRect {
+        x: bar_x + pad,
+        y: bar_y + 5,
+        w: actual_track_w,
+        h: bar_h - 10,
+    };
+    let actual_chip_w = actual_track_w
+        .saturating_sub(track_pad * 2 + visible_count.saturating_sub(1) * chip_gap)
+        / visible_count.max(1);
+    let mut tabs = Vec::with_capacity(visible_count);
+    for (idx, d) in displays.iter().take(visible_count).enumerate() {
+        let cx = track.x + track_pad + idx * (actual_chip_w + chip_gap);
+        let is_pending = pending_display == Some(d.index);
+        let is_active = if let Some(p) = pending_display {
+            p == d.index
+        } else {
+            d.current
+        };
+        tabs.push(MultiDisplayTabSlot {
+            display_index: d.index,
+            rect: OverlayRect {
+                x: cx,
+                y: track.y + 2,
+                w: actual_chip_w,
+                h: track.h.saturating_sub(4),
+            },
+            label: format_display_tab_label(idx + 1, d, tier),
+            active: is_active,
+            primary: d.primary,
+            pending: is_pending,
+        });
+    }
+    let btn_y = bar_y + pad;
+    let btn_h = bar_h - pad * 2;
+    let rem_x = track.x + track.w + gap;
+    let rem_w = (bar_x + bar_w - pad).saturating_sub(rem_x);
+    let fs_w = (rem_w * 46) / 100;
+    let hud_w = (rem_w * 18) / 100;
+    let disc_w = rem_w.saturating_sub(fs_w + hud_w + gap * 2);
+    let fullscreen_btn = OverlayRect {
+        x: rem_x,
+        y: btn_y,
+        w: fs_w,
+        h: btn_h,
+    };
+    let hud_btn = OverlayRect {
+        x: fullscreen_btn.x + fullscreen_btn.w + gap,
+        y: btn_y,
+        w: hud_w,
+        h: btn_h,
+    };
+    let disconnect_btn = OverlayRect {
+        x: hud_btn.x + hud_btn.w + gap,
+        y: btn_y,
+        w: disc_w,
+        h: btn_h,
+    };
+    let (guide, dismiss_btn) = if show_guide && bar_y + bar_h + 42 <= height {
+        let gw = 486usize.min(width.saturating_sub(16));
+        let gh = 28usize;
+        let gx = (width - gw) / 2;
+        let gy = bar_y + bar_h + 6;
+        let d = OverlayRect {
+            x: gx + gw - 44,
+            y: gy + 4,
+            w: 38,
+            h: 20,
+        };
+        (
+            Some(OverlayRect {
+                x: gx,
+                y: gy,
+                w: gw,
+                h: gh,
+            }),
+            Some(d),
+        )
+    } else {
+        (None, None)
+    };
+    Some(MultiDisplayBarLayout {
+        docked: false,
+        bar,
+        capsule_track: Some(track),
+        tabs,
+        fullscreen_btn,
+        hud_btn,
+        disconnect_btn,
+        guide,
+        dismiss_btn,
+    })
+}
+
+pub fn is_in_multi_display_bar_hot_zone(
+    width: usize,
+    height: usize,
+    px: i32,
+    py: i32,
+    currently_shown: bool,
+    fullscreen: bool,
+    show_guide: bool,
+    displays: &[crate::ipc::DisplayTabInfo],
+) -> bool {
+    if displays.len() < 2 {
+        return is_in_floating_bar_hot_zone(
+            width,
+            height,
+            px,
+            py,
+            currently_shown,
+            fullscreen,
+            show_guide,
+        );
+    }
+    if px < 0 || py < 0 {
+        return false;
+    }
+    if !fullscreen {
+        let y = py as usize;
+        if y < DOCKED_TOP_BAR_HEIGHT {
+            return true;
+        }
+        if show_guide {
+            if let Some(layout) =
+                compute_multi_display_bar_layout(width, height, false, true, displays, None)
+            {
+                if let Some(g) = layout.guide {
+                    return g.contains(px, py);
+                }
+            }
+        }
+        return false;
+    }
+    let Some(layout) =
+        compute_multi_display_bar_layout(width, height, true, show_guide, displays, None)
+    else {
+        return false;
+    };
+    let x = px as usize;
+    let y = py as usize;
+    if currently_shown {
+        let bar_hit = x >= layout.bar.x.saturating_sub(12)
+            && x <= layout.bar.x + layout.bar.w + 12
+            && y <= layout.bar.y + layout.bar.h + 12;
+        let guide_hit = layout.guide.is_some_and(|g| g.contains(px, py));
+        bar_hit || guide_hit
+    } else {
+        x >= layout.bar.x && x <= layout.bar.x + layout.bar.w && y <= 14
+    }
+}
+
+pub fn hit_test_multi_display_bar(
+    width: usize,
+    height: usize,
+    px: i32,
+    py: i32,
+    fullscreen: bool,
+    show_bar: bool,
+    show_guide: bool,
+    displays: &[crate::ipc::DisplayTabInfo],
+    pending_display: Option<i32>,
+) -> Option<FloatingBarAction> {
+    if displays.len() < 2 {
+        return hit_test_floating_bar(width, height, px, py, fullscreen, show_bar, show_guide);
+    }
+    let effective_show_bar = if fullscreen { show_bar } else { true };
+    if !effective_show_bar && !show_guide {
+        return None;
+    }
+    let layout = compute_multi_display_bar_layout(
+        width,
+        height,
+        fullscreen,
+        show_guide,
+        displays,
+        pending_display,
+    )?;
+    if effective_show_bar {
+        for tab in &layout.tabs {
+            if tab.rect.contains(px, py) {
+                return Some(FloatingBarAction::SelectDisplay(tab.display_index));
+            }
+        }
+        if layout.fullscreen_btn.contains(px, py) {
+            return Some(FloatingBarAction::ToggleFullscreen);
+        }
+        if layout.hud_btn.contains(px, py) {
+            return Some(FloatingBarAction::ToggleHud);
+        }
+        if layout.disconnect_btn.contains(px, py) {
+            return Some(FloatingBarAction::Disconnect);
+        }
+    }
+    if show_guide {
+        if let Some(dismiss) = layout.dismiss_btn {
+            if dismiss.contains(px, py) {
+                return Some(FloatingBarAction::DismissGuide);
+            }
+        }
+    }
+    None
+}
+
+fn draw_mini_monitor_icon(
+    buf: &mut [u8],
+    width: usize,
+    height: usize,
+    ox: usize,
+    oy: usize,
+    frame_bgr: [u8; 3],
+    core_bgr: Option<[u8; 3]>,
+) {
+    // Crisp 10x8 mini monitor outline + 4px stand base
+    let put = |buf: &mut [u8], x: usize, y: usize, bgr: [u8; 3]| {
+        if x < width && y < height {
+            let idx = (y * width + x) * 4;
+            if idx + 3 < buf.len() {
+                buf[idx] = bgr[0];
+                buf[idx + 1] = bgr[1];
+                buf[idx + 2] = bgr[2];
+                buf[idx + 3] = 0xFF;
+            }
+        }
+    };
+    for dx in 1..9 {
+        put(buf, ox + dx, oy, frame_bgr);
+        put(buf, ox + dx, oy + 6, frame_bgr);
+    }
+    for dy in 1..6 {
+        put(buf, ox, oy + dy, frame_bgr);
+        put(buf, ox + 9, oy + dy, frame_bgr);
+    }
+    put(buf, ox + 4, oy + 7, frame_bgr);
+    put(buf, ox + 5, oy + 7, frame_bgr);
+    for dx in 3..7 {
+        put(buf, ox + dx, oy + 8, frame_bgr);
+    }
+    if let Some(core) = core_bgr {
+        for dy in 2..5 {
+            for dx in 3..7 {
+                put(buf, ox + dx, oy + dy, core);
+            }
+        }
+    }
+}
+
+/// Renders the Windows Terminal / UU Remote multi-display tab bar (docked in windowed mode,
+/// Mist-Teal segmented capsule in fullscreen mode), falling back to single-display floating bar
+/// when `displays.len() < 2`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_multi_display_bar_overlay(
+    buf: &mut [u8],
+    width: usize,
+    height: usize,
+    fullscreen: bool,
+    show_bar: bool,
+    show_guide: bool,
+    hovered: Option<FloatingBarAction>,
+    displays: &[crate::ipc::DisplayTabInfo],
+    pending_display: Option<i32>,
+) {
+    if displays.len() < 2 {
+        draw_floating_bar_overlay(buf, width, height, fullscreen, show_bar, show_guide, hovered);
+        return;
+    }
+    let effective_show_bar = if fullscreen { show_bar } else { true };
+    if !effective_show_bar && !show_guide {
+        if fullscreen {
+            let handle = OverlayRect {
+                x: (width.saturating_sub(56)) / 2,
+                y: 4,
+                w: 56,
+                h: 5,
+            };
+            blend_rect_bgrx(buf, width, height, handle, [0xE2, 0xEC, 0xF4], 150, None);
+        }
+        return;
+    }
+    let Some(layout) = compute_multi_display_bar_layout(
+        width,
+        height,
+        fullscreen,
+        show_guide,
+        displays,
+        pending_display,
+    ) else {
+        draw_floating_bar_overlay(buf, width, height, fullscreen, show_bar, show_guide, hovered);
+        return;
+    };
+
+    if effective_show_bar {
+        if layout.docked {
+            // Windowed Matte Dark title strip (#101113 -> BGR [0x13, 0x11, 0x10]) + bottom hairline (#2E3138)
+            blend_rect_bgrx(buf, width, height, layout.bar, [0x13, 0x11, 0x10], 256, None);
+            let hairline = OverlayRect {
+                x: 0,
+                y: layout.bar.h.saturating_sub(1),
+                w: width,
+                h: 1,
+            };
+            blend_rect_bgrx(buf, width, height, hairline, [0x38, 0x31, 0x2E], 256, None);
+
+            if width >= 720 {
+                // Emerald live status dot (#30D158 -> BGR [0x58, 0xD1, 0x30]) + PIULINK brand
+                let dot_rect = OverlayRect {
+                    x: 12,
+                    y: (DOCKED_TOP_BAR_HEIGHT - 4) / 2,
+                    w: 4,
+                    h: 4,
+                };
+                blend_rect_bgrx(buf, width, height, dot_rect, [0x58, 0xD1, 0x30], 256, None);
+                draw_ascii_text_centered(
+                    buf,
+                    width,
+                    height,
+                    OverlayRect {
+                        x: 20,
+                        y: 0,
+                        w: 64,
+                        h: DOCKED_TOP_BAR_HEIGHT,
+                    },
+                    "PIULINK",
+                    1,
+                    [0xF6, 0xF4, 0xF4],
+                );
+            }
+
+            for (i, tab) in layout.tabs.iter().enumerate() {
+                let is_hovered =
+                    hovered == Some(FloatingBarAction::SelectDisplay(tab.display_index));
+                if tab.active {
+                    // Connected Windows Terminal leaf tab (#22272E -> BGR [0x2E, 0x27, 0x22])
+                    let border = if tab.pending {
+                        Some([0xD0, 0xC5, 0x8E])
+                    } else {
+                        Some([0x3F, 0x37, 0x30])
+                    };
+                    blend_rect_bgrx(
+                        buf,
+                        width,
+                        height,
+                        tab.rect,
+                        [0x2E, 0x27, 0x22],
+                        256,
+                        border,
+                    );
+                    // Erase bottom 1px border so active leaf merges seamlessly with viewport
+                    // and draw 2px Glacier accent light bar (#8EC5D0 -> BGR [0xD0, 0xC5, 0x8E])
+                    let accent = OverlayRect {
+                        x: tab.rect.x + 1,
+                        y: tab.rect.y + tab.rect.h.saturating_sub(2),
+                        w: tab.rect.w.saturating_sub(2),
+                        h: 2,
+                    };
+                    blend_rect_bgrx(buf, width, height, accent, [0xD0, 0xC5, 0x8E], 256, None);
+                } else if is_hovered {
+                    let hover_rect = OverlayRect {
+                        x: tab.rect.x,
+                        y: tab.rect.y + 2,
+                        w: tab.rect.w,
+                        h: tab.rect.h.saturating_sub(5),
+                    };
+                    blend_rect_bgrx(
+                        buf,
+                        width,
+                        height,
+                        hover_rect,
+                        [0x29, 0x22, 0x1D],
+                        256,
+                        None,
+                    );
+                } else if i + 1 < layout.tabs.len() && !layout.tabs[i + 1].active {
+                    // 1px x 14px breathing divider (#2E3138) between adjacent inactive tabs
+                    let div = OverlayRect {
+                        x: tab.rect.x + tab.rect.w,
+                        y: tab.rect.y + (tab.rect.h.saturating_sub(14)) / 2,
+                        w: 1,
+                        h: 14,
+                    };
+                    blend_rect_bgrx(buf, width, height, div, [0x38, 0x31, 0x2E], 256, None);
+                }
+
+                let fg = if tab.active {
+                    [0xF6, 0xF4, 0xF4]
+                } else if is_hovered {
+                    [0xF2, 0xEC, 0xE6]
+                } else {
+                    [0xA7, 0x9F, 0x9E]
+                };
+                if tab.rect.w >= 72 {
+                    let icon_x = tab.rect.x + 9;
+                    let icon_y = tab.rect.y + (tab.rect.h.saturating_sub(9)) / 2;
+                    let core = if tab.active {
+                        Some([0xD0, 0xC5, 0x8E])
+                    } else if tab.primary {
+                        Some([0x58, 0xD1, 0x30])
+                    } else {
+                        None
+                    };
+                    draw_mini_monitor_icon(buf, width, height, icon_x, icon_y, fg, core);
+                    let label_rect = OverlayRect {
+                        x: tab.rect.x + 22,
+                        y: tab.rect.y,
+                        w: tab.rect.w.saturating_sub(26),
+                        h: tab.rect.h,
+                    };
+                    draw_ascii_text_centered(buf, width, height, label_rect, &tab.label, 1, fg);
+                } else {
+                    draw_ascii_text_centered(buf, width, height, tab.rect, &tab.label, 1, fg);
+                }
+            }
+        } else {
+            // Fullscreen Mist-Teal glass floating bar + UU segmented display capsule
+            blend_rect_bgrx(
+                buf,
+                width,
+                height,
+                layout.bar,
+                [0x2B, 0x22, 0x16],
+                234,
+                Some([0x49, 0x41, 0x37]),
+            );
+            if let Some(track) = layout.capsule_track {
+                blend_rect_bgrx(
+                    buf,
+                    width,
+                    height,
+                    track,
+                    [0x20, 0x18, 0x10],
+                    245,
+                    Some([0x3E, 0x34, 0x28]),
+                );
+            }
+            for tab in &layout.tabs {
+                let is_hovered =
+                    hovered == Some(FloatingBarAction::SelectDisplay(tab.display_index));
+                let (bg, fg, border) = if tab.active {
+                    let b = if tab.pending {
+                        Some([0xF6, 0xF4, 0xF4])
+                    } else {
+                        None
+                    };
+                    ([0xD0, 0xC5, 0x8E], [0x22, 0x1C, 0x0F], b)
+                } else if is_hovered {
+                    ([0x46, 0x38, 0x28], [0xF6, 0xF4, 0xF4], None)
+                } else {
+                    ([0x28, 0x1F, 0x15], [0xC2, 0xB8, 0xAE], None)
+                };
+                blend_rect_bgrx(buf, width, height, tab.rect, bg, 248, border);
+                draw_ascii_text_centered(buf, width, height, tab.rect, &tab.label, 1, fg);
+            }
+        }
+
+        // Right-side quick controls (Fullscreen / HUD / Disconnect)
+        let fs_hovered = hovered == Some(FloatingBarAction::ToggleFullscreen);
+        let (fs_bg, fs_fg, fs_label) = if fullscreen {
+            let bg = if fs_hovered {
+                [0xE2, 0xD8, 0xA8]
+            } else {
+                [0x4A, 0x3D, 0x2E]
+            };
+            (
+                bg,
+                if fs_hovered {
+                    [0x22, 0x1C, 0x0F]
+                } else {
+                    [0xF9, 0xF5, 0xF1]
+                },
+                "EXIT FS",
+            )
+        } else {
+            let bg = if fs_hovered {
+                [0x3E, 0x36, 0x2E]
+            } else {
+                [0x27, 0x22, 0x1E]
+            };
+            let lbl = if layout.fullscreen_btn.w >= 72 {
+                "FULLSCREEN"
+            } else {
+                "FS"
+            };
+            (bg, [0xF6, 0xF4, 0xF4], lbl)
+        };
+        blend_rect_bgrx(buf, width, height, layout.fullscreen_btn, fs_bg, 246, None);
+        draw_ascii_text_centered(buf, width, height, layout.fullscreen_btn, fs_label, 1, fs_fg);
+
+        let hud_bg = if hovered == Some(FloatingBarAction::ToggleHud) {
+            [0x3E, 0x36, 0x2E]
+        } else {
+            [0x27, 0x22, 0x1E]
+        };
+        blend_rect_bgrx(buf, width, height, layout.hud_btn, hud_bg, 244, None);
+        draw_ascii_text_centered(
+            buf,
+            width,
+            height,
+            layout.hud_btn,
+            "HUD",
+            1,
+            [0xF6, 0xF4, 0xF4],
+        );
+
+        let disc_hovered = hovered == Some(FloatingBarAction::Disconnect);
+        let (disc_bg, disc_fg) = if disc_hovered {
+            ([0x61, 0x69, 0xFF], [0x14, 0x15, 0x17])
+        } else {
+            ([0x2B, 0x22, 0x32], [0x71, 0x71, 0xF8])
+        };
+        let disc_lbl = if layout.disconnect_btn.w >= 72 {
+            "DISCONNECT"
+        } else {
+            "LEAVE"
+        };
+        blend_rect_bgrx(
+            buf,
+            width,
+            height,
+            layout.disconnect_btn,
+            disc_bg,
+            246,
+            Some([0x41, 0x3A, 0x5A]),
+        );
+        draw_ascii_text_centered(buf, width, height, layout.disconnect_btn, disc_lbl, 1, disc_fg);
+    }
+
+    if show_guide {
+        if let (Some(guide), Some(dismiss)) = (layout.guide, layout.dismiss_btn) {
+            blend_rect_bgrx(
+                buf,
+                width,
+                height,
+                guide,
+                [0x1B, 0x15, 0x0E],
+                236,
+                Some([0x49, 0x41, 0x37]),
+            );
+            let text_rect = OverlayRect {
+                x: guide.x + 8,
+                y: guide.y,
+                w: dismiss.x.saturating_sub(guide.x + 12),
+                h: guide.h,
+            };
+            let hint = if fullscreen {
+                "TOP-CENTER: TABS | CTRL+ALT+SHIFT+1..9: SCREEN | F11: EXIT"
+            } else {
+                "CLICK TABS OR CTRL+ALT+SHIFT+1..9 TO SWITCH REMOTE SCREEN"
+            };
+            draw_ascii_text_centered(buf, width, height, text_rect, hint, 1, [0xE8, 0xF2, 0xF8]);
+            let ok_hovered = hovered == Some(FloatingBarAction::DismissGuide);
+            let (ok_bg, ok_fg) = if ok_hovered {
+                ([0xD0, 0xC5, 0x8E], [0x22, 0x1C, 0x0F])
+            } else {
+                ([0x46, 0x3A, 0x2E], [0xF9, 0xF5, 0xF1])
+            };
+            blend_rect_bgrx(buf, width, height, dismiss, ok_bg, 245, None);
+            draw_ascii_text_centered(buf, width, height, dismiss, "OK", 1, ok_fg);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1517,5 +2317,90 @@ mod tests {
         // Middle pixels should be smoothly interpolated around ~67 and ~133 rather than hard 0/200 steps
         assert!(out[4] > 40 && out[4] < 90, "expected interpolated left-mid, got {}", out[4]);
         assert!(out[8] > 110 && out[8] < 160, "expected interpolated right-mid, got {}", out[8]);
+    }
+
+    #[test]
+    fn multi_display_docked_top_bar_offsets_viewport_and_hit_tests_tabs() {
+        let displays = vec![
+            crate::ipc::DisplayTabInfo {
+                index: 0,
+                title: "DP-1".into(),
+                primary: true,
+                current: true,
+                is_virtual: false,
+                width: Some(2560),
+                height: Some(1440),
+            },
+            crate::ipc::DisplayTabInfo {
+                index: 1,
+                title: "HDMI-1".into(),
+                primary: false,
+                current: false,
+                is_virtual: false,
+                width: Some(1920),
+                height: Some(1080),
+            },
+        ];
+        assert_eq!(docked_top_bar_height(false, 1), 0);
+        assert_eq!(docked_top_bar_height(false, 2), DOCKED_TOP_BAR_HEIGHT);
+        assert_eq!(docked_top_bar_height(true, 2), 0);
+
+        let vp = compute_video_viewport_with_top_bar(1920, 1080, 1920, 1116, DOCKED_TOP_BAR_HEIGHT);
+        assert_eq!(
+            vp,
+            VideoViewportRect {
+                off_x: 0,
+                off_y: DOCKED_TOP_BAR_HEIGHT,
+                fit_w: 1920,
+                fit_h: 1080,
+            }
+        );
+        // Top-left pixel of remote desktop sits right below the 36px docked tab bar
+        assert_eq!(normalize_pointer_to_viewport(0, 36, vp), (0, 0, 1920, 1080));
+
+        let layout =
+            compute_multi_display_bar_layout(1280, 756, false, false, &displays, None).unwrap();
+        assert!(layout.docked);
+        assert_eq!(layout.tabs.len(), 2);
+        let t1_center = (
+            (layout.tabs[1].rect.x + layout.tabs[1].rect.w / 2) as i32,
+            (layout.tabs[1].rect.y + layout.tabs[1].rect.h / 2) as i32,
+        );
+        assert_eq!(
+            hit_test_multi_display_bar(
+                1280, 756, t1_center.0, t1_center.1, false, false, false, &displays, None
+            ),
+            Some(FloatingBarAction::SelectDisplay(1))
+        );
+
+        // Fullscreen segmented capsule hit-test
+        let fs_layout =
+            compute_multi_display_bar_layout(1280, 720, true, false, &displays, Some(1)).unwrap();
+        assert!(!fs_layout.docked);
+        assert!(fs_layout.tabs[1].active && fs_layout.tabs[1].pending);
+        let fs_t0 = (
+            (fs_layout.tabs[0].rect.x + 4) as i32,
+            (fs_layout.tabs[0].rect.y + 4) as i32,
+        );
+        assert_eq!(
+            hit_test_multi_display_bar(
+                1280, 720, fs_t0.0, fs_t0.1, true, true, false, &displays, Some(1)
+            ),
+            Some(FloatingBarAction::SelectDisplay(0))
+        );
+
+        let mut buf = vec![0u8; 1280 * 756 * 4];
+        draw_multi_display_bar_overlay(
+            &mut buf,
+            1280,
+            756,
+            false,
+            true,
+            false,
+            Some(FloatingBarAction::SelectDisplay(1)),
+            &displays,
+            None,
+        );
+        assert!(buf[..1280 * DOCKED_TOP_BAR_HEIGHT * 4].iter().any(|&b| b > 0));
     }
 }

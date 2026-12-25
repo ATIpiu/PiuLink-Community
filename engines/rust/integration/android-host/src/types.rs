@@ -64,6 +64,9 @@ pub enum HostEvent {
     },
     StopCapture,
     RequestIdr,
+    UpdateBitrate {
+        bitrate_kbps: u32,
+    },
     PinRequested {
         client_name: String,
         unique_id: String,

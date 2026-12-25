@@ -18,7 +18,12 @@ pub use controls::{
     pl_client_stream_controls_request_disconnect, pl_client_stream_controls_reset,
     pl_client_stream_controls_set, pl_client_stream_controls_set_mic, BitrateState, ControlState,
 };
-pub(crate) use display::{display_items_snapshot, DisplayItem};
+pub(crate) use display::{
+    capture_display_items, display_items_snapshot, display_state_revision, pending_capture_target,
+    DisplayItem,
+};
+#[cfg(test)]
+pub(crate) use display::{set_display_items_for_test, DISPLAY_TEST_LOCK};
 #[allow(unused_imports)]
 pub use display::{
     pl_client_stream_display_finish, pl_client_stream_display_item_count,

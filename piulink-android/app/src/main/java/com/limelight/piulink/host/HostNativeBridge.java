@@ -67,6 +67,12 @@ public final class HostNativeBridge {
 
     public static native void nativeHostSetClipboard(String text);
 
+    public static native void nativeHostSetTextFocus(boolean active);
+
+    public static native void nativeHostSetHevcSupported(boolean supported);
+
+    public static native String nativeHostRotatePassword();
+
     public static native String nativeHostUpdateInvite(String action, String relayUrl);
 
     public static String start(
@@ -104,6 +110,9 @@ public final class HostNativeBridge {
     }
     public static String pollEvents(int maxEvents) { return hostPollEvents(maxEvents); }
     public static void setClipboard(String text) { hostSetClipboard(text); }
+    public static void setTextFocus(boolean active) { hostSetTextFocus(active); }
+    public static void setHevcSupported(boolean supported) { hostSetHevcSupported(supported); }
+    public static String rotatePassword() { return hostRotatePassword(); }
     public static String updateInvite(String action, String relayUrl) { return hostUpdateInvite(action, relayUrl); }
 
     // ---- Safe wrapper methods ----
@@ -273,6 +282,41 @@ public final class HostNativeBridge {
             nativeHostSetClipboard(text);
         } catch (Throwable t) {
             Log.e(TAG, "nativeHostSetClipboard failed", t);
+        }
+    }
+
+    public static void hostSetTextFocus(boolean active) {
+        if (!libraryLoaded) {
+            return;
+        }
+        try {
+            nativeHostSetTextFocus(active);
+        } catch (Throwable t) {
+            Log.e(TAG, "nativeHostSetTextFocus failed", t);
+        }
+    }
+
+    public static void hostSetHevcSupported(boolean supported) {
+        if (!libraryLoaded) {
+            return;
+        }
+        try {
+            nativeHostSetHevcSupported(supported);
+        } catch (Throwable t) {
+            Log.e(TAG, "nativeHostSetHevcSupported failed", t);
+        }
+    }
+
+    public static String hostRotatePassword() {
+        if (!libraryLoaded) {
+            return ERROR_NOT_LOADED_JSON;
+        }
+        try {
+            String res = nativeHostRotatePassword();
+            return res != null ? res : ERROR_NOT_LOADED_JSON;
+        } catch (Throwable t) {
+            Log.e(TAG, "nativeHostRotatePassword failed", t);
+            return errorJson("nativeHostRotatePassword failed: " + safeMessage(t));
         }
     }
 

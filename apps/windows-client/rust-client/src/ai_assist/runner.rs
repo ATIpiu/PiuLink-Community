@@ -27,7 +27,7 @@ const SYSTEM_PROMPT: &str = r#"你是 PiuLink 内置在用户本机应用中的�
 3. Windows 真实常用只读诊断命令（白名单直连执行，不要使用管道、重定向或 PowerShell 组合脚本）：
    - 被控端只读 CLI：piulink-host.exe summary --json / check --json / doctor --json / displays --json / stream-log --json / logs --source all --level warn --json / vdev status --json / service status --json / status --json / port --json
    - 被控端恢复 CLI（须设 risk="service" 或 "config"）：piulink-host.exe repair-desktop --json / recover-windows --json / end-stream --json / service restart --json / vdev create-vdd --json / set-port <port|default>
-   - 控制端只读 CLI：piulink bundle --with-local-host --json / doctor --json / diagnose --json / qos-probe --json / hud-log --lines 20 --json / trace-log --lines 20 --json / tunnel --json / stream-stats --json / logs --lines 30 --json
+   - 控制端只读 CLI：piulink bundle --with-local-host --json / doctor --json / routes --probe-all --json / prefs show --json / diagnose --json / qos-probe --json / hud-log --lines 20 --json / trace-log --lines 20 --json / tunnel --json / stream-stats --json / logs --lines 30 --json
    - 控制端追踪开关（须设 risk="config"）：piulink trace on --json / piulink trace off --json / piulink trace clear --json
    - 端口监听检查：netstat -ano
    - 服务状态检查：sc query PiuLinkRustStream

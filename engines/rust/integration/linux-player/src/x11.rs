@@ -4,7 +4,9 @@ use crate::keymap::{
     PlayerHotkey, X11ButtonAction, BUTTON_ACTION_PRESS, BUTTON_ACTION_RELEASE, KEY_ACTION_DOWN,
     KEY_ACTION_UP,
 };
-use crate::yuv::{compute_video_viewport, normalize_pointer_to_viewport, VideoViewportRect};
+use crate::yuv::{
+    compute_video_viewport_with_top_bar, normalize_pointer_to_viewport, VideoViewportRect,
+};
 use serde::Serialize;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::ptr::{null, null_mut};
@@ -484,6 +486,7 @@ pub struct X11Window {
     height: usize,
     video_width: usize,
     video_height: usize,
+    top_bar_height: usize,
     fullscreen: bool,
     desktop_mouse_mode: bool,
     relative_mouse: bool,
@@ -620,6 +623,7 @@ impl X11Window {
             height: h,
             video_width: w,
             video_height: h,
+            top_bar_height: 0,
             fullscreen: false,
             desktop_mouse_mode,
             relative_mouse: !desktop_mouse_mode,
@@ -650,8 +654,26 @@ impl X11Window {
         }
     }
 
+    pub fn set_top_bar_height(&mut self, top_bar_height: usize) {
+        self.top_bar_height = top_bar_height;
+    }
+
+    pub fn effective_top_bar_height(&self) -> usize {
+        if self.fullscreen {
+            0
+        } else {
+            self.top_bar_height
+        }
+    }
+
     pub fn video_viewport(&self) -> VideoViewportRect {
-        compute_video_viewport(self.video_width, self.video_height, self.width, self.height)
+        compute_video_viewport_with_top_bar(
+            self.video_width,
+            self.video_height,
+            self.width,
+            self.height,
+            self.effective_top_bar_height(),
+        )
     }
 
     fn drawable_viewport(&self) -> VideoViewportRect {
@@ -677,11 +699,12 @@ impl X11Window {
                 )
             };
             if rc != 0 && w_ret > 0 && h_ret > 0 {
-                return compute_video_viewport(
+                return compute_video_viewport_with_top_bar(
                     self.video_width,
                     self.video_height,
                     w_ret as usize,
                     h_ret as usize,
+                    self.effective_top_bar_height(),
                 );
             }
         }
@@ -1034,7 +1057,11 @@ impl X11Window {
                 }
                 BUTTON_PRESS | BUTTON_RELEASE => {
                     let be = unsafe { &*(&raw as *const XEventRaw as *const XButtonEvent) };
-                    if ev_type == BUTTON_PRESS && !self.view_only && self.has_focus {
+                    if ev_type == BUTTON_PRESS
+                        && !self.view_only
+                        && self.has_focus
+                        && be.y >= self.effective_top_bar_height() as c_int
+                    {
                         if self.desktop_mouse_mode && self.remote_cursor_locked {
                             self.auto_capture_escaped = false;
                             if !self.pointer_grabbed && self.grab_pointer() {

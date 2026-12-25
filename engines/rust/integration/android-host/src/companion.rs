@@ -5,18 +5,24 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use rand::RngCore;
 use rustls::{ServerConfig, ServerConnection, SignatureScheme};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::io::{self, ErrorKind, Read, Write};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
-use subtle::ConstantTimeEq;
+use std::time::{Duration, UNIX_EPOCH};
 use x509_parser::parse_x509_certificate;
 
 const MAX_COMPANION_WORKERS: usize = 32;
+const MAX_JSON_BODY_BYTES: usize = 16 * 1024;
+const MAX_TRANSFER_LIST_ENTRIES: usize = 1000;
+const MAX_TRANSFER_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TRANSFER_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 struct WorkerSlot(Arc<AtomicUsize>);
 
@@ -211,6 +217,12 @@ fn handle_tls_companion(
         }
     }
 
+    let paired_tls = tls
+        .conn
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .is_some_and(|der| state.identity.is_cert_paired(der.as_ref()));
+
     let mut inner_first = [0u8; 1];
     if tls.read_exact(&mut inner_first).is_err() {
         return Ok(());
@@ -226,74 +238,664 @@ fn handle_tls_companion(
             tls.flush()?;
         }
         _ => {
-            // Read full HTTP request headers (+ bounded body) over Companion TLS
-            let mut buf = vec![inner_first[0]];
-            let mut tmp = [0u8; 2048];
-            let _ = tls.sock.inner.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut header_end = None;
-            while buf.len() < 16384 {
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    header_end = Some(pos + 4);
-                    break;
-                }
-                match tls.read(&mut tmp) {
-                    Ok(0) => break,
-                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => break,
-                    Err(_) => break,
-                }
-            }
-            if let Some(hend) = header_end {
-                let headers_str = String::from_utf8_lossy(&buf[..hend]);
-                let content_len: usize = headers_str
-                    .lines()
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length")
-                            .then(|| v.trim().parse::<usize>().ok())
-                            .flatten()
-                    })
-                    .unwrap_or(0)
-                    .min(16384);
-                while buf.len() < hend + content_len {
-                    match tls.read(&mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                        Err(_) => break,
-                    }
-                }
-            }
-            let first_line = String::from_utf8_lossy(&buf)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_owned();
-            let body = if first_line.contains("/lock") {
-                serde_json::to_vec(&json!({ "locked": false, "supported": false }))?
-            } else if first_line.contains("/displays/select")
-                || first_line.contains("/displays/renew")
-                || first_line.contains("/displays/release")
-                || first_line.starts_with("POST ")
-            {
-                serde_json::to_vec(&json!({
-                    "status": "ready",
-                    "deviceId": "android:0",
-                    "exclusive": false,
-                    "ok": true
-                }))?
-            } else {
-                serde_json::to_vec(&build_display_inventory(state))?
-            };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            tls.write_all(resp.as_bytes())?;
-            tls.write_all(&body)?;
-            tls.flush()?;
+            handle_tls_http_request(&mut tls, inner_first[0], state, paired_tls)?;
         }
     }
     Ok(())
+}
+
+fn write_http_json(tls: &mut impl Write, status: u16, value: &serde_json::Value) -> Result<()> {
+    let reason = match status {
+        200 => "OK",
+        206 => "Partial Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        _ => "Internal Server Error",
+    };
+    let body = serde_json::to_vec(value)?;
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    tls.write_all(resp.as_bytes())?;
+    tls.write_all(&body)?;
+    tls.flush()?;
+    Ok(())
+}
+
+fn handle_tls_http_request(
+    tls: &mut rustls::StreamOwned<ServerConnection, PrefixedStream>,
+    first_byte: u8,
+    state: &HostState,
+    paired_tls: bool,
+) -> Result<()> {
+    let mut buf = vec![first_byte];
+    let mut tmp = [0u8; 2048];
+    let _ = tls.sock.inner.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut header_end = None;
+    while buf.len() < 16384 {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos + 4);
+            break;
+        }
+        match tls.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => break,
+            Err(_) => break,
+        }
+    }
+    let Some(hend) = header_end else {
+        return write_http_json(tls, 400, &json!({ "error": "invalid_http_headers" }));
+    };
+
+    let headers_str = String::from_utf8_lossy(&buf[..hend]).into_owned();
+    let mut lines = headers_str.lines();
+    let request_line = lines.next().unwrap_or("").trim();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let content_length: u64 = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let requires_pairing = path.starts_with("/v1/displays")
+        || path.starts_with("/v1/clipboard")
+        || path.starts_with("/v1/transfer");
+    if requires_pairing && !paired_tls {
+        return write_http_json(tls, 403, &json!({ "error": "paired_tls_required" }));
+    }
+
+    if method == "POST" && path == "/v1/transfer/upload" {
+        let prefetched = &buf[hend..];
+        return handle_transfer_upload(tls, state, &headers, query, content_length, prefetched);
+    }
+
+    let want_len = (content_length as usize).min(MAX_JSON_BODY_BYTES);
+    while buf.len() < hend + want_len {
+        match tls.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(_) => break,
+        }
+    }
+    let req_body = &buf[hend..(hend + want_len).min(buf.len())];
+
+    if path == "/v1/displays/clipboard" || path == "/v1/clipboard" {
+        if method == "POST" {
+            let text = if let Ok(v) = serde_json::from_slice::<serde_json::Value>(req_body) {
+                v.get("text")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                String::from_utf8_lossy(req_body).to_string()
+            };
+            let seq = {
+                let mut clip = state.clipboard.lock().unwrap();
+                clip.0 = text.clone();
+                clip.1 = clip.1.wrapping_add(1);
+                clip.1
+            };
+            state.push_event(crate::types::HostEvent::ClipboardText { text });
+            return write_http_json(tls, 200, &json!({ "ok": true, "sequence": seq }));
+        } else {
+            let (text, seq) = state.clipboard.lock().unwrap().clone();
+            return write_http_json(tls, 200, &json!({ "text": text, "sequence": seq }));
+        }
+    }
+
+    if path == "/v1/displays/input-status" {
+        let action = serde_json::from_slice::<serde_json::Value>(req_body)
+            .ok()
+            .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_owned))
+            .unwrap_or_default();
+        return match action.as_str() {
+            "textFocus" => {
+                let active = state.text_focus.load(Ordering::Acquire);
+                write_http_json(tls, 200, &json!({ "active": active }))
+            }
+            "virtualMicrophoneUse" => {
+                write_http_json(tls, 200, &json!({ "available": false, "inUse": false }))
+            }
+            _ => {
+                let active = state.text_focus.load(Ordering::Acquire);
+                write_http_json(tls, 200, &json!({ "active": active, "status": "accepted" }))
+            }
+        };
+    }
+
+    if method == "GET" && path == "/v1/transfer/roots" {
+        return handle_transfer_roots(tls, state);
+    }
+    if method == "POST" && path == "/v1/transfer/list" {
+        return handle_transfer_list(tls, state, req_body);
+    }
+    if method == "POST" && path == "/v1/transfer/download" {
+        return handle_transfer_download(tls, state, &headers, req_body);
+    }
+
+    if path.contains("/lock") {
+        return write_http_json(tls, 200, &json!({ "locked": false, "supported": false }));
+    }
+    if path.contains("/displays/select")
+        || path.contains("/displays/renew")
+        || path.contains("/displays/release")
+        || path.contains("/displays/lease")
+        || path.contains("/displays/session")
+        || method == "POST"
+    {
+        return write_http_json(
+            tls,
+            200,
+            &json!({
+                "status": "ready",
+                "selectedDisplayId": "android:0",
+                "deviceId": "android:0",
+                "exclusive": false,
+                "ok": true
+            }),
+        );
+    }
+
+    write_http_json(tls, 200, &build_display_inventory(state))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferRootEntry {
+    label: String,
+    path: String,
+    kind: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferFileEntry {
+    name: String,
+    path: String,
+    is_dir: bool,
+    size: u64,
+    modified_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct TransferPathRequest {
+    path: String,
+}
+
+fn clean_display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    raw
+}
+
+fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn ensure_transfer_roots(state: &HostState) -> io::Result<(PathBuf, PathBuf)> {
+    let shared_root = state.config.data_dir.join("shared-files");
+    let inbox_dir = shared_root.join("inbox");
+    fs::create_dir_all(&inbox_dir)?;
+    if is_symlink_path(&shared_root) || is_symlink_path(&inbox_dir) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "symlink transfer root rejected",
+        ));
+    }
+    let canon_shared = fs::canonicalize(&shared_root)?;
+    let canon_inbox = fs::canonicalize(&inbox_dir)?;
+    Ok((canon_shared, canon_inbox))
+}
+
+fn resolve_authorized_transfer_path(
+    state: &HostState,
+    raw: &str,
+) -> std::result::Result<(PathBuf, PathBuf), &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.contains('\0') {
+        return Err("invalid_path");
+    }
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.is_absolute() {
+        return Err("invalid_path");
+    }
+    let (canon_shared, _) = ensure_transfer_roots(state).map_err(|_| "access_denied")?;
+    if !candidate.exists() {
+        return Err("not_found");
+    }
+    if is_symlink_path(&candidate) {
+        return Err("access_denied");
+    }
+    let canon = fs::canonicalize(&candidate).map_err(|_| "not_found")?;
+    if is_symlink_path(&canon) || !canon.starts_with(&canon_shared) {
+        return Err("access_denied");
+    }
+    Ok((canon, canon_shared))
+}
+
+fn handle_transfer_roots(tls: &mut impl Write, state: &HostState) -> Result<()> {
+    let Ok((canon_shared, canon_inbox)) = ensure_transfer_roots(state) else {
+        return write_http_json(tls, 500, &json!({ "error": "transfer_root_unavailable" }));
+    };
+    let roots = vec![
+        TransferRootEntry {
+            label: "PiuLink 接收目录".to_owned(),
+            path: clean_display_path(&canon_inbox),
+            kind: "inbox".to_owned(),
+        },
+        TransferRootEntry {
+            label: "PiuLink 共享目录".to_owned(),
+            path: clean_display_path(&canon_shared),
+            kind: "shared".to_owned(),
+        },
+    ];
+    write_http_json(tls, 200, &json!({ "roots": roots }))
+}
+
+fn handle_transfer_list(tls: &mut impl Write, state: &HostState, req_body: &[u8]) -> Result<()> {
+    let Ok(req) = serde_json::from_slice::<TransferPathRequest>(req_body) else {
+        return write_http_json(tls, 400, &json!({ "error": "invalid_request" }));
+    };
+    let (canon, canon_root) = match resolve_authorized_transfer_path(state, &req.path) {
+        Ok(v) => v,
+        Err(code) => {
+            let status = match code {
+                "not_found" => 404,
+                "access_denied" => 403,
+                _ => 400,
+            };
+            return write_http_json(tls, status, &json!({ "error": code }));
+        }
+    };
+    if !canon.is_dir() {
+        return write_http_json(tls, 400, &json!({ "error": "not_a_directory" }));
+    }
+    let Ok(rd) = fs::read_dir(&canon) else {
+        return write_http_json(tls, 403, &json!({ "error": "access_denied" }));
+    };
+
+    let mut entries = Vec::new();
+    for entry_res in rd {
+        let Ok(entry) = entry_res else { continue };
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if is_symlink_path(&path) {
+            continue;
+        }
+        let Ok(canon_entry) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon_entry.starts_with(&canon_root) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty() || name.starts_with(".piulink-upload-") {
+            continue;
+        }
+        let is_dir = meta.is_dir();
+        let size = if is_dir { 0 } else { meta.len() };
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        entries.push(TransferFileEntry {
+            name,
+            path: clean_display_path(&canon_entry),
+            is_dir,
+            size,
+            modified_ms,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    let truncated = entries.len() > MAX_TRANSFER_LIST_ENTRIES;
+    if truncated {
+        entries.truncate(MAX_TRANSFER_LIST_ENTRIES);
+    }
+
+    let display_path = clean_display_path(&canon);
+    let parent = canon
+        .parent()
+        .filter(|p| p.starts_with(&canon_root) && *p != canon)
+        .map(clean_display_path);
+
+    write_http_json(
+        tls,
+        200,
+        &json!({
+            "path": display_path,
+            "parent": parent,
+            "entries": entries,
+            "truncated": truncated,
+        }),
+    )
+}
+
+fn percent_encode_header(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn parse_single_byte_range(raw: &str, total_size: u64) -> Option<(u64, u64)> {
+    if total_size == 0 {
+        return None;
+    }
+    let spec = raw.trim().strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        return Some((total_size.saturating_sub(suffix), total_size - 1));
+    }
+    let start: u64 = start_str.parse().ok()?;
+    if start >= total_size {
+        return None;
+    }
+    let end = if end_str.is_empty() {
+        total_size - 1
+    } else {
+        end_str.parse::<u64>().ok()?.min(total_size - 1)
+    };
+    (end >= start).then_some((start, end))
+}
+
+fn handle_transfer_download(
+    tls: &mut impl Write,
+    state: &HostState,
+    headers: &HashMap<String, String>,
+    req_body: &[u8],
+) -> Result<()> {
+    let Ok(req) = serde_json::from_slice::<TransferPathRequest>(req_body) else {
+        return write_http_json(tls, 400, &json!({ "error": "invalid_request" }));
+    };
+    let (canon, _) = match resolve_authorized_transfer_path(state, &req.path) {
+        Ok(v) => v,
+        Err(code) => {
+            let status = match code {
+                "not_found" => 404,
+                "access_denied" => 403,
+                _ => 400,
+            };
+            return write_http_json(tls, status, &json!({ "error": code }));
+        }
+    };
+    let meta = match fs::metadata(&canon) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return write_http_json(tls, 400, &json!({ "error": "not_a_file" })),
+        Err(_) => return write_http_json(tls, 404, &json!({ "error": "not_found" })),
+    };
+    let size = meta.len();
+    if size > MAX_TRANSFER_DOWNLOAD_BYTES {
+        return write_http_json(tls, 400, &json!({ "error": "file_too_large" }));
+    }
+    let Ok(mut file) = File::open(&canon) else {
+        return write_http_json(tls, 403, &json!({ "error": "access_denied" }));
+    };
+    let file_name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download.bin");
+    let encoded_name = percent_encode_header(file_name);
+
+    let range_bounds = headers
+        .get("range")
+        .and_then(|raw| parse_single_byte_range(raw, size));
+    let (start_offset, bytes_to_send, header) = if let Some((start, end)) = range_bounds {
+        let len = end - start + 1;
+        let hdr = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{size}\r\nContent-Length: {len}\r\nX-File-Name: {encoded_name}\r\nConnection: close\r\n\r\n"
+        );
+        (start, len, hdr)
+    } else {
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {size}\r\nX-File-Name: {encoded_name}\r\nConnection: close\r\n\r\n"
+        );
+        (0, size, hdr)
+    };
+    if start_offset > 0 {
+        file.seek(SeekFrom::Start(start_offset))?;
+    }
+    tls.write_all(header.as_bytes())?;
+    let mut chunk = [0u8; 65536];
+    let mut remaining = bytes_to_send;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(chunk.len());
+        let n = file.read(&mut chunk[..to_read])?;
+        if n == 0 {
+            break;
+        }
+        tls.write_all(&chunk[..n])?;
+        remaining -= n as u64;
+    }
+    tls.flush()?;
+    Ok(())
+}
+
+fn percent_decode_utf8(input: &str) -> std::result::Result<String, &'static str> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("invalid_filename");
+            }
+            let hi = hex_val(bytes[i + 1]).ok_or("invalid_filename")?;
+            let lo = hex_val(bytes[i + 2]).ok_or("invalid_filename")?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid_filename")
+}
+
+fn validate_upload_filename(raw: &str) -> std::result::Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if raw.is_empty()
+        || trimmed.is_empty()
+        || trimmed != raw
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.ends_with('.')
+        || trimmed.ends_with(' ')
+        || trimmed.encode_utf16().count() > 240
+    {
+        return Err("invalid_filename");
+    }
+    if raw.chars().any(|c| {
+        c == '\0'
+            || c.is_control()
+            || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+    }) {
+        return Err("invalid_filename");
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn handle_transfer_upload(
+    tls: &mut rustls::StreamOwned<ServerConnection, PrefixedStream>,
+    state: &HostState,
+    headers: &HashMap<String, String>,
+    query: Option<&str>,
+    content_length: u64,
+    prefetched: &[u8],
+) -> Result<()> {
+    let raw_name = headers
+        .get("x-piulink-filename")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            query.and_then(|q| {
+                q.split('&').find_map(|pair| {
+                    let (k, v) = pair.split_once('=')?;
+                    (k == "name").then_some(v)
+                })
+            })
+        });
+    let Some(raw_name) = raw_name else {
+        return write_http_json(tls, 400, &json!({ "error": "missing_filename" }));
+    };
+    let file_name = match percent_decode_utf8(raw_name).and_then(|d| validate_upload_filename(&d)) {
+        Ok(n) => n,
+        Err(code) => return write_http_json(tls, 400, &json!({ "error": code })),
+    };
+
+    if content_length > MAX_TRANSFER_UPLOAD_BYTES {
+        return write_http_json(
+            tls,
+            413,
+            &json!({
+                "error": "payload_too_large",
+                "maxBytes": MAX_TRANSFER_UPLOAD_BYTES,
+            }),
+        );
+    }
+
+    let Ok((_, canon_inbox)) = ensure_transfer_roots(state) else {
+        return write_http_json(tls, 500, &json!({ "error": "upload_write_failed" }));
+    };
+
+    let temp_path = canon_inbox.join(format!(".piulink-upload-{}.tmp", uuid::Uuid::new_v4()));
+    let Ok(mut temp_file) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+    else {
+        return write_http_json(tls, 500, &json!({ "error": "upload_write_failed" }));
+    };
+
+    let _ = tls.sock.inner.set_read_timeout(Some(Duration::from_secs(30)));
+    let take_prefetched = (content_length as usize).min(prefetched.len());
+    if take_prefetched > 0 {
+        if temp_file.write_all(&prefetched[..take_prefetched]).is_err() {
+            let _ = fs::remove_file(&temp_path);
+            return write_http_json(tls, 500, &json!({ "error": "upload_write_failed" }));
+        }
+    }
+    let mut remaining = content_length.saturating_sub(take_prefetched as u64);
+    let mut chunk = [0u8; 65536];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(chunk.len());
+        match tls.read(&mut chunk[..to_read]) {
+            Ok(0) => {
+                let _ = fs::remove_file(&temp_path);
+                return write_http_json(tls, 400, &json!({ "error": "unexpected_eof" }));
+            }
+            Ok(n) => {
+                if temp_file.write_all(&chunk[..n]).is_err() {
+                    let _ = fs::remove_file(&temp_path);
+                    return write_http_json(tls, 500, &json!({ "error": "upload_write_failed" }));
+                }
+                remaining -= n as u64;
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&temp_path);
+                return write_http_json(tls, 500, &json!({ "error": "upload_write_failed" }));
+            }
+        }
+    }
+    let _ = temp_file.flush();
+    let _ = temp_file.sync_all();
+    drop(temp_file);
+
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (file_name.as_str(), None),
+    };
+    let mut saved_pair = None;
+    for idx in 0..=1000u32 {
+        let candidate_name = if idx == 0 {
+            file_name.clone()
+        } else {
+            match ext {
+                Some(e) => format!("{stem} ({idx}).{e}"),
+                None => format!("{stem} ({idx})"),
+            }
+        };
+        let dst_path = canon_inbox.join(&candidate_name);
+        if dst_path.exists() {
+            continue;
+        }
+        if fs::rename(&temp_path, &dst_path).is_ok() {
+            saved_pair = Some((candidate_name, dst_path));
+            break;
+        }
+    }
+    let Some((saved_name, saved_path)) = saved_pair else {
+        let _ = fs::remove_file(&temp_path);
+        return write_http_json(tls, 500, &json!({ "error": "upload_write_failed" }));
+    };
+
+    write_http_json(
+        tls,
+        200,
+        &json!({
+            "ok": true,
+            "fileName": saved_name,
+            "size": content_length,
+            "savedPath": clean_display_path(&saved_path),
+        }),
+    )
 }
 
 fn write_framed_json(tls: &mut impl Write, val: &serde_json::Value) -> Result<()> {
@@ -303,6 +905,11 @@ fn write_framed_json(tls: &mut impl Write, val: &serde_json::Value) -> Result<()
     tls.flush()?;
     Ok(())
 }
+
+const P256_SPKI_PREFIX: &[u8] = &[
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+    0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
 
 /// PiuLink Device Access v1 (Marker `0x01`), wire-compatible with Windows/Android/macOS/Linux clients.
 fn handle_device_access_v1(
@@ -350,8 +957,10 @@ fn handle_device_access_v1(
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct DeviceAccessProof {
-        key: String,
-        signature: String,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        signature: Option<String>,
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
@@ -368,55 +977,74 @@ fn handle_device_access_v1(
         }
     };
 
-    let pub_spki = match BASE64_STANDARD.decode(proof.key.trim()) {
-        Ok(b) if !b.is_empty() => b,
-        _ => {
-            let _ = write_framed_json(&mut tls, &json!({ "status": "ProofRejected" }));
-            return Ok(());
-        }
-    };
-    let sig_bytes = match BASE64_STANDARD.decode(proof.signature.trim()) {
-        Ok(b) if !b.is_empty() => b,
-        _ => {
-            let _ = write_framed_json(&mut tls, &json!({ "status": "ProofRejected" }));
-            return Ok(());
-        }
-    };
-    let Ok((_, client_x509)) = parse_x509_certificate(&client_der) else {
-        let _ = write_framed_json(&mut tls, &json!({ "status": "ProofRejected" }));
-        return Ok(());
-    };
-    let cert_spki = client_x509.tbs_certificate.subject_pki.raw;
-    let cert_key_bytes = client_x509
-        .tbs_certificate
-        .subject_pki
-        .subject_public_key
-        .data
-        .as_ref();
-    let spki_matches =
-        pub_spki.len() == cert_spki.len() && bool::from(pub_spki.ct_eq(cert_spki));
-    if !spki_matches {
-        let _ = write_framed_json(&mut tls, &json!({ "status": "ProofRejected" }));
-        return Ok(());
-    }
     let transcript = format!(
         "piulink-device-access-v1\n{}\n{nonce}\n{client_fp}",
         state.identity.fingerprint
     );
     #[allow(deprecated)]
     let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
-    let verified = cert_key_bytes.len() == 65
-        && cert_key_bytes[0] == 0x04
-        && algorithms
-            .mapping
-            .iter()
-            .find(|(scheme, _)| *scheme == SignatureScheme::ECDSA_NISTP256_SHA256)
-            .is_some_and(|(_, algs)| {
-                algs.iter().any(|alg| {
+
+    let verified = match proof
+        .signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => {
+            // Mutual TLS CertificateVerify already authenticated peer key possession.
+            true
+        }
+        Some(sig_b64) => {
+            let Ok(sig_bytes) = BASE64_STANDARD.decode(sig_b64) else {
+                let _ = write_framed_json(&mut tls, &json!({ "status": "ProofRejected" }));
+                return Ok(());
+            };
+            if let Some(key_b64) = proof
+                .key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                // Clients sign Device Access v1 transcripts with a dedicated ECDSA P-256
+                // DeviceAccessKey (separate from their RSA-2048 mTLS streaming certificate).
+                let Ok(pub_spki) = BASE64_STANDARD.decode(key_b64) else {
+                    let _ = write_framed_json(&mut tls, &json!({ "status": "ProofRejected" }));
+                    return Ok(());
+                };
+                if pub_spki.len() == P256_SPKI_PREFIX.len() + 65
+                    && pub_spki.starts_with(P256_SPKI_PREFIX)
+                    && pub_spki[P256_SPKI_PREFIX.len()] == 0x04
+                {
+                    let point = &pub_spki[P256_SPKI_PREFIX.len()..];
+                    algorithms
+                        .mapping
+                        .iter()
+                        .find(|(scheme, _)| *scheme == SignatureScheme::ECDSA_NISTP256_SHA256)
+                        .is_some_and(|(_, p256_algs)| {
+                            p256_algs.iter().any(|alg| {
+                                alg.verify_signature(point, transcript.as_bytes(), &sig_bytes)
+                                    .is_ok()
+                            })
+                        })
+                } else {
+                    false
+                }
+            } else if let Ok((_, client_x509)) = parse_x509_certificate(&client_der) {
+                let cert_key_bytes = client_x509
+                    .tbs_certificate
+                    .subject_pki
+                    .subject_public_key
+                    .data
+                    .as_ref();
+                algorithms.all.iter().any(|alg| {
                     alg.verify_signature(cert_key_bytes, transcript.as_bytes(), &sig_bytes)
                         .is_ok()
                 })
-            });
+            } else {
+                false
+            }
+        }
+    };
     if !verified {
         let _ = write_framed_json(&mut tls, &json!({ "status": "ProofRejected" }));
         return Ok(());

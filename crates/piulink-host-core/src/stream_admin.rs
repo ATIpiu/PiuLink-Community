@@ -766,6 +766,37 @@ pub fn close_active_app(
     )
 }
 
+fn reset_display_device_persistence_at(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+    auth_header: &str,
+) -> Result<bool> {
+    let (status, val) = send_admin_post_with_csrf(
+        port,
+        expected_spki_upper,
+        auth_header,
+        "/api/reset-display-device-persistence",
+        None,
+    )?;
+    if status != 200 {
+        bail!("Stream admin /api/reset-display-device-persistence failed with HTTP {status}");
+    }
+    Ok(val.get("status").and_then(|v| v.as_bool()).unwrap_or(true))
+}
+
+/// Resets persisted display device / exclusive topology state via `POST /api/reset-display-device-persistence`.
+pub fn reset_display_device_persistence(
+    port: Option<u16>,
+    expected_spki_upper: Option<&str>,
+) -> Result<bool> {
+    let auth_header = auth_header_from_credentials()?;
+    reset_display_device_persistence_at(
+        port.unwrap_or(STREAM_ADMIN_PORT),
+        expected_spki_upper,
+        &auth_header,
+    )
+}
+
 fn virtual_display_action_at(
     port: u16,
     expected_spki_upper: Option<&str>,
@@ -1079,6 +1110,20 @@ mod tests {
         let (req_line, _) = handle.join().unwrap();
         assert_eq!(req_line, "POST /api/apps/close HTTP/1.1");
         assert!(closed);
+    }
+
+    #[test]
+    fn reset_display_device_persistence_posts_to_reset_endpoint() {
+        let (port, spki, handle) =
+            spawn_mock_admin(200, serde_json::json!({ "status": true }));
+        let reset =
+            reset_display_device_persistence_at(port, Some(&spki), "Basic dGVzdDp0ZXN0").unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(
+            req_line,
+            "POST /api/reset-display-device-persistence HTTP/1.1"
+        );
+        assert!(reset);
     }
 
     #[test]
