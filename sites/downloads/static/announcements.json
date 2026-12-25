@@ -2,32 +2,17 @@
   "version": 1,
   "items": [
     {
-      "id": "release-0.7.7",
-      "title": "PiuLink v0.7.7 已发布（PC 端文件拖入/拖出完整落地、Linux VAAPI 0 FPS 与证书指纹修复、macOS 解码回调修复）",
-      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.7：完整打通 PC-to-PC 文件拖入与窗口边界拖出（OLE DoDragDrop + HTTP Range 206 按需流式传输），修复 Windows 远端虚拟文件剪贴板 STA 死锁、窗口失焦标题栏重绘及拖放命中层问题；修复 Linux VAAPI（H.264/HEVC）CBR 模式下第 8 帧后掉至 0 FPS、Linux 客户端 SPKI 证书指纹校验不匹配及无 xclip/wl-clipboard 桌面环境下的 GTK3 剪贴板回退；修复 macOS VideoToolbox 首帧解码回调误判，并合入本轮 MultiWan 打洞与全端审计加固。iOS、HarmonyOS 与 macOS x64 本次暂未重新构建。",
+      "id": "release-0.7.8",
+      "title": "PiuLink v0.7.8 已发布（Windows 窗口化无边框、Android 外接触控板双指滚动与 20:9 高刷虚拟屏、三端自动解锁与串流稳定性修复）",
+      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.8：新增 Windows 播放器窗口化无边框切换；Android 支持外接触控板双指滚动、隐藏悬浮球后按返回键自动恢复、快捷栏新增 Caps Lock，并修复 20:9 挖孔屏分辨率及托管虚拟屏 60fps 锁帧问题；三端 Host 自动解锁隔离 Caps Lock 并齐平虚拟屏高刷模式（Windows 90/144Hz、macOS 20:9/90-120Hz）；修复 Linux Mutter 模式恢复与 NVENC/VA-API 编码回退、macOS PiuLinkStream SIGSEGV 与 Capture 缩放异常，并加固 Rendezvous v3 优雅停机、UDP QoS 端口隔离与跨平台 CLI/MCP 帧校验。iOS、HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.7.7 Released (End-to-End PC File Drag-In/Drag-Out, Linux VAAPI 0-FPS & SPKI Pin Fixes, macOS VideoToolbox Fix)",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.7: delivers end-to-end PC-to-PC file drag-in and boundary drag-out (OLE DoDragDrop + HTTP Range 206 on-demand streaming), fixes the Windows virtual file clipboard STA message-pump deadlock, focus-loss titlebar repaint, and drop-surface hit-testing; fixes Linux VAAPI (H.264/HEVC) dropping to 0 FPS after frame 8 under CBR, Linux client SPKI fingerprint pinning, and GTK3 clipboard fallback on stock Ubuntu desktops; fixes macOS VideoToolbox decode callback handling, alongside MultiWan P2P punch and cross-platform audit hardening. iOS, HarmonyOS, and macOS x64 are not rebuilt in this patch."
+          "title": "PiuLink v0.7.8 Released (Windows Borderless Windowed Mode, Android Trackpad Scroll & 20:9 High-FPS Virtual Display, Cross-Platform Host & Stream Fixes)",
+          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.8: adds windowed borderless mode toggle to the Windows player; adds Android external trackpad two-finger scroll, Back-key recovery for hidden floating ball, Caps Lock shortcut bar/picker support, and fixes 20:9 cutout resolution rounding & managed virtual display 60fps capping; isolates Caps Lock during auto-unlock across Host platforms with high-refresh virtual display parity (Windows 90/144Hz, macOS 20:9 & 90/120Hz); fixes Linux Mutter recovery & NVENC/VA-API encoder fallback, macOS PiuLinkStream SIGSEGV & Capture scaling, and hardens Rendezvous v3 graceful shutdown, UDP QoS socket/port isolation, and cross-platform CLI/MCP framing. iOS, HarmonyOS, and macOS x64 are not rebuilt in this minor release."
         },
         "zh-TW": {
-          "title": "PiuLink v0.7.7 已發布（PC 端檔案拖入/拖出完整落地、Linux VAAPI 0 FPS 與憑證指紋修復、macOS 解碼回呼修復）",
-          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.7：完整打通 PC-to-PC 檔案拖入與視窗邊界拖出（OLE DoDragDrop + HTTP Range 206 按需串流傳輸），修復 Windows 遠端虛擬檔案剪貼簿 STA 死結、視窗失焦標題列重繪與拖放命中層問題；修復 Linux VAAPI（H.264/HEVC）CBR 模式下第 8 幀後掉至 0 FPS、Linux 用戶端 SPKI 憑證指紋驗證不匹配與無 xclip/wl-clipboard 桌面環境的 GTK3 剪貼簿回退；修復 macOS VideoToolbox 首幀解碼回呼誤判，並合入本輪 MultiWan 打洞與全端審計加固。iOS、HarmonyOS 與 macOS x64 本次暫未重新建置。"
-        }
-      }
-    },
-    {
-      "id": "release-0.7.6",
-      "title": "PiuLink v0.7.6 已发布（HUD 分辨率同步与左上角优化、全量审计安全加固、AI 诊断 CLI 升级）",
-      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.6：修复客户端改分辨率后 HUD 仍显示旧分辨率及热切屏编码分辨率不同步问题，并将 HUD 优化固定至窗口正左上角；完成 v0.7.3–v0.7.5 全量代码审计全部 P1/P2/P3 修复（含 1024 分片防重放窗口、RTSP/Legacy 加密加固、Windows DACL/TOCTOU 与 MSI 防回滚、macOS AV1 能力回退与 10-bit HDR、Android 传输防泄漏与暂隐藏手机被控端入口、Linux 全色域解码、Rendezvous 限流安全）；升级 piulink / piulink-host AI 诊断命令与内置诊断 Skill。iOS 与 HarmonyOS 暂保持 0.7.1 / 0.7.2，将在后续补发。",
-      "locales": {
-        "en": {
-          "title": "PiuLink v0.7.6 Released (Live HUD Resolution & Top-Left Layout, Full Security Audit Fixes, Upgraded AI Diagnostics)",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.6: fixes stale HUD resolution after live display resize and mismatched capture-switch encode resolution, refines HUD placement cleanly in the top-left corner, closes all remaining P1/P2/P3 findings from the v0.7.3–v0.7.5 full audit (1024-shard replay window, RTSP/legacy crypto hardening, Windows DACL/TOCTOU & MSI fixes, macOS AV1 fallback & 10-bit HDR, Android transfer/lifecycle fixes with Phone Host hidden, Linux full-range YUV, Rendezvous fail-closed security), and upgrades piulink / piulink-host diagnostic CLI commands and embedded AI skill. iOS and HarmonyOS remain at 0.7.1 / 0.7.2 for now."
-        },
-        "zh-TW": {
-          "title": "PiuLink v0.7.6 已發布（HUD 解析度同步與左上角最佳化、全量審計安全加固、AI 診斷 CLI 升級）",
-          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.6：修復用戶端變更解析度後 HUD 仍顯示舊解析度與熱切螢幕編碼解析度不同步問題，並將 HUD 最佳化固定至視窗正左上角；完成 v0.7.3–v0.7.5 全量程式碼審計全部 P1/P2/P3 修復（含 1024 分片防重放視窗、RTSP/Legacy 加密加固、Windows DACL/TOCTOU 與 MSI 防回滾、macOS AV1 能力回退與 10-bit HDR、Android 傳輸防洩漏並暫隱藏手機被控端入口、Linux 全色域解碼、Rendezvous 限流安全）；升級 piulink / piulink-host AI 診斷命令與內建診斷 Skill。iOS 與 HarmonyOS 暫保持 0.7.1 / 0.7.2，將於後續補發。"
+          "title": "PiuLink v0.7.8 已發布（Windows 視窗化無邊框、Android 外接觸控板雙指捲動與 20:9 高刷虛擬螢幕、三端自動解鎖與串流穩定性修復）",
+          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.8：新增 Windows 播放器視窗化無邊框切換；Android 支援外接觸控板雙指捲動、隱藏懸浮球後按返回鍵自動恢復、捷徑列新增 Caps Lock，並修復 20:9 挖孔螢幕解析度及託管虛擬螢幕 60fps 鎖幀問題；三端 Host 自動解鎖隔離 Caps Lock 並齊平虛擬螢幕高刷模式（Windows 90/144Hz、macOS 20:9/90-120Hz）；修復 Linux Mutter 模式恢復與 NVENC/VA-API 編碼回退、macOS PiuLinkStream SIGSEGV 與 Capture 縮放異常，並加固 Rendezvous v3 優雅停機、UDP QoS 連接埠隔離與跨平台 CLI/MCP 幀驗證。iOS、HarmonyOS 與 macOS x64 本次小版本暫未重新建置。"
         }
       }
     }
