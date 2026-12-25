@@ -109,21 +109,31 @@ fn build_set_displays_ipc_payload(
 ) -> Value {
     let mut sorted: Vec<_> = inv.displays.iter().collect();
     sorted.sort_by_key(|d| d.capture_index);
-    let any_selected = sorted.iter().any(|d| d.is_selected);
+    let current_pos = active_index_override
+        .and_then(|sel_idx| {
+            sorted.iter().enumerate().position(|(pos, d)| {
+                i32::try_from(d.capture_index).unwrap_or(pos as i32) == sel_idx
+            })
+        })
+        .or_else(|| {
+            active_device_id
+                .filter(|s| !s.is_empty())
+                .and_then(|sel_id| {
+                    sorted
+                        .iter()
+                        .position(|d| d.device_id.eq_ignore_ascii_case(sel_id))
+                })
+        })
+        .or_else(|| sorted.iter().position(|d| d.is_selected))
+        .or_else(|| sorted.iter().position(|d| d.is_primary))
+        .or_else(|| (!sorted.is_empty()).then_some(0));
+
     let items: Vec<Value> = sorted
         .iter()
         .enumerate()
         .map(|(pos, d)| {
             let idx = i32::try_from(d.capture_index).unwrap_or(pos as i32);
-            let current = if let Some(sel_idx) = active_index_override {
-                idx == sel_idx
-            } else if let Some(sel_id) = active_device_id.filter(|s| !s.is_empty()) {
-                d.device_id.eq_ignore_ascii_case(sel_id)
-            } else if any_selected {
-                d.is_selected
-            } else {
-                d.is_primary || pos == 0
-            };
+            let current = current_pos == Some(pos);
             json!({
                 "index": idx,
                 "title": d.name,
@@ -135,11 +145,15 @@ fn build_set_displays_ipc_payload(
             })
         })
         .collect();
-    json!({
+    let mut payload = json!({
         "protocolVersion": 1,
         "command": "setDisplays",
         "displays": items,
-    })
+    });
+    if let Some(sel_idx) = active_index_override {
+        payload["appliedDisplayIndex"] = json!(sel_idx);
+    }
+    payload
 }
 
 fn push_remote_displays_snapshot_async(
@@ -1369,6 +1383,12 @@ fn dispatch_api(
                 | "sendCtrlAltDel"
                 | "setBitrateKbps"
                 | "setDisplay"
+                | "setViewportZoom"
+                | "setZoom"
+                | "zoomIn"
+                | "zoomOut"
+                | "zoomReset"
+                | "cycleViewportZoom"
                 | "toggleMute"
                 | "toggleViewOnly"
                 | "toggleStats"
@@ -3150,5 +3170,59 @@ mod tests {
             &tokens
         )
         .is_err());
+    }
+
+    #[test]
+    fn set_displays_ipc_payload_marks_single_current_display_and_distinguishes_switch_vs_refresh() {
+        use piulink_client_app::CompanionInventory;
+
+        // Display 0 is non-primary, Display 1 is primary, neither is marked selected:
+        // fallback must mark ONLY the primary display (index 1) as current, not both!
+        let inv = CompanionInventory::from_json(
+            r#"{
+                "displays": [
+                    {
+                        "captureIndex": 0,
+                        "deviceId": "DISP-0",
+                        "name": "Secondary",
+                        "isPrimary": false,
+                        "isSelected": false,
+                        "isVirtual": false,
+                        "width": 1920,
+                        "height": 1080,
+                        "refreshRate": 60
+                    },
+                    {
+                        "captureIndex": 1,
+                        "deviceId": "DISP-1",
+                        "name": "Primary",
+                        "isPrimary": true,
+                        "isSelected": false,
+                        "isVirtual": false,
+                        "width": 2560,
+                        "height": 1440,
+                        "refreshRate": 120
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let refresh_payload = build_set_displays_ipc_payload(&inv, None, None);
+        assert!(refresh_payload.get("appliedDisplayIndex").is_none());
+        let displays = refresh_payload["displays"].as_array().unwrap();
+        let current_count = displays
+            .iter()
+            .filter(|d| d["current"].as_bool() == Some(true))
+            .count();
+        assert_eq!(current_count, 1, "exactly one display must be current");
+        assert_eq!(displays[0]["current"], json!(false));
+        assert_eq!(displays[1]["current"], json!(true));
+
+        let switch_payload = build_set_displays_ipc_payload(&inv, Some("DISP-0"), Some(0));
+        assert_eq!(switch_payload["appliedDisplayIndex"], json!(0));
+        let sw_displays = switch_payload["displays"].as_array().unwrap();
+        assert_eq!(sw_displays[0]["current"], json!(true));
+        assert_eq!(sw_displays[1]["current"], json!(false));
     }
 }

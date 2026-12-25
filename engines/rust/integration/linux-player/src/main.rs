@@ -17,7 +17,8 @@ use piulink_linux_player::{
     yuv::{
         docked_top_bar_height, draw_multi_display_bar_overlay, draw_stats_banner_with_top_offset,
         draw_toast_pill, hit_test_multi_display_bar, is_in_multi_display_bar_hot_zone,
-        scale_bgrx_bilinear_with_top_bar, FloatingBarAction,
+        normalize_pointer_to_zoomed_viewport, scale_bgrx_bilinear_with_top_bar_and_zoom,
+        FloatingBarAction, ViewportZoom,
     },
 };
 use serde::Serialize;
@@ -81,6 +82,7 @@ fn print_help() {
            Ctrl+Alt+Shift+Q           Quit stream\n\
            Ctrl+Alt+Shift+S           Toggle stats HUD overlay\n\
            Ctrl+Alt+Shift+Z           Toggle relative mouse capture\n\
+           Ctrl+Alt+Shift+= / - / 0   Viewport zoom in / out / reset 100%\n\
            Ctrl+Alt+Shift+1..9        Switch remote display 1..9"
     );
 }
@@ -321,6 +323,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                 .map(|d| std::path::PathBuf::from(d).join("piulink/stream-hud.jsonl"))
         });
     let mut view_only = false;
+    let mut viewport_zoom = ViewportZoom::default();
     let mut scaled_buf: Vec<u8> = Vec::new();
     let mut last_fps_tick = Instant::now();
     let mut last_fps_frames = 0u64;
@@ -424,16 +427,26 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             );
                         }
                     }
-                    IpcCommand::SetDisplays(mut list) => {
+                    IpcCommand::SetDisplays {
+                        displays: mut list,
+                        applied_display_index,
+                    } => {
                         list.sort_by_key(|d| d.index);
-                        let was_pending = pending_display.take().map(|(idx, _)| idx);
-                        if let Some(target_idx) = was_pending {
-                            if list.iter().any(|d| d.index == target_idx && d.current) {
-                                active_toast = Some((
-                                    format!("DISPLAY #{} HOT-APPLIED", target_idx + 1),
-                                    Instant::now() + Duration::from_millis(1800),
-                                ));
-                                session::request_idr();
+                        // Only clear pending_display when this snapshot explicitly confirms the
+                        // pending switch target; normal startup/periodic inventory refreshes must
+                        // not prematurely clear an in-flight display switch.
+                        if let (Some((target_idx, _)), Some(applied_idx)) =
+                            (pending_display, applied_display_index)
+                        {
+                            if target_idx == applied_idx {
+                                pending_display = None;
+                                if list.iter().any(|d| d.index == target_idx && d.current) {
+                                    active_toast = Some((
+                                        format!("DISPLAY #{} HOT-APPLIED", target_idx + 1),
+                                        Instant::now() + Duration::from_millis(1800),
+                                    ));
+                                    session::request_idr();
+                                }
                             }
                         }
                         remote_displays = list;
@@ -545,6 +558,62 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                 None
                             };
                         }
+                    }
+                    IpcCommand::SetViewportZoom(percent) => {
+                        viewport_zoom = ViewportZoom::from_percent(percent);
+                        if let Some(ref mut win) = window {
+                            win.set_viewport_zoom(viewport_zoom);
+                        }
+                        let toast = if viewport_zoom.is_zoomed() {
+                            format!("ZOOM: {} (CTRL+ALT+SHIFT+0 TO RESET)", viewport_zoom.label())
+                        } else {
+                            "ZOOM: 100% (RESET)".to_string()
+                        };
+                        active_toast = Some((toast, Instant::now() + Duration::from_millis(2200)));
+                    }
+                    IpcCommand::ZoomIn => {
+                        viewport_zoom = viewport_zoom.zoom_in();
+                        if let Some(ref mut win) = window {
+                            win.set_viewport_zoom(viewport_zoom);
+                        }
+                        active_toast = Some((
+                            format!("ZOOM: {} (CTRL+ALT+SHIFT+0 TO RESET)", viewport_zoom.label()),
+                            Instant::now() + Duration::from_millis(2200),
+                        ));
+                    }
+                    IpcCommand::ZoomOut => {
+                        viewport_zoom = viewport_zoom.zoom_out();
+                        if let Some(ref mut win) = window {
+                            win.set_viewport_zoom(viewport_zoom);
+                        }
+                        let toast = if viewport_zoom.is_zoomed() {
+                            format!("ZOOM: {} (CTRL+ALT+SHIFT+0 TO RESET)", viewport_zoom.label())
+                        } else {
+                            "ZOOM: 100% (RESET)".to_string()
+                        };
+                        active_toast = Some((toast, Instant::now() + Duration::from_millis(2200)));
+                    }
+                    IpcCommand::ZoomReset => {
+                        viewport_zoom.reset();
+                        if let Some(ref mut win) = window {
+                            win.set_viewport_zoom(viewport_zoom);
+                        }
+                        active_toast = Some((
+                            "ZOOM: 100% (RESET)".to_string(),
+                            Instant::now() + Duration::from_millis(2200),
+                        ));
+                    }
+                    IpcCommand::CycleViewportZoom => {
+                        viewport_zoom = viewport_zoom.cycle();
+                        if let Some(ref mut win) = window {
+                            win.set_viewport_zoom(viewport_zoom);
+                        }
+                        let toast = if viewport_zoom.is_zoomed() {
+                            format!("ZOOM: {} (CTRL+ALT+SHIFT+0 TO RESET)", viewport_zoom.label())
+                        } else {
+                            "ZOOM: 100% (RESET)".to_string()
+                        };
+                        active_toast = Some((toast, Instant::now() + Duration::from_millis(2200)));
                     }
                     IpcCommand::Stop => stop_requested = true,
                 }
@@ -659,6 +728,32 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                 Instant::now() + Duration::from_millis(2600),
                             ));
                         }
+                        PlayerHotkey::ZoomIn => {
+                            viewport_zoom = viewport_zoom.zoom_in();
+                            win.set_viewport_zoom(viewport_zoom);
+                            active_toast = Some((
+                                format!("ZOOM: {} (CTRL+ALT+SHIFT+0 TO RESET)", viewport_zoom.label()),
+                                Instant::now() + Duration::from_millis(2200),
+                            ));
+                        }
+                        PlayerHotkey::ZoomOut => {
+                            viewport_zoom = viewport_zoom.zoom_out();
+                            win.set_viewport_zoom(viewport_zoom);
+                            let toast = if viewport_zoom.is_zoomed() {
+                                format!("ZOOM: {} (CTRL+ALT+SHIFT+0 TO RESET)", viewport_zoom.label())
+                            } else {
+                                "ZOOM: 100% (RESET)".to_string()
+                            };
+                            active_toast = Some((toast, Instant::now() + Duration::from_millis(2200)));
+                        }
+                        PlayerHotkey::ZoomReset => {
+                            viewport_zoom.reset();
+                            win.set_viewport_zoom(viewport_zoom);
+                            active_toast = Some((
+                                "ZOOM: 100% (RESET)".to_string(),
+                                Instant::now() + Duration::from_millis(2200),
+                            ));
+                        }
                     },
                     WindowEvent::Key {
                         vk_moonlight,
@@ -734,6 +829,22 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                             None
                                         };
                                     }
+                                    FloatingBarAction::CycleZoom => {
+                                        viewport_zoom = viewport_zoom.cycle();
+                                        win.set_viewport_zoom(viewport_zoom);
+                                        let toast = if viewport_zoom.is_zoomed() {
+                                            format!(
+                                                "ZOOM: {} (CTRL+ALT+SHIFT+0 TO RESET)",
+                                                viewport_zoom.label()
+                                            )
+                                        } else {
+                                            "ZOOM: 100% (RESET)".to_string()
+                                        };
+                                        active_toast = Some((
+                                            toast,
+                                            Instant::now() + Duration::from_millis(2200),
+                                        ));
+                                    }
                                     FloatingBarAction::ToggleHud => {
                                         hud_mode = hud_mode.next();
                                         let label = match hud_mode {
@@ -767,6 +878,15 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         }
                         if action == BUTTON_ACTION_PRESS {
                             if !view_only {
+                                if !win.is_pointer_grabbed() {
+                                    let (mx, my, ref_w, ref_h) =
+                                        normalize_pointer_to_zoomed_viewport(
+                                            x,
+                                            y,
+                                            win.zoomed_video_viewport(),
+                                        );
+                                    session::send_mouse_position(mx, my, ref_w, ref_h);
+                                }
                                 held_mouse_buttons.insert(button);
                                 session::send_mouse_button(action, button);
                             }
@@ -896,6 +1016,10 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     .is_some_and(|(_, since)| since.elapsed() >= Duration::from_secs(10))
                 {
                     pending_display = None;
+                    active_toast = Some((
+                        "DISPLAY SWITCH TIMED OUT".to_string(),
+                        Instant::now() + Duration::from_millis(2400),
+                    ));
                 }
                 presented = true;
                 last_present = Instant::now();
@@ -903,7 +1027,11 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                 let top_bar_h = win.effective_top_bar_height();
                 let cur_pending = pending_display.map(|(idx, _)| idx);
                 let (win_w, win_h) = win.size();
-                if top_bar_h == 0 && frame.width == win_w && frame.height == win_h {
+                if top_bar_h == 0
+                    && !viewport_zoom.is_zoomed()
+                    && frame.width == win_w
+                    && frame.height == win_h
+                {
                     if hud_mode.is_visible() {
                         let rtt = current_rtt_ms();
                         let hud = if hud_mode.should_log_detailed() {
@@ -962,6 +1090,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         hovered_action,
                         &remote_displays,
                         cur_pending,
+                        viewport_zoom.percent(),
                     );
                     if let Some((ref msg, until)) = active_toast {
                         if Instant::now() < until {
@@ -972,17 +1101,23 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     }
                     win.present_bgrx(&frame.bgrx, frame.width, frame.height);
                 } else {
-                    scale_bgrx_bilinear_with_top_bar(
+                    scale_bgrx_bilinear_with_top_bar_and_zoom(
                         &frame.bgrx,
                         frame.width,
                         frame.height,
                         win_w,
                         win_h,
                         top_bar_h,
+                        viewport_zoom.percent(),
                         &mut scaled_buf,
                     );
                     if hud_mode.is_visible() {
                         let rtt = current_rtt_ms();
+                        let zoom_suffix = if viewport_zoom.is_zoomed() {
+                            format!(" ZOOM:{}", viewport_zoom.label())
+                        } else {
+                            String::new()
+                        };
                         let hud = if hud_mode.should_log_detailed() {
                             if last_hud_log.elapsed() >= Duration::from_secs(1) {
                                 last_hud_log = Instant::now();
@@ -1010,13 +1145,13 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                 }
                             }
                             format!(
-                                "DETAIL FPS:{:.1} RTT:{}MS {}X{} {}KBPS LOG:ON",
-                                measured_fps, rtt, frame.width, frame.height, cfg.bitrate_kbps
+                                "DETAIL FPS:{:.1} RTT:{}MS {}X{} {}KBPS{} LOG:ON",
+                                measured_fps, rtt, frame.width, frame.height, cfg.bitrate_kbps, zoom_suffix
                             )
                         } else {
                             format!(
-                                "FPS:{:.0} RTT:{}MS {}X{}",
-                                measured_fps, rtt, frame.width, frame.height
+                                "FPS:{:.0} RTT:{}MS {}X{}{}",
+                                measured_fps, rtt, frame.width, frame.height, zoom_suffix
                             )
                         };
                         draw_stats_banner_with_top_offset(
@@ -1039,6 +1174,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         hovered_action,
                         &remote_displays,
                         cur_pending,
+                        viewport_zoom.percent(),
                     );
                     if let Some((ref msg, until)) = active_toast {
                         if Instant::now() < until {

@@ -31,6 +31,12 @@ pub enum PlayerHotkey {
     ToggleMouseCapture,
     /// Switches to the 1-based remote display slot (`1..=9`).
     SelectDisplay(u8),
+    /// Increases client-side viewport zoom (`100% -> 125% -> 150% -> 200%`).
+    ZoomIn,
+    /// Decreases client-side viewport zoom (`200% -> 150% -> 125% -> 100%`).
+    ZoomOut,
+    /// Resets client-side viewport zoom to `100%`.
+    ZoomReset,
 }
 
 /// Converts X11 `state` bitmask into Moonlight modifier flags.
@@ -76,6 +82,9 @@ pub fn detect_hotkey(keysym: u32, modifiers: u8) -> Option<PlayerHotkey> {
         0x0026 => Some(PlayerHotkey::SelectDisplay(7)), // & (Shift+7)
         0x002A => Some(PlayerHotkey::SelectDisplay(8)), // * (Shift+8)
         0x0028 => Some(PlayerHotkey::SelectDisplay(9)), // ( (Shift+9)
+        0x003D | 0x002B | 0xFFAB => Some(PlayerHotkey::ZoomIn),    // = / + / KP_Add
+        0x002D | 0x005F | 0xFFAD => Some(PlayerHotkey::ZoomOut),   // - / _ / KP_Subtract
+        0x0030 | 0x0029 | 0xFFB0 => Some(PlayerHotkey::ZoomReset), // 0 / ) / KP_0
         _ => None,
     }
 }
@@ -243,7 +252,19 @@ mod tests {
                 None
             );
         }
-        assert_eq!(detect_hotkey(b'0' as u32, chord), None);
+        assert_eq!(detect_hotkey(b'0' as u32, chord), Some(PlayerHotkey::ZoomReset));
+        assert_eq!(detect_hotkey(b')' as u32, chord), Some(PlayerHotkey::ZoomReset));
+        assert_eq!(detect_hotkey(0xFFB0, chord), Some(PlayerHotkey::ZoomReset));
+        assert_eq!(detect_hotkey(b'=' as u32, chord), Some(PlayerHotkey::ZoomIn));
+        assert_eq!(detect_hotkey(b'+' as u32, chord), Some(PlayerHotkey::ZoomIn));
+        assert_eq!(detect_hotkey(0xFFAB, chord), Some(PlayerHotkey::ZoomIn));
+        assert_eq!(detect_hotkey(b'-' as u32, chord), Some(PlayerHotkey::ZoomOut));
+        assert_eq!(detect_hotkey(b'_' as u32, chord), Some(PlayerHotkey::ZoomOut));
+        assert_eq!(detect_hotkey(0xFFAD, chord), Some(PlayerHotkey::ZoomOut));
+        // Must NOT hijack ordinary Ctrl+0 / Ctrl+= / Ctrl+- on the remote desktop
+        assert_eq!(detect_hotkey(b'0' as u32, MODIFIER_CTRL), None);
+        assert_eq!(detect_hotkey(b'=' as u32, MODIFIER_CTRL), None);
+        assert_eq!(detect_hotkey(b'-' as u32, MODIFIER_CTRL), None);
         assert_eq!(
             detect_hotkey(b'!' as u32, chord),
             Some(PlayerHotkey::SelectDisplay(1))

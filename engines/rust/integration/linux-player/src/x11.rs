@@ -5,7 +5,8 @@ use crate::keymap::{
     KEY_ACTION_UP,
 };
 use crate::yuv::{
-    compute_video_viewport_with_top_bar, normalize_pointer_to_viewport, VideoViewportRect,
+    compute_video_viewport_with_top_bar, compute_zoomed_video_viewport_with_top_bar,
+    normalize_pointer_to_zoomed_viewport, VideoViewportRect, ViewportZoom, ZoomedViewportRect,
 };
 use serde::Serialize;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
@@ -487,6 +488,7 @@ pub struct X11Window {
     video_width: usize,
     video_height: usize,
     top_bar_height: usize,
+    viewport_zoom: ViewportZoom,
     fullscreen: bool,
     desktop_mouse_mode: bool,
     relative_mouse: bool,
@@ -624,6 +626,7 @@ impl X11Window {
             video_width: w,
             video_height: h,
             top_bar_height: 0,
+            viewport_zoom: ViewportZoom::default(),
             fullscreen: false,
             desktop_mouse_mode,
             relative_mouse: !desktop_mouse_mode,
@@ -658,6 +661,14 @@ impl X11Window {
         self.top_bar_height = top_bar_height;
     }
 
+    pub fn set_viewport_zoom(&mut self, zoom: ViewportZoom) {
+        self.viewport_zoom = zoom;
+    }
+
+    pub fn viewport_zoom(&self) -> ViewportZoom {
+        self.viewport_zoom
+    }
+
     pub fn effective_top_bar_height(&self) -> usize {
         if self.fullscreen {
             0
@@ -676,7 +687,18 @@ impl X11Window {
         )
     }
 
-    fn drawable_viewport(&self) -> VideoViewportRect {
+    pub fn zoomed_video_viewport(&self) -> ZoomedViewportRect {
+        compute_zoomed_video_viewport_with_top_bar(
+            self.video_width,
+            self.video_height,
+            self.width,
+            self.height,
+            self.effective_top_bar_height(),
+            self.viewport_zoom.percent(),
+        )
+    }
+
+    fn drawable_zoomed_viewport(&self) -> ZoomedViewportRect {
         if let Some(get_geom) = self.api.x_get_geometry {
             let mut root_ret: c_ulong = 0;
             let mut x_ret: c_int = 0;
@@ -699,16 +721,17 @@ impl X11Window {
                 )
             };
             if rc != 0 && w_ret > 0 && h_ret > 0 {
-                return compute_video_viewport_with_top_bar(
+                return compute_zoomed_video_viewport_with_top_bar(
                     self.video_width,
                     self.video_height,
                     w_ret as usize,
                     h_ret as usize,
                     self.effective_top_bar_height(),
+                    self.viewport_zoom.percent(),
                 );
             }
         }
-        self.video_viewport()
+        self.zoomed_video_viewport()
     }
 
     pub fn is_fullscreen(&self) -> bool {
@@ -1110,10 +1133,10 @@ impl X11Window {
                             self.warp_to_center();
                         }
                     } else {
-                        let (x, y, ref_w, ref_h) = normalize_pointer_to_viewport(
+                        let (x, y, ref_w, ref_h) = normalize_pointer_to_zoomed_viewport(
                             me.x,
                             me.y,
-                            self.video_viewport(),
+                            self.zoomed_video_viewport(),
                         );
                         out.push(WindowEvent::MouseAbsolute {
                             x,
@@ -1312,7 +1335,7 @@ impl X11Window {
             );
         }
         let (drop_nx, drop_ny) =
-            normalize_drop_to_viewport(win_x, win_y, self.drawable_viewport());
+            normalize_drop_to_zoomed_viewport(win_x, win_y, self.drawable_zoomed_viewport());
         let accepted = !paths.is_empty();
         self.send_xdnd_finished(source, accepted);
         self.xdnd_state = XdndState::default();
@@ -1366,6 +1389,18 @@ pub fn normalize_drop_to_viewport(
     let h = vp.fit_h.max(1) as f32;
     let nx = ((win_x - vp.off_x as i32) as f32 / w).clamp(0.0, 1.0);
     let ny = ((win_y - vp.off_y as i32) as f32 / h).clamp(0.0, 1.0);
+    (nx, ny)
+}
+
+pub fn normalize_drop_to_zoomed_viewport(
+    win_x: i32,
+    win_y: i32,
+    zvp: ZoomedViewportRect,
+) -> (f32, f32) {
+    let w = zvp.virt_w.max(1) as f32;
+    let h = zvp.virt_h.max(1) as f32;
+    let nx = ((win_x - zvp.virt_off_x) as f32 / w).clamp(0.0, 1.0);
+    let ny = ((win_y - zvp.virt_off_y) as f32 / h).clamp(0.0, 1.0);
     (nx, ny)
 }
 
@@ -1508,6 +1543,11 @@ mod tests {
         assert_eq!(normalize_drop_to_viewport(500, 250, vp), (0.5, 0.5));
         assert_eq!(normalize_drop_to_viewport(0, 0, vp), (0.0, 0.0));
         assert_eq!(normalize_drop_to_viewport(1200, 900, vp), (1.0, 1.0));
+
+        // At 200% zoom on 1280x720, window (0,0) maps to (0.25, 0.25) and center (640,360) maps to (0.5, 0.5)
+        let zvp = compute_zoomed_video_viewport_with_top_bar(1920, 1080, 1280, 720, 0, 200);
+        assert_eq!(normalize_drop_to_zoomed_viewport(0, 0, zvp), (0.25, 0.25));
+        assert_eq!(normalize_drop_to_zoomed_viewport(640, 360, zvp), (0.5, 0.5));
     }
 
     #[test]

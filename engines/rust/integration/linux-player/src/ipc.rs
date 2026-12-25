@@ -124,13 +124,18 @@ pub struct ControlMessage {
     pub modifiers: Option<u8>,
     #[serde(default)]
     pub displays: Option<Vec<DisplayTabInfo>>,
+    #[serde(default)]
+    pub applied_display_index: Option<i32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IpcCommand {
     SetBitrateKbps(i32),
     SetDisplay(i32),
-    SetDisplays(Vec<DisplayTabInfo>),
+    SetDisplays {
+        displays: Vec<DisplayTabInfo>,
+        applied_display_index: Option<i32>,
+    },
     ControlFailed { command: String, detail: String },
     SetPrivacyScreen { enabled: bool },
     SetLockOnDisconnect { enabled: bool },
@@ -140,6 +145,11 @@ pub enum IpcCommand {
     ToggleViewOnly,
     ToggleStats,
     ToggleFullscreen,
+    SetViewportZoom(u16),
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    CycleViewportZoom,
     Stop,
 }
 
@@ -164,7 +174,10 @@ pub fn parse_control_line(line: &[u8]) -> Option<IpcCommand> {
     match msg.command.as_str() {
         "setBitrateKbps" if msg.value >= 500 => Some(IpcCommand::SetBitrateKbps(msg.value)),
         "setDisplay" => Some(IpcCommand::SetDisplay(msg.value)),
-        "setDisplays" => Some(IpcCommand::SetDisplays(msg.displays.unwrap_or_default())),
+        "setDisplays" => Some(IpcCommand::SetDisplays {
+            displays: msg.displays.unwrap_or_default(),
+            applied_display_index: msg.applied_display_index,
+        }),
         "control_failed" | "controlFailed" => Some(IpcCommand::ControlFailed {
             command: "selectDisplay".to_string(),
             detail: msg.detail.unwrap_or_default(),
@@ -192,6 +205,15 @@ pub fn parse_control_line(line: &[u8]) -> Option<IpcCommand> {
         "toggleViewOnly" => Some(IpcCommand::ToggleViewOnly),
         "toggleStats" => Some(IpcCommand::ToggleStats),
         "toggleFullscreen" => Some(IpcCommand::ToggleFullscreen),
+        "setViewportZoom" | "setZoom" if (50..=400).contains(&msg.value) => {
+            Some(IpcCommand::SetViewportZoom(
+                crate::yuv::ViewportZoom::from_percent(msg.value as u16).percent(),
+            ))
+        }
+        "zoomIn" | "viewportZoomIn" => Some(IpcCommand::ZoomIn),
+        "zoomOut" | "viewportZoomOut" => Some(IpcCommand::ZoomOut),
+        "zoomReset" | "resetViewportZoom" | "resetZoom" => Some(IpcCommand::ZoomReset),
+        "cycleViewportZoom" | "cycleZoom" => Some(IpcCommand::CycleViewportZoom),
         "stop" => Some(IpcCommand::Stop),
         _ => None,
     }
@@ -456,6 +478,34 @@ mod tests {
             parse_control_line(br#"{"protocolVersion":1,"command":"toggleFullscreen"}"#),
             Some(IpcCommand::ToggleFullscreen)
         );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"setViewportZoom","value":125}"#),
+            Some(IpcCommand::SetViewportZoom(125))
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"setZoom","value":200}"#),
+            Some(IpcCommand::SetViewportZoom(200))
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"setViewportZoom","value":0}"#),
+            None
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"zoomIn"}"#),
+            Some(IpcCommand::ZoomIn)
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"zoomOut"}"#),
+            Some(IpcCommand::ZoomOut)
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"zoomReset"}"#),
+            Some(IpcCommand::ZoomReset)
+        );
+        assert_eq!(
+            parse_control_line(br#"{"protocolVersion":1,"command":"cycleViewportZoom"}"#),
+            Some(IpcCommand::CycleViewportZoom)
+        );
     }
 
     #[test]
@@ -471,26 +521,38 @@ mod tests {
         .as_bytes();
         assert_eq!(
             parse_control_line(raw),
-            Some(IpcCommand::SetDisplays(vec![
-                DisplayTabInfo {
-                    index: 0,
-                    title: "Screen 1 *".to_string(),
-                    primary: true,
-                    current: true,
-                    is_virtual: false,
-                    width: Some(2560),
-                    height: Some(1440),
-                },
-                DisplayTabInfo {
-                    index: 1,
-                    title: "屏幕 2 (虚拟屏)".to_string(),
-                    primary: false,
-                    current: false,
-                    is_virtual: true,
-                    width: Some(1920),
-                    height: Some(1080),
-                },
-            ]))
+            Some(IpcCommand::SetDisplays {
+                displays: vec![
+                    DisplayTabInfo {
+                        index: 0,
+                        title: "Screen 1 *".to_string(),
+                        primary: true,
+                        current: true,
+                        is_virtual: false,
+                        width: Some(2560),
+                        height: Some(1440),
+                    },
+                    DisplayTabInfo {
+                        index: 1,
+                        title: "屏幕 2 (虚拟屏)".to_string(),
+                        primary: false,
+                        current: false,
+                        is_virtual: true,
+                        width: Some(1920),
+                        height: Some(1080),
+                    },
+                ],
+                applied_display_index: None,
+            })
+        );
+
+        let applied_raw = br#"{"protocolVersion":1,"command":"setDisplays","appliedDisplayIndex":1,"displays":[]}"#;
+        assert_eq!(
+            parse_control_line(applied_raw),
+            Some(IpcCommand::SetDisplays {
+                displays: vec![],
+                applied_display_index: Some(1),
+            })
         );
 
         assert_eq!(

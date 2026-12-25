@@ -447,6 +447,13 @@ pub(crate) fn handle_rpc_request(req: &Value, paths: &ClientPaths) -> Option<Val
         ));
     };
     let id = obj.get("id").cloned();
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(jsonrpc_err(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: 'jsonrpc' must be \"2.0\"",
+        ));
+    }
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
         return id.map(|req_id| jsonrpc_err(req_id, -32600, "Invalid Request: missing 'method'"));
     };
@@ -696,5 +703,24 @@ mod tests {
         let mut reader = Cursor::new(overlong_header.into_bytes());
         let err = read_mcp_message(&mut reader).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn handle_rpc_request_rejects_missing_or_invalid_jsonrpc_version() {
+        let paths = test_paths();
+        let missing = handle_rpc_request(&json!({ "id": 10, "method": "ping" }), &paths)
+            .expect("error response");
+        assert_eq!(missing["id"], 10);
+        assert_eq!(missing["error"]["code"], -32600);
+
+        let wrong_ver = handle_rpc_request(
+            &json!({ "jsonrpc": "1.0", "id": 11, "method": "ping" }),
+            &paths,
+        )
+        .expect("error response");
+        assert_eq!(wrong_ver["id"], 11);
+        assert_eq!(wrong_ver["error"]["code"], -32600);
+
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
     }
 }

@@ -502,22 +502,13 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("saved host '{}' has no address", rec.name))?;
             let id = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
-            let inv = crate::companion::fetch_companion_displays_http_mtls(
+            let inv = fetch_displays_with_fallback(
                 addr,
                 port,
                 &id,
                 pinned_fp,
                 Duration::from_secs(5),
-            )
-            .or_else(|_| {
-                crate::companion::fetch_companion_displays_mtls(
-                    addr,
-                    port,
-                    &id,
-                    pinned_fp,
-                    Duration::from_secs(5),
-                )
-            })?;
+            )?;
             if opts.json {
                 print_json(&inv)?;
             } else {
@@ -1040,6 +1031,34 @@ pub fn probe_report_json(host: &str, port: u16) -> Result<serde_json::Value> {
     Ok(serde_json::to_value(res)?)
 }
 
+fn combine_displays_fallback_errors(
+    http_err: anyhow::Error,
+    legacy_err: anyhow::Error,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "display query failed (HTTP mTLS: {http_err:#}; Marker 0x03 fallback: {legacy_err:#})"
+    )
+}
+
+fn fetch_displays_with_fallback(
+    addr: &str,
+    port: u16,
+    id: &gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
+    timeout: Duration,
+) -> Result<piulink_client_app::CompanionInventory> {
+    match crate::companion::fetch_companion_displays_http_mtls(addr, port, id, pinned_fp, timeout) {
+        Ok(inv) => Ok(inv),
+        Err(http_err) => {
+            crate::append_client_log(&format!(
+                "[WARN] companion HTTP mTLS displays query failed for {addr}:{port}: {http_err:#}; falling back to Marker 0x03"
+            ));
+            crate::companion::fetch_companion_displays_mtls(addr, port, id, pinned_fp, timeout)
+                .map_err(|legacy_err| combine_displays_fallback_errors(http_err, legacy_err))
+        }
+    }
+}
+
 pub fn displays_report_json(paths: &ClientPaths, host: &str, port: u16) -> Result<serde_json::Value> {
     let reg = load_registry(paths)?;
     let rec = reg
@@ -1051,22 +1070,7 @@ pub fn displays_report_json(paths: &ClientPaths, host: &str, port: u16) -> Resul
         .preferred_address()
         .ok_or_else(|| anyhow::anyhow!("saved host '{}' has no address", rec.name))?;
     let id = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
-    let inv = crate::companion::fetch_companion_displays_http_mtls(
-        addr,
-        port,
-        &id,
-        pinned_fp,
-        Duration::from_secs(5),
-    )
-    .or_else(|_| {
-        crate::companion::fetch_companion_displays_mtls(
-            addr,
-            port,
-            &id,
-            pinned_fp,
-            Duration::from_secs(5),
-        )
-    })?;
+    let inv = fetch_displays_with_fallback(addr, port, &id, pinned_fp, Duration::from_secs(5))?;
     Ok(serde_json::to_value(inv)?)
 }
 
@@ -1125,5 +1129,17 @@ mod tests {
                 "expected argv password rejection error, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn combine_displays_fallback_errors_preserves_http_mtls_and_legacy_errors() {
+        let err = combine_displays_fallback_errors(
+            anyhow::anyhow!("certificate fingerprint mismatch"),
+            anyhow::anyhow!("connection reset by peer"),
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP mTLS"), "missing HTTP mTLS context: {msg}");
+        assert!(msg.contains("certificate fingerprint mismatch"), "swallowed HTTP mTLS error: {msg}");
+        assert!(msg.contains("connection reset by peer"), "missing fallback error: {msg}");
     }
 }

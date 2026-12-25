@@ -543,6 +543,105 @@ pub struct VideoViewportRect {
     pub fit_h: usize,
 }
 
+/// Supported client-side viewport zoom presets (in percent).
+pub const VIEWPORT_ZOOM_LEVELS: [u16; 4] = [100, 125, 150, 200];
+pub const DEFAULT_VIEWPORT_ZOOM_PERCENT: u16 = 100;
+
+/// Client-side viewport zoom state (`100%`, `125%`, `150%`, `200%`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ViewportZoom {
+    percent: u16,
+}
+
+impl Default for ViewportZoom {
+    fn default() -> Self {
+        Self {
+            percent: DEFAULT_VIEWPORT_ZOOM_PERCENT,
+        }
+    }
+}
+
+impl ViewportZoom {
+    /// Normalizes an arbitrary zoom percentage to the nearest supported preset
+    /// (`100%`, `125%`, `150%`, `200%`).
+    pub fn from_percent(percent: u16) -> Self {
+        let snapped = if percent <= 112 {
+            100
+        } else if percent <= 137 {
+            125
+        } else if percent <= 175 {
+            150
+        } else {
+            200
+        };
+        Self { percent: snapped }
+    }
+
+    pub fn percent(self) -> u16 {
+        self.percent
+    }
+
+    pub fn is_zoomed(self) -> bool {
+        self.percent != DEFAULT_VIEWPORT_ZOOM_PERCENT
+    }
+
+    pub fn zoom_in(self) -> Self {
+        let next = match self.percent {
+            100 => 125,
+            125 => 150,
+            _ => 200,
+        };
+        Self { percent: next }
+    }
+
+    pub fn zoom_out(self) -> Self {
+        let prev = match self.percent {
+            200 => 150,
+            150 => 125,
+            _ => 100,
+        };
+        Self { percent: prev }
+    }
+
+    pub fn cycle(self) -> Self {
+        let next = match self.percent {
+            100 => 125,
+            125 => 150,
+            150 => 200,
+            _ => 100,
+        };
+        Self { percent: next }
+    }
+
+    pub fn reset(&mut self) {
+        self.percent = DEFAULT_VIEWPORT_ZOOM_PERCENT;
+    }
+
+    pub fn label(self) -> &'static str {
+        match self.percent {
+            125 => "125%",
+            150 => "150%",
+            200 => "200%",
+            _ => "100%",
+        }
+    }
+}
+
+/// Virtual (possibly overflowing) rendered video rectangle in window coordinates
+/// after aspect-preserving fit and client-side viewport zoom, plus the visible
+/// clipped destination rectangle inside the window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ZoomedViewportRect {
+    pub virt_off_x: i32,
+    pub virt_off_y: i32,
+    pub virt_w: usize,
+    pub virt_h: usize,
+    pub vis_x: usize,
+    pub vis_y: usize,
+    pub vis_w: usize,
+    pub vis_h: usize,
+}
+
 /// Height of the Windows Terminal / UU-style docked multi-display top tab bar in windowed mode.
 pub const DOCKED_TOP_BAR_HEIGHT: usize = 36;
 
@@ -614,6 +713,98 @@ pub fn normalize_pointer_to_viewport(
     let y = win_y
         .saturating_sub(viewport.off_y as i32)
         .clamp(0, i32::from(ref_h).saturating_sub(1)) as i16;
+    (x, y, ref_w, ref_h)
+}
+
+/// Computes the centered zoomed video viewport inside a `dst_w x dst_h` window.
+pub fn compute_zoomed_video_viewport(
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    zoom_percent: u16,
+) -> ZoomedViewportRect {
+    compute_zoomed_video_viewport_with_top_bar(src_w, src_h, dst_w, dst_h, 0, zoom_percent)
+}
+
+/// Computes the centered zoomed video viewport inside the region below `top_bar_h`.
+pub fn compute_zoomed_video_viewport_with_top_bar(
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    top_bar_h: usize,
+    zoom_percent: u16,
+) -> ZoomedViewportRect {
+    let clamped_bar = top_bar_h.min(dst_h.saturating_sub(1));
+    let avail_h = dst_h.saturating_sub(clamped_bar);
+    let base = compute_video_viewport_with_top_bar(src_w, src_h, dst_w, dst_h, top_bar_h);
+    if base.fit_w == 0 || base.fit_h == 0 || dst_w == 0 || avail_h == 0 {
+        return ZoomedViewportRect {
+            virt_off_x: 0,
+            virt_off_y: clamped_bar as i32,
+            virt_w: dst_w,
+            virt_h: avail_h,
+            vis_x: 0,
+            vis_y: clamped_bar,
+            vis_w: dst_w,
+            vis_h: avail_h,
+        };
+    }
+
+    let zoom = usize::from(ViewportZoom::from_percent(zoom_percent).percent());
+    let virt_w = ((base.fit_w.saturating_mul(zoom)) + 50) / 100;
+    let virt_h = ((base.fit_h.saturating_mul(zoom)) + 50) / 100;
+    let virt_w = virt_w.max(1);
+    let virt_h = virt_h.max(1);
+
+    let virt_off_x = (dst_w as i32 - virt_w as i32) / 2;
+    let virt_off_y = clamped_bar as i32 + (avail_h as i32 - virt_h as i32) / 2;
+
+    let vis_x0 = virt_off_x.max(0).min(dst_w as i32) as usize;
+    let vis_x1 = (virt_off_x.saturating_add(virt_w as i32))
+        .max(0)
+        .min(dst_w as i32) as usize;
+    let vis_y0 = virt_off_y.max(clamped_bar as i32).min(dst_h as i32) as usize;
+    let vis_y1 = (virt_off_y.saturating_add(virt_h as i32))
+        .max(clamped_bar as i32)
+        .min(dst_h as i32) as usize;
+
+    ZoomedViewportRect {
+        virt_off_x,
+        virt_off_y,
+        virt_w,
+        virt_h,
+        vis_x: vis_x0,
+        vis_y: vis_y0,
+        vis_w: vis_x1.saturating_sub(vis_x0),
+        vis_h: vis_y1.saturating_sub(vis_y0),
+    }
+}
+
+/// Normalizes a window-space pointer coordinate against a zoomed video viewport so
+/// clicks remain 100% accurate at `100%`, `125%`, `150%`, and `200%` zoom.
+pub fn normalize_pointer_to_zoomed_viewport(
+    win_x: i32,
+    win_y: i32,
+    viewport: ZoomedViewportRect,
+) -> (i16, i16, i16, i16) {
+    let map_axis = |pos: i32, off: i32, virt_len: usize| -> (i16, i16) {
+        let len = virt_len.max(1);
+        let rel = pos.saturating_sub(off);
+        if len <= i16::MAX as usize {
+            let ref_len = len as i16;
+            let coord = rel.clamp(0, i32::from(ref_len).saturating_sub(1)) as i16;
+            (coord, ref_len)
+        } else {
+            let ref_len = i16::MAX;
+            let norm = (f64::from(rel) / len as f64).clamp(0.0, 1.0);
+            let coord = (norm * f64::from(ref_len - 1)).round() as i16;
+            (coord, ref_len)
+        }
+    };
+    let (x, ref_w) = map_axis(win_x, viewport.virt_off_x, viewport.virt_w);
+    let (y, ref_h) = map_axis(win_y, viewport.virt_off_y, viewport.virt_h);
     (x, y, ref_w, ref_h)
 }
 
@@ -786,6 +977,116 @@ pub fn scale_bgrx_bilinear_with_top_bar(
     }
 }
 
+/// Bilinear aspect-preserving BGRX32 scaler reserving `top_bar_h` pixels at the top of `out`
+/// and applying centered client-side viewport zoom (`100%`, `125%`, `150%`, `200%`).
+#[allow(clippy::too_many_arguments)]
+pub fn scale_bgrx_bilinear_with_top_bar_and_zoom(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    top_bar_h: usize,
+    zoom_percent: u16,
+    out: &mut Vec<u8>,
+) {
+    let zoom = ViewportZoom::from_percent(zoom_percent);
+    if !zoom.is_zoomed() {
+        scale_bgrx_bilinear_with_top_bar(src, src_w, src_h, dst_w, dst_h, top_bar_h, out);
+        return;
+    }
+
+    let Some(src_bytes) = src_w.checked_mul(src_h).and_then(|n| n.checked_mul(4)) else {
+        out.clear();
+        return;
+    };
+    let Some(dst_bytes) = dst_w.checked_mul(dst_h).and_then(|n| n.checked_mul(4)) else {
+        out.clear();
+        return;
+    };
+    if src_bytes == 0 || dst_bytes == 0 || src.len() < src_bytes {
+        out.clear();
+        return;
+    }
+
+    out.resize(dst_bytes, 0);
+    let zvp = compute_zoomed_video_viewport_with_top_bar(
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        top_bar_h,
+        zoom.percent(),
+    );
+    clear_letterbox_bars(
+        out,
+        dst_w,
+        dst_h,
+        VideoViewportRect {
+            off_x: zvp.vis_x,
+            off_y: zvp.vis_y,
+            fit_w: zvp.vis_w,
+            fit_h: zvp.vis_h,
+        },
+    );
+    if zvp.vis_w == 0 || zvp.vis_h == 0 {
+        return;
+    }
+
+    let max_sx = src_w - 1;
+    let max_sy = src_h - 1;
+    let x_step_fp = if zvp.virt_w > 1 && src_w > 1 {
+        ((max_sx << 8) + (zvp.virt_w - 1) / 2) / (zvp.virt_w - 1)
+    } else {
+        0
+    };
+    let y_step_fp = if zvp.virt_h > 1 && src_h > 1 {
+        ((max_sy << 8) + (zvp.virt_h - 1) / 2) / (zvp.virt_h - 1)
+    } else {
+        0
+    };
+
+    for dy in 0..zvp.vis_h {
+        let dst_y = zvp.vis_y + dy;
+        let vy = (dst_y as i32 - zvp.virt_off_y).clamp(0, (zvp.virt_h - 1) as i32) as usize;
+        let fy = (vy * y_step_fp).min(max_sy << 8);
+        let y0 = fy >> 8;
+        let y1 = (y0 + 1).min(max_sy);
+        let wy1 = (fy & 0xFF) as u32;
+        let wy0 = 256 - wy1;
+        let row0 = &src[y0 * src_w * 4..(y0 + 1) * src_w * 4];
+        let row1 = &src[y1 * src_w * 4..(y1 + 1) * src_w * 4];
+        let dst_row = &mut out[dst_y * dst_w * 4..(dst_y + 1) * dst_w * 4];
+
+        for dx in 0..zvp.vis_w {
+            let dst_x = zvp.vis_x + dx;
+            let vx = (dst_x as i32 - zvp.virt_off_x).clamp(0, (zvp.virt_w - 1) as i32) as usize;
+            let fx = (vx * x_step_fp).min(max_sx << 8);
+            let x0 = fx >> 8;
+            let x1 = (x0 + 1).min(max_sx);
+            let wx1 = (fx & 0xFF) as u32;
+            let wx0 = 256 - wx1;
+
+            let o00 = x0 * 4;
+            let o10 = x1 * 4;
+            let w00 = wx0 * wy0;
+            let w10 = wx1 * wy0;
+            let w01 = wx0 * wy1;
+            let w11 = wx1 * wy1;
+
+            let doff = dst_x * 4;
+            for c in 0..3 {
+                let acc = u32::from(row0[o00 + c]) * w00
+                    + u32::from(row0[o10 + c]) * w10
+                    + u32::from(row1[o00 + c]) * w01
+                    + u32::from(row1[o10 + c]) * w11;
+                dst_row[doff + c] = ((acc + 32768) >> 16) as u8;
+            }
+            dst_row[doff + 3] = 0xFF;
+        }
+    }
+}
+
 /// Draws a dark translucent banner in the top-left corner of a BGRX32 buffer for the stats HUD.
 pub fn draw_stats_banner(buf: &mut [u8], width: usize, height: usize, text: &str) {
     draw_stats_banner_with_top_offset(buf, width, height, text, 0);
@@ -902,6 +1203,8 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
         '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
         '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
+        '%' => [0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
         _ => [0x00; 7],
     }
 }
@@ -910,6 +1213,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 pub enum FloatingBarAction {
     SelectDisplay(i32),
     ToggleFullscreen,
+    CycleZoom,
     ToggleHud,
     Disconnect,
     DismissGuide,
@@ -938,6 +1242,7 @@ impl OverlayRect {
 pub struct FloatingBarLayout {
     pub bar: OverlayRect,
     pub fullscreen_btn: OverlayRect,
+    pub zoom_btn: OverlayRect,
     pub hud_btn: OverlayRect,
     pub disconnect_btn: OverlayRect,
     pub guide: Option<OverlayRect>,
@@ -953,7 +1258,7 @@ pub fn compute_floating_bar_layout(
     if width < 320 || height < 120 {
         return None;
     }
-    let bar_w = 340usize.min(width.saturating_sub(16));
+    let bar_w = 400usize.min(width.saturating_sub(16));
     let bar_h = 34usize;
     let bar_x = (width - bar_w) / 2;
     let bar_y = 8usize;
@@ -967,10 +1272,11 @@ pub fn compute_floating_bar_layout(
     let pad = 6usize;
     let gap = 6usize;
     let btn_h = bar_h.saturating_sub(pad * 2);
-    let inner_w = bar_w.saturating_sub(pad * 2 + gap * 2);
-    let fs_w = (inner_w * 46) / 100;
-    let hud_w = (inner_w * 20) / 100;
-    let disc_w = inner_w.saturating_sub(fs_w + hud_w);
+    let inner_w = bar_w.saturating_sub(pad * 2 + gap * 3);
+    let fs_w = (inner_w * 38) / 100;
+    let zoom_w = (inner_w * 18) / 100;
+    let hud_w = (inner_w * 16) / 100;
+    let disc_w = inner_w.saturating_sub(fs_w + zoom_w + hud_w);
 
     let fullscreen_btn = OverlayRect {
         x: bar_x + pad,
@@ -978,8 +1284,14 @@ pub fn compute_floating_bar_layout(
         w: fs_w,
         h: btn_h,
     };
-    let hud_btn = OverlayRect {
+    let zoom_btn = OverlayRect {
         x: fullscreen_btn.x + fullscreen_btn.w + gap,
+        y: bar_y + pad,
+        w: zoom_w,
+        h: btn_h,
+    };
+    let hud_btn = OverlayRect {
+        x: zoom_btn.x + zoom_btn.w + gap,
         y: bar_y + pad,
         w: hud_w,
         h: btn_h,
@@ -1023,6 +1335,7 @@ pub fn compute_floating_bar_layout(
     Some(FloatingBarLayout {
         bar,
         fullscreen_btn,
+        zoom_btn,
         hud_btn,
         disconnect_btn,
         guide,
@@ -1076,6 +1389,9 @@ pub fn hit_test_floating_bar(
     if show_bar {
         if layout.fullscreen_btn.contains(px, py) {
             return Some(FloatingBarAction::ToggleFullscreen);
+        }
+        if layout.zoom_btn.contains(px, py) {
+            return Some(FloatingBarAction::CycleZoom);
         }
         if layout.hud_btn.contains(px, py) {
             return Some(FloatingBarAction::ToggleHud);
@@ -1182,6 +1498,7 @@ fn draw_ascii_text_centered(
 
 /// Draws the top-center floating control bar, optional onboarding/exit guide pill,
 /// or subtle top-center grabber handle when collapsed in fullscreen.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_floating_bar_overlay(
     buf: &mut [u8],
     width: usize,
@@ -1190,6 +1507,7 @@ pub fn draw_floating_bar_overlay(
     show_bar: bool,
     show_guide: bool,
     hovered: Option<FloatingBarAction>,
+    zoom_percent: u16,
 ) {
     if width < 320 || height < 120 {
         return;
@@ -1239,6 +1557,23 @@ pub fn draw_floating_bar_overlay(
         };
         blend_rect_bgrx(buf, width, height, layout.fullscreen_btn, fs_bg, 244, None);
         draw_ascii_text_centered(buf, width, height, layout.fullscreen_btn, fs_label, 1, fs_fg);
+
+        let zoom = ViewportZoom::from_percent(zoom_percent);
+        let zoom_hovered = hovered == Some(FloatingBarAction::CycleZoom);
+        let (zoom_bg, zoom_fg) = if zoom.is_zoomed() {
+            let bg = if zoom_hovered {
+                [0xE2, 0xD8, 0xA8]
+            } else {
+                [0xD0, 0xC5, 0x8E]
+            };
+            (bg, [0x22, 0x1C, 0x0F])
+        } else if zoom_hovered {
+            ([0x56, 0x4A, 0x3C], [0xF9, 0xF5, 0xF1])
+        } else {
+            ([0x3E, 0x33, 0x27], [0xF9, 0xF5, 0xF1])
+        };
+        blend_rect_bgrx(buf, width, height, layout.zoom_btn, zoom_bg, 242, None);
+        draw_ascii_text_centered(buf, width, height, layout.zoom_btn, zoom.label(), 1, zoom_fg);
 
         let hud_bg = if hovered == Some(FloatingBarAction::ToggleHud) {
             [0x56, 0x4A, 0x3C]
@@ -1365,6 +1700,7 @@ pub struct MultiDisplayBarLayout {
     pub capsule_track: Option<OverlayRect>,
     pub tabs: Vec<MultiDisplayTabSlot>,
     pub fullscreen_btn: OverlayRect,
+    pub zoom_btn: OverlayRect,
     pub hud_btn: OverlayRect,
     pub disconnect_btn: OverlayRect,
     pub guide: Option<OverlayRect>,
@@ -1417,6 +1753,7 @@ pub fn compute_multi_display_bar_layout(
         let btn_y = (DOCKED_TOP_BAR_HEIGHT - btn_h) / 2;
         let disc_w = if width >= 620 { 84usize } else { 62usize };
         let hud_w = if width >= 620 { 44usize } else { 36usize };
+        let zoom_w = if width >= 620 { 48usize } else { 38usize };
         let fs_w = if width >= 620 { 84usize } else { 52usize };
         let disconnect_btn = OverlayRect {
             x: width.saturating_sub(right_pad + disc_w),
@@ -1430,8 +1767,14 @@ pub fn compute_multi_display_bar_layout(
             w: hud_w,
             h: btn_h,
         };
+        let zoom_btn = OverlayRect {
+            x: hud_btn.x.saturating_sub(btn_gap + zoom_w),
+            y: btn_y,
+            w: zoom_w,
+            h: btn_h,
+        };
         let fullscreen_btn = OverlayRect {
-            x: hud_btn.x.saturating_sub(btn_gap + fs_w),
+            x: zoom_btn.x.saturating_sub(btn_gap + fs_w),
             y: btn_y,
             w: fs_w,
             h: btn_h,
@@ -1507,6 +1850,7 @@ pub fn compute_multi_display_bar_layout(
             capsule_track: None,
             tabs,
             fullscreen_btn,
+            zoom_btn,
             hud_btn,
             disconnect_btn,
             guide,
@@ -1520,7 +1864,7 @@ pub fn compute_multi_display_bar_layout(
     let track_pad = 3usize;
     let chip_gap = 3usize;
     let track_w = track_pad * 2 + visible_count * chip_w + visible_count.saturating_sub(1) * chip_gap;
-    let controls_w = 278usize;
+    let controls_w = 330usize;
     let pad = 6usize;
     let gap = 6usize;
     let bar_w = (pad * 2 + track_w + gap + controls_w).min(width.saturating_sub(16));
@@ -1570,17 +1914,25 @@ pub fn compute_multi_display_bar_layout(
     let btn_h = bar_h - pad * 2;
     let rem_x = track.x + track.w + gap;
     let rem_w = (bar_x + bar_w - pad).saturating_sub(rem_x);
-    let fs_w = (rem_w * 46) / 100;
-    let hud_w = (rem_w * 18) / 100;
-    let disc_w = rem_w.saturating_sub(fs_w + hud_w + gap * 2);
+    let inner_rem = rem_w.saturating_sub(gap * 3);
+    let fs_w = (inner_rem * 36) / 100;
+    let zoom_w = (inner_rem * 18) / 100;
+    let hud_w = (inner_rem * 16) / 100;
+    let disc_w = inner_rem.saturating_sub(fs_w + zoom_w + hud_w);
     let fullscreen_btn = OverlayRect {
         x: rem_x,
         y: btn_y,
         w: fs_w,
         h: btn_h,
     };
-    let hud_btn = OverlayRect {
+    let zoom_btn = OverlayRect {
         x: fullscreen_btn.x + fullscreen_btn.w + gap,
+        y: btn_y,
+        w: zoom_w,
+        h: btn_h,
+    };
+    let hud_btn = OverlayRect {
+        x: zoom_btn.x + zoom_btn.w + gap,
         y: btn_y,
         w: hud_w,
         h: btn_h,
@@ -1620,6 +1972,7 @@ pub fn compute_multi_display_bar_layout(
         capsule_track: Some(track),
         tabs,
         fullscreen_btn,
+        zoom_btn,
         hud_btn,
         disconnect_btn,
         guide,
@@ -1720,6 +2073,9 @@ pub fn hit_test_multi_display_bar(
         if layout.fullscreen_btn.contains(px, py) {
             return Some(FloatingBarAction::ToggleFullscreen);
         }
+        if layout.zoom_btn.contains(px, py) {
+            return Some(FloatingBarAction::CycleZoom);
+        }
         if layout.hud_btn.contains(px, py) {
             return Some(FloatingBarAction::ToggleHud);
         }
@@ -1794,9 +2150,19 @@ pub fn draw_multi_display_bar_overlay(
     hovered: Option<FloatingBarAction>,
     displays: &[crate::ipc::DisplayTabInfo],
     pending_display: Option<i32>,
+    zoom_percent: u16,
 ) {
     if displays.len() < 2 {
-        draw_floating_bar_overlay(buf, width, height, fullscreen, show_bar, show_guide, hovered);
+        draw_floating_bar_overlay(
+            buf,
+            width,
+            height,
+            fullscreen,
+            show_bar,
+            show_guide,
+            hovered,
+            zoom_percent,
+        );
         return;
     }
     let effective_show_bar = if fullscreen { show_bar } else { true };
@@ -1820,7 +2186,16 @@ pub fn draw_multi_display_bar_overlay(
         displays,
         pending_display,
     ) else {
-        draw_floating_bar_overlay(buf, width, height, fullscreen, show_bar, show_guide, hovered);
+        draw_floating_bar_overlay(
+            buf,
+            width,
+            height,
+            fullscreen,
+            show_bar,
+            show_guide,
+            hovered,
+            zoom_percent,
+        );
         return;
     };
 
@@ -2020,6 +2395,23 @@ pub fn draw_multi_display_bar_overlay(
         blend_rect_bgrx(buf, width, height, layout.fullscreen_btn, fs_bg, 246, None);
         draw_ascii_text_centered(buf, width, height, layout.fullscreen_btn, fs_label, 1, fs_fg);
 
+        let zoom = ViewportZoom::from_percent(zoom_percent);
+        let zoom_hovered = hovered == Some(FloatingBarAction::CycleZoom);
+        let (zoom_bg, zoom_fg) = if zoom.is_zoomed() {
+            let bg = if zoom_hovered {
+                [0xE2, 0xD8, 0xA8]
+            } else {
+                [0xD0, 0xC5, 0x8E]
+            };
+            (bg, [0x22, 0x1C, 0x0F])
+        } else if zoom_hovered {
+            ([0x3E, 0x36, 0x2E], [0xF6, 0xF4, 0xF4])
+        } else {
+            ([0x27, 0x22, 0x1E], [0xF6, 0xF4, 0xF4])
+        };
+        blend_rect_bgrx(buf, width, height, layout.zoom_btn, zoom_bg, 245, None);
+        draw_ascii_text_centered(buf, width, height, layout.zoom_btn, zoom.label(), 1, zoom_fg);
+
         let hud_bg = if hovered == Some(FloatingBarAction::ToggleHud) {
             [0x3E, 0x36, 0x2E]
         } else {
@@ -2203,6 +2595,11 @@ mod tests {
             hit_test_floating_bar(1280, 720, fx, fy, true, true, true),
             Some(FloatingBarAction::ToggleFullscreen)
         );
+        let (zx, zy) = center(layout.zoom_btn);
+        assert_eq!(
+            hit_test_floating_bar(1280, 720, zx, zy, true, true, true),
+            Some(FloatingBarAction::CycleZoom)
+        );
         let (hx, hy) = center(layout.hud_btn);
         assert_eq!(
             hit_test_floating_bar(1280, 720, hx, hy, true, true, true),
@@ -2232,6 +2629,7 @@ mod tests {
             true,
             true,
             Some(FloatingBarAction::ToggleFullscreen),
+            150,
         );
         assert!(buf.iter().any(|&b| b > 0));
     }
@@ -2400,7 +2798,183 @@ mod tests {
             Some(FloatingBarAction::SelectDisplay(1)),
             &displays,
             None,
+            125,
         );
         assert!(buf[..1280 * DOCKED_TOP_BAR_HEIGHT * 4].iter().any(|&b| b > 0));
+
+        let zoom_center = (
+            (layout.zoom_btn.x + layout.zoom_btn.w / 2) as i32,
+            (layout.zoom_btn.y + layout.zoom_btn.h / 2) as i32,
+        );
+        assert_eq!(
+            hit_test_multi_display_bar(
+                1280, 756, zoom_center.0, zoom_center.1, false, false, false, &displays, None
+            ),
+            Some(FloatingBarAction::CycleZoom)
+        );
+    }
+
+    #[test]
+    fn viewport_zoom_state_transitions_and_snapping() {
+        let mut z = ViewportZoom::default();
+        assert_eq!(z.percent(), 100);
+        assert!(!z.is_zoomed());
+        assert_eq!(z.label(), "100%");
+
+        z = z.zoom_in();
+        assert_eq!(z.percent(), 125);
+        assert!(z.is_zoomed());
+        assert_eq!(z.label(), "125%");
+
+        z = z.zoom_in();
+        assert_eq!(z.percent(), 150);
+        assert_eq!(z.label(), "150%");
+
+        z = z.zoom_in();
+        assert_eq!(z.percent(), 200);
+        assert_eq!(z.label(), "200%");
+
+        // Clamps at 200%
+        assert_eq!(z.zoom_in().percent(), 200);
+
+        // Steps down and clamps at 100%
+        assert_eq!(z.zoom_out().percent(), 150);
+        assert_eq!(z.zoom_out().zoom_out().percent(), 125);
+        assert_eq!(z.zoom_out().zoom_out().zoom_out().percent(), 100);
+        assert_eq!(ViewportZoom::default().zoom_out().percent(), 100);
+
+        // Cycle wraps 100 -> 125 -> 150 -> 200 -> 100
+        let c1 = ViewportZoom::default().cycle();
+        let c2 = c1.cycle();
+        let c3 = c2.cycle();
+        let c4 = c3.cycle();
+        assert_eq!([c1.percent(), c2.percent(), c3.percent(), c4.percent()], [125, 150, 200, 100]);
+
+        // Reset returns to 100%
+        let mut zr = ViewportZoom::from_percent(200);
+        zr.reset();
+        assert_eq!(zr.percent(), 100);
+
+        // Snapping arbitrary values to presets
+        assert_eq!(ViewportZoom::from_percent(80).percent(), 100);
+        assert_eq!(ViewportZoom::from_percent(112).percent(), 100);
+        assert_eq!(ViewportZoom::from_percent(113).percent(), 125);
+        assert_eq!(ViewportZoom::from_percent(137).percent(), 125);
+        assert_eq!(ViewportZoom::from_percent(138).percent(), 150);
+        assert_eq!(ViewportZoom::from_percent(175).percent(), 150);
+        assert_eq!(ViewportZoom::from_percent(176).percent(), 200);
+        assert_eq!(ViewportZoom::from_percent(300).percent(), 200);
+    }
+
+    #[test]
+    fn zoomed_viewport_and_pointer_mapping_stay_accurate() {
+        // 100% zoom matches unzoomed viewport identically
+        let base = compute_video_viewport(1920, 1080, 1920, 1200);
+        let z100 = compute_zoomed_video_viewport(1920, 1080, 1920, 1200, 100);
+        assert_eq!(z100.virt_off_x, base.off_x as i32);
+        assert_eq!(z100.virt_off_y, base.off_y as i32);
+        assert_eq!(z100.virt_w, base.fit_w);
+        assert_eq!(z100.virt_h, base.fit_h);
+        assert_eq!(
+            normalize_pointer_to_zoomed_viewport(960, 600, z100),
+            normalize_pointer_to_viewport(960, 600, base)
+        );
+
+        // 200% zoom on 16:9 stream in 1280x720 window -> virtual 2560x1440 centered at (-640, -360)
+        let z200 = compute_zoomed_video_viewport(1920, 1080, 1280, 720, 200);
+        assert_eq!(
+            z200,
+            ZoomedViewportRect {
+                virt_off_x: -640,
+                virt_off_y: -360,
+                virt_w: 2560,
+                virt_h: 1440,
+                vis_x: 0,
+                vis_y: 0,
+                vis_w: 1280,
+                vis_h: 720,
+            }
+        );
+        // Window top-left (0, 0) corresponds to (25%, 25%) of the remote desktop -> (640, 360) / (2560, 1440)
+        assert_eq!(
+            normalize_pointer_to_zoomed_viewport(0, 0, z200),
+            (640, 360, 2560, 1440)
+        );
+        // Window center (640, 360) still maps to exact remote center (50%, 50%) -> (1280, 720) / (2560, 1440)
+        assert_eq!(
+            normalize_pointer_to_zoomed_viewport(640, 360, z200),
+            (1280, 720, 2560, 1440)
+        );
+        // Window bottom-right (1279, 719) maps to (1919, 1079) / (2560, 1440) (~75%, ~75%)
+        assert_eq!(
+            normalize_pointer_to_zoomed_viewport(1279, 719, z200),
+            (1919, 1079, 2560, 1440)
+        );
+
+        // 125% zoom on 16:9 stream in ultrawide 2560x1080 -> virtual 2400x1350, still 80px pillarbox on left/right
+        let z125_uw = compute_zoomed_video_viewport(1920, 1080, 2560, 1080, 125);
+        assert_eq!(z125_uw.virt_off_x, 80);
+        assert_eq!(z125_uw.virt_off_y, -135);
+        assert_eq!(z125_uw.virt_w, 2400);
+        assert_eq!(z125_uw.virt_h, 1350);
+        assert_eq!(z125_uw.vis_x, 80);
+        assert_eq!(z125_uw.vis_w, 2400);
+        assert_eq!(z125_uw.vis_y, 0);
+        assert_eq!(z125_uw.vis_h, 1080);
+        // Click in left pillarbox clamps to x=0
+        assert_eq!(
+            normalize_pointer_to_zoomed_viewport(20, 540, z125_uw),
+            (0, 675, 2400, 1350)
+        );
+        // Click at left video edge (x=80) maps to x=0
+        assert_eq!(
+            normalize_pointer_to_zoomed_viewport(80, 540, z125_uw),
+            (0, 675, 2400, 1350)
+        );
+
+        // 150% zoom with 36px docked multi-display top bar
+        let z150_bar = compute_zoomed_video_viewport_with_top_bar(
+            1920,
+            1080,
+            1280,
+            756,
+            DOCKED_TOP_BAR_HEIGHT,
+            150,
+        );
+        assert_eq!(z150_bar.vis_y, DOCKED_TOP_BAR_HEIGHT);
+        assert_eq!(z150_bar.vis_h, 720);
+        assert_eq!(z150_bar.virt_w, 1920);
+        assert_eq!(z150_bar.virt_h, 1080);
+        // Center of video area below top bar is (640, 36 + 360 = 396) -> maps to exact center (960, 540)
+        assert_eq!(
+            normalize_pointer_to_zoomed_viewport(640, 396, z150_bar),
+            (960, 540, 1920, 1080)
+        );
+    }
+
+    #[test]
+    fn bilinear_zoom_scaler_crops_and_magnifies_center_region() {
+        // 4x4 image: outer border is blue (B=200, G=0, R=0), inner 2x2 center is white (255,255,255)
+        let mut src = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let off = (y * 4 + x) * 4;
+                if (1..=2).contains(&x) && (1..=2).contains(&y) {
+                    src[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+                } else {
+                    src[off..off + 4].copy_from_slice(&[200, 0, 0, 255]);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        scale_bgrx_bilinear_with_top_bar_and_zoom(&src, 4, 4, 4, 4, 0, 200, &mut out);
+        assert_eq!(out.len(), 4 * 4 * 4);
+        // At 200% zoom, the center pixels should be pure white from the inner 2x2 region
+        let center_off = (2 * 4 + 2) * 4;
+        assert!(
+            out[center_off + 1] > 200 && out[center_off + 2] > 200,
+            "expected zoomed center to be bright white, got {:?}",
+            &out[center_off..center_off + 4]
+        );
     }
 }
