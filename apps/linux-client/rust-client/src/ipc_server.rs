@@ -2764,7 +2764,7 @@ mod tests {
         );
 
         // 2. Corrupt/unreadable hosts.json with known host UUID must error and NOT touch globals.
-        std::fs::write(paths.hosts_file(), "{not-valid-json").unwrap();
+        std::fs::write(paths.registry_file(), "{not-valid-json").unwrap();
         assert!(persist_stream_control_pref_for_host(
             &paths,
             Some("host-a"),
