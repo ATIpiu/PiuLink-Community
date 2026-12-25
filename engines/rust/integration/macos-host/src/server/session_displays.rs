@@ -368,8 +368,8 @@ impl Host {
                     fps: fps.unwrap_or(current.fps),
                     ..current
                 };
-                let virtual_change = (desktop_kind(&inventory, current.display)
-                    == Some(DisplayKind::Virtual)
+                let is_virtual = desktop_kind(&inventory, current.display) == Some(DisplayKind::Virtual);
+                let virtual_change = (is_virtual
                     && self
                         .virtual_displays
                         .lock()
@@ -377,7 +377,9 @@ impl Host {
                         .supports_resize(current.display))
                 .then(|| {
                     read_desktop(current.display).and_then(|modes| {
-                        modes.select_with_fps(width, height, fps, DisplayKind::Virtual)
+                        modes
+                            .select_with_fps(width, height, fps, DisplayKind::Virtual)
+                            .filter(|change| change.matches_dimensions(width, height))
                     })
                 })
                 .flatten();
@@ -397,8 +399,18 @@ impl Host {
                         ),
                     )
                 } else {
-                    // Fall back cleanly to stream-mode (updating SCStreamConfiguration
-                    // capture resolution & FPS) instead of returning 409.
+                    // For unlisted custom/20:9 resolutions or >60Hz rates not yet in the
+                    // Quartz catalog, attempt an in-place CGVirtualDisplay::applySettings:
+                    // resize first, then update SCStreamConfiguration cleanly.
+                    if is_virtual {
+                        let _ = self.virtual_displays.lock().unwrap().resize_in_place(
+                            current.display,
+                            width,
+                            height,
+                            target.fps,
+                            false,
+                        );
+                    }
                     (
                         target,
                         true,

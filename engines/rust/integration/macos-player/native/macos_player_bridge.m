@@ -1760,6 +1760,9 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
                                                     styleMask:style
                                                       backing:NSBackingStoreBuffered
                                                         defer:NO];
+        // Under ARC, NSWindow defaults to releasedWhenClosed=YES which causes
+        // [window close] + strong-ref nil to double-release inside autoreleasePoolPop.
+        [win setReleasedWhenClosed:NO];
         NSString *title = title_utf8 ? ([NSString stringWithUTF8String:title_utf8] ?: @"PiuLink") : @"PiuLink";
         [win setTitle:title];
         [win setAcceptsMouseMovedEvents:YES];
@@ -2155,6 +2158,7 @@ void pl_window_destroy(PLWindowHandle *h) {
             h->delegate.owner = NULL;
         }
         if (h->window) {
+            [h->window setReleasedWhenClosed:NO];
             [h->window setDelegate:nil];
             [h->window close];
             h->window = nil;
@@ -2533,6 +2537,7 @@ void pl_audio_destroy(PLAudioHandle *h) {
 // -----------------------------------------------------------------------------
 
 typedef struct PLVtDecoder {
+    uintptr_t token;
     int32_t codec;
     int32_t video_format;
     int32_t width;
@@ -2554,6 +2559,17 @@ typedef struct PLVtDecoder {
 } PLVtDecoder;
 
 static PLVtDecoder *g_vt_decoders = NULL;
+static uintptr_t g_vt_next_token = 1;
+
+static PLVtDecoder *pl_vt_find_by_token_locked(uintptr_t token) {
+    if (token == 0) return NULL;
+    for (PLVtDecoder *it = g_vt_decoders; it != NULL; it = it->next) {
+        if (it->token == token) {
+            return it;
+        }
+    }
+    return NULL;
+}
 
 static void pl_vt_detach_window_locked(PLWindowHandle *h) {
     for (PLVtDecoder *it = g_vt_decoders; it != NULL; it = it->next) {
@@ -2576,22 +2592,32 @@ static void pl_vt_output_cb(
     (void)infoFlags;
     (void)presentationTimeStamp;
     (void)presentationDuration;
-    PLVtDecoder *dec = (PLVtDecoder *)decompressionOutputRefCon;
-    if (!dec) return;
-    if (status == noErr && imageBuffer != NULL) {
-        atomic_fetch_add_explicit(&dec->decoded_frames, 1, memory_order_release);
-        atomic_store_explicit(&dec->last_decode_ok, true, memory_order_release);
-        atomic_store_explicit(&dec->last_cb_status, noErr, memory_order_release);
+    @autoreleasepool {
+        // Resolve opaque integer token under g_vt_window_mu rather than dereferencing
+        // decompressionOutputRefCon as a raw pointer, preventing UAF if VideoToolbox's
+        // XPC event handler fires concurrently with or after pl_vt_destroy().
+        uintptr_t token = (uintptr_t)decompressionOutputRefCon;
+        if (token == 0) return;
         pthread_mutex_lock(&g_vt_window_mu);
-        if (dec->window) {
-            pl_window_present_pixelbuffer(dec->window, (CVPixelBufferRef)imageBuffer);
+        PLVtDecoder *dec = pl_vt_find_by_token_locked(token);
+        if (!dec) {
+            pthread_mutex_unlock(&g_vt_window_mu);
+            return;
+        }
+        if (status == noErr && imageBuffer != NULL) {
+            atomic_fetch_add_explicit(&dec->decoded_frames, 1, memory_order_release);
+            atomic_store_explicit(&dec->last_decode_ok, true, memory_order_release);
+            atomic_store_explicit(&dec->last_cb_status, noErr, memory_order_release);
+            if (dec->window) {
+                pl_window_present_pixelbuffer(dec->window, (CVPixelBufferRef)imageBuffer);
+            }
+        } else {
+            atomic_store_explicit(&dec->last_cb_status, status, memory_order_release);
+            if (status != noErr) {
+                atomic_store_explicit(&dec->async_error_status, status, memory_order_release);
+            }
         }
         pthread_mutex_unlock(&g_vt_window_mu);
-    } else {
-        atomic_store_explicit(&dec->last_cb_status, status, memory_order_release);
-        if (status != noErr) {
-            atomic_store_explicit(&dec->async_error_status, status, memory_order_release);
-        }
     }
 }
 
@@ -2610,6 +2636,9 @@ PLVtDecoder *pl_vt_create(int32_t codec, int32_t video_format, int32_t width, in
     dec->height = height > 0 ? height : 720;
     dec->window = window;
     pthread_mutex_lock(&g_vt_window_mu);
+    uintptr_t tok = g_vt_next_token++;
+    if (tok == 0) tok = g_vt_next_token++;
+    dec->token = tok;
     dec->next = g_vt_decoders;
     g_vt_decoders = dec;
     pthread_mutex_unlock(&g_vt_window_mu);
@@ -2786,7 +2815,7 @@ static bool pl_vt_ensure_session(PLVtDecoder *dec) {
 
     VTDecompressionOutputCallbackRecord cb;
     cb.decompressionOutputCallback = pl_vt_output_cb;
-    cb.decompressionOutputRefCon = dec;
+    cb.decompressionOutputRefCon = (void *)dec->token;
 
     VTDecompressionSessionRef sess = NULL;
     st = VTDecompressionSessionCreate(

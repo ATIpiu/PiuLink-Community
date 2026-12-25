@@ -20,6 +20,7 @@ const OPTION: u8 = 4;
 const COMMAND: u8 = 8;
 const CG_ALPHA_SHIFT: u64 = 0x10000;
 const CG_NUMERIC_PAD: u64 = 0x200000;
+const CG_EVENT_SOURCE_PRIVATE: i32 = -1;
 const CG_EVENT_SOURCE_HID_SYSTEM_STATE: i32 = 1;
 const CG_LEFT_DOWN: u32 = 1;
 const CG_LEFT_UP: u32 = 2;
@@ -76,6 +77,7 @@ extern "C" {
     fn CGDisplayIsActive(display: DisplayId) -> u32;
     fn CGDisplayBounds(display: DisplayId) -> Bounds;
     fn CGEventCreate(source: EventRef) -> EventRef;
+    fn CGEventSourceCreate(state_id: i32) -> EventRef;
     fn CGEventCreateKeyboardEvent(source: EventRef, key: u16, pressed: bool) -> EventRef;
     fn CGEventKeyboardSetUnicodeString(event: EventRef, length: usize, text: *const u16);
     fn CGEventCreateMouseEvent(source: EventRef, kind: u32, at: Point, button: u32) -> EventRef;
@@ -133,6 +135,26 @@ extern "C" {
     fn send_event_double(class: *const c_void, selector: *const c_void) -> f64;
 }
 
+struct EventSource(EventRef);
+
+impl EventSource {
+    fn new_private() -> Self {
+        Self(unsafe { CGEventSourceCreate(CG_EVENT_SOURCE_PRIVATE) })
+    }
+
+    fn as_ptr(&self) -> EventRef {
+        self.0
+    }
+}
+
+impl Drop for EventSource {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
 struct Event(NonNull<c_void>);
 
 impl Event {
@@ -159,7 +181,8 @@ impl Event {
             return Err(io::Error::new(io::ErrorKind::NotFound, "loginwindow is not visible"));
         }
         unsafe {
-            CGEventSetFlags(self.0.as_ptr(), flags);
+            // Never leak Caps Lock (AlphaShift) into lock-screen password injection.
+            CGEventSetFlags(self.0.as_ptr(), flags & !CG_ALPHA_SHIFT);
             CGEventPostToPid(pid, self.0.as_ptr());
         }
         Ok(())
@@ -275,8 +298,12 @@ pub fn decode_packet(body: &[u8]) -> Option<InputReport> {
 }
 
 fn unicode_event(text: &[u16], pressed: bool) -> io::Result<Event> {
+    unicode_event_with_source(std::ptr::null_mut(), text, pressed)
+}
+
+fn unicode_event_with_source(source: EventRef, text: &[u16], pressed: bool) -> io::Result<Event> {
     let event = Event::new(unsafe {
-        CGEventCreateKeyboardEvent(std::ptr::null_mut(), UNMAPPED_VIRTUAL_KEY, pressed)
+        CGEventCreateKeyboardEvent(source, UNMAPPED_VIRTUAL_KEY, pressed)
     })?;
     // Quartz copies the complete UTF-16 string into the event.
     unsafe { CGEventKeyboardSetUnicodeString(event.0.as_ptr(), text.len(), text.as_ptr()) };
@@ -676,8 +703,11 @@ impl Input {
                 "Allow Accessibility access for PiuLink in System Settings to enable remote input",
             ));
         }
-        let press = Event::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, true) })?;
-        let release = Event::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, false) })?;
+        // Use a private CGEventSource so physical HID Caps Lock or held modifiers
+        // on the Mac keyboard cannot alter lock-screen key events.
+        let source = EventSource::new_private();
+        let press = Event::new(unsafe { CGEventCreateKeyboardEvent(source.as_ptr(), code, true) })?;
+        let release = Event::new(unsafe { CGEventCreateKeyboardEvent(source.as_ptr(), code, false) })?;
         press.post_to_loginwindow(flags)?;
         let release_flags = if modifier(code) != 0 { 0 } else { flags };
         release.post_to_loginwindow(release_flags)
@@ -690,11 +720,12 @@ impl Input {
                 "Allow Accessibility access for PiuLink in System Settings to enable remote input",
             ));
         }
+        let source = EventSource::new_private();
         let mut units = zeroize::Zeroizing::new([0u16; 2]);
         for ch in text.chars() {
             let encoded = ch.encode_utf16(&mut *units);
-            unicode_event(encoded, true)?.post_to_loginwindow(0)?;
-            unicode_event(encoded, false)?.post_to_loginwindow(0)?;
+            unicode_event_with_source(source.as_ptr(), encoded, true)?.post_to_loginwindow(0)?;
+            unicode_event_with_source(source.as_ptr(), encoded, false)?.post_to_loginwindow(0)?;
         }
         Ok(())
     }

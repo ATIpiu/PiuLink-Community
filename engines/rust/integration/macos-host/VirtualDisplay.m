@@ -162,6 +162,7 @@ static size_t display_modes(Geometry initial, BOOL multi, Geometry modes[kModeCa
     static const Geometry choices[] = {
         {1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160},
         {5120, 2880}, {6016, 3384}, {7680, 4320}, {1440, 900}, {1920, 1200}, {2560, 1600},
+        {2400, 1080}, {2800, 1260}, {3200, 1440},
     };
     size_t count = 1;
     for (size_t i = 0; i < sizeof(choices) / sizeof(*choices) && count < kModeCapacity; ++i) {
@@ -172,11 +173,11 @@ static size_t display_modes(Geometry initial, BOOL multi, Geometry modes[kModeCa
     return count;
 }
 
-static size_t display_refresh_rates(unsigned initial_fps, BOOL multi, unsigned rates[4]) {
+static size_t display_refresh_rates(unsigned initial_fps, BOOL multi, unsigned rates[5]) {
     rates[0] = initial_fps;
     if (!multi) return 1;
     size_t count = 1;
-    static const unsigned standard[] = {60, 120};
+    static const unsigned standard[] = {60, 90, 120};
     for (size_t i = 0; i < sizeof(standard) / sizeof(*standard); ++i) {
         if (standard[i] != initial_fps) {
             rates[count++] = standard[i];
@@ -187,7 +188,7 @@ static size_t display_refresh_rates(unsigned initial_fps, BOOL multi, unsigned r
 
 static Geometry g_catalog_geometries[kModeCapacity];
 static size_t g_catalog_count = 0;
-static unsigned g_catalog_rates[4];
+static unsigned g_catalog_rates[5];
 static size_t g_catalog_rate_count = 0;
 static BOOL g_catalog_multi = NO;
 
@@ -230,7 +231,7 @@ static id<PreviewDisplay> create_display(PreviewClasses classes, const Geometry 
 
     id<PreviewSettings> settings = [[classes.settings alloc] init];
     if (settings == nil) return nil;
-    unsigned rates[4];
+    unsigned rates[5];
     size_t rate_count = display_refresh_rates(fps, multi, rates);
     NSMutableArray *modes = [NSMutableArray arrayWithCapacity:count * rate_count];
     for (size_t i = 0; i < count; ++i) {
@@ -253,7 +254,7 @@ static id<PreviewDisplay> create_display(PreviewClasses classes, const Geometry 
     for (size_t i = 0; i < g_catalog_count; ++i) {
         g_catalog_geometries[i] = geometries[i];
     }
-    g_catalog_rate_count = rate_count < 4 ? rate_count : 4;
+    g_catalog_rate_count = rate_count < 5 ? rate_count : 5;
     for (size_t r = 0; r < g_catalog_rate_count; ++r) {
         g_catalog_rates[r] = rates[r];
     }
@@ -392,7 +393,7 @@ bool piulink_virtual_display_update_mode(
         Geometry fallback_geometries[kModeCapacity];
         const Geometry *catalog = g_catalog_geometries;
         size_t catalog_count = g_catalog_count;
-        unsigned fallback_rates[4];
+        unsigned fallback_rates[5];
         const unsigned *rates = g_catalog_rates;
         size_t rate_count = g_catalog_rate_count;
         if (catalog_count == 0) {

@@ -236,8 +236,8 @@ impl Inventory {
         self.modes.iter().copied().filter(|mode| {
             mode.width % 2 == 0
                 && mode.height % 2 == 0
-                && (((320..=3840).contains(&mode.width) && (240..=2160).contains(&mode.height))
-                    || ((240..=2160).contains(&mode.width) && (320..=3840).contains(&mode.height)))
+                && (((320..=7680).contains(&mode.width) && (240..=4320).contains(&mode.height))
+                    || ((240..=4320).contains(&mode.width) && (320..=7680).contains(&mode.height)))
         })
     }
 
@@ -266,6 +266,10 @@ impl DesktopChange {
     #[allow(dead_code)]
     pub(crate) fn target_fps(self) -> u32 {
         self.target.wire_mode().fps
+    }
+
+    pub(crate) fn matches_dimensions(self, width: u32, height: u32) -> bool {
+        self.target.width == width && self.target.height == height
     }
 
     pub(crate) fn changes_display(self) -> bool {

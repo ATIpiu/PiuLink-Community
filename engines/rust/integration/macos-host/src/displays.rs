@@ -446,8 +446,10 @@ impl Inventory {
                 {"width": 1440, "height": 900},
                 {"width": 1920, "height": 1200},
                 {"width": 2560, "height": 1600},
+                {"width": 2400, "height": 1080},
+                {"width": 3200, "height": 1440},
             ],
-            "virtualRefreshRates": [60, 120],
+            "virtualRefreshRates": [60, 90, 120],
             "supportsWindowGathering": false,
             "supportsDisplayScaling": false,
             "supportsSessionDisplays": true,
@@ -581,7 +583,7 @@ mod tests {
         assert_eq!(response["supportsSessionDisplays"], true);
         assert_eq!(response["supportsVirtualDesktopResize"], true);
         assert!(!response["virtualResolutions"].as_array().unwrap().is_empty());
-        assert_eq!(response["virtualRefreshRates"], json!([60, 120]));
+        assert_eq!(response["virtualRefreshRates"], json!([60, 90, 120]));
         let body = json!({"requestId": REQUEST, "deviceId": "macos:2", "exclusive": false});
         assert_eq!(
             inventory
