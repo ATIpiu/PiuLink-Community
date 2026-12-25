@@ -58,6 +58,17 @@ pub enum PortPoolHint {
     Full,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressNatProfile {
+    pub ip: IpAddr,
+    pub kind: NatKind,
+    pub delta: i16,
+    pub anchor: SocketAddr,
+    #[serde(default)]
+    pub samples: u8,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NatProfile {
@@ -68,6 +79,8 @@ pub struct NatProfile {
     pub upnp_mapped: bool,
     #[serde(default)]
     pub v4_anchor: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub v4_egress: Vec<EgressNatProfile>,
 }
 
 pub struct ProbeResult {
@@ -121,6 +134,45 @@ impl ProbeResult {
         self.profile.v4_delta = delta_or_zero(kind, delta);
         self.profile.v4_port_hint = hint;
         self.profile.v4_anchor = anchor;
+        if kind == NatKind::MultiWan {
+            if let Some(entry) = self
+                .profile
+                .v4_egress
+                .iter_mut()
+                .find(|e| e.ip == mapped.ip())
+            {
+                let mut ip_obs: Vec<SocketAddr> = observed
+                    .iter()
+                    .copied()
+                    .filter(|a| a.ip() == mapped.ip())
+                    .collect();
+                if !ip_obs.contains(&mapped) {
+                    ip_obs.push(mapped);
+                }
+                let s2_for_ip = self.v4_s2_mapped.filter(|a| a.ip() == mapped.ip());
+                let (ip_kind, ip_delta, _) = classify_v4_nat_with_distinct_ips(
+                    local,
+                    &ip_obs,
+                    s2_for_ip,
+                    None,
+                    distinct_stun_ip && ip_obs.len() >= 2,
+                );
+                let ip_anchor = compute_v4_anchor(ip_kind, ip_delta, &ip_obs, s2_for_ip, None)
+                    .unwrap_or(mapped);
+                entry.kind = ip_kind;
+                entry.delta = delta_or_zero(ip_kind, ip_delta);
+                entry.anchor = ip_anchor;
+                entry.samples = entry.samples.saturating_add(1);
+            } else if self.profile.v4_egress.len() < 4 {
+                self.profile.v4_egress.push(EgressNatProfile {
+                    ip: mapped.ip(),
+                    kind: NatKind::Unknown,
+                    delta: 0,
+                    anchor: mapped,
+                    samples: 1,
+                });
+            }
+        }
     }
 }
 
@@ -601,10 +653,11 @@ pub async fn probe_nat_profile_with_deadline(
     let mut first_replied_stun: Option<SocketAddr> = None;
     let mut v4_samples: usize = 0;
     let mut v4_s2_mapped: Option<SocketAddr> = None;
-    let (v4_sock, v4_iface, v4_local, v4_srflx, v4_kind, v4_delta, v4_port_hint, v4_anchor) =
+    let (v4_sock, v4_iface, v4_local, v4_srflx, v4_kind, v4_delta, v4_port_hint, v4_anchor, v4_egress) =
         if let Some((sock, iface, local, batch, s2_mapped)) = chosen_v4 {
             v4_s2_mapped = s2_mapped;
             let mut observed: Vec<SocketAddr> = Vec::new();
+            let mut target_mapped_pairs: Vec<(SocketAddr, SocketAddr)> = Vec::new();
             let mut replied_stun_ips: HashSet<IpAddr> = HashSet::new();
             for (idx, mapped_opt) in batch.into_iter().enumerate() {
                 if let Some(mapped) = mapped_opt {
@@ -614,6 +667,7 @@ pub async fn probe_nat_profile_with_deadline(
                             first_replied_stun = Some(*target);
                         }
                         replied_stun_ips.insert(target.ip());
+                        target_mapped_pairs.push((*target, mapped));
                     }
                 }
             }
@@ -626,12 +680,33 @@ pub async fn probe_nat_profile_with_deadline(
                 v4_upnp.as_ref(),
                 has_multi_ip_stun,
             );
-            let anchor = compute_v4_anchor(kind, delta, &observed, s2_mapped, v4_upnp.as_ref());
+            let egress = if kind == NatKind::MultiWan {
+                classify_v4_egress_profiles(local, &target_mapped_pairs, s2_mapped)
+            } else {
+                Vec::new()
+            };
+            let anchor = if kind == NatKind::MultiWan {
+                egress
+                    .first()
+                    .map(|e| e.anchor)
+                    .or_else(|| compute_v4_anchor(kind, delta, &observed, s2_mapped, v4_upnp.as_ref()))
+            } else {
+                compute_v4_anchor(kind, delta, &observed, s2_mapped, v4_upnp.as_ref())
+            };
             let mut unique_srflx = Vec::new();
             let mut seen = HashSet::new();
             if let Some(ref u) = v4_upnp {
                 if seen.insert(u.external) {
                     unique_srflx.push(u.external);
+                }
+            }
+            if kind == NatKind::MultiWan {
+                // Place one representative anchor per unique egress IP first so secondary WAN
+                // IPs are never pushed behind duplicate ports from the primary WAN IP.
+                for e in &egress {
+                    if seen.insert(e.anchor) {
+                        unique_srflx.push(e.anchor);
+                    }
                 }
             }
             for addr in observed {
@@ -655,6 +730,7 @@ pub async fn probe_nat_profile_with_deadline(
                 delta,
                 hint,
                 anchor,
+                egress,
             )
         } else {
             (
@@ -666,6 +742,7 @@ pub async fn probe_nat_profile_with_deadline(
                 0,
                 PortPoolHint::Full,
                 None,
+                Vec::new(),
             )
         };
 
@@ -685,6 +762,7 @@ pub async fn probe_nat_profile_with_deadline(
             v6_reachable,
             upnp_mapped,
             v4_anchor,
+            v4_egress,
         },
         v4_sock,
         v4_iface,
@@ -755,7 +833,58 @@ pub fn classify_v4_nat(
     classify_v4_nat_with_distinct_ips(local, observed, s2_mapped, upnp, true)
 }
 
-pub fn classify_v4_nat_with_distinct_ips(
+pub fn classify_v4_egress_profiles(
+    local: SocketAddr,
+    target_mapped_pairs: &[(SocketAddr, SocketAddr)],
+    s2_mapped: Option<SocketAddr>,
+) -> Vec<EgressNatProfile> {
+    let mut order: Vec<IpAddr> = Vec::new();
+    let mut buckets: HashMap<IpAddr, (Vec<SocketAddr>, HashSet<IpAddr>)> = HashMap::new();
+    for &(target, mapped) in target_mapped_pairs {
+        let entry = buckets.entry(mapped.ip()).or_insert_with(|| {
+            order.push(mapped.ip());
+            (Vec::new(), HashSet::new())
+        });
+        entry.0.push(mapped);
+        entry.1.insert(target.ip());
+    }
+    if let Some(s2) = s2_mapped {
+        if !buckets.contains_key(&s2.ip()) {
+            order.push(s2.ip());
+            buckets.insert(s2.ip(), (vec![s2], HashSet::new()));
+        }
+    }
+    let mut out = Vec::new();
+    for ip in order.into_iter().take(4) {
+        let Some((ip_obs, stun_ips)) = buckets.remove(&ip) else {
+            continue;
+        };
+        let s2_for_ip = s2_mapped.filter(|a| a.ip() == ip);
+        let (ip_kind, ip_delta, _) = classify_v4_nat_with_distinct_ips(
+            local,
+            &ip_obs,
+            s2_for_ip,
+            None,
+            stun_ips.len() >= 2,
+        );
+        let Some(anchor) = compute_v4_anchor(ip_kind, ip_delta, &ip_obs, s2_for_ip, None)
+            .or_else(|| ip_obs.first().copied())
+        else {
+            continue;
+        };
+        let samples = ip_obs.len().min(u8::MAX as usize) as u8;
+        out.push(EgressNatProfile {
+            ip,
+            kind: ip_kind,
+            delta: delta_or_zero(ip_kind, ip_delta),
+            anchor,
+            samples,
+        });
+    }
+    out
+}
+
+fn classify_v4_nat_with_distinct_ips(
     local: SocketAddr,
     observed: &[SocketAddr],
     s2_mapped: Option<SocketAddr>,
@@ -1303,6 +1432,7 @@ mod tests {
                 v6_reachable: false,
                 upnp_mapped: false,
                 v4_anchor: None,
+                v4_egress: Vec::new(),
             },
             v4_sock: None,
             v4_iface: None,
@@ -1332,6 +1462,7 @@ mod tests {
                 v6_reachable: false,
                 upnp_mapped: false,
                 v4_anchor: None,
+                v4_egress: Vec::new(),
             },
             v4_sock: None,
             v4_iface: None,

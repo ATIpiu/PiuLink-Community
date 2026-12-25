@@ -8,7 +8,7 @@ use crate::{
 };
 use rand::{seq::SliceRandom, SeedableRng};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
@@ -102,9 +102,21 @@ pub(super) fn all_v4_srflx(cands: &[SignalCandidate]) -> Vec<SocketAddr> {
         .collect();
     filtered.sort_by(|a, b| b.pri.cmp(&a.pri));
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for c in filtered {
-        if seen.insert(c.addr) {
+    let mut seen_ips = HashSet::new();
+    let mut seen_addrs = HashSet::new();
+    // Pass 1: guarantee at least one highest-priority candidate per unique IP (up to 4 IPs)
+    // so multiple ports on a primary WAN IP never evict a secondary MultiWan IP.
+    for c in &filtered {
+        if seen_ips.insert(c.addr.ip()) && seen_addrs.insert(c.addr) {
+            out.push(c.addr);
+            if out.len() >= 4 {
+                return out;
+            }
+        }
+    }
+    // Pass 2: fill any remaining slots with additional distinct (ip, port) entries.
+    for c in &filtered {
+        if seen_addrs.insert(c.addr) {
             out.push(c.addr);
             if out.len() >= 4 {
                 break;
@@ -433,6 +445,43 @@ pub(super) fn launch_birthday_side(
     started: Instant,
     crypto: &PunchCrypto,
 ) {
+    launch_birthday_side_with_opts(
+        role,
+        factory,
+        probe,
+        remote_nat,
+        peer_srflx_list,
+        start_after_ms,
+        spray_sockets,
+        probe_count,
+        prior_consumed_ports,
+        pool,
+        tasks,
+        started,
+        crypto,
+        false,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn launch_birthday_side_with_opts(
+    role: Role,
+    factory: &dyn UdpSocketFactory,
+    probe: &ProbeResult,
+    remote_nat: &NatProfile,
+    peer_srflx_list: Vec<SocketAddr>,
+    start_after_ms: u64,
+    spray_sockets: usize,
+    probe_count: usize,
+    prior_consumed_ports: i32,
+    pool: &mut SocketPool,
+    tasks: &mut Vec<JoinHandle<()>>,
+    started: Instant,
+    crypto: &PunchCrypto,
+    swap_roles: bool,
+    gentle_pacing: bool,
+) {
     let Some(&target) = peer_srflx_list.first() else {
         return;
     };
@@ -575,15 +624,23 @@ pub(super) fn launch_birthday_side(
     // - If one side is SymHard and the other is EasySym, SymHard MUST act as hard (multi-socket)
     //   targeting EasySym's predicted delta ports, while EasySym sprays from 1 socket.
     // - If one side is MultiWan/Unknown and the other is Cone/Open, MultiWan/Unknown acts as hard.
-    // - If both are the same class, Host acts as hard.
-    let act_as_hard = is_hard_birthday_side(role, probe.profile.v4_kind, remote_nat.v4_kind);
+    // - On Stage 3 escalation (`swap_roles`), invert the roles for asymmetric pairs so if the
+    //   first direction hit anti-flood / conntrack blackholing or asymmetric filtering, the
+    //   reverse direction gets a clean attempt.
+    let base_hard = is_hard_birthday_side(role, probe.profile.v4_kind, remote_nat.v4_kind);
+    let act_as_hard = if swap_roles { !base_hard } else { base_hard };
 
     if act_as_hard {
         let Some(ref iface) = probe.v4_iface else {
             return;
         };
+        let effective_spray = if gentle_pacing {
+            spray_sockets.min(48)
+        } else {
+            spray_sockets
+        };
         let n = compute_hard_socket_count(
-            spray_sockets,
+            effective_spray,
             local_sym,
             remote_sym,
             local_easy,
@@ -609,7 +666,21 @@ pub(super) fn launch_birthday_side(
         }
         let crypto = crypto.clone();
         let pkts_per_dst: usize = if target_addrs.len() <= 4 { 2 } else { 1 };
-        let keepalive_interval_ms: u64 = 220;
+        let keepalive_interval_ms: u64 = if gentle_pacing { 300 } else { 220 };
+        let pkt_div: u64 = if gentle_pacing { 1 } else { 2 };
+        let mut warmup_ips: Vec<SocketAddr> = Vec::new();
+        let mut seen_warmup = HashSet::new();
+        for &addr in &target_addrs {
+            if seen_warmup.insert(addr.ip()) {
+                warmup_ips.push(addr);
+                if warmup_ips.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        if warmup_ips.is_empty() {
+            warmup_ips.push(target_addrs[0]);
+        }
         // Keep the persistent socket pool alive across the entire multi-round scan window (~13s).
         let keepalive_rounds: usize = if is_sim { 24 } else { 60 };
         tasks.push(tokio::spawn(async move {
@@ -621,7 +692,7 @@ pub(super) fn launch_birthday_side(
             let mut paced_pkts = 0u64;
             // Initial wave: TTL=3 warmup across all sockets, staggered 20ms before TTL=64 real pings
             // so local router pinholes open cleanly without hitting nearby peer NATs prematurely.
-            for (_, sock) in &hard_entries {
+            for (s_i, (_, sock)) in hard_entries.iter().enumerate() {
                 let _ = sock.set_ttl_v4(3);
                 let warm = PunchFrame {
                     kind: FrameKind::Ping,
@@ -632,11 +703,12 @@ pub(super) fn launch_birthday_side(
                     send_ts_ms: started.elapsed().as_millis() as u32,
                 };
                 tx += 1;
-                let _ = sock.send_to(&warm.encode(&crypto), target_addrs[0]).await;
+                let w_dst = warmup_ips[s_i % warmup_ips.len()];
+                let _ = sock.send_to(&warm.encode(&crypto), w_dst).await;
                 let _ = sock.set_ttl_v4(64);
                 paced_pkts += 1;
                 if paced_pkts % 4 == 0 {
-                    let target_t = pace_start + Duration::from_millis(paced_pkts / 2);
+                    let target_t = pace_start + Duration::from_millis((paced_pkts * 2) / pkt_div);
                     let now = tokio::time::Instant::now();
                     if target_t > now {
                         tokio::time::sleep_until(target_t).await;
@@ -745,34 +817,77 @@ pub(super) fn launch_birthday_side(
             return;
         };
         let sock = sock.clone();
-        let target_ips: Vec<SocketAddr> = {
-            let mut out = Vec::new();
+        let mut target_ips: Vec<SocketAddr> = Vec::new();
+        let mut extra_ports_by_ip: HashMap<IpAddr, Vec<u16>> = HashMap::new();
+        {
             let mut seen = HashSet::new();
             for addr in peer_srflx_list {
                 if seen.insert(addr.ip()) {
-                    out.push(addr);
+                    target_ips.push(addr);
+                } else {
+                    extra_ports_by_ip
+                        .entry(addr.ip())
+                        .or_default()
+                        .push(addr.port());
                 }
             }
-            out
-        };
+        }
         // Multi-round non-repeating shuffled sweep: instead of stopping after a single 2s pass
         // and sitting idle for the remaining 13s, advance continuously along a unique shuffled
         // port cursor across up to 5 rounds (up to 10,240 unique ports) with a brief 120ms
         // breather every 2048 ports so campus/ONT queues stay clean.
         let total_budget = if is_sim {
             probe_count.saturating_mul(2).clamp(1024, 4096)
+        } else if gentle_pacing {
+            probe_count.saturating_mul(3).clamp(1536, 6144)
         } else {
             probe_count.saturating_mul(5).clamp(2048, 12_288)
         };
-        let per_ip_budgets = allocate_ip_budgets(total_budget, target_ips.len());
+        let per_ip_budgets = if remote_nat.v4_kind == NatKind::MultiWan && target_ips.len() >= 2 {
+            // On MultiWan peers we don't know which ISP egress IP routes to us; split evenly.
+            let even = (total_budget / target_ips.len()).max(512.min(total_budget)).min(64_512);
+            vec![even; target_ips.len()]
+        } else {
+            allocate_ip_budgets(total_budget, target_ips.len())
+        };
         let mut per_ip_ports: Vec<(IpAddr, Vec<u16>)> = Vec::with_capacity(target_ips.len());
         for (addr, ip_budget) in target_ips.iter().zip(per_ip_budgets) {
+            let mut ip_nat = remote_nat.clone();
+            if let Some(egress) = remote_nat.v4_egress.iter().find(|e| e.ip == addr.ip()) {
+                ip_nat.v4_kind = egress.kind;
+                ip_nat.v4_delta = egress.delta;
+                ip_nat.v4_anchor = Some(egress.anchor);
+            }
+            let anchor_port = ip_nat.v4_anchor.map(|a| a.port()).unwrap_or(addr.port());
             let mut ports = build_birthday_spray_ports_with_offset(
-                addr.port(),
-                remote_nat,
+                anchor_port,
+                &ip_nat,
                 ip_budget,
                 prior_consumed_ports,
             );
+            // Keep any additional observed ports on this IP with a tight ±32 neighborhood.
+            if let Some(extras) = extra_ports_by_ip.get(&addr.ip()) {
+                let mut prepend = Vec::new();
+                for &ep in extras {
+                    if !ports.contains(&ep) {
+                        prepend.push(ep);
+                    }
+                    for off in 1..=16i32 {
+                        for cand in [ep as i32 + off, ep as i32 - off] {
+                            if (1024..=65535).contains(&cand) {
+                                let p = cand as u16;
+                                if !ports.contains(&p) && !prepend.contains(&p) {
+                                    prepend.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !prepend.is_empty() {
+                    prepend.extend(ports);
+                    ports = prepend;
+                }
+            }
             if !ports.contains(&addr.port()) {
                 ports.insert(0, addr.port());
             }
@@ -825,6 +940,13 @@ pub(super) fn launch_birthday_side(
                     wave_idx += 1;
                     if let Some(step_ms) = sym_easy_lockstep_ms {
                         let target_t = pace_start + Duration::from_millis((wave_idx as u64) * step_ms);
+                        let now = tokio::time::Instant::now();
+                        if target_t > now {
+                            tokio::time::sleep_until(target_t).await;
+                        }
+                    } else if gentle_pacing {
+                        // Gentle ~500 pps pacing to bypass anti-flood / conntrack UDP rate limits.
+                        let target_t = pace_start + Duration::from_millis((wave_idx as u64) * 2);
                         let now = tokio::time::Instant::now();
                         if target_t > now {
                             tokio::time::sleep_until(target_t).await;
@@ -1190,6 +1312,7 @@ mod tests {
             v6_reachable: false,
             upnp_mapped: false,
             v4_anchor: None,
+            v4_egress: Vec::new(),
         }
     }
 

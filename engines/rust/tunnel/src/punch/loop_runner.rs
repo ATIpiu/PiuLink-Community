@@ -1,9 +1,10 @@
 use super::{
     all_v4_srflx, birthday_params, compute_dual_predict_target, compute_start_after,
     dual_predict_socket_count, has_plausible_lan, is_hard_birthday_side, is_plausible_lan_target,
-    launch_birthday_side, launch_cone_predict_sweep, launch_dual_predict_side,
-    launch_sym_easy_side, path_bonus, refresh_for_kind, FrameKind, IncomingPacket, PunchCrypto,
-    PunchFrame, PunchOptions, PunchTelemetry, SocketPool, WinResult, WonCandidate,
+    launch_birthday_side, launch_birthday_side_with_opts, launch_cone_predict_sweep,
+    launch_dual_predict_side, launch_sym_easy_side, path_bonus, refresh_for_kind, FrameKind,
+    IncomingPacket, PunchCrypto, PunchFrame, PunchOptions, PunchTelemetry, SocketPool, WinResult,
+    WonCandidate,
 };
 use crate::{
     nat_probe::{NatKind, ProbeResult},
@@ -252,7 +253,7 @@ pub(super) async fn run_punch_loop(
             abort_all(&mut spray_tasks).await;
             abort_all(&mut sig_tasks).await;
             return Err(format!(
-                "direct punch v3 timed out (local={:?}, remote={:?}, stage={}, remote_delta={:?}, remote_cands={}, rx_packets={}, rx_ping={}, rx_pong={}, rx_confirm={}, rx_ack={}, spray_sockets={})",
+                "direct punch v3 timed out (local={:?}, remote={:?}, stage={}, remote_delta={:?}, remote_cands={}, rx_packets={}, rx_ping={}, rx_pong={}, rx_confirm={}, rx_ack={}, spray_sockets={}, remote_egress={})",
                 probe.profile.v4_kind,
                 remote_hello.as_ref().map(|h| h.nat.v4_kind),
                 stage,
@@ -263,7 +264,8 @@ pub(super) async fn run_punch_loop(
                 rx_pong,
                 rx_confirm,
                 rx_ack,
-                last_spray_sockets
+                last_spray_sockets,
+                remote_hello.as_ref().map(|h| h.nat.v4_egress.len()).unwrap_or(0)
             ));
         }
 
@@ -539,7 +541,16 @@ tokio::task::yield_now().await;
                             started,
                             crypto,
                         );
-                        stage_timer = tokio::time::Instant::now() + opts.total_timeout;
+                        let now_after_s2 = tokio::time::Instant::now();
+                        let remaining_ms = deadline
+                            .saturating_duration_since(now_after_s2)
+                            .as_millis() as u64;
+                        if probe.profile.v4_kind != r_hello.nat.v4_kind && remaining_ms >= 5500 {
+                            let s2_window = (remaining_ms / 2).clamp(3500, 6500);
+                            stage_timer = now_after_s2 + Duration::from_millis(s2_window);
+                        } else {
+                            stage_timer = now_after_s2 + opts.total_timeout;
+                        }
                     } else if !opts.disable_sym_birthday
                         && !stage2_done
                         && !all_v4_srflx(&remote_cands).is_empty()
@@ -587,7 +598,16 @@ tokio::task::yield_now().await;
                             started,
                             crypto,
                         );
-                        stage_timer = tokio::time::Instant::now() + opts.total_timeout;
+                        let now_after_s2 = tokio::time::Instant::now();
+                        let remaining_ms = deadline
+                            .saturating_duration_since(now_after_s2)
+                            .as_millis() as u64;
+                        if probe.profile.v4_kind != r_hello.nat.v4_kind && remaining_ms >= 5500 {
+                            let s2_window = (remaining_ms / 2).clamp(3500, 6500);
+                            stage_timer = now_after_s2 + Duration::from_millis(s2_window);
+                        } else {
+                            stage_timer = now_after_s2 + opts.total_timeout;
+                        }
                     }
                 } else if stage == 1 && now >= stage_timer && !opts.disable_sym_birthday && !stage2_done {
                     stage = 2;
@@ -662,39 +682,72 @@ tokio::task::yield_now().await;
                             crypto,
                         );
                         stage3_done = true;
-                        stage_timer = tokio::time::Instant::now() + opts.total_timeout;
+                        let now_after_s2 = tokio::time::Instant::now();
+                        let remaining_ms = deadline
+                            .saturating_duration_since(now_after_s2)
+                            .as_millis() as u64;
+                        if probe.profile.v4_kind != r_hello.nat.v4_kind && remaining_ms >= 5500 {
+                            let s2_window = (remaining_ms / 2).clamp(3500, 6500);
+                            stage_timer = now_after_s2 + Duration::from_millis(s2_window);
+                        } else {
+                            stage_timer = now_after_s2 + opts.total_timeout;
+                        }
                     }
                 } else if stage == 2 && now >= stage_timer && !opts.disable_sym_birthday && !stage3_done {
                     stage = 3;
                     stage3_done = true;
                     abort_all(&mut spray_tasks).await;
-                    let (spray_sockets, probe_count) = birthday_params(factory.as_ref());
+                    let (max_sockets, probe_count) = birthday_params(factory.as_ref());
+                    let gentle_sockets = max_sockets.min(48);
+                    last_spray_sockets = gentle_sockets;
+                    let local_kind_s3 = probe.profile.v4_kind;
+                    let remote_kind_s3 = r_hello.nat.v4_kind;
+                    let swap_roles = local_kind_s3 != remote_kind_s3;
+                    let (local_start_after, peer_start_after) = if swap_roles {
+                        let normal_hard =
+                            is_hard_birthday_side(role, local_kind_s3, remote_kind_s3);
+                        if !normal_hard {
+                            (0, if factory.is_simulated() { 40 } else { 120 })
+                        } else {
+                            let local_wait = if factory.is_simulated() {
+                                80
+                            } else {
+                                (compute_start_after(local_sig_rtt, r_hello.signal_rtt_ms) + 180)
+                                    .min(400)
+                            };
+                            (local_wait, 0)
+                        }
+                    } else {
+                        (0, 40)
+                    };
                     let sync = StageSyncPayload {
                         stage: 3,
                         mode: SyncMode::BirthdaySpray,
-                        start_after_ms: 40,
+                        start_after_ms: peer_start_after,
                         anchor_addr: None,
                         delta: 0,
-                        spray_sockets,
+                        spray_sockets: gentle_sockets,
                         probe_count,
                         port_pool: probe.profile.v4_port_hint,
                     };
                     enqueue_stage_sync(&mut sig_tasks, sync);
-tokio::task::yield_now().await;
-                    launch_birthday_side(
+                    tokio::task::yield_now().await;
+                    launch_birthday_side_with_opts(
                         role,
                         factory.as_ref(),
                         probe,
                         &r_hello.nat,
                         all_v4_srflx(&remote_cands),
-                        0,
-                        spray_sockets,
+                        local_start_after,
+                        gentle_sockets,
                         probe_count,
                         remote_prior_consumed_ports,
                         pool,
                         &mut spray_tasks,
                         started,
                         crypto,
+                        swap_roles,
+                        true,
                     );
                     stage_timer = tokio::time::Instant::now() + opts.total_timeout;
                 }
@@ -1151,11 +1204,17 @@ tokio::task::yield_now().await;
                                 }
                             }
                             SyncMode::BirthdaySpray => {
-                                if role == Role::Host && !opts.disable_sym_birthday && !stage3_done {
+                                let is_stage3 = sync.stage >= 3;
+                                if role == Role::Host
+                                    && !opts.disable_sym_birthday
+                                    && ((is_stage3 && !stage3_done) || (!is_stage3 && !stage2_done))
+                                {
                                     abort_all(&mut spray_tasks).await;
                                     stage = sync.stage.max(2);
                                     stage2_done = true;
-                                    stage3_done = true;
+                                    if is_stage3 {
+                                        stage3_done = true;
+                                    }
                                     if let Some(ref r_hello) = remote_hello {
                                         let (max_sockets, max_probes) = birthday_params(factory.as_ref());
                                         let bounded_sockets = sync.spray_sockets.min(max_sockets);
@@ -1174,7 +1233,9 @@ tokio::task::yield_now().await;
                                         } else {
                                             0
                                         };
-                                        launch_birthday_side(
+                                        let swap_roles =
+                                            is_stage3 && probe.profile.v4_kind != r_hello.nat.v4_kind;
+                                        launch_birthday_side_with_opts(
                                             role,
                                             factory.as_ref(),
                                             probe,
@@ -1188,6 +1249,8 @@ tokio::task::yield_now().await;
                                             &mut spray_tasks,
                                             started,
                                             crypto,
+                                            swap_roles,
+                                            is_stage3,
                                         );
                                     }
                                 }

@@ -522,20 +522,60 @@ fn build_initial_candidates(probe: &ProbeResult) -> Vec<SignalCandidate> {
         id += 1;
     }
 
-    for (idx, &srflx) in probe.v4_srflx.iter().enumerate() {
-        if probe.v4_upnp.as_ref().is_some_and(|u| u.external == srflx) {
-            continue;
+    if probe.profile.v4_kind == NatKind::MultiWan {
+        // Guarantee one representative anchor per unique egress IP first, then up to 2 extra
+        // distinct ports (total SrflxV4 capped at 6) so secondary WAN IPs are never evicted.
+        let mut seen_ips = std::collections::HashSet::new();
+        let mut seen_addrs = std::collections::HashSet::new();
+        let mut emitted = 0usize;
+        for &srflx in &probe.v4_srflx {
+            if probe.v4_upnp.as_ref().is_some_and(|u| u.external == srflx) {
+                continue;
+            }
+            if seen_ips.insert(srflx.ip()) && seen_addrs.insert(srflx) {
+                cands.push(SignalCandidate {
+                    id,
+                    kind: CandidateKind::SrflxV4,
+                    addr: srflx,
+                    pri: 120u32.saturating_sub(emitted as u32),
+                });
+                id += 1;
+                emitted += 1;
+                if emitted >= 4 {
+                    break;
+                }
+            }
         }
+        for &srflx in &probe.v4_srflx {
+            if emitted >= 6 {
+                break;
+            }
+            if probe.v4_upnp.as_ref().is_some_and(|u| u.external == srflx) {
+                continue;
+            }
+            if seen_addrs.insert(srflx) {
+                cands.push(SignalCandidate {
+                    id,
+                    kind: CandidateKind::SrflxV4,
+                    addr: srflx,
+                    pri: 120u32.saturating_sub(emitted as u32),
+                });
+                id += 1;
+                emitted += 1;
+            }
+        }
+    } else if let Some(&srflx) = probe
+        .v4_srflx
+        .iter()
+        .find(|&&s| !probe.v4_upnp.as_ref().is_some_and(|u| u.external == s))
+    {
         cands.push(SignalCandidate {
             id,
             kind: CandidateKind::SrflxV4,
             addr: srflx,
-            pri: 120u32.saturating_sub(idx as u32),
+            pri: 120,
         });
         id += 1;
-        if probe.profile.v4_kind != NatKind::MultiWan {
-            break;
-        }
     }
 
     // Tailscale EndpointSTUN4LocalPort: when behind symmetric NAT, also advertise
@@ -823,6 +863,7 @@ mod tests {
                 v6_reachable: false,
                 upnp_mapped: false,
                 v4_anchor: None,
+                v4_egress: Vec::new(),
             },
             signal_rtt_ms: 20,
             candidates: Vec::new(),
