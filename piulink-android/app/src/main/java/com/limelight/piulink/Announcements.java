@@ -194,14 +194,13 @@ public final class Announcements extends LinearLayout {
         });
 
         LayoutInflater inflater = LayoutInflater.from(getContext());
-        for (Item item : visible) {
-            View row = inflater.inflate(R.layout.view_announcement_item, rows, false);
-            row.<TextView>findViewById(R.id.announcementTitle).setText(item.title);
-            row.<TextView>findViewById(R.id.announcementPreview).setText(item.body);
-            row.setOnClickListener(view -> new TouchDialog(getContext()).setTitle(item.title).setMessage(item.body)
-                    .setPositiveButton(android.R.string.ok, null).show());
-            rows.addView(row);
-        }
+        Item latest = visible.get(0);
+        View row = inflater.inflate(R.layout.view_announcement_item, rows, false);
+        row.<TextView>findViewById(R.id.announcementTitle).setText(latest.title);
+        row.<TextView>findViewById(R.id.announcementPreview).setText(latest.body);
+        row.setOnClickListener(view -> new TouchDialog(getContext()).setTitle(latest.title).setMessage(latest.body)
+                .setPositiveButton(android.R.string.ok, null).show());
+        rows.addView(row);
         setVisibility(View.VISIBLE);
     }
 

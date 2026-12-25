@@ -31,7 +31,7 @@ export function Announcements({ onDismiss }) {
         if (bytes.byteLength > 16384) return;
         const data = JSON.parse(new TextDecoder().decode(bytes));
         if (data?.version !== 1 || !Array.isArray(data.items)) return;
-        setItems(data.items.slice(0, 3).filter(item =>
+        setItems(data.items.slice(0, 1).filter(item =>
           typeof item?.title === "string" && item.title.trim() && item.title.length <= 100 &&
           typeof item.body === "string" && item.body.trim() && item.body.length <= 600
         ).map(({ title, body }) => ({

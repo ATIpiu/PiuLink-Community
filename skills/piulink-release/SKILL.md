@@ -123,7 +123,7 @@ gh release create vX.Y.Z @files -R ATIpiu/PiuLink-Community --target main --titl
 ## Step 6 — 同步公告、官网、README、夸克网盘与客服知识库
 
 1. **端内/官网发布公告（`sites/downloads/static/announcements.json`）**：
-   - 在 `items` 数组顶部新增一条 `vX.Y.Z` 公告，补齐默认简体中文、`locales.en` 与 `locales.zh-TW` 三语 `title` / `body`，写明本次更新平台、核心修复与暂未补发平台；
+   - 将 `items` 更新为最新一条 `vX.Y.Z` 公告（携带稳定 `"id": "release-X.Y.Z"`，替换旧版本发布公告，避免历史版本公告堆积多条弹出），补齐默认简体中文、`locales.en` 与 `locales.zh-TW` 三语 `title` / `body`，写明本次更新平台、核心修复与暂未补发平台；
    - 校验 JSON 合法性并单独提交推送该文件（`Publish-PublicSurfaces.ps1` 的自动暂存列表暂不包含 `announcements.json`）：
      ```powershell
      git add sites/downloads/static/announcements.json

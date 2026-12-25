@@ -3069,7 +3069,7 @@ document.addEventListener('keydown', event => {
         '</div>'
       );
     }
-    for (const item of appleAnnouncements.filter(a => !dismissed.includes(a.id)).slice(0, 3)) {
+    for (const item of appleAnnouncements.filter(a => !dismissed.includes(a.id)).slice(0, 1)) {
       parts.push(
         '<div class="p-announcement-card" role="note">' +
           '<div class="p-notice-copy">' +
@@ -3091,10 +3091,15 @@ document.addEventListener('keydown', event => {
   document.addEventListener('click', ev => {
     const dismissBtn = ev.target && ev.target.closest ? ev.target.closest('[data-apple-dismiss-ann]') : null;
     if (dismissBtn) {
-      const id = dismissBtn.getAttribute('data-apple-dismiss-ann');
+      const clickedId = dismissBtn.getAttribute('data-apple-dismiss-ann');
       const list = loadDismissed();
-      if (id && !list.includes(id)) { list.push(id); saveDismissed(list); }
-      if (id) msg('dismiss-announcement', { id });
+      const idsToDismiss = new Set(appleAnnouncements.map(a => a && a.id).filter(Boolean));
+      if (clickedId) idsToDismiss.add(clickedId);
+      for (const id of idsToDismiss) {
+        if (!list.includes(id)) list.push(id);
+        msg('dismiss-announcement', { id });
+      }
+      saveDismissed(list);
       repaintHome();
       return;
     }

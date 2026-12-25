@@ -2,6 +2,7 @@
   "version": 1,
   "items": [
     {
+      "id": "release-0.7.6",
       "title": "PiuLink v0.7.6 已发布（HUD 分辨率同步与左上角优化、全量审计安全加固、AI 诊断 CLI 升级）",
       "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.6：修复客户端改分辨率后 HUD 仍显示旧分辨率及热切屏编码分辨率不同步问题，并将 HUD 优化固定至窗口正左上角；完成 v0.7.3–v0.7.5 全量代码审计全部 P1/P2/P3 修复（含 1024 分片防重放窗口、RTSP/Legacy 加密加固、Windows DACL/TOCTOU 与 MSI 防回滚、macOS AV1 能力回退与 10-bit HDR、Android 传输防泄漏与暂隐藏手机被控端入口、Linux 全色域解码、Rendezvous 限流安全）；升级 piulink / piulink-host AI 诊断命令与内置诊断 Skill。iOS 与 HarmonyOS 暂保持 0.7.1 / 0.7.2，将在后续补发。",
       "locales": {
@@ -12,48 +13,6 @@
         "zh-TW": {
           "title": "PiuLink v0.7.6 已發布（HUD 解析度同步與左上角最佳化、全量審計安全加固、AI 診斷 CLI 升級）",
           "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.6：修復用戶端變更解析度後 HUD 仍顯示舊解析度與熱切螢幕編碼解析度不同步問題，並將 HUD 最佳化固定至視窗正左上角；完成 v0.7.3–v0.7.5 全量程式碼審計全部 P1/P2/P3 修復（含 1024 分片防重放視窗、RTSP/Legacy 加密加固、Windows DACL/TOCTOU 與 MSI 防回滾、macOS AV1 能力回退與 10-bit HDR、Android 傳輸防洩漏並暫隱藏手機被控端入口、Linux 全色域解碼、Rendezvous 限流安全）；升級 piulink / piulink-host AI 診斷命令與內建診斷 Skill。iOS 與 HarmonyOS 暫保持 0.7.1 / 0.7.2，將於後續補發。"
-        }
-      }
-    },
-    {
-      "title": "PiuLink v0.7.5 已发布（macOS 闪退、声音卡顿/电流音、双鼠标与分辨率降级修复）",
-      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.5：修复 macOS 控制端 H.264 协商落空与 VideoToolbox 异步恢复死循环（T#111）；修复 Windows 被控端 100 Hz 声音卡顿/电流音与双鼠标重影（T#108）；修复双屏独显隔离分辨率打回 1366×768（T#107）；修复 Windows 缺少 HEVC/AV1 解码器自动切 H.264 报 403；优化锁屏唤醒、帧率计时精度及应用内增量更新 CDN 加速。iOS 与 HarmonyOS 暂保持 0.7.1 / 0.7.2，将在后续补发。可前往官网或 GitHub Releases 下载更新。",
-      "locales": {
-        "en": {
-          "title": "PiuLink v0.7.5 Released (macOS Crash, Audio Stutter, Dual Cursor & Display Fixes)",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.5: fixes macOS H.264 codec negotiation and VideoToolbox async recovery loop (T#111), fixes Windows host 100 Hz audio stutter/crackling and dual cursor ghosting (T#108), prevents dual-monitor exclusive isolation from dropping resolution to 1366x768 (T#107), fixes 403 on automatic H.264 fallback when HEVC/AV1 decoders are missing, and improves lock-screen wake, frame timer precision, and in-app incremental update CDN speed. iOS and HarmonyOS remain at 0.7.1 / 0.7.2 for now. Download from the official site or GitHub Releases."
-        },
-        "zh-TW": {
-          "title": "PiuLink v0.7.5 已發布（macOS 閃退、聲音卡頓/電流音、雙滑鼠與解析度降級修復）",
-          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.5：修復 macOS 控制端 H.264 協商落空與 VideoToolbox 非同步恢復死迴圈（T#111）；修復 Windows 被控端 100 Hz 聲音卡頓/電流音與雙滑鼠重影（T#108）；修復雙螢幕獨顯隔離解析度打回 1366×768（T#107）；修復 Windows 缺少 HEVC/AV1 解碼器自動切 H.264 報 403；最佳化鎖屏喚醒、影格率計時精度與應用內增量更新 CDN 加速。iOS 與 HarmonyOS 暫保持 0.7.1 / 0.7.2，將於後續補發。可前往官網或 GitHub Releases 下載更新。"
-        }
-      }
-    },
-    {
-      "title": "PiuLink v0.7.4 已发布（双栈 48011、防火墙互通与跨代升级清理修复）",
-      "body": "Windows（x64）、Android（Universal）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.4：修复 Windows 双栈 48011 监听与 proof.key 校验、放通全网络配置文件防火墙规则、修复跨代升级/卸载残留清理与 Linux sudo 升级服务接管，并统一清理历史更新包缓存。iOS 与 HarmonyOS 暂保持 0.7.1 / 0.7.2，将在后续补发。可前往官网或 GitHub Releases 下载更新。",
-      "locales": {
-        "en": {
-          "title": "PiuLink v0.7.4 Released (Dual-Stack 48011, Firewall & Upgrade Cleanup Fixes)",
-          "body": "Windows (x64), Android (Universal), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.4: fixes Windows dual-stack 48011 listener and proof.key verification, enables firewall rules across all network profiles, improves cross-generation upgrade/uninstall cleanup and Linux sudo service handoff, and prunes stale update caches. iOS and HarmonyOS remain at 0.7.1 / 0.7.2 for now. Download from the official site or GitHub Releases."
-        },
-        "zh-TW": {
-          "title": "PiuLink v0.7.4 已發布（雙棧 48011、防火牆互通與跨代升級清理修復）",
-          "body": "Windows（x64）、Android（Universal）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.4：修復 Windows 雙棧 48011 監聽與 proof.key 校驗、放通全網路設定檔防火牆規則、修復跨代升級/卸載殘留清理與 Linux sudo 升級服務接管，並統一清理歷史更新套件快取。iOS 與 HarmonyOS 暫保持 0.7.1 / 0.7.2，將於後續補發。可前往官網或 GitHub Releases 下載更新。"
-        }
-      }
-    },
-    {
-      "title": "PiuLink v0.7.3 已发布（新增 Android 手机被控端与全端安全稳定性修复）",
-      "body": "Windows（x64）、macOS（Apple Silicon + Intel x64）、Android（Universal + arm64-v8a）与 Linux（amd64）已更新至 0.7.3：新增实验性 Android 手机被控端（Phone Host，支持无障碍触控与桌面投屏），合入 B314–B322 跨平台设置/传输/虚拟按键修复以及社区审查与多项 P0 安全稳定性加固。iOS 与 HarmonyOS 将在后续单独补发。可前往官网或 GitHub Releases 下载更新。",
-      "locales": {
-        "en": {
-          "title": "PiuLink v0.7.3 Released (Android Phone Host & Cross-Platform Fixes)",
-          "body": "Windows (x64), macOS (Apple Silicon + Intel x64), Android (Universal + arm64-v8a), and Linux (amd64) are updated to 0.7.3: adds experimental Android Phone Host support, B314–B322 cross-platform settings/transfer/virtual-key improvements, and community-review P0 security & stability fixes. iOS and HarmonyOS builds will follow separately. Download from the official site or GitHub Releases."
-        },
-        "zh-TW": {
-          "title": "PiuLink v0.7.3 已發布（新增 Android 手機被控端與全端安全穩定性修復）",
-          "body": "Windows（x64）、macOS（Apple Silicon + Intel x64）、Android（Universal + arm64-v8a）與 Linux（amd64）已更新至 0.7.3：新增實驗性 Android 手機被控端（Phone Host，支援無障礙觸控與桌面投屏），合入 B314–B322 跨平台設定/傳輸/虛擬按鍵修復以及社群審查與多項 P0 安全穩定性加固。iOS 與 HarmonyOS 將於後續單獨補發。可前往官網或 GitHub Releases 下載更新。"
         }
       }
     }

@@ -1001,7 +1001,7 @@ pub(super) fn render_script_wiring() -> String {
           `</div>`
         );
       }}
-      for (const item of (state.announcements || []).slice(0, 3)) {{
+      for (const item of (state.announcements || []).slice(0, 1)) {{
         const id = escHtml(item.id);
         parts.push(
           `<div class="p-announcement-card" role="note">` +
@@ -1022,11 +1022,17 @@ pub(super) fn render_script_wiring() -> String {
       stack.style.display = 'flex';
       stack.querySelectorAll('[data-dismiss-ann]').forEach((btn) => {{
         btn.addEventListener('click', async () => {{
-          const id = btn.getAttribute('data-dismiss-ann');
+          const clickedId = btn.getAttribute('data-dismiss-ann');
+          const ids = Array.from(new Set([
+            ...(state.announcements || []).map((a) => a && a.id).filter(Boolean),
+            ...(clickedId ? [clickedId] : []),
+          ]));
           btn.disabled = true;
           try {{
-            await api('notices/dismiss', {{ id }});
-            state.announcements = state.announcements.filter((a) => a.id !== id);
+            for (const id of ids) {{
+              await api('notices/dismiss', {{ id }});
+            }}
+            state.announcements = [];
             render();
           }} catch (e) {{
             btn.disabled = false;

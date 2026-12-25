@@ -228,12 +228,27 @@ struct PcListPageV2 {
   }
 
   private async dismissAnnouncementItem(id: string): Promise<void> {
-    this.announcements = this.announcements.filter((it) => it.id !== id);
+    const idsToDismiss: string[] = [];
+    for (const item of this.announcements) {
+      if (item.id && !idsToDismiss.includes(item.id)) {
+        idsToDismiss.push(item.id);
+      }
+    }
+    if (id && !idsToDismiss.includes(id)) {
+      idsToDismiss.push(id);
+    }
+    this.announcements = [];
     try {
       const dismissedRaw = await PreferencesUtil.get<string>('dismissed_announcement_ids', '[]');
       const dismissed: string[] = JSON.parse(dismissedRaw || '[]') as string[];
-      if (!dismissed.includes(id)) {
-        dismissed.push(id);
+      let changed = false;
+      for (const itemId of idsToDismiss) {
+        if (!dismissed.includes(itemId)) {
+          dismissed.push(itemId);
+          changed = true;
+        }
+      }
+      if (changed) {
         await PreferencesUtil.put('dismissed_announcement_ids', JSON.stringify(dismissed));
       }
     } catch (_) {
@@ -291,7 +306,7 @@ struct PcListPageV2 {
           .border({ width: 1, color: this.isDarkMode ? '#304673' : '#C9D7FA' })
         }
 
-        ForEach(this.announcements.slice(0, 3), (item: AnnouncementItem) => {
+        ForEach(this.announcements.slice(0, 1), (item: AnnouncementItem) => {
           Row({ space: 10 }) {
             Column({ space: 2 }) {
               Text(item.title)

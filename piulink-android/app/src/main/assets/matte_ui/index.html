@@ -1941,9 +1941,13 @@ window.onUpdateAvailable = function(jsonStr) {
 };
 
 function dismissAnnouncement(id) {
-  state.announcements = state.announcements.filter(x => x.id !== id);
+  const ids = new Set((Array.isArray(state.announcements) ? state.announcements : []).map(x => x && x.id).filter(Boolean));
+  if (id) ids.add(id);
+  state.announcements = [];
   renderHome();
-  if (native() && native().dismissAnnouncement) native().dismissAnnouncement(id);
+  if (native() && native().dismissAnnouncement) {
+    for (const itemId of ids) native().dismissAnnouncement(itemId);
+  }
 }
 
 function skipUpdateVersion(ver) {
@@ -1975,7 +1979,7 @@ function noticesBannerHtml() {
         </div>
       </div>`;
   }
-  for (const item of anns.slice(0, 3)) {
+  for (const item of anns.slice(0, 1)) {
     html += `
       <div class="p-announcement-card" role="note">
         <div class="p-notice-copy">
