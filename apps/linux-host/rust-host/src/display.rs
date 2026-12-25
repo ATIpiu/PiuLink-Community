@@ -718,6 +718,20 @@ fn resolve_session_dbus_address() -> Option<String> {
             }
         }
     }
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        if let Some(euid) = status
+            .lines()
+            .find(|l| l.starts_with("Uid:"))
+            .and_then(|l| l.split_whitespace().nth(2))
+        {
+            if !euid.is_empty() {
+                let bus = PathBuf::from(format!("/run/user/{euid}/bus"));
+                if bus.exists() {
+                    return Some(format!("unix:path={}", bus.display()));
+                }
+            }
+        }
+    }
     None
 }
 
@@ -867,6 +881,185 @@ fn fetch_mutter_state_raw() -> Option<String> {
 }
 
 const MUTTER_SERIAL_PLACEHOLDER: &str = "__MUTTER_SERIAL__";
+
+#[derive(Debug, Clone)]
+struct MutterLiveMode {
+    id: String,
+    width: u32,
+    height: u32,
+    fps: f64,
+    is_current: bool,
+}
+
+fn parse_mutter_live_modes(raw: &str) -> BTreeMap<String, Vec<MutterLiveMode>> {
+    let mut map: BTreeMap<String, Vec<MutterLiveMode>> = BTreeMap::new();
+    let bytes = raw.as_bytes();
+    let mut idx = 0usize;
+    while let Some(rel) = raw[idx..].find("(('") {
+        let start = idx + rel + 3;
+        let Some(end_rel) = raw[start..].find('\'') else {
+            break;
+        };
+        let connector = raw[start..start + end_rel].trim().to_string();
+        idx = start + end_rel + 1;
+        let chunk_end = raw[idx..]
+            .find("(('")
+            .map(|p| idx + p)
+            .unwrap_or(bytes.len());
+        let chunk = &raw[idx..chunk_end];
+        let mut modes = Vec::new();
+        let mut mpos = 0usize;
+        while let Some(mrel) = chunk[mpos..].find("('") {
+            let mstart = mpos + mrel + 2;
+            let Some(mend_rel) = chunk[mstart..].find('\'') else {
+                break;
+            };
+            let mode_id = &chunk[mstart..mstart + mend_rel];
+            mpos = mstart + mend_rel + 1;
+            if let Some((res_part, rate_part)) = mode_id.split_once('@') {
+                if let Some((w_s, h_s)) = res_part.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>()) {
+                        let fps = rate_part
+                            .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.')
+                            .parse::<f64>()
+                            .unwrap_or(60.0);
+                        let mut after_end = chunk.len().min(mpos + 220);
+                        while after_end > mpos && !chunk.is_char_boundary(after_end) {
+                            after_end -= 1;
+                        }
+                        let is_current = chunk[mpos..after_end].contains("'is-current': <true>");
+                        modes.push(MutterLiveMode {
+                            id: mode_id.to_string(),
+                            width: w,
+                            height: h,
+                            fps,
+                            is_current,
+                        });
+                    }
+                }
+            }
+        }
+        if !modes.is_empty() {
+            map.insert(connector, modes);
+        }
+    }
+    map
+}
+
+fn resolve_mutter_mode_id<'a>(
+    modes: &'a [MutterLiveMode],
+    requested_mode_id: &str,
+) -> Option<&'a str> {
+    if let Some(exact) = modes.iter().find(|m| m.id == requested_mode_id) {
+        return Some(exact.id.as_str());
+    }
+    let (res_part, rate_part) = requested_mode_id.split_once('@')?;
+    let (w_s, h_s) = res_part.split_once('x')?;
+    let width = w_s.parse::<u32>().ok()?;
+    let height = h_s.parse::<u32>().ok()?;
+    let target_fps = rate_part
+        .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.')
+        .parse::<f64>()
+        .ok()?;
+    let mut best: Option<(&MutterLiveMode, f64)> = None;
+    for m in modes.iter().filter(|m| m.width == width && m.height == height) {
+        let diff = (m.fps - target_fps).abs();
+        if diff <= 1.5 {
+            match best {
+                Some((_, best_diff)) if diff >= best_diff => {}
+                _ => best = Some((m, diff)),
+            }
+        }
+    }
+    if let Some((m, _)) = best {
+        return Some(m.id.as_str());
+    }
+    modes
+        .iter()
+        .find(|m| m.width == width && m.height == height && m.is_current)
+        .or_else(|| modes.iter().find(|m| m.width == width && m.height == height))
+        .map(|m| m.id.as_str())
+}
+
+fn rewrite_mutter_logical_monitors_modes(
+    arg: &str,
+    live_modes: &BTreeMap<String, Vec<MutterLiveMode>>,
+) -> String {
+    if live_modes.is_empty() || !arg.contains("[('") {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = arg[cursor..].find("[('") {
+        let start = cursor + rel;
+        let conn_start = start + 3;
+        let Some(conn_end_rel) = arg[conn_start..].find("', '") else {
+            break;
+        };
+        let conn_end = conn_start + conn_end_rel;
+        let connector = &arg[conn_start..conn_end];
+        let mode_start = conn_end + 4;
+        let Some(mode_end_rel) = arg[mode_start..].find('\'') else {
+            break;
+        };
+        let mode_end = mode_start + mode_end_rel;
+        let requested_mode = &arg[mode_start..mode_end];
+
+        out.push_str(&arg[cursor..mode_start]);
+        if let Some(modes) = live_modes.get(connector) {
+            if let Some(resolved) = resolve_mutter_mode_id(modes, requested_mode) {
+                out.push_str(resolved);
+            } else {
+                out.push_str(requested_mode);
+            }
+        } else {
+            out.push_str(requested_mode);
+        }
+        cursor = mode_end;
+    }
+    out.push_str(&arg[cursor..]);
+    out
+}
+
+/// Resolves any `__MUTTER_SERIAL__` placeholder and normalizes monitor mode IDs
+/// against live `org.gnome.Mutter.DisplayConfig.GetCurrentState` output before
+/// invoking `gdbus`.
+pub fn resolve_mutter_command_args(
+    plan: &DisplayCommandPlan,
+    mutter_state_raw: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut args = plan.args.clone();
+    if plan.program != "gdbus" {
+        return Ok(args);
+    }
+    let has_placeholder = args.iter().any(|a| a.contains(MUTTER_SERIAL_PLACEHOLDER));
+    if has_placeholder {
+        let serial = mutter_state_raw
+            .and_then(parse_mutter_serial)
+            .ok_or_else(|| {
+                anyhow::anyhow!("failed to fetch current Mutter DisplayConfig serial via gdbus")
+            })?;
+        let serial_str = serial.to_string();
+        for arg in &mut args {
+            if arg.contains(MUTTER_SERIAL_PLACEHOLDER) {
+                *arg = arg.replace(MUTTER_SERIAL_PLACEHOLDER, &serial_str);
+            }
+        }
+    }
+    if args.iter().any(|a| a.contains("ApplyMonitorsConfig")) {
+        if let Some(raw) = mutter_state_raw {
+            let live_modes = parse_mutter_live_modes(raw);
+            if !live_modes.is_empty() {
+                for arg in &mut args {
+                    if arg.contains("[('") {
+                        *arg = rewrite_mutter_logical_monitors_modes(arg, &live_modes);
+                    }
+                }
+            }
+        }
+    }
+    Ok(args)
+}
 
 fn format_mutter_logical_monitors(displays: &[LinuxDisplay]) -> String {
     let mut entries = Vec::with_capacity(displays.len());
@@ -1808,20 +2001,17 @@ impl DisplayRestoreJournal {
 }
 
 fn execute_display_command(plan: &DisplayCommandPlan) -> Result<()> {
-    let mut args = plan.args.clone();
-    if plan.program == "gdbus" && args.iter().any(|a| a == MUTTER_SERIAL_PLACEHOLDER) {
-        let serial = fetch_mutter_state_raw()
-            .as_deref()
-            .and_then(parse_mutter_serial)
-            .ok_or_else(|| {
-                anyhow::anyhow!("failed to fetch current Mutter DisplayConfig serial via gdbus")
-            })?;
-        for arg in &mut args {
-            if arg == MUTTER_SERIAL_PLACEHOLDER {
-                *arg = serial.to_string();
-            }
-        }
-    }
+    let args = if plan.program == "gdbus"
+        && (plan
+            .args
+            .iter()
+            .any(|a| a.contains(MUTTER_SERIAL_PLACEHOLDER))
+            || plan.args.iter().any(|a| a.contains("ApplyMonitorsConfig")))
+    {
+        resolve_mutter_command_args(plan, fetch_mutter_state_raw().as_deref())?
+    } else {
+        plan.args.clone()
+    };
     let mut cmd = Command::new(&plan.program);
     cmd.args(&args);
     if plan.program == "gdbus" {
@@ -1839,8 +2029,9 @@ fn execute_display_command(plan: &DisplayCommandPlan) -> Result<()> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
-            "{} exited with {}: {}",
+            "{} {:?} exited with {}: {}",
             plan.program,
+            args,
             output.status,
             stderr.trim()
         );
@@ -2087,5 +2278,32 @@ mod tests {
         let fake_stat = "4242 (my (odd) process) S 1 4242 4242 0 -1 4194304 100 0 0 0 12 3 0 0 20 0 1 0 9876543 1024 10";
         assert_eq!(parse_proc_stat_starttime(fake_stat), Some(9876543));
         assert_eq!(format_lock_owner_token(4242, Some(9876543)), "4242:9876543");
+    }
+
+    #[test]
+    fn resolve_mutter_command_args_substitutes_serial_and_matches_fractional_mode_id() {
+        let disp = sample_display("HDMI-1", DisplayBackend::Mutter, false);
+        let plan = plan_mutter_apply_command(None, &[disp]).expect("mutter plan");
+        assert!(plan.args.iter().any(|a| a == MUTTER_SERIAL_PLACEHOLDER));
+
+        let fake_state = "(uint32 19, [(('HDMI-1', 'DEL', 'Dell', '0'), [('1920x1080@59.999', 1920, 1080, 59.999, 1.0, [1.0], {'is-current': <true>})], {})], [], {})";
+        let resolved = resolve_mutter_command_args(&plan, Some(fake_state)).expect("resolved args");
+        assert!(
+            !resolved.iter().any(|a| a.contains(MUTTER_SERIAL_PLACEHOLDER)),
+            "placeholder must be substituted: {resolved:?}"
+        );
+        assert!(resolved.iter().any(|a| a == "19"), "serial=19 missing: {resolved:?}");
+        assert!(
+            resolved.iter().any(|a| a.contains("'1920x1080@59.999'")),
+            "expected live fractional mode id in {resolved:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_mutter_command_args_fails_without_valid_mutter_state() {
+        let disp = sample_display("DP-1", DisplayBackend::Mutter, false);
+        let plan = plan_mutter_apply_command(None, &[disp]).expect("mutter plan");
+        assert!(resolve_mutter_command_args(&plan, None).is_err());
+        assert!(resolve_mutter_command_args(&plan, Some("malformed")).is_err());
     }
 }

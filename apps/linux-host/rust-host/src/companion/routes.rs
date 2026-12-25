@@ -1784,4 +1784,12 @@ mod tests {
         assert!(!out.contains("MIIEv"));
         assert!(out.contains("<redacted>"));
     }
+
+    #[test]
+    fn redact_diagnostic_line_handles_multibyte_utf8_whitespace() {
+        let line = "token=\u{3000}abc bearer \u{3000}xyz 中文secret=我的密码";
+        let out = redact_diagnostic_line(line);
+        assert!(!out.contains("我的密码"));
+        assert!(out.contains("<redacted>"));
+    }
 }

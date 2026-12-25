@@ -778,6 +778,25 @@ fn handle_install_user(bin_dir: Option<&Path>, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+fn redact_invite_status_json(
+    invite: &piulink_linux_host::invite::InviteStatusReport,
+) -> serde_json::Value {
+    let redacted_link = invite
+        .link
+        .as_deref()
+        .map(|url| url.split('#').next().unwrap_or(url));
+    serde_json::json!({
+        "enabled": invite.enabled,
+        "allowPublicDirect": invite.allow_public_direct,
+        "serviceUrl": invite.service_url,
+        "serviceUrls": invite.service_urls,
+        "hasActiveLink": invite.link.is_some(),
+        "link": redacted_link,
+        "httpPort": invite.http_port,
+        "customPort": invite.custom_port,
+    })
+}
+
 pub(crate) fn build_status_json(
     paths: &XdgPaths,
     store: &HostStateStore,
@@ -801,7 +820,7 @@ pub(crate) fn build_status_json(
         "customPort": data.custom_port,
         "derivedPorts": data.derived_ports(),
         "restartRequired": data.restart_required(),
-        "invite": invite,
+        "invite": redact_invite_status_json(&invite),
         "pairedDevices": data.devices.len(),
         "displayCount": displays.len(),
         "pendingDisplayRecovery": journal.load_pending().is_some(),
@@ -912,7 +931,7 @@ pub(crate) fn build_mic_status_json(paths: &XdgPaths) -> Result<serde_json::Valu
 }
 
 pub(crate) fn build_invite_status_json(store: &HostStateStore) -> serde_json::Value {
-    serde_json::to_value(InviteManager::status(store)).unwrap_or_else(|_| serde_json::json!({}))
+    redact_invite_status_json(&InviteManager::status(store))
 }
 
 pub(crate) fn build_unlock_plan_json(session_override: Option<&str>) -> Result<serde_json::Value> {

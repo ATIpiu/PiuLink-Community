@@ -90,6 +90,7 @@ fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(FramingMode
             return Ok(Some((FramingMode::Newline, trimmed.to_string())));
         }
 
+        let mut saw_blank_line = false;
         for _ in 0..MAX_MCP_HEADER_LINES {
             let Some(hdr_line) = read_bounded_line(reader, 4096)? else {
                 return Err(io::Error::new(
@@ -99,6 +100,7 @@ fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(FramingMode
             };
             let hdr_trimmed = hdr_line.trim();
             if hdr_trimmed.is_empty() {
+                saw_blank_line = true;
                 break;
             }
             if let Some((k, v)) = hdr_trimmed.split_once(':') {
@@ -106,6 +108,12 @@ fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(FramingMode
                     content_length = v.trim().parse::<usize>().ok();
                 }
             }
+        }
+        if !saw_blank_line {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "MCP frame exceeded maximum header lines without blank separator",
+            ));
         }
 
         let Some(len) = content_length else {
@@ -631,5 +639,68 @@ mod tests {
 
         assert!(read_next_frame(&mut reader).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_status_and_invite_status_redact_live_invite_secret() {
+        let (dir, paths, mut store, sunshine) = make_test_env();
+        store
+            .set_access_password_hash(Some("deadbeef".to_string()))
+            .unwrap();
+        store.set_allow_public_direct(true).unwrap();
+        let (raw_link, _reg) =
+            piulink_linux_host::invite::InviteManager::enable(&mut store).unwrap();
+        let secret_fragment = raw_link
+            .split_once('#')
+            .map(|(_, frag)| frag)
+            .expect("invite fragment");
+        assert!(!secret_fragment.is_empty());
+
+        let ctx = McpContext {
+            paths: &paths,
+            store: &store,
+            sunshine: &sunshine,
+            companion_port: 48011,
+        };
+        for tool in ["piulink_host_status", "piulink_host_invite_status"] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": tool,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": {} }
+            });
+            let resp = handle_jsonrpc_message(&req.to_string(), &ctx).expect("response");
+            let serialized = serde_json::to_string(&resp).unwrap();
+            assert!(
+                !serialized.contains(secret_fragment),
+                "{tool} leaked invite secret fragment"
+            );
+            assert!(
+                !serialized.contains('#'),
+                "{tool} leaked raw invite URL fragment: {serialized}"
+            );
+            let sc = &resp["result"]["structuredContent"];
+            let invite_obj = if tool == "piulink_host_status" {
+                &sc["invite"]
+            } else {
+                sc
+            };
+            assert_eq!(invite_obj["hasActiveLink"], true);
+            assert_eq!(invite_obj["enabled"], true);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_rejects_excessive_headers_without_blank_separator() {
+        let mut payload = String::from("Content-Length: 2\r\n");
+        for i in 0..=MAX_MCP_HEADER_LINES {
+            payload.push_str(&format!("X-Extra-{i}: value\r\n"));
+        }
+        payload.push_str("\r\n{}");
+        let mut reader = BufReader::new(Cursor::new(payload.into_bytes()));
+        let err = read_next_frame(&mut reader).expect_err("expected header limit error");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
 }
