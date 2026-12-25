@@ -179,6 +179,7 @@ pub async fn rendezvous_v3_with_deps(
         nat: probe.profile.clone(),
         signal_rtt_ms: 40,
         candidates: local_cands.clone(),
+        stage3_swap: true,
     };
     let ack = match sig.send_hello(&hello).await {
         Ok(ack) => ack,
@@ -867,6 +868,7 @@ mod tests {
             },
             signal_rtt_ms: 20,
             candidates: Vec::new(),
+            stage3_swap: false,
         })
         .unwrap();
         let hello_env = SignalEnvelope::sign(&key, id, Role::Host, 1, "hello", hello_body);

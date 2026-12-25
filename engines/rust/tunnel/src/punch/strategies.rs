@@ -667,7 +667,6 @@ pub(super) fn launch_birthday_side_with_opts(
         let crypto = crypto.clone();
         let pkts_per_dst: usize = if target_addrs.len() <= 4 { 2 } else { 1 };
         let keepalive_interval_ms: u64 = if gentle_pacing { 300 } else { 220 };
-        let pkt_div: u64 = if gentle_pacing { 1 } else { 2 };
         let mut warmup_ips: Vec<SocketAddr> = Vec::new();
         let mut seen_warmup = HashSet::new();
         for &addr in &target_addrs {
@@ -708,7 +707,12 @@ pub(super) fn launch_birthday_side_with_opts(
                 let _ = sock.set_ttl_v4(64);
                 paced_pkts += 1;
                 if paced_pkts % 4 == 0 {
-                    let target_t = pace_start + Duration::from_millis((paced_pkts * 2) / pkt_div);
+                    let delay_ms = if gentle_pacing {
+                        paced_pkts * 2
+                    } else {
+                        paced_pkts / 2
+                    };
+                    let target_t = pace_start + Duration::from_millis(delay_ms);
                     let now = tokio::time::Instant::now();
                     if target_t > now {
                         tokio::time::sleep_until(target_t).await;
@@ -1207,6 +1211,47 @@ pub(super) fn build_hard_target_addrs_with_offset(
             addrs.push(target);
         }
         addrs
+    } else if remote_nat.v4_kind == NatKind::MultiWan && !remote_nat.v4_egress.is_empty() {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut per_ip_lists: Vec<Vec<SocketAddr>> = Vec::new();
+        for egress in &remote_nat.v4_egress {
+            if egress.kind.is_easy_sym() {
+                let mut ip_nat = remote_nat.clone();
+                ip_nat.v4_kind = egress.kind;
+                ip_nat.v4_delta = egress.delta;
+                ip_nat.v4_anchor = Some(egress.anchor);
+                let predicted = build_hard_target_addrs_with_offset(
+                    egress.anchor,
+                    vec![egress.anchor],
+                    &ip_nat,
+                    prior_consumed_ports,
+                );
+                per_ip_lists.push(predicted.into_iter().take(64).collect());
+            } else {
+                per_ip_lists.push(vec![egress.anchor]);
+            }
+        }
+        let max_len = per_ip_lists.iter().map(Vec::len).max().unwrap_or(0);
+        for idx in 0..max_len {
+            for list in &per_ip_lists {
+                if let Some(&addr) = list.get(idx) {
+                    if seen.insert(addr) {
+                        out.push(addr);
+                    }
+                }
+            }
+        }
+        for addr in peer_srflx_list {
+            if seen.insert(addr) {
+                out.push(addr);
+            }
+        }
+        if out.is_empty() {
+            vec![target]
+        } else {
+            out
+        }
     } else if peer_srflx_list.is_empty() {
         vec![target]
     } else {

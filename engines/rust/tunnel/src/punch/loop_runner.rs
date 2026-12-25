@@ -545,7 +545,12 @@ tokio::task::yield_now().await;
                         let remaining_ms = deadline
                             .saturating_duration_since(now_after_s2)
                             .as_millis() as u64;
-                        if probe.profile.v4_kind != r_hello.nat.v4_kind && remaining_ms >= 5500 {
+                        if should_enable_stage3_swap(
+                            probe.profile.v4_kind,
+                            r_hello.nat.v4_kind,
+                            r_hello.stage3_swap,
+                        ) && remaining_ms >= 5500
+                        {
                             let s2_window = (remaining_ms / 2).clamp(3500, 6500);
                             stage_timer = now_after_s2 + Duration::from_millis(s2_window);
                         } else {
@@ -598,16 +603,7 @@ tokio::task::yield_now().await;
                             started,
                             crypto,
                         );
-                        let now_after_s2 = tokio::time::Instant::now();
-                        let remaining_ms = deadline
-                            .saturating_duration_since(now_after_s2)
-                            .as_millis() as u64;
-                        if probe.profile.v4_kind != r_hello.nat.v4_kind && remaining_ms >= 5500 {
-                            let s2_window = (remaining_ms / 2).clamp(3500, 6500);
-                            stage_timer = now_after_s2 + Duration::from_millis(s2_window);
-                        } else {
-                            stage_timer = now_after_s2 + opts.total_timeout;
-                        }
+                        stage_timer = tokio::time::Instant::now() + opts.total_timeout;
                     }
                 } else if stage == 1 && now >= stage_timer && !opts.disable_sym_birthday && !stage2_done {
                     stage = 2;
@@ -682,16 +678,7 @@ tokio::task::yield_now().await;
                             crypto,
                         );
                         stage3_done = true;
-                        let now_after_s2 = tokio::time::Instant::now();
-                        let remaining_ms = deadline
-                            .saturating_duration_since(now_after_s2)
-                            .as_millis() as u64;
-                        if probe.profile.v4_kind != r_hello.nat.v4_kind && remaining_ms >= 5500 {
-                            let s2_window = (remaining_ms / 2).clamp(3500, 6500);
-                            stage_timer = now_after_s2 + Duration::from_millis(s2_window);
-                        } else {
-                            stage_timer = now_after_s2 + opts.total_timeout;
-                        }
+                        stage_timer = tokio::time::Instant::now() + opts.total_timeout;
                     }
                 } else if stage == 2 && now >= stage_timer && !opts.disable_sym_birthday && !stage3_done {
                     stage = 3;
@@ -702,7 +689,8 @@ tokio::task::yield_now().await;
                     last_spray_sockets = gentle_sockets;
                     let local_kind_s3 = probe.profile.v4_kind;
                     let remote_kind_s3 = r_hello.nat.v4_kind;
-                    let swap_roles = local_kind_s3 != remote_kind_s3;
+                    let swap_roles =
+                        should_enable_stage3_swap(local_kind_s3, remote_kind_s3, r_hello.stage3_swap);
                     let (local_start_after, peer_start_after) = if swap_roles {
                         let normal_hard =
                             is_hard_birthday_side(role, local_kind_s3, remote_kind_s3);
@@ -1233,8 +1221,12 @@ tokio::task::yield_now().await;
                                         } else {
                                             0
                                         };
-                                        let swap_roles =
-                                            is_stage3 && probe.profile.v4_kind != r_hello.nat.v4_kind;
+                                        let swap_roles = is_stage3
+                                            && should_enable_stage3_swap(
+                                                probe.profile.v4_kind,
+                                                r_hello.nat.v4_kind,
+                                                r_hello.stage3_swap,
+                                            );
                                         launch_birthday_side_with_opts(
                                             role,
                                             factory.as_ref(),
@@ -1573,6 +1565,25 @@ pub(super) fn compute_birthday_start_delays(
         };
         (local_wait, 0)
     }
+}
+
+/// Only allow Stage 3 role-swap for ambiguous `MultiWan`/`Unknown` paired with
+/// `Cone`/`Open` when the peer explicitly advertises `stage3_swap` support.
+/// True `SymHard <-> Cone` keeps the full Stage 2 birthday collision window, and
+/// older Hosts that drop Stage 3 never end up mismatched on the same role.
+pub(super) fn should_enable_stage3_swap(
+    local_kind: NatKind,
+    remote_kind: NatKind,
+    peer_supports_stage3_swap: bool,
+) -> bool {
+    if !peer_supports_stage3_swap {
+        return false;
+    }
+    let local_ambiguous = matches!(local_kind, NatKind::MultiWan | NatKind::Unknown);
+    let remote_ambiguous = matches!(remote_kind, NatKind::MultiWan | NatKind::Unknown);
+    let local_stable = matches!(local_kind, NatKind::Cone | NatKind::Open);
+    let remote_stable = matches!(remote_kind, NatKind::Cone | NatKind::Open);
+    (local_ambiguous && remote_stable) || (remote_ambiguous && local_stable)
 }
 
 async fn abort_all(tasks: &mut Vec<JoinHandle<()>>) {

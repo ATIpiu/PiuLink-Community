@@ -53,6 +53,8 @@ pub struct HelloPayload {
     pub nat: NatProfile,
     pub signal_rtt_ms: u32,
     pub candidates: Vec<SignalCandidate>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stage3_swap: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
