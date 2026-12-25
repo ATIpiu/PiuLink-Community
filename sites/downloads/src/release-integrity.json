@@ -5,9 +5,9 @@
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.2/PiuLink-v0.7.2-assist-win-x64.exe": "sha256-8VkY12gtYP++SqDxuQqBihqRUwjrKkGHvnIHAFyK3DQ=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.2/PiuLink-v0.7.2-harmonyos-unsigned.hap": "sha256-SLJfIFVmmumCPwcwngBElBeRxmwMeDDoqpTjQ+dMOQw=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.3/PiuLink-v0.7.3-macos-x64-unsigned.zip": "sha256-8Wz5M/81XGbt66BOTanwH3lOSpPeUYTrjUE4B0xOOCQ=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.8/PiuLink-v0.7.8-android-arm64-v8a.apk": "sha256-Ic+fsRU6J7b50ieI08KJ1TG1K3tEGr0eQX2Flxcm/ao=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.8/PiuLink-v0.7.8-android-universal.apk": "sha256-chPl69w0sqE5iG7onoCvUnOfbHsp4EXdUiHICq/HfZw=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.8/PiuLink-v0.7.8-linux-amd64.deb": "sha256-Y7js5QJZs54mlyGCii3gGq53i1EcjO3G0JAsHXAfn+4=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.8/PiuLink-v0.7.8-macos-arm64-unsigned.zip": "sha256-4Z+wx2q5V86fLTAbfgKxRy/kNuYEY4rvz9MLxDzcFj4=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.8/PiuLink-v0.7.8-win-x64.exe": "sha256-2TNh1Q5y/hXA8xL+BqKqW1zvjvba4S4Zs55ETl8pmeI="
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.9/PiuLink-v0.7.9-android-arm64-v8a.apk": "sha256-gfxf6zyptQhELFizgwjSFtWOpD8OTwnKQ/E8Zz0mjHo=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.9/PiuLink-v0.7.9-android-universal.apk": "sha256-fHS7NgbOM0wI1d4knxgeddVbtvqFm7iP5URk+prwoBI=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.9/PiuLink-v0.7.9-linux-amd64.deb": "sha256-sYZo9GX+O3Y5rMGn5diTMiJyU9B1j6lHT8jRVkVovJc=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.9/PiuLink-v0.7.9-macos-arm64-unsigned.zip": "sha256-RD6361lxKDvQQuLz9lIjNYdOJWQbWT2nxqeJONt+hG4=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/v0.7.9/PiuLink-v0.7.9-win-x64.exe": "sha256-8axEE0F4Z/ZzEn6Jr1D7kmIyGGJQ34o9avXUYbItrtU="
 }
