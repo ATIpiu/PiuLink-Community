@@ -1,5 +1,68 @@
 // Included inside MainFrameViewController so the shared home can call the same
 // pairing, discovery, app-selection, stream, and file-transfer paths as UIKit.
+#import <objc/runtime.h>
+
+static const void *kPLMatteSettingsScopeAssocKey = &kPLMatteSettingsScopeAssocKey;
+
+static inline void PLComputeAlignedNativeAutoResolution(int *outWidth, int *outHeight) {
+    CGRect nativeBounds = UIScreen.mainScreen.nativeBounds;
+    int rawW = (int)llround(MAX(nativeBounds.size.width, nativeBounds.size.height));
+    int rawH = (int)llround(MIN(nativeBounds.size.width, nativeBounds.size.height));
+    // Align to 8-pixel chroma/macroblock boundary (also strictly even; preserves 720p/1080p/1440p/4K
+    // while aligning iPad 2388x1668 -> 2384x1664, 2266x1488 -> 2264x1488, 2732x2048 -> 2728x2048).
+    int w = MAX(320, MIN(8192, rawW & ~7));
+    int h = MAX(240, MIN(8192, rawH & ~7));
+    if (outWidth) *outWidth = (w >= 320) ? w : 1920;
+    if (outHeight) *outHeight = (h >= 240) ? h : 1080;
+}
+
+static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
+    NSString *clean = [uuid isKindOfClass:NSString.class]
+        ? [[uuid stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString]
+        : nil;
+    return (clean.length > 0 && clean.length <= 128 && ![clean isEqualToString:@"__global__"])
+        ? [@"PiuLink.HostStreamPrefs." stringByAppendingString:clean]
+        : nil;
+}
+
+- (NSString *)plActiveSettingsScopeHostUuid {
+    NSString *scope = objc_getAssociatedObject(self, kPLMatteSettingsScopeAssocKey);
+    if (![scope isKindOfClass:NSString.class] || !scope.length || [scope isEqualToString:@"__global__"]) {
+        return nil;
+    }
+    TemporaryHost *host = [self plWebHost:scope];
+    if (!host.uuid.length) {
+        objc_setAssociatedObject(self, kPLMatteSettingsScopeAssocKey, @"__global__", OBJC_ASSOCIATION_COPY_NONATOMIC);
+        return nil;
+    }
+    return host.uuid.lowercaseString;
+}
+
+- (void)plSetActiveSettingsScope:(id)rawScope {
+    NSString *scope = [rawScope isKindOfClass:NSString.class]
+        ? [rawScope stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        : @"__global__";
+    if (!scope.length || [scope isEqualToString:@"__global__"] || ![self plWebHost:scope]) {
+        objc_setAssociatedObject(self, kPLMatteSettingsScopeAssocKey, @"__global__", OBJC_ASSOCIATION_COPY_NONATOMIC);
+    } else {
+        objc_setAssociatedObject(self, kPLMatteSettingsScopeAssocKey, [self plWebHost:scope].uuid, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    }
+    [_plMatteWeb updateSettings:[self plWebSettings]];
+}
+
+- (void)plResetHostStreamPrefs:(id)rawUuid {
+    TemporaryHost *host = [self plWebHost:rawUuid];
+    NSString *prefsKey = PLHostStreamPrefsDefaultsKey(host.uuid ?: ([rawUuid isKindOfClass:NSString.class] ? rawUuid : nil));
+    if (prefsKey.length) {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        [defaults removeObjectForKey:prefsKey];
+        if (host.uuid.length) {
+            [defaults removeObjectForKey:[@"PiuLink.HostVideoMode." stringByAppendingString:host.uuid.lowercaseString]];
+        }
+    }
+    [_plMatteWeb updateSettings:[self plWebSettings]];
+}
+
 - (void)plApplyInterfaceStyle {
     UIUserInterfaceStyle style = PLPreferredInterfaceStyle();
     self.overrideUserInterfaceStyle = style;
@@ -58,10 +121,24 @@
     NSString *autoBitrateMode = bitrateModeVal == 1 ? @"smooth" : (bitrateModeVal == 3 ? @"quality" : @"balanced");
     NSInteger audioCfg = prefs.audioConfig.integerValue;
     NSString *audioChannel = audioCfg == 8 ? @"7.1" : (audioCfg == 6 ? @"5.1" : @"2.0");
-    NSString *resolution = [defaults boolForKey:@"PiuLink.AutoResolution"]
+    BOOL globalAutoRes = [defaults boolForKey:@"PiuLink.AutoResolution"];
+    NSInteger resW = prefs.width.integerValue;
+    NSInteger resH = prefs.height.integerValue;
+    if (resW < 320 || resH < 240) {
+        int autoW = 1920, autoH = 1080;
+        PLComputeAlignedNativeAutoResolution(&autoW, &autoH);
+        resW = autoW;
+        resH = autoH;
+    } else {
+        resW &= ~1;
+        resH &= ~1;
+    }
+    NSString *resolution = globalAutoRes
         ? @"auto"
-        : [NSString stringWithFormat:@"%@x%@", prefs.width, prefs.height];
-    return @{
+        : [NSString stringWithFormat:@"%ldx%ld", (long)resW, (long)resH];
+    NSMutableDictionary *result = [@{
+        @"settingsScope": @"__global__",
+        @"hasHostOverrides": @NO,
         @"resolution": resolution,
         @"fps": prefs.framerate.stringValue ?: @"60",
         @"maxFps": @(UIScreen.mainScreen.maximumFramesPerSecond),
@@ -109,7 +186,35 @@
         @"transparent": @(!PLMatteSolid()),
         @"reducedMotion": @(PLMatteReducedMotion()),
         @"version": [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"",
-    };
+    } mutableCopy];
+    NSString *scopeUuid = [self plActiveSettingsScopeHostUuid];
+    NSString *hostPrefsKey = PLHostStreamPrefsDefaultsKey(scopeUuid);
+    if (scopeUuid.length && hostPrefsKey.length) {
+        TemporaryHost *scopedHost = [self plWebHost:scopeUuid];
+        result[@"settingsScope"] = scopedHost.uuid ?: scopeUuid;
+        NSDictionary *hp = [defaults dictionaryForKey:hostPrefsKey];
+        if ([hp isKindOfClass:NSDictionary.class] && hp.count > 0) {
+            result[@"hasHostOverrides"] = @YES;
+            for (NSString *k in hp) {
+                id v = hp[k];
+                if (v && ![k isEqualToString:@"width"] && ![k isEqualToString:@"height"] && ![k isEqualToString:@"autoResolution"]) {
+                    result[k] = v;
+                }
+            }
+            if ([hp[@"autoResolution"] isKindOfClass:NSNumber.class]) {
+                if ([hp[@"autoResolution"] boolValue]) {
+                    result[@"resolution"] = @"auto";
+                } else if ([hp[@"width"] isKindOfClass:NSNumber.class] && [hp[@"height"] isKindOfClass:NSNumber.class]) {
+                    result[@"resolution"] = [NSString stringWithFormat:@"%ldx%ld",
+                        (long)([hp[@"width"] integerValue] & ~1),
+                        (long)([hp[@"height"] integerValue] & ~1)];
+                }
+            } else if ([hp[@"resolution"] isKindOfClass:NSString.class]) {
+                result[@"resolution"] = hp[@"resolution"];
+            }
+        }
+    }
+    return [result copy];
 }
 
 - (void)plApplyWebPref:(NSString *)key value:(id)value {
@@ -119,6 +224,148 @@
     if (!stringValue) return;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     BOOL flag = [value isKindOfClass:NSNumber.class] ? [(NSNumber *)value boolValue] : [stringValue isEqualToString:@"true"];
+
+    // Per-host settings isolation: when a specific host scope is active in Matte Settings,
+    // persist stream/input/audio/display preferences into PiuLink.HostStreamPrefs.<uuid>
+    // without mutating global defaults or other hosts.
+    NSString *scopeUuid = [self plActiveSettingsScopeHostUuid];
+    NSString *hostPrefsKey = PLHostStreamPrefsDefaultsKey(scopeUuid);
+    BOOL isGlobalAppearanceOnly = [@[@"matte_theme", @"matte_transparent", @"matte_reduced_motion", @"list_background_timeout"] containsObject:key];
+    if (scopeUuid.length && hostPrefsKey.length && !isGlobalAppearanceOnly) {
+        NSMutableDictionary *hp = [[defaults dictionaryForKey:hostPrefsKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+        if ([key isEqualToString:@"list_resolution"]) {
+            NSString *trimmed = [stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if ([trimmed isEqualToString:@"auto"]) {
+                int autoW = 1920, autoH = 1080;
+                PLComputeAlignedNativeAutoResolution(&autoW, &autoH);
+                hp[@"autoResolution"] = @YES;
+                hp[@"resolution"] = @"auto";
+                hp[@"width"] = @(autoW);
+                hp[@"height"] = @(autoH);
+                [defaults removeObjectForKey:[@"PiuLink.HostVideoMode." stringByAppendingString:scopeUuid]];
+            } else {
+                NSArray *parts = [trimmed componentsSeparatedByString:@"x"];
+                if (parts.count != 2) return;
+                NSCharacterSet *nonDigits = [NSCharacterSet.decimalDigitCharacterSet invertedSet];
+                if ([parts[0] length] == 0 || [parts[1] length] == 0 ||
+                    [parts[0] rangeOfCharacterFromSet:nonDigits].location != NSNotFound ||
+                    [parts[1] rangeOfCharacterFromSet:nonDigits].location != NSNotFound) return;
+                NSInteger w = [parts[0] integerValue];
+                NSInteger h = [parts[1] integerValue];
+                if (w < 320 || w > 8192 || h < 240 || h > 8192 || (w % 2) != 0 || (h % 2) != 0) return;
+                hp[@"autoResolution"] = @NO;
+                hp[@"width"] = @(w);
+                hp[@"height"] = @(h);
+                hp[@"resolution"] = [NSString stringWithFormat:@"%ldx%ld", (long)w, (long)h];
+                [defaults removeObjectForKey:[@"PiuLink.HostVideoMode." stringByAppendingString:scopeUuid]];
+            }
+        } else if ([key isEqualToString:@"list_fps"]) {
+            NSInteger fpsVal = stringValue.integerValue;
+            if (fpsVal < 24 || fpsVal > 240) return;
+            hp[@"fps"] = [NSString stringWithFormat:@"%ld", (long)fpsVal];
+        } else if ([key isEqualToString:@"seekbar_bitrate_kbps"]) {
+            hp[@"bitrateKbps"] = @(MAX(500, MIN(150000, stringValue.integerValue)));
+        } else if ([key isEqualToString:@"checkbox_auto_bitrate"]) {
+            hp[@"autoBitrate"] = @(flag);
+            if (flag && ![hp[@"autoBitrateMode"] isKindOfClass:NSString.class]) hp[@"autoBitrateMode"] = @"balanced";
+        } else if ([key isEqualToString:@"list_auto_bitrate_mode"]) {
+            if (![@[@"smooth", @"balanced", @"quality"] containsObject:stringValue]) return;
+            hp[@"autoBitrateMode"] = stringValue;
+        } else if ([key isEqualToString:@"video_format"]) {
+            if (![@[@"auto", @"neverh265", @"forceh265", @"forceav1"] containsObject:stringValue]) return;
+            hp[@"videoFormat"] = stringValue;
+        } else if ([key isEqualToString:@"list_color_range"]) {
+            if (![@[@"auto", @"limited", @"full"] containsObject:stringValue]) return;
+            hp[@"colorRange"] = stringValue;
+        } else if ([key isEqualToString:@"list_audio_channel"]) {
+            if (![@[@"2.0", @"5.1", @"7.1"] containsObject:stringValue]) return;
+            hp[@"audioChannel"] = stringValue;
+        } else if ([key isEqualToString:@"checkbox_smart_display"]) {
+            hp[@"smartDisplay"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_portrait_super_screen"]) {
+            hp[@"portraitSuperScreen"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_touchscreen_trackpad"]) {
+            hp[@"trackpad"] = @(flag);
+            hp[@"absMouse"] = @(!flag);
+        } else if ([key isEqualToString:@"checkbox_absolute_mouse_mode"]) {
+            hp[@"absMouse"] = @(flag);
+            hp[@"trackpad"] = @(!flag);
+        } else if ([key isEqualToString:@"list_touchpad_pointer_speed"]) {
+            if (![@[@"0.5", @"0.75", @"1.0", @"1.25", @"1.5", @"2.0", @"3.0", @"4.0"] containsObject:stringValue]) return;
+            hp[@"touchpadSpeed"] = stringValue;
+        } else if ([key isEqualToString:@"checkbox_local_cursor"]) {
+            hp[@"localCursor"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_bt_mouse_support"]) {
+            hp[@"btMouseSupport"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_auto_text_keyboard"]) {
+            hp[@"autoTextKeyboard"] = @(flag);
+        } else if ([key isEqualToString:@"list_onscreen_controls"]) {
+            NSInteger level = stringValue.integerValue;
+            if (level < 0 || level > 3) return;
+            hp[@"onscreenControls"] = @(level);
+        } else if ([key isEqualToString:@"checkbox_multi_controller"]) {
+            hp[@"multiController"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_swap_gamepad_face_buttons"]) {
+            hp[@"swapGamepadFaceButtons"] = @(flag);
+        } else if ([key isEqualToString:@"host_gamepad_mode"]) {
+            if (![@[@"host", @"xbox", @"ps"] containsObject:stringValue]) return;
+            hp[@"hostGamepadMode"] = stringValue;
+        } else if ([key isEqualToString:@"host_microphone_backend"]) {
+            if (![@[@"host", @"wasapi", @"usbip"] containsObject:stringValue]) return;
+            hp[@"hostMicBackend"] = stringValue;
+        } else if ([key isEqualToString:@"checkbox_host_audio"]) {
+            hp[@"hostAudio"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_enable_sops"]) {
+            hp[@"optimizeGames"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_enable_hdr"]) {
+            hp[@"hdr"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_frame_pacing"]) {
+            hp[@"framePacing"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_picture_in_picture"]) {
+            hp[@"pictureInPicture"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_hold_loss_quality"]) {
+            hp[@"holdLossQuality"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_save_metered_data"]) {
+            hp[@"saveMeteredData"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_disable_warnings"]) {
+            hp[@"disableWarnings"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_esc_passthrough"]) {
+            hp[@"escPassthrough"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_stream_bottom_bar"]) {
+            hp[@"streamBottomBar"] = @(flag);
+            NSString *curMode = [hp[@"bottomShortcutMode"] isKindOfClass:NSString.class] ? hp[@"bottomShortcutMode"] : @"bottom_lifted";
+            hp[@"bottomShortcutMode"] = flag ? ([curMode isEqualToString:@"top_dock"] ? @"top_dock" : @"bottom_lifted") : @"off";
+        } else if ([key isEqualToString:@"bottom_shortcut_mode"]) {
+            if (![@[@"bottom_lifted", @"top_dock", @"off"] containsObject:stringValue]) return;
+            hp[@"bottomShortcutMode"] = stringValue;
+            hp[@"streamBottomBar"] = @(![stringValue isEqualToString:@"off"]);
+        } else if ([key isEqualToString:@"checkbox_stream_handle_auto_dim"]) {
+            hp[@"streamHandleAutoDim"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_right_dock_visible"]) {
+            hp[@"rightDockVisible"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_left_handle_hidden"]) {
+            hp[@"leftHandleHidden"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_native_multi_touch"]) {
+            hp[@"nativeMultiTouch"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_osc_right_stick_mouse_look"]) {
+            hp[@"oscRightStickMouseLook"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_direct_invite_network"]) {
+            hp[@"directInviteNetwork"] = @(flag);
+        } else if ([key isEqualToString:@"checkbox_enable_perf_overlay"]) {
+            hp[@"perfOverlay"] = @(flag);
+            NSString *prevMode = [hp[@"hudMode"] isKindOfClass:NSString.class] ? hp[@"hudMode"] : nil;
+            hp[@"hudMode"] = flag ? (([prevMode isEqualToString:@"detailed"] || [prevMode isEqualToString:@"simple"]) ? prevMode : @"simple") : @"off";
+        } else if ([key isEqualToString:@"list_hud_mode"]) {
+            NSString *mode = ([stringValue isEqualToString:@"detailed"] || [stringValue isEqualToString:@"simple"]) ? stringValue : @"off";
+            hp[@"hudMode"] = mode;
+            hp[@"perfOverlay"] = @(![mode isEqualToString:@"off"]);
+        } else {
+            return;
+        }
+        [defaults setObject:hp forKey:hostPrefsKey];
+        [_plMatteWeb updateSettings:[self plWebSettings]];
+        return;
+    }
     NSDictionary *booleans = @{
         @"matte_transparent": PLMatteSolidPreference,
         @"matte_reduced_motion": PLMatteReducedMotionPreference,
@@ -220,22 +467,30 @@
     if ([key isEqualToString:@"list_resolution"]) {
         NSString *trimmed = [stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if ([trimmed isEqualToString:@"auto"]) {
+            int autoW = 1920, autoH = 1080;
+            PLComputeAlignedNativeAutoResolution(&autoW, &autoH);
             [defaults setBool:YES forKey:@"PiuLink.AutoResolution"];
-            [_plMatteWeb updateSettings:[self plWebSettings]];
-            return;
+            prefs.width = @(autoW);
+            prefs.height = @(autoH);
+            for (NSString *prefKey in defaults.dictionaryRepresentation.allKeys) {
+                if ([prefKey hasPrefix:@"PiuLink.HostVideoMode."]) {
+                    [defaults removeObjectForKey:prefKey];
+                }
+            }
+        } else {
+            NSArray *parts = [trimmed componentsSeparatedByString:@"x"];
+            if (parts.count != 2) return;
+            NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+            if ([parts[0] length] == 0 || [parts[1] length] == 0 ||
+                [parts[0] rangeOfCharacterFromSet:nonDigits].location != NSNotFound ||
+                [parts[1] rangeOfCharacterFromSet:nonDigits].location != NSNotFound) return;
+            NSInteger w = [parts[0] integerValue];
+            NSInteger h = [parts[1] integerValue];
+            if (w < 320 || w > 8192 || h < 240 || h > 8192 || (w % 2) != 0 || (h % 2) != 0) return;
+            [defaults setBool:NO forKey:@"PiuLink.AutoResolution"];
+            prefs.width = @(w);
+            prefs.height = @(h);
         }
-        NSArray *parts = [trimmed componentsSeparatedByString:@"x"];
-        if (parts.count != 2) return;
-        NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
-        if ([parts[0] length] == 0 || [parts[1] length] == 0 ||
-            [parts[0] rangeOfCharacterFromSet:nonDigits].location != NSNotFound ||
-            [parts[1] rangeOfCharacterFromSet:nonDigits].location != NSNotFound) return;
-        NSInteger w = [parts[0] integerValue];
-        NSInteger h = [parts[1] integerValue];
-        if (w < 320 || w > 8192 || h < 240 || h > 8192 || (w % 2) != 0 || (h % 2) != 0) return;
-        [defaults setBool:NO forKey:@"PiuLink.AutoResolution"];
-        prefs.width = @(w);
-        prefs.height = @(h);
     } else if ([key isEqualToString:@"list_audio_channel"]) {
         if ([stringValue isEqualToString:@"2.0"]) prefs.audioConfig = @2;
         else if ([stringValue isEqualToString:@"5.1"]) prefs.audioConfig = @6;
@@ -733,6 +988,8 @@
 - (void)plReceiveMatteCommand:(NSString *)command args:(NSArray *)args {
     if (_plHome.hidden || _plHomePage.hidden || ![_plMatteWeb usesPage]) return;
     if ([command isEqualToString:@"setPref"]) { [self plApplyWebPref:args[0] value:args[1]]; return; }
+    if ([command isEqualToString:@"setSettingsScope"]) { [self plSetActiveSettingsScope:args.firstObject]; return; }
+    if ([command isEqualToString:@"resetHostPrefs"]) { [self plResetHostStreamPrefs:args.firstObject]; return; }
     if ([command isEqualToString:@"openExternalUrl"]) {
         id value = args.firstObject;
         NSArray *allowed = @[PLCommunityGitHub, PLCommunityFeedback, PLCommunityBilibili, @"https://blog.atipiu.org/",
@@ -818,6 +1075,10 @@
         }
         if (_plPreferredHomeHostID.length && [_plPreferredHomeHostID caseInsensitiveCompare:host.uuid] == NSOrderedSame) {
             _plPreferredHomeHostID = nil;
+        }
+        NSString *activeScope = [self plActiveSettingsScopeHostUuid];
+        if (activeScope.length && [activeScope caseInsensitiveCompare:host.uuid] == NSOrderedSame) {
+            objc_setAssociatedObject(self, kPLMatteSettingsScopeAssocKey, @"__global__", OBJC_ASSOCIATION_COPY_NONATOMIC);
         }
         if (_selectedHost == host) {
             _selectedHost = nil;

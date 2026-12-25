@@ -104,6 +104,8 @@ function openModal(kind) {''', "openModal")
         html,
         "    defaultPort: 48989,\n",
         """    defaultPort: 48989,
+    settingsScope: '__global__',
+    hasHostOverrides: false,
     maxFps: 120,
     colorRange: 'auto',
     audioChannel: '2.0',
@@ -248,6 +250,15 @@ function openModal(kind) {''', "openModal")
         </div>
         <button type="button" class="p-ios-check-link" onclick="openModal('ios_self_check')">自查 ${ico('chevronRight', 14)}</button>
       </div>
+      ${state.devices && state.devices.length ? `
+      <div class="p-ios-status-card" style="margin-top:-4px;" role="region" aria-label="设置生效范围">
+        <span style="font-size:12px;font-weight:600;white-space:nowrap;">生效主机</span>
+        <select aria-label="设置生效主机范围" style="flex:1;min-width:0;background:transparent;border:0;color:inherit;font-size:12.5px;font-weight:600;outline:none;text-align:right;" onchange="setIosSettingsScope(this.value)">
+          <option value="__global__" ${(!s.settingsScope || s.settingsScope === '__global__') ? 'selected' : ''}>全局默认（所有电脑）</option>
+          ${state.devices.map(dev => `<option value="${esc(dev.uuid)}" ${(s.settingsScope && dev.uuid && String(s.settingsScope).toLowerCase() === String(dev.uuid).toLowerCase()) ? 'selected' : ''}>${esc(dev.remark || dev.name || dev.uuid)}（独立配置）</option>`).join('')}
+        </select>
+        ${(s.settingsScope && s.settingsScope !== '__global__' && s.hasHostOverrides) ? `<button type="button" class="p-ios-check-link" onclick="resetIosHostScopePrefs()">重置</button>` : ''}
+      </div>` : ''}
       <div class="p-flat-tabs" role="tablist" aria-label="设置分类">
         ${[['video','画面'],['input','操控'],['audio','音频'],['connect','连接']].map(([k, lbl]) =>
           `<button type="button" role="tab" aria-selected="${activeTab===k}" class="p-flat-tab${activeTab===k?' is-active':''}" onclick="state.iosSettingsTab='${k}'; renderModal();">${lbl}</button>`
@@ -770,6 +781,26 @@ function applyIosCustomResolution() {
   if (err) { err.style.display = 'none'; err.textContent = ''; }
   state.settings.resolution = value;
   setPref('list_resolution', value);
+  renderModal();
+}
+function setIosSettingsScope(scope) {
+  const next = scope || '__global__';
+  state.settings.settingsScope = next;
+  if (native() && typeof native().setSettingsScope === 'function') {
+    native().setSettingsScope(next);
+    return;
+  }
+  loadSettingsFromNative();
+  renderModal();
+}
+function resetIosHostScopePrefs() {
+  const cur = state.settings.settingsScope;
+  if (!cur || cur === '__global__') return;
+  if (native() && typeof native().resetHostPrefs === 'function') {
+    native().resetHostPrefs(cur);
+    return;
+  }
+  loadSettingsFromNative();
   renderModal();
 }
 function setIosFps(val) {

@@ -176,15 +176,18 @@ def main():
                    line.replace("PLUpdate.m", "PLGesturesGuide.m").replace("504C55504454", "504C47455354"),
                    line.replace("PLUpdate.m", "PLShortcutBar.m").replace("504C55504454", "504C53484F52")]
                   if "PLUpdate.m" in line else [line])]
-        # Set the iOS build number in the editable project as well as CI.
+        # Set the iOS build number in the editable project as well as CI, derived from MARKETING_VERSION.
         project_text = "".join(lines)
         import re
+        marketing_version = "0.7.6"
+        ver_parts = [int(part) for part in marketing_version.split(".")]
+        build_version = str(ver_parts[0] * 10000 + ver_parts[1] * 100 + ver_parts[2])
         project_text, count = re.subn(
             r"(CURRENT_PROJECT_VERSION = )1(;(?:(?![{}]).)*?MARKETING_VERSION = 0\.1\.6;)",
-            r"\g<1>705\2", project_text, flags=re.DOTALL)
+            rf"\g<1>{build_version}\2", project_text, flags=re.DOTALL)
         if count != 2:
             raise ValueError("Unexpected iOS build version settings")
-        project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.7.6;")
+        project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", f"MARKETING_VERSION = {marketing_version};")
         # Xcode's recommended deployment target changes across SDKs. Keep the iOS
         # app target in sync with the Rust library and documented minimum.
         project_text, count = re.subn(

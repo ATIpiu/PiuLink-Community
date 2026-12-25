@@ -78,6 +78,38 @@ void PLChooseGamepad(UIViewController *owner, UIView *source, NSData *certificat
 - (void)cancel;
 @end
 
+static NSString *PLNormalizeMicEndpointHost(NSString *address) {
+    NSString *trimmed = [address stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length) return nil;
+    BOOL wasBracketed = [trimmed hasPrefix:@"["] && [trimmed hasSuffix:@"]"];
+    NSString *clean = wasBracketed
+        ? [trimmed substringWithRange:NSMakeRange(1, trimmed.length - 2)]
+        : [trimmed stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"[]"]];
+    if (!clean.length) return nil;
+    if ([clean containsString:@":"]) {
+        NSRange zoneRange = [clean rangeOfString:@"%"];
+        if (zoneRange.location != NSNotFound) {
+            NSString *ipPart = [clean substringToIndex:zoneRange.location];
+            NSString *rawZone = [clean substringFromIndex:zoneRange.location + 1];
+            NSCharacterSet *nonDigits = [NSCharacterSet decimalDigitCharacterSet].invertedSet;
+            if (wasBracketed) {
+                if ([rawZone hasPrefix:@"25"] && rawZone.length > 2) {
+                    rawZone = [rawZone substringFromIndex:2];
+                }
+            } else if ([rawZone hasPrefix:@"25"] && rawZone.length > 2 &&
+                       [[rawZone substringFromIndex:2] rangeOfCharacterFromSet:nonDigits].location != NSNotFound) {
+                rawZone = [rawZone substringFromIndex:2];
+            }
+            NSString *decodedZone = [rawZone stringByRemovingPercentEncoding] ?: rawZone;
+            while ([decodedZone hasPrefix:@"%"] && decodedZone.length > 1) {
+                decodedZone = [decodedZone substringFromIndex:1];
+            }
+            return decodedZone.length ? [NSString stringWithFormat:@"%@%%%@", ipPart, decodedZone] : ipPart;
+        }
+    }
+    return clean;
+}
+
 @implementation PLMicWire
 static BOOL PLMicWait(PLMicWire *wire, dispatch_semaphore_t signal) {
     for (int i = 0; i < 20; i++) {
@@ -90,8 +122,9 @@ static BOOL PLMicWait(PLMicWire *wire, dispatch_semaphore_t signal) {
 }
 - (BOOL)open:(NSString *)address port:(uint16_t)port certificate:(NSData *)certificate {
     self.pending = [NSMutableData data];
+    NSString *endpointHost = PLNormalizeMicEndpointHost(address);
     SecIdentityRef identity = [[HttpManager new] getClientCertificate];
-    if (!identity || !certificate.length || !address.length || !port) {
+    if (!identity || !certificate.length || !endpointHost.length || !port) {
         if (identity) CFRelease(identity);
         return NO;
     }
@@ -113,7 +146,7 @@ static BOOL PLMicWait(PLMicWire *wire, dispatch_semaphore_t signal) {
             if (chain) CFRelease(chain);
         }, events);
     }, NW_PARAMETERS_DEFAULT_CONFIGURATION);
-    nw_endpoint_t endpoint = nw_endpoint_create_host(address.UTF8String, [@(port).stringValue UTF8String]);
+    nw_endpoint_t endpoint = nw_endpoint_create_host(endpointHost.UTF8String, [@(port).stringValue UTF8String]);
     nw_connection_t c = nw_connection_create(endpoint, parameters);
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     __block BOOL connected = NO;
@@ -161,30 +194,51 @@ static BOOL PLMicWait(PLMicWire *wire, dispatch_semaphore_t signal) {
 - (void)dealloc { [self cancel]; }
 - (BOOL)write:(NSData *)data {
     nw_connection_t c = self.connection;
-    if (!c || !data.length) return NO;
+    if (!c || !data.length || self.cancelled) return NO;
     dispatch_semaphore_t sent = dispatch_semaphore_create(0);
-    __block BOOL success = NO;
+    NSMutableDictionary *box = [NSMutableDictionary dictionary];
     // NSData backs this asynchronous send even if the worker times out.
     dispatch_data_t bytes = dispatch_data_create(data.bytes, data.length, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ (void)data; });
     nw_connection_send(c, bytes, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, false, ^(nw_error_t error) {
-        success = error == nil; dispatch_semaphore_signal(sent);
+        @synchronized (box) {
+            box[@"ok"] = @(error == nil);
+        }
+        dispatch_semaphore_signal(sent);
     });
-    return PLMicWait(self, sent) && success;
+    if (!PLMicWait(self, sent)) return NO;
+    @synchronized (box) {
+        return [box[@"ok"] boolValue];
+    }
 }
 - (NSData *)chunkUntil:(dispatch_time_t)deadline {
     nw_connection_t c = self.connection;
-    if (!c) return nil;
+    if (!c || self.cancelled) return nil;
     dispatch_semaphore_t received = dispatch_semaphore_create(0);
-    __block NSData *result = nil;
+    NSMutableDictionary *box = [NSMutableDictionary dictionary];
     nw_connection_receive(c, 1, 4096, ^(dispatch_data_t content, nw_content_context_t context, bool complete, nw_error_t error) {
+        NSData *copied = nil;
         if (content && !error) {
             const void *bytes = NULL; size_t size = 0;
             dispatch_data_t map = dispatch_data_create_map(content, &bytes, &size);
-            if (map && size) result = [NSData dataWithBytes:bytes length:size];
+            if (map && size) copied = [NSData dataWithBytes:bytes length:size];
+        }
+        @synchronized (box) {
+            if (copied) box[@"data"] = copied;
         }
         dispatch_semaphore_signal(received);
     });
-    return dispatch_semaphore_wait(received, deadline) == 0 ? result : nil;
+    while (!self.cancelled) {
+        dispatch_time_t slice = dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC);
+        dispatch_time_t waitUntil = slice < deadline ? slice : deadline;
+        if (dispatch_semaphore_wait(received, waitUntil) == 0) {
+            if (self.cancelled) return nil;
+            @synchronized (box) {
+                return box[@"data"];
+            }
+        }
+        if (waitUntil == deadline) break;
+    }
+    return nil;
 }
 - (NSData *)read:(NSUInteger)n {
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC);
@@ -364,6 +418,7 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
 @interface PLSessionMicrophone ()
 @property(nonatomic, copy) NSString *detail;
 @property(nonatomic, copy) void (^refresh)(void);
+@property(atomic) BOOL inBackground;
 @end
 
 @implementation PLSessionMicrophone {
@@ -379,8 +434,11 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
         _address = [address copy]; _port = port; _certificate = [cert copy]; _lease = [lease copy];
         _worker = dispatch_queue_create("labs.atipiu.piulink.microphone.frames", DISPATCH_QUEUE_SERIAL);
         _detail = @"共享本机麦克风";
+        _inBackground = [NSThread isMainThread] && (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(background:)
             name:UIApplicationDidEnterBackgroundNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(foreground:)
+            name:UIApplicationWillEnterForegroundNotification object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(interruption:)
             name:AVAudioSessionInterruptionNotification object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(routeChanged:)
@@ -397,7 +455,8 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     [capture stop];
 }
 - (BOOL)busy { return _current != nil; }
-- (void)background:(NSNotification *)note { [self stop]; }
+- (void)background:(NSNotification *)note { self.inBackground = YES; [self stop]; }
+- (void)foreground:(NSNotification *)note { (void)note; self.inBackground = NO; }
 - (void)interruption:(NSNotification *)note {
     if ([note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] == AVAudioSessionInterruptionTypeBegan)
         [self background:note];
@@ -557,17 +616,23 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     return device;
 }
 - (void)run:(PLMicCapture *)capture backend:(NSString *)backend {
+    if ([NSThread isMainThread]) {
+        self.inBackground = (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
+    }
     dispatch_async(_worker, ^{
-        if (capture.cancelled) return;
+        if (capture.cancelled || self.inBackground) return;
         NSString *device = [self upgrade:capture.wire backend:backend];
-        __block BOOL recording = NO;
-        dispatch_sync(dispatch_get_main_queue(), ^{
-            if (capture != self->_current || capture.cancelled) return;
-            if (device && UIApplication.sharedApplication.applicationState != UIApplicationStateBackground &&
-                AVAudioSession.sharedInstance.recordPermission == AVAudioSessionRecordPermissionGranted) recording = [capture start];
-            if (!recording) [self finish:capture message:device ? @"无法启动录音，点按重试" : @"主机未接受所选麦克风，点按重试"];
-        });
-        if (!recording) return;
+        if (capture.cancelled) return;
+        BOOL permitted = (AVAudioSession.sharedInstance.recordPermission == AVAudioSessionRecordPermissionGranted);
+        BOOL recording = (device.length > 0 && permitted && !self.inBackground && !capture.cancelled) ? [capture start] : NO;
+        if (!recording || capture.cancelled) {
+            [capture stop];
+            NSString *failMsg = device.length > 0 ? @"无法启动录音，点按重试" : @"主机未接受所选麦克风，点按重试";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self finish:capture message:failMsg];
+            });
+            return;
+        }
         unsigned untilAck = 1;
         BOOL first = YES;
         while (!capture.cancelled) {

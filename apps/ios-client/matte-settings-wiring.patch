@@ -416,11 +416,23 @@ index 93188cd..6f8c260 100644
  #import "Connection.h"
  #import "../PLStreamEngine.h"
  #include <stdatomic.h>
-@@ -576,6 +579,39 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
+@@ -576,6 +579,51 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
      } else if ([colorRangePref isEqualToString:@"limited"]) {
          _streamConfig.colorRange = COLOR_RANGE_LIMITED;
      }
-+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.SaveMeteredData"]) {
++    NSDictionary *plConnHostPrefs = config.hostUUID.length
++        ? [NSUserDefaults.standardUserDefaults dictionaryForKey:[@"PiuLink.HostStreamPrefs." stringByAppendingString:config.hostUUID.lowercaseString]]
++        : nil;
++    if ([plConnHostPrefs[@"colorRange"] isKindOfClass:NSString.class]) {
++        NSString *hostCr = plConnHostPrefs[@"colorRange"];
++        if ([hostCr isEqualToString:@"full"]) _streamConfig.colorRange = COLOR_RANGE_FULL;
++        else if ([hostCr isEqualToString:@"limited"]) _streamConfig.colorRange = COLOR_RANGE_LIMITED;
++        else if ([hostCr isEqualToString:@"auto"]) _streamConfig.colorRange = COLOR_RANGE_LIMITED;
++    }
++    BOOL saveMetered = [plConnHostPrefs[@"saveMeteredData"] isKindOfClass:NSNumber.class]
++        ? [plConnHostPrefs[@"saveMeteredData"] boolValue]
++        : [NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.SaveMeteredData"];
++    if (saveMetered) {
 +        __block BOOL isMetered = NO;
 +        __block BOOL hasSample = NO;
 +        nw_path_monitor_t monitor = nw_path_monitor_create();
@@ -460,11 +472,12 @@ diff --git a/Limelight/Stream/StreamConfiguration.h b/Limelight/Stream/StreamCon
 index fbc73ae..c8b8eaf 100644
 --- a/Limelight/Stream/StreamConfiguration.h
 +++ b/Limelight/Stream/StreamConfiguration.h
-@@ -16,6 +16,7 @@
+@@ -16,6 +16,8 @@
  @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *videoModeDefaultsAtReconnect;
  @property (nonatomic, copy) NSString *windowsPhysicalModePreferenceKey;
  @property (nonatomic) BOOL requiresPrivateDisplay;
 +@property (nonatomic) BOOL autoResolution;
++@property (nonatomic, copy) NSString *hostUUID;
  @property (nonatomic) BOOL useSharedRustClient;
  @property (nonatomic) uint16_t companionPort;
  @property (nonatomic, copy) NSString *requestedHostGamepad;
@@ -483,7 +496,7 @@ index c530e67..bb18ef4 100644
                  } else if (_config.requiresPrivateDisplay) {
                      displayFailure = @"所选隐私屏当前不可用，请返回后重试。";
                  } else {
-@@ -158,13 +162,28 @@
+@@ -158,13 +162,32 @@
          } else if (!error && companionPort && _config.accessPermit.length && !resuming && !displayID.length) {
              MobileDisplayInventory *inventory = MobileReadDisplayInventory(address, companionPort, pin, certificate, key, NULL);
              if (inventory && inventory.count > 0) {
@@ -491,8 +504,12 @@ index c530e67..bb18ef4 100644
 -                    ? [inventory displayWithID:inventory.selectedDeviceID] : nil;
 -                if (!chosen || chosen.width <= 0 || chosen.height <= 0) {
 +                NSUserDefaults *plDefaults = NSUserDefaults.standardUserDefaults;
-+                BOOL smartDisplayEnabled = [plDefaults objectForKey:@"PiuLink.MatteSmartDisplay"] == nil ||
-+                    [plDefaults boolForKey:@"PiuLink.MatteSmartDisplay"];
++                NSDictionary *plHostPrefs = _config.hostUUID.length
++                    ? [plDefaults dictionaryForKey:[@"PiuLink.HostStreamPrefs." stringByAppendingString:_config.hostUUID.lowercaseString]]
++                    : nil;
++                BOOL smartDisplayEnabled = [plHostPrefs[@"smartDisplay"] isKindOfClass:NSNumber.class]
++                    ? [plHostPrefs[@"smartDisplay"] boolValue]
++                    : ([plDefaults objectForKey:@"PiuLink.MatteSmartDisplay"] == nil || [plDefaults boolForKey:@"PiuLink.MatteSmartDisplay"]);
 +                MobileHostDisplay *chosen = nil;
 +                if (smartDisplayEnabled) {
 +                    for (NSInteger i = 0; i < inventory.count; i++) {
@@ -516,7 +533,7 @@ index c530e67..bb18ef4 100644
                              chosen = candidate;
                              break;
                          }
-@@ -182,7 +201,7 @@
+@@ -182,7 +205,7 @@
                  if (!chosen) {
                      for (NSInteger i = 0; i < inventory.count; i++) {
                          MobileHostDisplay *candidate = [inventory displayAt:i];
@@ -525,7 +542,7 @@ index c530e67..bb18ef4 100644
                              chosen = candidate;
                              break;
                          }
-@@ -191,9 +210,19 @@
+@@ -191,9 +214,25 @@
                  if (chosen.deviceID.length) {
                      displayID = chosen.deviceID;
                      exclusive = chosen.managedVirtual;
@@ -536,7 +553,13 @@ index c530e67..bb18ef4 100644
                  }
              }
          }
-+        if (exclusive && [NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.PortraitSuperScreen"] &&
++        NSDictionary *plPortraitHostPrefs = _config.hostUUID.length
++            ? [NSUserDefaults.standardUserDefaults dictionaryForKey:[@"PiuLink.HostStreamPrefs." stringByAppendingString:_config.hostUUID.lowercaseString]]
++            : nil;
++        BOOL portraitSuper = [plPortraitHostPrefs[@"portraitSuperScreen"] isKindOfClass:NSNumber.class]
++            ? [plPortraitHostPrefs[@"portraitSuperScreen"] boolValue]
++            : [NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.PortraitSuperScreen"];
++        if (exclusive && portraitSuper &&
 +            _config.width > _config.height) {
 +            int tmp = _config.width;
 +            _config.width = _config.height;
@@ -545,12 +568,17 @@ index c530e67..bb18ef4 100644
          BOOL ready = !error && !displayFailure && companionPort && _config.accessPermit.length &&
              MobilePrepareDesktopOnDisplay(address, companionPort, pin, certificate, key, _config.accessPermit, request,
                                            displayID, exclusive, &error);
-@@ -458,6 +487,30 @@
+@@ -458,6 +497,35 @@
      if (interval <= 0.0f) {
          return nil;
      }
 +#if !TARGET_OS_TV
-+    NSString *hudMode = [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.HudMode"];
++    NSDictionary *plHudHostPrefs = _config.hostUUID.length
++        ? [NSUserDefaults.standardUserDefaults dictionaryForKey:[@"PiuLink.HostStreamPrefs." stringByAppendingString:_config.hostUUID.lowercaseString]]
++        : nil;
++    NSString *hudMode = [plHudHostPrefs[@"hudMode"] isKindOfClass:NSString.class]
++        ? plHudHostPrefs[@"hudMode"]
++        : [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.HudMode"];
 +    if ([hudMode isEqualToString:@"simple"]) {
 +        NSString *rttCompact = PLGetEstimatedRttInfo(&rtt, &variance)
 +            ? [NSString stringWithFormat:@"%u ms", rtt]
@@ -576,7 +604,7 @@ index c530e67..bb18ef4 100644
      return [NSString stringWithFormat:@"Video stream: %dx%d %.2f FPS (Codec: %@)\nFrames dropped by your network connection: %.2f%%\nAverage network latency: %@%@",
              _config.width,
              _config.height,
-@@ -466,6 +519,7 @@
+@@ -466,6 +534,7 @@
              stats.networkDroppedFrames / interval,
              latencyString,
              hostProcessingString];
@@ -588,28 +616,78 @@ diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/Vie
 index 48d0c13..dca5113 100644
 --- a/Limelight/ViewControllers/MainFrameViewController.m
 +++ b/Limelight/ViewControllers/MainFrameViewController.m
-@@ -1354,6 +1354,32 @@ static NSMutableSet* hostList;
+@@ -1323,6 +1323,41 @@ static NSMutableSet* hostList;
+ #if !TARGET_OS_TV
+     if (app.host.uuid.length) {
++        _streamConfig.hostUUID = app.host.uuid;
+         _streamConfig.windowsPhysicalModePreferenceKey =
+             [@"PiuLink.WindowsPhysicalMode." stringByAppendingString:app.host.uuid.lowercaseString];
++        NSDictionary *hp = [NSUserDefaults.standardUserDefaults dictionaryForKey:
++            [@"PiuLink.HostStreamPrefs." stringByAppendingString:app.host.uuid.lowercaseString]];
++        if ([hp isKindOfClass:NSDictionary.class] && hp.count > 0) {
++            if ([hp[@"width"] isKindOfClass:NSNumber.class] && [hp[@"height"] isKindOfClass:NSNumber.class]) {
++                streamSettings.width = @([hp[@"width"] intValue] & ~1);
++                streamSettings.height = @([hp[@"height"] intValue] & ~1);
++            }
++            if ([hp[@"fps"] isKindOfClass:NSString.class] && [hp[@"fps"] intValue] >= 24) {
++                streamSettings.framerate = @([hp[@"fps"] intValue]);
++            }
++            if ([hp[@"bitrateKbps"] isKindOfClass:NSNumber.class] && [hp[@"bitrateKbps"] intValue] >= 500) {
++                streamSettings.bitrate = hp[@"bitrateKbps"];
++            }
++            if ([hp[@"audioChannel"] isKindOfClass:NSString.class]) {
++                NSString *ac = hp[@"audioChannel"];
++                if ([ac isEqualToString:@"7.1"]) streamSettings.audioConfig = @8;
++                else if ([ac isEqualToString:@"5.1"]) streamSettings.audioConfig = @6;
++                else if ([ac isEqualToString:@"2.0"]) streamSettings.audioConfig = @2;
++            }
++            if ([hp[@"videoFormat"] isKindOfClass:NSString.class]) {
++                NSUInteger idx = [@[@"auto", @"neverh265", @"forceh265", @"forceav1"] indexOfObject:hp[@"videoFormat"]];
++                if (idx != NSNotFound) streamSettings.preferredCodec = (int)idx;
++            }
++            if ([hp[@"hdr"] isKindOfClass:NSNumber.class]) streamSettings.enableHdr = [hp[@"hdr"] boolValue];
++            if ([hp[@"framePacing"] isKindOfClass:NSNumber.class]) streamSettings.useFramePacing = [hp[@"framePacing"] boolValue];
++            if ([hp[@"hostAudio"] isKindOfClass:NSNumber.class]) streamSettings.playAudioOnPC = [hp[@"hostAudio"] boolValue];
++            if ([hp[@"optimizeGames"] isKindOfClass:NSNumber.class]) streamSettings.optimizeGames = [hp[@"optimizeGames"] boolValue];
++            if ([hp[@"multiController"] isKindOfClass:NSNumber.class]) streamSettings.multiController = [hp[@"multiController"] boolValue];
++            if ([hp[@"swapGamepadFaceButtons"] isKindOfClass:NSNumber.class]) streamSettings.swapABXYButtons = [hp[@"swapGamepadFaceButtons"] boolValue];
++            if ([hp[@"onscreenControls"] isKindOfClass:NSNumber.class]) streamSettings.onscreenControls = hp[@"onscreenControls"];
++            if ([hp[@"btMouseSupport"] isKindOfClass:NSNumber.class]) streamSettings.btMouseSupport = [hp[@"btMouseSupport"] boolValue];
++            if ([hp[@"absMouse"] isKindOfClass:NSNumber.class]) streamSettings.absoluteTouchMode = [hp[@"absMouse"] boolValue];
++            if ([hp[@"perfOverlay"] isKindOfClass:NSNumber.class]) streamSettings.statsOverlay = [hp[@"perfOverlay"] boolValue];
++        }
+     }
+     NSString *preference = PLHostVideoModeKey(app.host);
+@@ -1354,6 +1389,40 @@ static NSMutableSet* hostList;
      
      _streamConfig.height = height > 0 ? height : [streamSettings.height intValue];
      _streamConfig.width = width > 0 ? width : [streamSettings.width intValue];
 +#if !TARGET_OS_TV
 +    NSUserDefaults *plDefaults = NSUserDefaults.standardUserDefaults;
-+    BOOL autoRes = [plDefaults boolForKey:@"PiuLink.AutoResolution"];
-+    if (autoRes && width <= 0 && height <= 0) {
++    NSDictionary *plHostStreamPrefs = app.host.uuid.length
++        ? [plDefaults dictionaryForKey:[@"PiuLink.HostStreamPrefs." stringByAppendingString:app.host.uuid.lowercaseString]]
++        : nil;
++    BOOL autoRes = [plHostStreamPrefs[@"autoResolution"] isKindOfClass:NSNumber.class]
++        ? [plHostStreamPrefs[@"autoResolution"] boolValue]
++        : [plDefaults boolForKey:@"PiuLink.AutoResolution"];
++    if (autoRes && !_streamConfig.videoModeDefaultsAtReconnect) {
 +        _streamConfig.autoResolution = YES;
 +        CGRect nativeBounds = UIScreen.mainScreen.nativeBounds;
-+        int w = (int)MAX(nativeBounds.size.width, nativeBounds.size.height);
-+        int h = (int)MIN(nativeBounds.size.width, nativeBounds.size.height);
-+        w = MAX(320, MIN(8192, w & ~1));
-+        h = MAX(240, MIN(8192, h & ~1));
++        int rawW = (int)llround(MAX(nativeBounds.size.width, nativeBounds.size.height));
++        int rawH = (int)llround(MIN(nativeBounds.size.width, nativeBounds.size.height));
++        int w = MAX(320, MIN(8192, rawW & ~7));
++        int h = MAX(240, MIN(8192, rawH & ~7));
 +        if (w >= 320 && h >= 240) {
 +            _streamConfig.width = w;
 +            _streamConfig.height = h;
 +        }
 +    }
-+    BOOL portraitSuperScreen = [plDefaults boolForKey:@"PiuLink.PortraitSuperScreen"];
-+    BOOL smartDisplayEnabled = [plDefaults objectForKey:@"PiuLink.MatteSmartDisplay"] == nil ||
-+        [plDefaults boolForKey:@"PiuLink.MatteSmartDisplay"];
++    BOOL portraitSuperScreen = [plHostStreamPrefs[@"portraitSuperScreen"] isKindOfClass:NSNumber.class]
++        ? [plHostStreamPrefs[@"portraitSuperScreen"] boolValue]
++        : [plDefaults boolForKey:@"PiuLink.PortraitSuperScreen"];
++    BOOL smartDisplayEnabled = [plHostStreamPrefs[@"smartDisplay"] isKindOfClass:NSNumber.class]
++        ? [plHostStreamPrefs[@"smartDisplay"] boolValue]
++        : ([plDefaults objectForKey:@"PiuLink.MatteSmartDisplay"] == nil || [plDefaults boolForKey:@"PiuLink.MatteSmartDisplay"]);
 +    if (portraitSuperScreen && (_streamConfig.requiresPrivateDisplay || (smartDisplayEnabled && !_streamConfig.hostDisplayID.length))) {
 +        if (_streamConfig.width > _streamConfig.height) {
 +            int tmp = _streamConfig.width;

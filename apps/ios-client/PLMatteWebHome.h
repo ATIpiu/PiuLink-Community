@@ -50,8 +50,9 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
         @"openDeviceRoutes": @1, @"openExternalUrl": @1, @"openFullSettings": @0, @"openGestureGuide": @0,
         @"openHistory": @0, @"openLogs": @0, @"openSetupWizard": @0, @"openSsh": @1,
         @"openTailscale": @0, @"openUpdates": @0, @"quitRunningApp": @1, @"refreshDiscovery": @0,
-        @"removeComputer": @1, @"requestOwnerApproval": @0, @"scanQr": @0, @"sendFile": @1,
-        @"selectHost": @1, @"setPref": @2, @"setRemark": @2, @"submitAccessPassword": @1, @"wakeComputer": @1,
+        @"removeComputer": @1, @"requestOwnerApproval": @0, @"resetHostPrefs": @1, @"scanQr": @0, @"sendFile": @1,
+        @"selectHost": @1, @"setPref": @2, @"setRemark": @2, @"setSettingsScope": @1,
+        @"submitAccessPassword": @1, @"wakeComputer": @1,
     };
 }
 
