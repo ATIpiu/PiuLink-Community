@@ -115,14 +115,13 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
         // SOURCE_MOUSE_RELATIVE is how SOURCE_MOUSE appears when our view has pointer capture.
         // SOURCE_TOUCHPAD will have relative axes populated iff our view has pointer capture.
         // See https://developer.android.com/reference/android/view/View#requestPointerCapture()
-        int eventSource = event.getSource();
-        return (eventSource == InputDevice.SOURCE_MOUSE_RELATIVE && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) ||
-                (eventSource == InputDevice.SOURCE_TOUCHPAD && targetView.hasPointerCapture());
+        return (event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) ||
+                (event.isFromSource(InputDevice.SOURCE_TOUCHPAD) && targetView.hasPointerCapture());
     }
 
     @Override
     public float getRelativeAxisX(MotionEvent event) {
-        int axis = (event.getSource() == InputDevice.SOURCE_MOUSE_RELATIVE) ?
+        int axis = event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ?
                 MotionEvent.AXIS_X : MotionEvent.AXIS_RELATIVE_X;
         float x = event.getAxisValue(axis);
         for (int i = 0; i < event.getHistorySize(); i++) {
@@ -133,7 +132,7 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
 
     @Override
     public float getRelativeAxisY(MotionEvent event) {
-        int axis = (event.getSource() == InputDevice.SOURCE_MOUSE_RELATIVE) ?
+        int axis = event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ?
                 MotionEvent.AXIS_Y : MotionEvent.AXIS_RELATIVE_Y;
         float y = event.getAxisValue(axis);
         for (int i = 0; i < event.getHistorySize(); i++) {

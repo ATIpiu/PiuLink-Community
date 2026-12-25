@@ -206,6 +206,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     InputCaptureProvider inputCaptureProvider;
     private final com.limelight.binding.input.RelativeMouseMotion relativeMouseMotion =
             new com.limelight.binding.input.RelativeMouseMotion();
+    private final com.limelight.binding.input.ExternalTrackpadScrollHelper externalTrackpadScroll =
+            new com.limelight.binding.input.ExternalTrackpadScrollHelper();
     private int modifierFlags = 0;
     private boolean grabbedInput = true;
     boolean cursorVisible = false;
@@ -1490,6 +1492,7 @@ PerformanceOverlayView performanceOverlayView;
         inputCaptureProvider.onWindowFocusChanged(hasFocus);
         if (!hasFocus) {
             relativeMouseMotion.reset();
+            externalTrackpadScroll.reset();
         }
     }
 
@@ -2112,6 +2115,7 @@ PerformanceOverlayView performanceOverlayView;
         mouseInputStats.reset();
         touchInputStats.reset();
         relativeMouseMotion.reset();
+        externalTrackpadScroll.reset();
         if (!grab) {
             releaseForwardedKeys();
             releaseActiveShortcutRailChord();
@@ -7633,6 +7637,26 @@ private String hudModeKey(int mode) {
         return GameTouchAndPenHelper.trySendPenEvent(streamView, conn, view, event);
     }
 
+    private void sendHighResScroll(short vertical, short horizontal) {
+        if (conn == null) return;
+        if (vertical != 0) conn.sendMouseHighResScroll(vertical);
+        if (horizontal != 0) conn.sendMouseHighResHScroll(horizontal);
+    }
+
+    private float getVerticalScrollFactorPx() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return android.view.ViewConfiguration.get(this).getScaledVerticalScrollFactor();
+        }
+        return 64f * getResources().getDisplayMetrics().density;
+    }
+
+    private float getHorizontalScrollFactorPx() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return android.view.ViewConfiguration.get(this).getScaledHorizontalScrollFactor();
+        }
+        return 64f * getResources().getDisplayMetrics().density;
+    }
+
     private boolean trySendTouchEvent(View view, MotionEvent event) {
         return GameTouchAndPenHelper.trySendTouchEvent(streamView, conn, view, event);
     }
@@ -7657,12 +7681,12 @@ private String hudModeKey(int mode) {
         }
         else if ((eventSource & InputDevice.SOURCE_CLASS_POINTER) != 0 ||
                  (eventSource & InputDevice.SOURCE_CLASS_POSITION) != 0 ||
-                 eventSource == InputDevice.SOURCE_MOUSE_RELATIVE)
+                 event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE))
         {
             // This case is for mice and non-finger touch devices
-            if (eventSource == InputDevice.SOURCE_MOUSE ||
+            if (event.isFromSource(InputDevice.SOURCE_MOUSE) ||
                     (eventSource & InputDevice.SOURCE_CLASS_POSITION) != 0 || // SOURCE_TOUCHPAD
-                    eventSource == InputDevice.SOURCE_MOUSE_RELATIVE ||
+                    event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
                     (event.getPointerCount() >= 1 &&
                             (event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE ||
                                     event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS ||
@@ -7697,15 +7721,46 @@ private String hudModeKey(int mode) {
                 // Ignore mouse input if we're not capturing from our input source
                 if (!inputCaptureProvider.isCapturingActive()) {
                     relativeMouseMotion.reset();
+                    externalTrackpadScroll.reset();
                     // We return true here because otherwise the events may end up causing
                     // Android to synthesize d-pad events.
                     return true;
                 }
 
+                // Android 14+ delivers uncaptured external trackpad two-finger scroll via
+                // CLASSIFICATION_TWO_FINGER_SWIPE touch events rather than ACTION_SCROLL.
+                if (com.limelight.binding.input.ExternalTrackpadScrollHelper.isTwoFingerSwipeEvent(event)) {
+                    externalTrackpadScroll.handleTwoFingerSwipe(
+                            event,
+                            getVerticalScrollFactorPx(),
+                            getHorizontalScrollFactorPx(),
+                            this::sendHighResScroll);
+                    return true;
+                }
+
+                // Pointer-captured external touchpads emit raw multi-finger SOURCE_TOUCHPAD
+                // events without system gesture recognition; translate two-finger drag to scroll
+                // and suppress cursor movement until all fingers lift.
+                boolean suppressCursorMove = false;
+                if (event.isFromSource(InputDevice.SOURCE_TOUCHPAD)
+                        && event.getActionMasked() != MotionEvent.ACTION_SCROLL) {
+                    suppressCursorMove = externalTrackpadScroll.handleCapturedTouchpadMotion(
+                            event,
+                            getVerticalScrollFactorPx(),
+                            getHorizontalScrollFactorPx(),
+                            this::sendHighResScroll);
+                    if (suppressCursorMove) {
+                        relativeMouseMotion.reset();
+                    }
+                }
+
                 // Always update the position before sending any button events. If we're
                 // dealing with a stylus without hover support, our position might be
                 // significantly different than before.
-                if (inputCaptureProvider.eventHasRelativeMouseAxes(event)) {
+                if (suppressCursorMove) {
+                    // Handled by external trackpad multi-finger scroll above.
+                }
+                else if (inputCaptureProvider.eventHasRelativeMouseAxes(event)) {
                     if (event.getActionMasked() == MotionEvent.ACTION_MOVE ||
                             event.getActionMasked() == MotionEvent.ACTION_HOVER_MOVE) {
                         mouseInputStats.record(event.getHistorySize() > 0 ? event.getHistoricalEventTime(0) :
@@ -7730,7 +7785,8 @@ private String hudModeKey(int mode) {
                         }
                     }
                 }
-                else if ((eventSource & InputDevice.SOURCE_CLASS_POSITION) != 0) {
+                else if ((eventSource & InputDevice.SOURCE_CLASS_POSITION) != 0
+                        && event.getActionMasked() != MotionEvent.ACTION_SCROLL) {
                     // If this input device is not associated with the view itself (like a trackpad),
                     // we'll convert the device-specific coordinates to use to send the cursor position.
                     // This really isn't ideal but it's probably better than nothing.
@@ -7766,9 +7822,8 @@ private String hudModeKey(int mode) {
                 }
 
                 if (event.getActionMasked() == MotionEvent.ACTION_SCROLL) {
-                    // Send the vertical scroll packet
-                    conn.sendMouseHighResScroll((short)(event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120));
-                    conn.sendMouseHighResHScroll((short)(event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120));
+                    // Send vertical and horizontal high-res scroll packets with fractional accumulation
+                    externalTrackpadScroll.handleActionScroll(event, this::sendHighResScroll);
                 }
 
                 if ((changedButtons & MotionEvent.BUTTON_PRIMARY) != 0) {
@@ -8067,6 +8122,10 @@ private String hudModeKey(int mode) {
 
         }
 
+        if (com.limelight.binding.input.ExternalTrackpadScrollHelper.isTwoFingerSwipeEvent(event)) {
+            return handleMotionEvent(view, event);
+        }
+
         if (gameLookMode && event.getPointerCount() > 0
                 && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
                 && (virtualKeyOverlay == null || !virtualKeyOverlay.isEditMode())
@@ -8109,7 +8168,8 @@ private String hudModeKey(int mode) {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) consumeOverlayGesture = false;
             return true;
         }
-        if (action == MotionEvent.ACTION_DOWN) {
+        if (action == MotionEvent.ACTION_DOWN
+                && !com.limelight.binding.input.ExternalTrackpadScrollHelper.isTwoFingerSwipeEvent(event)) {
             boolean openRight = !isHidingOverlays && containsRawPoint(shortcutRailTrigger, event.getRawX(), event.getRawY());
             boolean touchLeftHandle = !isHidingOverlays && containsRawPoint(streamMenuHandle, event.getRawX(), event.getRawY());
             if (openRight) {
