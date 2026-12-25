@@ -593,7 +593,7 @@ fn ensure_curated_modes(xml_path: &Path) -> Result<bool> {
         return Ok(false);
     }
     let mut any_changed = prune_excess_vdd_resolutions(xml_path)?;
-    for fps in [60, 120] {
+    for fps in [60, 90, 120, 144] {
         if ensure_global_refresh_rate_in_xml(xml_path, fps)? {
             any_changed = true;
         }

@@ -396,10 +396,13 @@ pub(super) fn apply_windows_mode_if_requested(
         }
         if target.is_virtual {
             let xml_changed = ensure_vdd_custom_mode(width, height, req.refresh_rate).unwrap_or(false);
-            let mode_visible = target
-                .modes
-                .iter()
-                .any(|m| m.width == width && m.height == height);
+            let mode_visible = target.modes.iter().any(|m| {
+                m.width == width
+                    && m.height == height
+                    && req
+                        .refresh_rate
+                        .is_none_or(|hz| (m.fps as i64 - hz as i64).abs() <= 1)
+            });
             if xml_changed || !mode_visible {
                 let _ = crate::virtual_devices::refresh_and_verify_vdd_mode(
                     &target.windows_name,

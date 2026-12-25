@@ -556,8 +556,18 @@ fn is_password_focus() -> bool {
     (style & ES_PASSWORD) != 0
 }
 
+pub(crate) const VK_CAPITAL_CODE: u8 = 0x14;
+
+pub(crate) fn is_caps_lock_on() -> bool {
+    unsafe { (GetKeyState(i32::from(VK_CAPITAL.0)) & 1) != 0 }
+}
+
 fn ascii_char_events(ch: char) -> Option<Vec<INPUT>> {
-    let (vk, need_shift) = match ch {
+    ascii_char_events_with_caps_lock(ch, is_caps_lock_on())
+}
+
+fn ascii_char_events_with_caps_lock(ch: char, caps_lock_on: bool) -> Option<Vec<INPUT>> {
+    let (vk, base_shift) = match ch {
         '\r' | '\n' => (0x0Du8, false),
         '\t' => (0x09u8, false),
         ' '..='~' => {
@@ -573,6 +583,11 @@ fn ascii_char_events(ch: char) -> Option<Vec<INPUT>> {
             (vk, shift_state == 1)
         }
         _ => return None,
+    };
+    let need_shift = if ch.is_ascii_alphabetic() {
+        base_shift ^ caps_lock_on
+    } else {
+        base_shift
     };
     let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 };
     let mut flags = KEYBD_EVENT_FLAGS::default();
@@ -2059,13 +2074,35 @@ mod tests {
     }
     #[test]
     fn ascii_password_chars_map_to_scancode_press_and_release() {
-        let lower = ascii_char_events('a').expect("lowercase ASCII maps to scancodes");
+        let lower = ascii_char_events_with_caps_lock('a', false)
+            .expect("lowercase ASCII maps to scancodes");
         assert_eq!(lower.len(), 2);
-        let upper = ascii_char_events('A').expect("uppercase ASCII maps with Shift");
+        let upper = ascii_char_events_with_caps_lock('A', false)
+            .expect("uppercase ASCII maps with Shift");
         assert_eq!(upper.len(), 4);
-        let enter = ascii_char_events('\n').expect("newline maps to Return");
+        let enter = ascii_char_events_with_caps_lock('\n', false)
+            .expect("newline maps to Return");
         assert_eq!(enter.len(), 2);
-        assert!(ascii_char_events('密').is_none());
+        assert!(ascii_char_events_with_caps_lock('密', false).is_none());
+    }
+
+    #[test]
+    fn ascii_password_chars_invert_shift_for_letters_when_caps_lock_on() {
+        let lower = ascii_char_events_with_caps_lock('a', true)
+            .expect("lowercase ASCII with Caps Lock ON needs Shift");
+        assert_eq!(lower.len(), 4);
+        let upper = ascii_char_events_with_caps_lock('A', true)
+            .expect("uppercase ASCII with Caps Lock ON omits Shift");
+        assert_eq!(upper.len(), 2);
+        let digit = ascii_char_events_with_caps_lock('1', true)
+            .expect("digits unaffected by Caps Lock");
+        assert_eq!(digit.len(), 2);
+        let symbol = ascii_char_events_with_caps_lock('!', true)
+            .expect("shifted symbols unaffected by Caps Lock");
+        assert_eq!(symbol.len(), 4);
+        let enter = ascii_char_events_with_caps_lock('\n', true)
+            .expect("newline unaffected by Caps Lock");
+        assert_eq!(enter.len(), 2);
     }
 
     #[test]
