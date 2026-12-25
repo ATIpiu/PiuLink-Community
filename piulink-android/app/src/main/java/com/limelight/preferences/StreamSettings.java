@@ -503,6 +503,13 @@ public class StreamSettings extends ThemedActivity {
         }
 
         private void addNativeResolutionEntry(int nativeWidth, int nativeHeight, boolean insetsRemoved, boolean portrait) {
+            // Video encoders (YUV420) and Host virtual displays require even dimensions;
+            // punch-hole/cutout inset subtraction on 20:9 phones can otherwise yield odd widths.
+            nativeWidth &= ~1;
+            nativeHeight &= ~1;
+            if (nativeWidth < 320 || nativeHeight < 240) {
+                return;
+            }
             ListPreference pref = (ListPreference) findPreference(PreferenceConfiguration.RESOLUTION_PREF_STRING);
 
             String newName;

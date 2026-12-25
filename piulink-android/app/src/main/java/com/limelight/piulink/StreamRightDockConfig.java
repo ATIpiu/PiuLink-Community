@@ -237,6 +237,7 @@ public final class StreamRightDockConfig {
             new ShortcutPreset("锁屏", "Lock PC", "lock", KeyEvent.KEYCODE_L, KeyboardPacket.MODIFIER_META),
             new ShortcutPreset("刷新", "Refresh", "switch", KeyEvent.KEYCODE_F5, (byte) 0),
             new ShortcutPreset("全屏", "Fullscreen", "pip", KeyEvent.KEYCODE_F11, (byte) 0),
+            new ShortcutPreset("大小写锁定", "Caps Lock", "lock", KeyEvent.KEYCODE_CAPS_LOCK, (byte) 0),
             new ShortcutPreset("Esc", "Esc", "back", KeyEvent.KEYCODE_ESCAPE, (byte) 0)
     ));
 

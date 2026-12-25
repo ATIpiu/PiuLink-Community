@@ -385,6 +385,7 @@ PerformanceOverlayView performanceOverlayView;
     private LinearLayout streamDisplayContent;
     private MonitorSelection.StreamDisplayAttachment streamDisplayAttachment;
     private TextView localCursorMenuButton;
+    private GameStreamBentoUiHelper.BentoToggleChip leftFloatingBallChip;
     private TextView hostScreenOffMenuButton;
     private boolean hostScreenOffEnabled;
     private int hostScreenOffPollGen;
@@ -2959,6 +2960,10 @@ PerformanceOverlayView performanceOverlayView;
         addBottomStickyModifierChip(controlRow, "Shift", KeyboardPacket.MODIFIER_SHIFT);
         addBottomStickyModifierChip(controlRow, "Win", KeyboardPacket.MODIFIER_META);
 
+        android.widget.Button capsBtn = createBottomControlChip("Caps", "大小写锁定 (Caps Lock)");
+        capsBtn.setOnClickListener(v -> sendTouchChord(KeyEvent.KEYCODE_CAPS_LOCK, (byte) 0));
+        controlRow.addView(capsBtn);
+
         View divider = new View(this);
         divider.setBackgroundColor(0x1F0F172A);
         LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
@@ -5519,9 +5524,10 @@ PerformanceOverlayView performanceOverlayView;
                 if (!streamMenuOpen && streamMenuHandle != null) {
                     streamMenuHandle.setVisibility(hidden ? View.GONE : View.VISIBLE);
                 }
-                if (hidden) showStreamToast("左侧悬浮球已隐藏，按返回键可随时打开菜单");
+                if (hidden) showStreamToast("左侧悬浮球已隐藏，按返回键可恢复并打开菜单");
                 else showStreamToast("左侧悬浮球 · 已显示");
             });
+            leftFloatingBallChip = overlayChips[1];
             overlayChips[2] = new GameStreamBentoUiHelper.BentoToggleChip(
                     this, "▤ 右快捷栏", StreamLayout.rightDockEnabled(layoutPrefs), v -> {
                 boolean visible = !overlayChips[2].isActive();
@@ -8327,7 +8333,21 @@ private String hudModeKey(int mode) {
             return;
         }
         if (!television && connected && !leavingStream) {
-            if (StreamLayout.leftHandleHidden(layoutPrefs)) {
+            boolean leftHidden = StreamLayout.leftHandleHidden(layoutPrefs);
+            boolean rightHidden = !StreamLayout.rightDockEnabled(layoutPrefs);
+            boolean handleNotVisible = streamMenuHandle != null
+                    && streamMenuHandle.getVisibility() != View.VISIBLE;
+            if (leftHidden || rightHidden || handleNotVisible) {
+                if (isHidingOverlays && !inPictureInPicture()) {
+                    isHidingOverlays = false;
+                }
+                if (leftHidden) {
+                    layoutPrefs.edit().putBoolean(StreamLayout.LEFT_HANDLE_HIDDEN, false).apply();
+                    if (leftFloatingBallChip != null) {
+                        leftFloatingBallChip.setActive(true);
+                    }
+                    showStreamToast("已恢复悬浮球并打开菜单");
+                }
                 showStreamMenu();
                 return;
             }

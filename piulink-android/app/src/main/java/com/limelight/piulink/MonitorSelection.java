@@ -1560,7 +1560,9 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                     bestDelta = delta;
                 }
             }
-            if (sameResolution != null) return sameResolution;
+            if (sameResolution != null && (!managedVirtual || sameResolution.fps >= savedMode.fps)) {
+                return sameResolution;
+            }
         }
         // If the saved resolution is valid and the target is a managed virtual screen (or has
         // no advertised modes yet), pass it through directly to the Host instead of dropping it

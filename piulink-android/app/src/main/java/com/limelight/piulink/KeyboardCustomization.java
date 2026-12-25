@@ -102,6 +102,7 @@ public final class KeyboardCustomization {
         if (code >= KeyEvent.KEYCODE_F13 && code <= KeyEvent.KEYCODE_F24) {
             return "F" + (13 + code - KeyEvent.KEYCODE_F13);
         }
+        if (code == KeyEvent.KEYCODE_CAPS_LOCK) return "Caps Lock";
         if (code == KeyEvent.KEYCODE_SYSRQ) return "Print Screen";
         if (code == KeyEvent.KEYCODE_BREAK) return "Pause";
         if (code == KeyEvent.KEYCODE_NUMPAD_ENTER) return "Numpad Enter (Enter)";

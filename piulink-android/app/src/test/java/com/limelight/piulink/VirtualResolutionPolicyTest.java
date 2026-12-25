@@ -93,4 +93,30 @@ public class VirtualResolutionPolicyTest {
         assertEquals(60, mode.fps);
         assertNull(MonitorSelection.parseVirtualResolutionMode("bad", 60, 60));
     }
+
+    @Test
+    public void managedVirtualDoesNotCapHighRefreshRateToLowerAdvertised60Hz() {
+        List<DisplayInventoryClient.Mode> advertised = Arrays.asList(
+                new DisplayInventoryClient.Mode(1920, 1080, 60),
+                new DisplayInventoryClient.Mode(2400, 1080, 60));
+        DisplayInventoryClient.Mode mode = MonitorSelection.resolveConnectVirtualMode(
+                "2400x1080", 120, 60, 120, advertised, false, true);
+        assertNotNull(mode);
+        assertEquals(2400, mode.width);
+        assertEquals(1080, mode.height);
+        assertEquals(120, mode.fps);
+    }
+
+    @Test
+    public void unmanagedVirtualStillUsesAdvertisedRefreshRate() {
+        List<DisplayInventoryClient.Mode> advertised = Arrays.asList(
+                new DisplayInventoryClient.Mode(1920, 1080, 60),
+                new DisplayInventoryClient.Mode(2400, 1080, 60));
+        DisplayInventoryClient.Mode mode = MonitorSelection.resolveConnectVirtualMode(
+                "2400x1080", 120, 60, 120, advertised, false, false);
+        assertNotNull(mode);
+        assertEquals(2400, mode.width);
+        assertEquals(1080, mode.height);
+        assertEquals(60, mode.fps);
+    }
 }
