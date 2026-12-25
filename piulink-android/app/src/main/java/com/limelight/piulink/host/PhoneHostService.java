@@ -36,6 +36,7 @@ import java.util.Iterator;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -174,11 +175,15 @@ public final class PhoneHostService extends Service {
     private volatile int screenRefreshHz = 60;
     private volatile boolean displayListenerRegistered;
 
-    private final ExecutorService reconfigureExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "PiuLink-PhoneHost-Reconfig");
-        t.setDaemon(true);
-        return t;
-    });
+    private volatile ExecutorService reconfigureExecutor;
+
+    private static ExecutorService createReconfigureExecutor() {
+        return Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "PiuLink-PhoneHost-Reconfig");
+            t.setDaemon(true);
+            return t;
+        });
+    }
 
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override
@@ -202,31 +207,37 @@ public final class PhoneHostService extends Service {
             lastObservedScreenWidth = nextW;
             lastObservedScreenHeight = nextH;
 
-            reconfigureExecutor.execute(() -> {
-                synchronized (captureLock) {
-                    AndroidScreenEncoder enc = screenEncoder;
-                    PiuLinkHostInputService inputService = PiuLinkHostInputService.getInstance();
-                    if (capturing && enc != null) {
-                        // Keep the active session's negotiated canvas intact so client hardware decoders
-                        // never clip mid-stream SPS dimension swaps; VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
-                        // automatically scales and centers the rotated display inside the live canvas,
-                        // while PiuLinkHostInputService un-letterboxes touch/mouse coordinates accurately.
-                        if (inputService != null) {
-                            inputService.updateDisplayGeometry(
-                                    nextW, nextH, enc.getEncodedWidth(), enc.getEncodedHeight());
-                        }
-                        enc.requestKeyFrame();
-                    } else {
-                        if (inputService != null) {
-                            inputService.updateDisplayGeometry(nextW, nextH, nextW, nextH);
-                        }
-                        if (HostNativeBridge.isLoaded()) {
-                            HostNativeBridge.updateScreen(nextW, nextH, nextHz);
+            ExecutorService exec = reconfigureExecutor;
+            if (exec == null || exec.isShutdown()) {
+                return;
+            }
+            try {
+                exec.execute(() -> {
+                    synchronized (captureLock) {
+                        AndroidScreenEncoder enc = screenEncoder;
+                        PiuLinkHostInputService inputService = PiuLinkHostInputService.getInstance();
+                        if (capturing && enc != null) {
+                            // Keep the active session's negotiated canvas intact so client hardware decoders
+                            // never clip mid-stream SPS dimension swaps; VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
+                            // automatically scales and centers the rotated display inside the live canvas,
+                            // while PiuLinkHostInputService un-letterboxes touch/mouse coordinates accurately.
+                            if (inputService != null) {
+                                inputService.updateDisplayGeometry(
+                                        nextW, nextH, enc.getEncodedWidth(), enc.getEncodedHeight());
+                            }
+                            enc.requestKeyFrame();
+                        } else {
+                            if (inputService != null) {
+                                inputService.updateDisplayGeometry(nextW, nextH, nextW, nextH);
+                            }
+                            if (HostNativeBridge.isLoaded()) {
+                                HostNativeBridge.updateScreen(nextW, nextH, nextHz);
+                            }
                         }
                     }
-                }
-                refreshAndBroadcastStatus();
-            });
+                    refreshAndBroadcastStatus();
+                });
+            } catch (RejectedExecutionException ignored) { }
         }
     };
 
@@ -689,6 +700,9 @@ public final class PhoneHostService extends Service {
 
         lastError = "";
         hostCoreRunning = true;
+        if (reconfigureExecutor == null || reconfigureExecutor.isShutdown()) {
+            reconfigureExecutor = createReconfigureExecutor();
+        }
         lastObservedScreenWidth = screenWidth;
         lastObservedScreenHeight = screenHeight;
         HostNativeBridge.setHevcSupported(AndroidScreenEncoder.supportsHighResHevc());
@@ -747,6 +761,13 @@ public final class PhoneHostService extends Service {
                 }
             } catch (Throwable ignored) { }
             displayListenerRegistered = false;
+        }
+        ExecutorService exec = reconfigureExecutor;
+        reconfigureExecutor = null;
+        if (exec != null) {
+            try {
+                exec.shutdownNow();
+            } catch (Throwable ignored) { }
         }
         stopEventPollLoop();
         stopCaptureInternal();

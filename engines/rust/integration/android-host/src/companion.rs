@@ -120,7 +120,7 @@ pub fn spawn_companion_server(
 }
 
 fn build_display_inventory(state: &HostState) -> serde_json::Value {
-    let (width, height, refresh_hz) = *state.screen.read().unwrap();
+    let (width, height, refresh_hz) = *state.screen.read().unwrap_or_else(|e| e.into_inner());
     json!({
         "os": "android",
         "hostId": state.identity.unique_id,
@@ -252,6 +252,7 @@ fn write_http_json(tls: &mut impl Write, status: u16, value: &serde_json::Value)
         403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
         _ => "Internal Server Error",
     };
     let body = serde_json::to_vec(value)?;
@@ -346,7 +347,7 @@ fn handle_tls_http_request(
                 String::from_utf8_lossy(req_body).to_string()
             };
             let seq = {
-                let mut clip = state.clipboard.lock().unwrap();
+                let mut clip = state.clipboard.lock().unwrap_or_else(|e| e.into_inner());
                 clip.0 = text.clone();
                 clip.1 = clip.1.wrapping_add(1);
                 clip.1
@@ -354,7 +355,11 @@ fn handle_tls_http_request(
             state.push_event(crate::types::HostEvent::ClipboardText { text });
             return write_http_json(tls, 200, &json!({ "ok": true, "sequence": seq }));
         } else {
-            let (text, seq) = state.clipboard.lock().unwrap().clone();
+            let (text, seq) = state
+                .clipboard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             return write_http_json(tls, 200, &json!({ "text": text, "sequence": seq }));
         }
     }
@@ -686,10 +691,18 @@ fn handle_transfer_download(
         .unwrap_or("download.bin");
     let encoded_name = percent_encode_header(file_name);
 
-    let range_bounds = headers
-        .get("range")
-        .and_then(|raw| parse_single_byte_range(raw, size));
-    let (start_offset, bytes_to_send, header) = if let Some((start, end)) = range_bounds {
+    let (start_offset, bytes_to_send, header) = if let Some(raw_range) = headers.get("range") {
+        let Some((start, end)) = parse_single_byte_range(raw_range, size) else {
+            let body = serde_json::to_vec(&json!({ "error": "range_not_satisfiable" }))?;
+            let hdr = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: application/json\r\nContent-Range: bytes */{size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            tls.write_all(hdr.as_bytes())?;
+            tls.write_all(&body)?;
+            tls.flush()?;
+            return Ok(());
+        };
         let len = end - start + 1;
         let hdr = format!(
             "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{size}\r\nContent-Length: {len}\r\nX-File-Name: {encoded_name}\r\nConnection: close\r\n\r\n"
@@ -858,30 +871,9 @@ fn handle_transfer_upload(
     let _ = temp_file.sync_all();
     drop(temp_file);
 
-    let (stem, ext) = match file_name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
-        _ => (file_name.as_str(), None),
-    };
-    let mut saved_pair = None;
-    for idx in 0..=1000u32 {
-        let candidate_name = if idx == 0 {
-            file_name.clone()
-        } else {
-            match ext {
-                Some(e) => format!("{stem} ({idx}).{e}"),
-                None => format!("{stem} ({idx})"),
-            }
-        };
-        let dst_path = canon_inbox.join(&candidate_name);
-        if dst_path.exists() {
-            continue;
-        }
-        if fs::rename(&temp_path, &dst_path).is_ok() {
-            saved_pair = Some((candidate_name, dst_path));
-            break;
-        }
-    }
-    let Some((saved_name, saved_path)) = saved_pair else {
+    let Ok((saved_name, saved_path)) =
+        commit_uploaded_temp_file(&temp_path, &canon_inbox, &file_name)
+    else {
         let _ = fs::remove_file(&temp_path);
         return write_http_json(tls, 500, &json!({ "error": "upload_write_failed" }));
     };
@@ -898,6 +890,67 @@ fn handle_transfer_upload(
     )
 }
 
+/// Atomically publish `temp_path` into `canon_inbox` without clobbering any existing file.
+/// Uses `hard_link` (atomic `EEXIST` on collision) with a `create_new(true)` copy fallback
+/// for filesystems that do not support hard links.
+fn commit_uploaded_temp_file(
+    temp_path: &Path,
+    canon_inbox: &Path,
+    file_name: &str,
+) -> io::Result<(String, PathBuf)> {
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (file_name, None),
+    };
+    for idx in 0..=1000u32 {
+        let candidate_name = if idx == 0 {
+            file_name.to_owned()
+        } else {
+            match ext {
+                Some(e) => format!("{stem} ({idx}).{e}"),
+                None => format!("{stem} ({idx})"),
+            }
+        };
+        let dst_path = canon_inbox.join(&candidate_name);
+        match fs::hard_link(temp_path, &dst_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(temp_path);
+                return Ok((candidate_name, dst_path));
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // Filesystem may not support hard links; fall back to atomic create_new(true).
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&dst_path)
+                {
+                    Ok(mut dst_file) => {
+                        let copy_res = File::open(temp_path).and_then(|mut src| {
+                            io::copy(&mut src, &mut dst_file)?;
+                            dst_file.flush()?;
+                            dst_file.sync_all()
+                        });
+                        drop(dst_file);
+                        if let Err(err) = copy_res {
+                            let _ = fs::remove_file(&dst_path);
+                            return Err(err);
+                        }
+                        let _ = fs::remove_file(temp_path);
+                        return Ok((candidate_name, dst_path));
+                    }
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        "unable to allocate unique upload filename",
+    ))
+}
+
 fn write_framed_json(tls: &mut impl Write, val: &serde_json::Value) -> Result<()> {
     let bytes = serde_json::to_vec(val)?;
     tls.write_all(&(bytes.len() as u32).to_be_bytes())?;
@@ -910,6 +963,64 @@ const P256_SPKI_PREFIX: &[u8] = &[
     0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
     0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
 ];
+
+fn verify_device_access_proof(
+    signature: Option<&str>,
+    key: Option<&str>,
+    transcript: &[u8],
+    client_der: &[u8],
+) -> bool {
+    let Some(sig_b64) = signature.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(sig_bytes) = BASE64_STANDARD.decode(sig_b64) else {
+        return false;
+    };
+    if sig_bytes.is_empty() {
+        return false;
+    }
+
+    #[allow(deprecated)]
+    let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+
+    if let Some(key_b64) = key.map(str::trim).filter(|s| !s.is_empty()) {
+        // Clients sign Device Access v1 transcripts with a dedicated ECDSA P-256
+        // DeviceAccessKey (separate from their RSA-2048 mTLS streaming certificate).
+        let Ok(pub_spki) = BASE64_STANDARD.decode(key_b64) else {
+            return false;
+        };
+        if pub_spki.len() == P256_SPKI_PREFIX.len() + 65
+            && pub_spki.starts_with(P256_SPKI_PREFIX)
+            && pub_spki[P256_SPKI_PREFIX.len()] == 0x04
+        {
+            let point = &pub_spki[P256_SPKI_PREFIX.len()..];
+            algorithms
+                .mapping
+                .iter()
+                .find(|(scheme, _)| *scheme == SignatureScheme::ECDSA_NISTP256_SHA256)
+                .is_some_and(|(_, p256_algs)| {
+                    p256_algs
+                        .iter()
+                        .any(|alg| alg.verify_signature(point, transcript, &sig_bytes).is_ok())
+                })
+        } else {
+            false
+        }
+    } else if let Ok((_, client_x509)) = parse_x509_certificate(client_der) {
+        let cert_key_bytes = client_x509
+            .tbs_certificate
+            .subject_pki
+            .subject_public_key
+            .data
+            .as_ref();
+        algorithms
+            .all
+            .iter()
+            .any(|alg| alg.verify_signature(cert_key_bytes, transcript, &sig_bytes).is_ok())
+    } else {
+        false
+    }
+}
 
 /// PiuLink Device Access v1 (Marker `0x01`), wire-compatible with Windows/Android/macOS/Linux clients.
 fn handle_device_access_v1(
@@ -981,70 +1092,12 @@ fn handle_device_access_v1(
         "piulink-device-access-v1\n{}\n{nonce}\n{client_fp}",
         state.identity.fingerprint
     );
-    #[allow(deprecated)]
-    let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
-
-    let verified = match proof
-        .signature
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        None => {
-            // Mutual TLS CertificateVerify already authenticated peer key possession.
-            true
-        }
-        Some(sig_b64) => {
-            let Ok(sig_bytes) = BASE64_STANDARD.decode(sig_b64) else {
-                let _ = write_framed_json(&mut tls, &json!({ "status": "ProofRejected" }));
-                return Ok(());
-            };
-            if let Some(key_b64) = proof
-                .key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                // Clients sign Device Access v1 transcripts with a dedicated ECDSA P-256
-                // DeviceAccessKey (separate from their RSA-2048 mTLS streaming certificate).
-                let Ok(pub_spki) = BASE64_STANDARD.decode(key_b64) else {
-                    let _ = write_framed_json(&mut tls, &json!({ "status": "ProofRejected" }));
-                    return Ok(());
-                };
-                if pub_spki.len() == P256_SPKI_PREFIX.len() + 65
-                    && pub_spki.starts_with(P256_SPKI_PREFIX)
-                    && pub_spki[P256_SPKI_PREFIX.len()] == 0x04
-                {
-                    let point = &pub_spki[P256_SPKI_PREFIX.len()..];
-                    algorithms
-                        .mapping
-                        .iter()
-                        .find(|(scheme, _)| *scheme == SignatureScheme::ECDSA_NISTP256_SHA256)
-                        .is_some_and(|(_, p256_algs)| {
-                            p256_algs.iter().any(|alg| {
-                                alg.verify_signature(point, transcript.as_bytes(), &sig_bytes)
-                                    .is_ok()
-                            })
-                        })
-                } else {
-                    false
-                }
-            } else if let Ok((_, client_x509)) = parse_x509_certificate(&client_der) {
-                let cert_key_bytes = client_x509
-                    .tbs_certificate
-                    .subject_pki
-                    .subject_public_key
-                    .data
-                    .as_ref();
-                algorithms.all.iter().any(|alg| {
-                    alg.verify_signature(cert_key_bytes, transcript.as_bytes(), &sig_bytes)
-                        .is_ok()
-                })
-            } else {
-                false
-            }
-        }
-    };
+    let verified = verify_device_access_proof(
+        proof.signature.as_deref(),
+        proof.key.as_deref(),
+        transcript.as_bytes(),
+        &client_der,
+    );
     if !verified {
         let _ = write_framed_json(&mut tls, &json!({ "status": "ProofRejected" }));
         return Ok(());
@@ -1103,4 +1156,153 @@ fn handle_device_access_v1(
         write_framed_json(&mut tls, &json!({ "status": decision }))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::HostIdentity;
+    use crate::rtsp_stream::RtspStreamManager;
+    use crate::types::HostConfig;
+    use crate::{ApprovalGate, PinGate};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Mutex, RwLock};
+
+    fn make_test_state(data_dir: PathBuf) -> HostState {
+        let identity = HostIdentity::open_or_create(&data_dir).expect("create test identity");
+        let (rtsp_manager, _sockets) = RtspStreamManager::bind(0).expect("bind test rtsp");
+        HostState {
+            config: HostConfig {
+                data_dir,
+                device_name: "TestAndroidHost".to_owned(),
+                base_port: 48989,
+                screen_width: 1080,
+                screen_height: 1920,
+                refresh_hz: 60,
+            },
+            identity,
+            companion_port: 48011,
+            stop: AtomicBool::new(false),
+            text_focus: AtomicBool::new(false),
+            hevc_supported: AtomicBool::new(true),
+            screen: RwLock::new((1080, 1920, 60)),
+            events: Mutex::new(VecDeque::new()),
+            clipboard: Mutex::new((String::new(), 0)),
+            video_frames_sent: AtomicU64::new(0),
+            audio_frames_sent: AtomicU64::new(0),
+            input_events_received: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+            pin_gate: PinGate::default(),
+            approval_gate: ApprovalGate::default(),
+            rtsp_manager,
+        }
+    }
+
+    #[test]
+    fn device_access_v1_rejects_missing_or_empty_signature() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let identity = HostIdentity::open_or_create(tmp.path()).expect("identity");
+        let client_der = &identity.cert_der;
+        let transcript = b"piulink-device-access-v1\nFP\nNONCE\nCLIENT";
+
+        assert!(
+            !verify_device_access_proof(None, None, transcript, client_der),
+            "missing signature must be rejected"
+        );
+        assert!(
+            !verify_device_access_proof(Some(""), None, transcript, client_der),
+            "empty signature must be rejected"
+        );
+        assert!(
+            !verify_device_access_proof(Some("   \t\n "), None, transcript, client_der),
+            "whitespace-only signature must be rejected"
+        );
+        assert!(
+            !verify_device_access_proof(Some("not-valid-base64!!!"), None, transcript, client_der),
+            "invalid base64 signature must be rejected"
+        );
+        assert!(
+            !verify_device_access_proof(
+                Some(&BASE64_STANDARD.encode(b"forged-signature")),
+                None,
+                transcript,
+                client_der
+            ),
+            "forged signature must be rejected"
+        );
+    }
+
+    #[test]
+    fn transfer_download_invalid_range_returns_416() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path().to_path_buf());
+        let (_, inbox) = ensure_transfer_roots(&state).expect("transfer roots");
+        let sample_path = inbox.join("sample.txt");
+        fs::write(&sample_path, b"hello world").expect("write sample");
+        let req_body = serde_json::to_vec(&json!({
+            "path": clean_display_path(&sample_path),
+        }))
+        .unwrap();
+
+        for bad_range in ["bytes=999-1000", "bytes=8-3", "bytes=0-1,2-3", "invalid"] {
+            let mut headers = HashMap::new();
+            headers.insert("range".to_owned(), bad_range.to_owned());
+            let mut out = Vec::new();
+            handle_transfer_download(&mut out, &state, &headers, &req_body)
+                .expect("download handler");
+            let resp = String::from_utf8_lossy(&out);
+            assert!(
+                resp.starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n"),
+                "expected 416 for Range '{bad_range}', got: {resp}"
+            );
+            assert!(
+                resp.contains("Content-Range: bytes */11\r\n"),
+                "expected Content-Range: bytes */11 for Range '{bad_range}', got: {resp}"
+            );
+        }
+
+        // Valid range still returns 206 Partial Content with exact slice.
+        let mut valid_headers = HashMap::new();
+        valid_headers.insert("range".to_owned(), "bytes=0-4".to_owned());
+        let mut out_206 = Vec::new();
+        handle_transfer_download(&mut out_206, &state, &valid_headers, &req_body)
+            .expect("valid range download");
+        let resp_206 = String::from_utf8_lossy(&out_206);
+        assert!(resp_206.starts_with("HTTP/1.1 206 Partial Content\r\n"));
+        assert!(resp_206.ends_with("\r\n\r\nhello"));
+
+        // Omitted range returns 200 OK with full payload.
+        let mut out_200 = Vec::new();
+        handle_transfer_download(&mut out_200, &state, &HashMap::new(), &req_body)
+            .expect("full download");
+        let resp_200 = String::from_utf8_lossy(&out_200);
+        assert!(resp_200.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp_200.ends_with("\r\n\r\nhello world"));
+    }
+
+    #[test]
+    fn commit_uploaded_temp_file_does_not_overwrite_existing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let inbox = tmp.path();
+        let existing = inbox.join("report.txt");
+        fs::write(&existing, b"original").expect("write original");
+
+        let t1 = inbox.join(".piulink-upload-1.tmp");
+        fs::write(&t1, b"upload-1").expect("write t1");
+        let (name1, path1) =
+            commit_uploaded_temp_file(&t1, inbox, "report.txt").expect("commit 1");
+        assert_eq!(name1, "report (1).txt");
+        assert_eq!(fs::read(&existing).unwrap(), b"original");
+        assert_eq!(fs::read(&path1).unwrap(), b"upload-1");
+        assert!(!t1.exists());
+
+        let t2 = inbox.join(".piulink-upload-2.tmp");
+        fs::write(&t2, b"upload-2").expect("write t2");
+        let (name2, path2) =
+            commit_uploaded_temp_file(&t2, inbox, "report.txt").expect("commit 2");
+        assert_eq!(name2, "report (2).txt");
+        assert_eq!(fs::read(&path2).unwrap(), b"upload-2");
+        assert!(!t2.exists());
+    }
 }

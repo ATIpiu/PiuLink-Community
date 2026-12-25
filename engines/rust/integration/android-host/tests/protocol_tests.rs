@@ -1,7 +1,9 @@
 use aes_gcm::aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes_gcm::aes::Aes128;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use piulink_android_host::companion::{CMD_DISPLAY_MANIFEST, CMD_FINGERPRINT};
-use piulink_android_host::identity::HostIdentity;
+use piulink_android_host::identity::{cert_sha256_hex, parse_single_cert_der, HostIdentity};
 use piulink_android_host::rtsp_stream::parse_input_packet;
 use piulink_android_host::{AndroidHostRuntime, HostConfig, HostEvent};
 use piulink_client_core::{generate_client_identity, PinVerifier};
@@ -858,7 +860,43 @@ fn companion_device_access_v1_password_enrolls_peer_and_serves_tls_clipboard() {
     let host_cert_pem = HostIdentity::open_or_create(dir.path()).unwrap().cert_pem;
     let tls_cfg = build_client_tls_config(&client_cert_pem, &client_key_pem, &host_cert_pem);
 
-    // 1. Device Access v1 (marker 0x01) with password enrollment
+    // 1a. Device Access v1 (marker 0x01) without signature must be rejected
+    {
+        let mut tcp = TcpStream::connect(("127.0.0.1", companion_port)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.write_all(&[0x01]).unwrap();
+
+        let server_name = ServerName::try_from("piulink-device-access").unwrap();
+        let conn = ClientConnection::new(Arc::clone(&tls_cfg), server_name).unwrap();
+        let mut tls = StreamOwned::new(conn, tcp);
+
+        let mut len_buf = [0u8; 4];
+        tls.read_exact(&mut len_buf).unwrap();
+        let challenge_len = u32::from_be_bytes(len_buf) as usize;
+        let mut challenge_bytes = vec![0u8; challenge_len];
+        tls.read_exact(&mut challenge_bytes).unwrap();
+
+        let unsigned_proof = serde_json::to_vec(&serde_json::json!({
+            "name": "Windows-Test-Client",
+            "password": password,
+            "requestApproval": false,
+        }))
+        .unwrap();
+        tls.write_all(&(unsigned_proof.len() as u32).to_be_bytes())
+            .unwrap();
+        tls.write_all(&unsigned_proof).unwrap();
+        tls.flush().unwrap();
+
+        tls.read_exact(&mut len_buf).unwrap();
+        let reply_len = u32::from_be_bytes(len_buf) as usize;
+        let mut reply_bytes = vec![0u8; reply_len];
+        tls.read_exact(&mut reply_bytes).unwrap();
+        let reply: Value = serde_json::from_slice(&reply_bytes).unwrap();
+        assert_eq!(reply["status"], "ProofRejected");
+    }
+    assert_eq!(runtime.status().paired_count, 0);
+
+    // 1b. Device Access v1 (marker 0x01) with valid transcript signature and password enrollment
     {
         let mut tcp = TcpStream::connect(("127.0.0.1", companion_port)).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -874,11 +912,25 @@ fn companion_device_access_v1_password_enrolls_peer_and_serves_tls_clipboard() {
         let mut challenge_bytes = vec![0u8; challenge_len];
         tls.read_exact(&mut challenge_bytes).unwrap();
         let challenge: Value = serde_json::from_slice(&challenge_bytes).unwrap();
-        assert_eq!(challenge["nonce"].as_str().unwrap().len(), 64);
+        let nonce = challenge["nonce"].as_str().unwrap();
+        assert_eq!(nonce.len(), 64);
+
+        let client_der = parse_single_cert_der(&client_cert_pem).unwrap();
+        let client_fp = cert_sha256_hex(client_der.as_ref());
+        let transcript = format!(
+            "piulink-device-access-v1\n{}\n{nonce}\n{client_fp}",
+            status.fingerprint
+        );
+        let client_priv =
+            RsaPrivateKey::from_pkcs8_pem(std::str::from_utf8(&client_key_pem).unwrap()).unwrap();
+        let signing_key = SigningKey::<Sha256>::new(client_priv);
+        let signature = signing_key.sign(transcript.as_bytes());
+        let sig_b64 = BASE64_STANDARD.encode(signature.to_bytes());
 
         let proof = serde_json::to_vec(&serde_json::json!({
             "name": "Windows-Test-Client",
             "password": password,
+            "signature": sig_b64,
             "requestApproval": false,
         }))
         .unwrap();
