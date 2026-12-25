@@ -828,6 +828,7 @@ impl AppleAppController {
                 if id.is_empty() || id.len() > 64 {
                     return Some(DispatchResult::err(action, "无效的公告 ID。"));
                 }
+                let prev_dismissed = self.state.dismissed_announcements.clone();
                 if !self.state.dismissed_announcements.iter().any(|x| x == id) {
                     if self.state.dismissed_announcements.len() >= 200 {
                         self.state.dismissed_announcements.remove(0);
@@ -840,6 +841,7 @@ impl AppleAppController {
                         &self.state.dismissed_announcements,
                         &self.state.skipped_update_version,
                     ) {
+                        self.state.dismissed_announcements = prev_dismissed;
                         return Some(DispatchResult::err(action, err));
                     }
                 }
@@ -854,6 +856,7 @@ impl AppleAppController {
                 if ver.is_empty() || ver.len() > 64 {
                     return Some(DispatchResult::err(action, "无效的版本号。"));
                 }
+                let prev_skipped = self.state.skipped_update_version.clone();
                 self.state.skipped_update_version = ver.to_owned();
                 #[cfg(target_os = "macos")]
                 if self.mac_rt.is_some() {
@@ -861,6 +864,7 @@ impl AppleAppController {
                         &self.state.dismissed_announcements,
                         &self.state.skipped_update_version,
                     ) {
+                        self.state.skipped_update_version = prev_skipped;
                         return Some(DispatchResult::err(action, err));
                     }
                 }

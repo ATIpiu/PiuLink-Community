@@ -25,7 +25,7 @@ pub(super) struct SessionDisplayLease {
     pub last_touched: Instant,
 }
 
-const SESSION_DISPLAY_LEASE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const SESSION_DISPLAY_LEASE_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone)]
 pub struct CompanionContext {
@@ -168,9 +168,28 @@ impl CompanionContext {
             .unwrap_or_else(|e| e.into_inner()) = any_virt;
     }
 
-    fn prune_stale_display_leases_locked(leases: &mut HashMap<String, SessionDisplayLease>) {
+    fn prune_stale_display_leases_locked(leases: &mut HashMap<String, SessionDisplayLease>) -> bool {
+        let before = leases.len();
         let now = Instant::now();
         leases.retain(|_, lease| now.saturating_duration_since(lease.last_touched) < SESSION_DISPLAY_LEASE_TTL);
+        leases.len() != before
+    }
+
+    /// Refreshes `last_touched` for an active `session_id` display lease if present,
+    /// pruning any expired leases and keeping aggregate flags in sync.
+    pub(super) fn touch_session_display_lease(&self, session_id: &str) {
+        let mut leases = self
+            .session_display_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pruned = Self::prune_stale_display_leases_locked(&mut leases);
+        let key = session_id.trim().to_ascii_lowercase();
+        if let Some(entry) = leases.get_mut(&key) {
+            entry.last_touched = Instant::now();
+        }
+        if pruned {
+            self.sync_aggregate_display_flags(&leases);
+        }
     }
 
     /// Returns `Some(other_session_id)` if a different active session currently holds an
@@ -180,7 +199,9 @@ impl CompanionContext {
             .session_display_leases
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        Self::prune_stale_display_leases_locked(&mut leases);
+        if Self::prune_stale_display_leases_locked(&mut leases) {
+            self.sync_aggregate_display_flags(&leases);
+        }
         leases
             .iter()
             .find(|(sid, lease)| !sid.eq_ignore_ascii_case(session_id) && lease.exclusive_display)
@@ -194,7 +215,9 @@ impl CompanionContext {
             .session_display_leases
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        Self::prune_stale_display_leases_locked(&mut leases);
+        if Self::prune_stale_display_leases_locked(&mut leases) {
+            self.sync_aggregate_display_flags(&leases);
+        }
         leases.iter().any(|(sid, lease)| {
             !sid.eq_ignore_ascii_case(session_id)
                 && (lease.virtual_extension_active || lease.exclusive_display)
@@ -207,7 +230,9 @@ impl CompanionContext {
             .session_display_leases
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        Self::prune_stale_display_leases_locked(&mut leases);
+        if Self::prune_stale_display_leases_locked(&mut leases) {
+            self.sync_aggregate_display_flags(&leases);
+        }
         leases
             .values()
             .filter(|lease| lease.virtual_extension_active || lease.exclusive_display)
@@ -675,6 +700,26 @@ mod session_display_lease_tests {
         ctx.release_session_display_lease(s2);
         assert!(!*ctx.virtual_extension_active.lock().unwrap());
         assert_eq!(ctx.active_virtual_lease_count(), 0);
+    }
+
+    #[test]
+    fn expired_session_display_lease_prunes_and_resets_aggregate_flags() {
+        let ctx = CompanionContext::new("HOSTFP");
+        let s1 = "11111111-1111-1111-1111-111111111111";
+        let s2 = "22222222-2222-2222-2222-222222222222";
+        ctx.upsert_session_display_lease(s1, Some("PEER1"), Some(true), Some(true), None);
+        assert!(*ctx.exclusive_display.lock().unwrap());
+        assert!(*ctx.virtual_extension_active.lock().unwrap());
+
+        // Backdate `last_touched` beyond `SESSION_DISPLAY_LEASE_TTL` (10 min).
+        {
+            let mut guard = ctx.session_display_leases.lock().unwrap();
+            guard.get_mut(s1).unwrap().last_touched =
+                Instant::now() - SESSION_DISPLAY_LEASE_TTL - Duration::from_secs(1);
+        }
+        assert!(ctx.other_session_holds_exclusive(s2).is_none());
+        assert!(!*ctx.exclusive_display.lock().unwrap());
+        assert!(!*ctx.virtual_extension_active.lock().unwrap());
     }
 }
 

@@ -325,7 +325,7 @@ impl Default for LiveStreamState {
             fps_options: vec![30, 60, 90, 120, 144, 240],
             display_detail: String::new(),
             muted: false,
-            mic_available: true,
+            mic_available: false,
             mic_state: "off".into(),
             mic_detail: String::new(),
             local_cursor: true,
@@ -698,6 +698,8 @@ impl Default for StreamSettingsState {
 pub struct AppleAppState {
     pub is_ios: bool,
     pub is_mac: bool,
+    #[serde(default)]
+    pub update_channel: String,
     pub app_store: bool,
     pub version: String,
     pub machine_name: String,
@@ -775,9 +777,17 @@ pub struct AppleAppState {
 
 impl AppleAppState {
     pub fn new(is_ios: bool) -> Self {
+        let update_channel = if is_ios {
+            "ios-client"
+        } else if cfg!(target_arch = "aarch64") {
+            "mac-arm64"
+        } else {
+            "mac-x64"
+        };
         Self {
             is_ios,
             is_mac: !is_ios,
+            update_channel: update_channel.into(),
             app_store: false,
             version: "0.2.296-rust".into(),
             machine_name: "PiuLink Mac".into(),

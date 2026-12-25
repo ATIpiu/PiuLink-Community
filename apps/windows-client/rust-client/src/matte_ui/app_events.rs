@@ -124,13 +124,27 @@ pub(super) fn handle_ui_event(
                                     s.sync_draft_if_clean_or_device_changed();
                                 }
                                 let placeholder_targets: Vec<(String, String)> = {
+                                    use std::sync::atomic::{AtomicUsize, Ordering};
+                                    static PROBE_CURSOR: AtomicUsize = AtomicUsize::new(0);
                                     let s = state.read();
-                                    s.devices
+                                    let all_placeholders: Vec<(String, String)> = s
+                                        .devices
                                         .iter()
-                                        .filter(|d| crate::devices::is_placeholder_device_name(&d.name))
-                                        .take(6)
+                                        .filter(|d| {
+                                            !d.custom_name
+                                                && crate::devices::is_placeholder_device_name(&d.name)
+                                        })
                                         .map(|d| (d.target().to_owned(), d.address.clone()))
-                                        .collect()
+                                        .collect();
+                                    let total = all_placeholders.len();
+                                    if total <= 6 {
+                                        all_placeholders
+                                    } else {
+                                        let start = PROBE_CURSOR.fetch_add(6, Ordering::Relaxed) % total;
+                                        (0..6)
+                                            .map(|offset| all_placeholders[(start + offset) % total].clone())
+                                            .collect()
+                                    }
                                 };
                                 for (target, address) in placeholder_targets {
                                     spawn_probe_host_codecs_for(state, target, address);
@@ -1018,24 +1032,24 @@ pub(super) fn handle_ui_event(
                                         .iter_mut()
                                         .find(|d| d.target() == device_key)
                                     {
-                                        let current_name = entry.name.trim();
-                                        let is_placeholder = matches!(
-                                            current_name,
-                                            "" | "受邀电脑" | "新电脑" | "localhost"
-                                        ) || current_name.parse::<std::net::IpAddr>().is_ok();
+                                        let current_name = entry.name.trim().to_owned();
+                                        let is_placeholder = !entry.custom_name
+                                            && crate::devices::is_placeholder_device_name(&current_name);
                                         if is_placeholder {
                                             entry.name = real_name.to_owned();
                                             if let Some(id) = entry.id.clone() {
                                                 rename_job = Some((
                                                     id,
+                                                    current_name,
                                                     real_name.to_owned(),
-                                                    entry.address.clone(),
                                                 ));
                                             }
                                         }
                                     }
                                 }
-                                s.host_gamepad_modes.insert(device_key.clone(), gamepad_modes);
+                                if let Some(modes) = gamepad_modes {
+                                    s.host_gamepad_modes.insert(device_key.clone(), modes);
+                                }
                                 let is_selected = s
                                     .selected_device()
                                     .is_some_and(|d| d.target() == device_key);
@@ -1107,11 +1121,13 @@ pub(super) fn handle_ui_event(
                                     );
                                 });
                             }
-                            if let Some((id, new_name, addr)) = rename_job {
+                            if let Some((id, expected_old_name, new_name)) = rename_job {
                                 std::thread::spawn(move || {
                                     let c = std::sync::atomic::AtomicBool::new(false);
-                                    let _ = crate::devices::handle(
-                                        crate::commands::Action::Edit(id, new_name, addr),
+                                    let _ = crate::devices::auto_rename_if_placeholder(
+                                        &id,
+                                        &expected_old_name,
+                                        &new_name,
                                         &c,
                                     );
                                 });

@@ -593,13 +593,27 @@ impl HostScreenBlanker {
                         return;
                     }
                     let _ = UpdateWindow(hwnd);
-                    if let Err(err) = RegisterHotKey(
+                    static BLANKER_HOTKEY_ERR_LOGGED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    match RegisterHotKey(
                         Some(WinHwnd(hwnd)),
                         BLANKER_UNLOCK_HOTKEY_ID,
                         MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                         b'P' as u32,
                     ) {
-                        eprintln!("Host screen blanker: RegisterHotKey(Ctrl+Alt+P) failed: {err}");
+                        Ok(()) => {
+                            BLANKER_HOTKEY_ERR_LOGGED
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(err) => {
+                            if !BLANKER_HOTKEY_ERR_LOGGED
+                                .swap(true, std::sync::atomic::Ordering::Relaxed)
+                            {
+                                eprintln!(
+                                    "Host screen blanker: RegisterHotKey(Ctrl+Alt+P) failed: {err} (suppressing repeats)"
+                                );
+                            }
+                        }
                     }
                     if SetTimer(hwnd, BLANKER_TIMER_ID, BLANKER_TIMER_MS, None) == 0 {
                         eprintln!("Host screen blanker: SetTimer failed (topmost refresh disabled)");

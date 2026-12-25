@@ -1520,6 +1520,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         com.limelight.piulink.DesktopCover.remove(this, details.uuid);
         com.limelight.piulink.DeviceRemarks.remove(this, details.uuid);
         com.limelight.preferences.UnlockCredentialStore.clear(this, details.uuid);
+        com.limelight.preferences.HostStreamPreferences.clearHost(this, details.uuid);
         com.limelight.piulink.access.DeviceAccessFlow.forget(this, details.uuid);
         warmedDisplayRoutes.entrySet().removeIf(entry -> details.uuid.equalsIgnoreCase(entry.getKey()));
 

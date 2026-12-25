@@ -95,7 +95,7 @@
         </service>
         <activity
             android:name=".piulink.host.PhoneHostActivity"
-            android:exported="true"
+            android:exported="false"
             android:label="@string/nav_phone_host"
             android:configChanges="orientation|screenSize|keyboardHidden|keyboard|smallestScreenSize" />
         <activity

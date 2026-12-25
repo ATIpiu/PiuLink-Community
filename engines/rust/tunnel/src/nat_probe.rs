@@ -100,13 +100,31 @@ pub struct ProbeResult {
     pub primary_stun_v4: Option<SocketAddr>,
     pub v4_samples: usize,
     pub v4_s2_mapped: Option<SocketAddr>,
+    pub v4_egress_stun_ips: HashMap<IpAddr, HashSet<IpAddr>>,
 }
 
 impl ProbeResult {
     /// Incorporates an extra STUN binding sample (e.g. from `ack.extra_stun`) and
     /// recalculates `v4_kind`, `v4_delta`, `v4_port_hint`, and `v4_anchor`.
     pub fn reclassify_with_extra_sample(&mut self, mapped: SocketAddr, distinct_stun_ip: bool) {
+        self.reclassify_with_extra_sample_from(mapped, None, distinct_stun_ip);
+    }
+
+    /// Incorporates an extra STUN binding sample along with the responding STUN server IP
+    /// (when known) so per-egress `distinct_stun_ip` tracking matches `classify_v4_egress_profiles`.
+    pub fn reclassify_with_extra_sample_from(
+        &mut self,
+        mapped: SocketAddr,
+        stun_ip: Option<IpAddr>,
+        distinct_stun_ip: bool,
+    ) {
         self.v4_samples = self.v4_samples.saturating_add(1);
+        if let Some(sip) = stun_ip {
+            self.v4_egress_stun_ips
+                .entry(mapped.ip())
+                .or_default()
+                .insert(sip);
+        }
         let mut observed = self.v4_srflx.clone();
         observed.push(mapped);
         if !self.v4_srflx.contains(&mapped) {
@@ -115,7 +133,18 @@ impl ProbeResult {
         let Some(local) = self.v4_local else {
             return;
         };
-        let has_multi_ip_stun = distinct_stun_ip && self.v4_samples >= 2;
+        let total_distinct_stun_ips = self
+            .v4_egress_stun_ips
+            .values()
+            .flatten()
+            .copied()
+            .collect::<HashSet<_>>()
+            .len();
+        let has_multi_ip_stun = if stun_ip.is_some() {
+            total_distinct_stun_ips >= 2
+        } else {
+            total_distinct_stun_ips >= 2 || (distinct_stun_ip && self.v4_samples >= 2)
+        };
         let (kind, delta, hint) = classify_v4_nat_with_distinct_ips(
             local,
             &observed,
@@ -135,41 +164,46 @@ impl ProbeResult {
         self.profile.v4_port_hint = hint;
         self.profile.v4_anchor = anchor;
         if kind == NatKind::MultiWan {
+            let mut ip_obs: Vec<SocketAddr> = observed
+                .iter()
+                .copied()
+                .filter(|a| a.ip() == mapped.ip())
+                .collect();
+            if !ip_obs.contains(&mapped) {
+                ip_obs.push(mapped);
+            }
+            let s2_for_ip = self.v4_s2_mapped.filter(|a| a.ip() == mapped.ip());
+            let egress_has_multi_ip = self
+                .v4_egress_stun_ips
+                .get(&mapped.ip())
+                .is_some_and(|stun_ips| stun_ips.len() >= 2);
+            let (ip_kind, ip_delta, _) = classify_v4_nat_with_distinct_ips(
+                local,
+                &ip_obs,
+                s2_for_ip,
+                None,
+                egress_has_multi_ip,
+            );
+            let ip_anchor = compute_v4_anchor(ip_kind, ip_delta, &ip_obs, s2_for_ip, None)
+                .unwrap_or(mapped);
             if let Some(entry) = self
                 .profile
                 .v4_egress
                 .iter_mut()
                 .find(|e| e.ip == mapped.ip())
             {
-                let mut ip_obs: Vec<SocketAddr> = observed
-                    .iter()
-                    .copied()
-                    .filter(|a| a.ip() == mapped.ip())
-                    .collect();
-                if !ip_obs.contains(&mapped) {
-                    ip_obs.push(mapped);
-                }
-                let s2_for_ip = self.v4_s2_mapped.filter(|a| a.ip() == mapped.ip());
-                let (ip_kind, ip_delta, _) = classify_v4_nat_with_distinct_ips(
-                    local,
-                    &ip_obs,
-                    s2_for_ip,
-                    None,
-                    distinct_stun_ip && ip_obs.len() >= 2,
-                );
-                let ip_anchor = compute_v4_anchor(ip_kind, ip_delta, &ip_obs, s2_for_ip, None)
-                    .unwrap_or(mapped);
                 entry.kind = ip_kind;
                 entry.delta = delta_or_zero(ip_kind, ip_delta);
                 entry.anchor = ip_anchor;
                 entry.samples = entry.samples.saturating_add(1);
             } else if self.profile.v4_egress.len() < 4 {
+                let samples = ip_obs.len().min(u8::MAX as usize) as u8;
                 self.profile.v4_egress.push(EgressNatProfile {
                     ip: mapped.ip(),
-                    kind: NatKind::Unknown,
-                    delta: 0,
-                    anchor: mapped,
-                    samples: 1,
+                    kind: ip_kind,
+                    delta: delta_or_zero(ip_kind, ip_delta),
+                    anchor: ip_anchor,
+                    samples,
                 });
             }
         }
@@ -653,6 +687,7 @@ pub async fn probe_nat_profile_with_deadline(
     let mut first_replied_stun: Option<SocketAddr> = None;
     let mut v4_samples: usize = 0;
     let mut v4_s2_mapped: Option<SocketAddr> = None;
+    let mut v4_egress_stun_ips: HashMap<IpAddr, HashSet<IpAddr>> = HashMap::new();
     let (v4_sock, v4_iface, v4_local, v4_srflx, v4_kind, v4_delta, v4_port_hint, v4_anchor, v4_egress) =
         if let Some((sock, iface, local, batch, s2_mapped)) = chosen_v4 {
             v4_s2_mapped = s2_mapped;
@@ -667,6 +702,10 @@ pub async fn probe_nat_profile_with_deadline(
                             first_replied_stun = Some(*target);
                         }
                         replied_stun_ips.insert(target.ip());
+                        v4_egress_stun_ips
+                            .entry(mapped.ip())
+                            .or_default()
+                            .insert(target.ip());
                         target_mapped_pairs.push((*target, mapped));
                     }
                 }
@@ -779,6 +818,7 @@ pub async fn probe_nat_profile_with_deadline(
         primary_stun_v4: first_replied_stun.or_else(|| stun_targets.first().copied()),
         v4_samples,
         v4_s2_mapped,
+        v4_egress_stun_ips,
     }
 }
 
@@ -854,8 +894,19 @@ pub fn classify_v4_egress_profiles(
             buckets.insert(s2.ip(), (vec![s2], HashSet::new()));
         }
     }
+    let s2_ip = s2_mapped.map(|a| a.ip());
+    let mut ranked: Vec<(usize, IpAddr)> = order.into_iter().enumerate().collect();
+    ranked.sort_by(|&(idx_a, ip_a), &(idx_b, ip_b)| {
+        let s2_a = s2_ip == Some(ip_a);
+        let s2_b = s2_ip == Some(ip_b);
+        let samples_a = buckets.get(&ip_a).map_or(0, |(obs, _)| obs.len());
+        let samples_b = buckets.get(&ip_b).map_or(0, |(obs, _)| obs.len());
+        s2_b.cmp(&s2_a)
+            .then_with(|| samples_b.cmp(&samples_a))
+            .then_with(|| idx_a.cmp(&idx_b))
+    });
     let mut out = Vec::new();
-    for ip in order.into_iter().take(4) {
+    for (_, ip) in ranked.into_iter().take(4) {
         let Some((ip_obs, stun_ips)) = buckets.remove(&ip) else {
             continue;
         };
@@ -1449,6 +1500,7 @@ mod tests {
             primary_stun_v4: None,
             v4_samples: 1,
             v4_s2_mapped: None,
+            v4_egress_stun_ips: HashMap::new(),
         };
         cone_probe.reclassify_with_extra_sample("203.0.113.5:50000".parse().unwrap(), true);
         assert_eq!(cone_probe.v4_samples, 2);
@@ -1479,10 +1531,162 @@ mod tests {
             primary_stun_v4: None,
             v4_samples: 1,
             v4_s2_mapped: None,
+            v4_egress_stun_ips: HashMap::new(),
         };
         sym_probe.reclassify_with_extra_sample("203.0.113.5:41001".parse().unwrap(), true);
         assert_eq!(sym_probe.v4_samples, 2);
         assert_eq!(sym_probe.profile.v4_kind, NatKind::SymEasyInc);
         assert_eq!(sym_probe.profile.v4_delta, 1);
+    }
+
+    #[test]
+    fn incremental_reclassify_tracks_distinct_stun_ips_per_egress() {
+        let local: SocketAddr = "192.168.1.10:50000".parse().unwrap();
+        let ip1: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.2".parse().unwrap();
+        let stun_a: IpAddr = "192.0.2.10".parse().unwrap();
+        let stun_b: IpAddr = "192.0.2.20".parse().unwrap();
+
+        let mut egress_stun_ips = HashMap::new();
+        egress_stun_ips.insert(ip1, HashSet::from([stun_a]));
+        egress_stun_ips.insert(ip2, HashSet::from([stun_b]));
+
+        let mut probe = ProbeResult {
+            profile: NatProfile {
+                v4_kind: NatKind::MultiWan,
+                v4_delta: 0,
+                v4_port_hint: PortPoolHint::Full,
+                v6_reachable: false,
+                upnp_mapped: false,
+                v4_anchor: Some(SocketAddr::new(ip1, 40000)),
+                v4_egress: vec![
+                    EgressNatProfile {
+                        ip: ip1,
+                        kind: NatKind::Unknown,
+                        delta: 0,
+                        anchor: SocketAddr::new(ip1, 40000),
+                        samples: 1,
+                    },
+                    EgressNatProfile {
+                        ip: ip2,
+                        kind: NatKind::Unknown,
+                        delta: 0,
+                        anchor: SocketAddr::new(ip2, 41000),
+                        samples: 1,
+                    },
+                ],
+            },
+            v4_sock: None,
+            v4_iface: None,
+            v4_local: Some(local),
+            v4_srflx: vec![SocketAddr::new(ip1, 40000), SocketAddr::new(ip2, 41000)],
+            v4_upnp: None,
+            pending_upnp: None,
+            v6_sock: None,
+            v6_iface: None,
+            v6_local: None,
+            v6_srflx: None,
+            lan_v4: vec![local],
+            extra_v4_socks: Vec::new(),
+            primary_stun_v4: Some(SocketAddr::new(stun_a, 3478)),
+            v4_samples: 2,
+            v4_s2_mapped: None,
+            v4_egress_stun_ips: egress_stun_ips,
+        };
+
+        // Another sample on ip1 from the SAME STUN server A must NOT classify ip1 as Cone,
+        // even though globally 2 distinct STUN IPs (A and B) have replied.
+        probe.reclassify_with_extra_sample_from(SocketAddr::new(ip1, 40000), Some(stun_a), true);
+        let e1 = probe.profile.v4_egress.iter().find(|e| e.ip == ip1).unwrap();
+        assert_eq!(e1.kind, NatKind::Unknown);
+        assert_eq!(e1.samples, 2);
+
+        // A sample on ip1 from a SECOND distinct STUN server B upgrades ip1 to Cone.
+        probe.reclassify_with_extra_sample_from(SocketAddr::new(ip1, 40000), Some(stun_b), true);
+        let e1 = probe.profile.v4_egress.iter().find(|e| e.ip == ip1).unwrap();
+        assert_eq!(e1.kind, NatKind::Cone);
+        assert_eq!(e1.samples, 3);
+    }
+
+    #[test]
+    fn incremental_new_egress_uses_s2_mapped_and_classify_ranks_top_4() {
+        let local: SocketAddr = "192.168.1.10:50000".parse().unwrap();
+        let stun_a: SocketAddr = "192.0.2.10:3478".parse().unwrap();
+        let stun_b: SocketAddr = "192.0.2.20:3478".parse().unwrap();
+        let ip1: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip2: IpAddr = "198.51.100.2".parse().unwrap();
+        let ip3: IpAddr = "198.51.100.3".parse().unwrap();
+        let ip4: IpAddr = "198.51.100.4".parse().unwrap();
+        let ip5: IpAddr = "198.51.100.5".parse().unwrap();
+        let ip6: IpAddr = "198.51.100.6".parse().unwrap();
+
+        // 6 egress IPs discovered in order ip1..ip6:
+        // - ip5 matches s2_mapped (1 sample) -> must rank #1
+        // - ip4 has 3 samples -> must rank #2
+        // - ip3 has 2 samples -> must rank #3
+        // - ip1 and ip2 have 1 sample each -> ip1 wins tie-break by discovery order (#4)
+        // - ip2 and ip6 are truncated.
+        let pairs = vec![
+            (stun_a, SocketAddr::new(ip1, 40001)),
+            (stun_a, SocketAddr::new(ip2, 40002)),
+            (stun_a, SocketAddr::new(ip3, 40003)),
+            (stun_b, SocketAddr::new(ip3, 40003)),
+            (stun_a, SocketAddr::new(ip4, 40004)),
+            (stun_b, SocketAddr::new(ip4, 40004)),
+            (stun_b, SocketAddr::new(ip4, 40004)),
+            (stun_a, SocketAddr::new(ip5, 40005)),
+            (stun_a, SocketAddr::new(ip6, 40006)),
+        ];
+        let ranked = classify_v4_egress_profiles(local, &pairs, Some(SocketAddr::new(ip5, 40005)));
+        let ranked_ips: Vec<IpAddr> = ranked.iter().map(|e| e.ip).collect();
+        assert_eq!(ranked_ips, vec![ip5, ip4, ip3, ip1]);
+
+        // Incremental new egress IP whose ip matches local/s2_mapped participates in classification.
+        let mut probe = ProbeResult {
+            profile: NatProfile {
+                v4_kind: NatKind::MultiWan,
+                v4_delta: 0,
+                v4_port_hint: PortPoolHint::Full,
+                v6_reachable: false,
+                upnp_mapped: false,
+                v4_anchor: Some(SocketAddr::new(ip1, 40001)),
+                v4_egress: vec![EgressNatProfile {
+                    ip: ip1,
+                    kind: NatKind::Unknown,
+                    delta: 0,
+                    anchor: SocketAddr::new(ip1, 40001),
+                    samples: 1,
+                }],
+            },
+            v4_sock: None,
+            v4_iface: None,
+            v4_local: Some(local),
+            v4_srflx: vec![
+                SocketAddr::new(ip1, 40001),
+                SocketAddr::new(ip2, 42000),
+            ],
+            v4_upnp: None,
+            pending_upnp: None,
+            v6_sock: None,
+            v6_iface: None,
+            v6_local: None,
+            v6_srflx: None,
+            lan_v4: vec![local],
+            extra_v4_socks: Vec::new(),
+            primary_stun_v4: Some(stun_a),
+            v4_samples: 2,
+            v4_s2_mapped: Some(SocketAddr::new(ip2, 42004)),
+            v4_egress_stun_ips: HashMap::from([(ip2, HashSet::from([stun_a.ip()]))]),
+        };
+        probe.reclassify_with_extra_sample_from(
+            SocketAddr::new(ip2, 42002),
+            Some(stun_b.ip()),
+            true,
+        );
+        let e2 = probe.profile.v4_egress.iter().find(|e| e.ip == ip2).unwrap();
+        assert_eq!(e2.kind, NatKind::SymEasyInc);
+        assert_eq!(e2.delta, 2);
+        // s2_mapped (42004) > 42002, so anchor must incorporate s2_mapped!
+        assert_eq!(e2.anchor, SocketAddr::new(ip2, 42004));
     }
 }

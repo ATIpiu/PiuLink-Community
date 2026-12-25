@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^\d+\.\d+\.\d+$')]
@@ -64,6 +64,7 @@ Update-FileRegex 'apps/linux-suite/VERSION' '\A\s*\d+\.\d+\.\d+\s*\z' "$Version`
 Update-FileRegex 'apps/linux-host/rust-host/Cargo.toml' '(?m)(^version\s*=\s*")[^"]+(")' "`${1}$Version`${2}" 'linux-host version'
 Update-FileRegex 'apps/linux-client/rust-client/Cargo.toml' '(?m)(^version\s*=\s*")[^"]+(")' "`${1}$Version`${2}" 'linux-client version'
 Update-FileRegex 'apps/linux-suite/rust-suite/Cargo.toml' '(?m)(^version\s*=\s*")[^"]+(")' "`${1}$Version`${2}" 'linux-suite version'
+Update-FileRegex 'apps/linux-suite/rust-suite/Cargo.lock' '(?s)(name\s*=\s*"piulink-linux-suite"\r?\nversion\s*=\s*")[^"]+(")' "`${1}$Version`${2}" 'linux-suite Cargo.lock version'
 
 # macOS
 Update-FileRegex 'apps/macos-client/VERSION' '\A\s*\d+\.\d+\.\d+\s*\z' "$Version`n" 'macos VERSION'

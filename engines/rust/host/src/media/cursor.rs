@@ -104,15 +104,23 @@ pub(super) const SHAPE_RELATIVE_LOCK: u32 = 14;
 #[derive(Clone, Copy, Default)]
 struct HiddenMotionTracker {
     started_at: Option<Instant>,
+    last_at: Option<Instant>,
     events: u8,
     confirmed: bool,
 }
 
 impl HiddenMotionTracker {
     const CONFIRM_WINDOW: Duration = Duration::from_millis(40);
+    const MAX_GAP: Duration = Duration::from_millis(500);
 
     fn record_move(&mut self, now: Instant) -> bool {
+        if let Some(prev) = self.last_at {
+            if now.saturating_duration_since(prev) > Self::MAX_GAP {
+                *self = Self::default();
+            }
+        }
         let start = *self.started_at.get_or_insert(now);
+        self.last_at = Some(now);
         self.events = self.events.saturating_add(1);
         if self.events >= 2 && now.saturating_duration_since(start) >= Self::CONFIRM_WINDOW {
             self.confirmed = true;
@@ -129,6 +137,7 @@ static HAS_HIDDEN_MOTION: AtomicBool = AtomicBool::new(false);
 static CONFIRMED_HIDDEN_LOCK: AtomicBool = AtomicBool::new(false);
 static HIDDEN_MOTION: Mutex<HiddenMotionTracker> = Mutex::new(HiddenMotionTracker {
     started_at: None,
+    last_at: None,
     events: 0,
     confirmed: false,
 });

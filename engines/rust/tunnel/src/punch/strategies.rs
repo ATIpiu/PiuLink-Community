@@ -869,28 +869,9 @@ pub(super) fn launch_birthday_side_with_opts(
                 ip_budget,
                 prior_consumed_ports,
             );
-            // Keep any additional observed ports on this IP with a tight ±32 neighborhood.
+            // Keep any additional observed ports on this IP with a tight ±16 neighborhood.
             if let Some(extras) = extra_ports_by_ip.get(&addr.ip()) {
-                let mut prepend = Vec::new();
-                for &ep in extras {
-                    if !ports.contains(&ep) {
-                        prepend.push(ep);
-                    }
-                    for off in 1..=16i32 {
-                        for cand in [ep as i32 + off, ep as i32 - off] {
-                            if (1024..=65535).contains(&cand) {
-                                let p = cand as u16;
-                                if !ports.contains(&p) && !prepend.contains(&p) {
-                                    prepend.push(p);
-                                }
-                            }
-                        }
-                    }
-                }
-                if !prepend.is_empty() {
-                    prepend.extend(ports);
-                    ports = prepend;
-                }
+                prepend_extra_port_neighborhoods(&mut ports, extras);
             }
             if !ports.contains(&addr.port()) {
                 ports.insert(0, addr.port());
@@ -970,6 +951,36 @@ pub(super) fn launch_birthday_side_with_opts(
                 }
             }
         }));
+    }
+}
+
+/// Prepends additional observed ports on an egress IP along with their `±1..=16`
+/// unprivileged neighborhoods ahead of `ports`, deduplicating in `O(1)` per
+/// candidate with a `HashSet<u16>`.
+pub(super) fn prepend_extra_port_neighborhoods(ports: &mut Vec<u16>, extras: &[u16]) {
+    if extras.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<u16> = ports.iter().copied().collect();
+    let mut prepend = Vec::new();
+    for &ep in extras {
+        if seen.insert(ep) {
+            prepend.push(ep);
+        }
+        for off in 1..=16i32 {
+            for cand in [ep as i32 + off, ep as i32 - off] {
+                if (1024..=65535).contains(&cand) {
+                    let p = cand as u16;
+                    if seen.insert(p) {
+                        prepend.push(p);
+                    }
+                }
+            }
+        }
+    }
+    if !prepend.is_empty() {
+        prepend.extend(std::mem::take(ports));
+        *ports = prepend;
     }
 }
 
@@ -1539,5 +1550,28 @@ mod tests {
 
         let spray_inc = build_birthday_spray_ports_with_offset(40000, &inc_nat, 64, 32);
         assert_eq!(spray_inc[0], 40064);
+    }
+
+    #[test]
+    fn prepend_extra_port_neighborhoods_deduplicates_with_hashset_and_preserves_order() {
+        let mut ports = vec![40000, 40001, 50000];
+        // Overlapping extras (40000 already in ports, 40002 overlaps ±16 with 40000)
+        // plus boundary port 1024 (below-1024 neighbors must be excluded).
+        prepend_extra_port_neighborhoods(&mut ports, &[40000, 40002, 1024]);
+
+        // Original ports remain at the tail in their original order.
+        let tail = &ports[ports.len() - 3..];
+        assert_eq!(tail, &[40000, 40001, 50000]);
+
+        // All entries are unique and every prepended neighbor is within 1024..=65535.
+        let unique: HashSet<u16> = ports.iter().copied().collect();
+        assert_eq!(unique.len(), ports.len());
+        assert!(ports.iter().all(|&p| p >= 1024));
+        for p in 39984..=40018u16 {
+            assert!(unique.contains(&p), "missing neighborhood port {p}");
+        }
+        for p in 1024..=1040u16 {
+            assert!(unique.contains(&p), "missing boundary port {p}");
+        }
     }
 }

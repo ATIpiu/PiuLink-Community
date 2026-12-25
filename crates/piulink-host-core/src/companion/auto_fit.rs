@@ -170,8 +170,22 @@ where
             return ("virtual-exact", Some(applied));
         }
         if needs_dynamic_custom_mode(target, aligned_w, aligned_h) {
-            if matches!(inject_custom(aligned_w, aligned_h, req_fps), Ok(true)) {
-                let _ = refresh_vdd();
+            match inject_custom(aligned_w, aligned_h, req_fps) {
+                Ok(true) => {
+                    if let Err(err) = refresh_vdd() {
+                        eprintln!(
+                            "[auto-fit] refresh_vdd_display_modes failed after injecting {}x{}@{:?}: {err:#}",
+                            aligned_w, aligned_h, req_fps
+                        );
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!(
+                        "[auto-fit] inject_vdd_dynamic_custom_mode({}x{}@{:?}) failed: {err:#}",
+                        aligned_w, aligned_h, req_fps
+                    );
+                }
             }
             if let Ok(applied) =
                 resize_ephemeral(&target.windows_name, aligned_w, aligned_h, req_fps)
@@ -183,7 +197,13 @@ where
             .unwrap_or((target.width, target.height, target.refresh_rate.max(60)));
         match resize_ephemeral(&target.windows_name, fallback.0, fallback.1, req_fps) {
             Ok(applied) => ("virtual-closest", Some(applied)),
-            Err(_) => ("virtual-failed", None),
+            Err(err) => {
+                eprintln!(
+                    "[auto-fit] virtual fallback resize_ephemeral({} {}x{}@{:?}) failed: {err:#}",
+                    target.windows_name, fallback.0, fallback.1, req_fps
+                );
+                ("virtual-failed", None)
+            }
         }
     } else {
         match resize_ephemeral(&target.windows_name, aligned_w, aligned_h, None) {
@@ -281,20 +301,47 @@ pub(super) fn handle_auto_fit_stream(
         let normalized = normalize_dpi_percent(pct);
         match set_display_scale(&target.windows_name, normalized) {
             Ok(true) => Some(normalized),
-            Ok(false) | Err(_) => None,
+            Ok(false) => None,
+            Err(err) => {
+                let msg = format!(
+                    "AUTO_FIT_DPI_ERR session={session_id} target={} ({}) dpi={normalized}% err={err:#}",
+                    target.device_id, target.windows_name
+                );
+                if let Some(r) = ctx.recovery.as_ref() {
+                    r.append_diag_line(&msg);
+                }
+                eprintln!("[auto-fit] {msg}");
+                None
+            }
         }
     });
 
     let encoded_video = match (peer_fp, applied_mode) {
         (Some(fp), Some(mode)) => {
             let target_fps = req_fps.unwrap_or(mode.2.max(60));
-            crate::stream_admin::live_video_mode(
+            let desired = (mode.0 & !1, mode.1 & !1, target_fps);
+            match crate::stream_admin::live_video_mode(
                 host_fp,
                 session_id,
                 fp,
-                Some((mode.0 & !1, mode.1 & !1, target_fps)),
-            )
-            .ok()
+                Some(desired),
+            ) {
+                Ok(v) => Some(v),
+                Err(err) => {
+                    let msg = format!(
+                        "AUTO_FIT_VIDEO_ERR session={session_id} target={} ({}) mode={}x{}@{} err={err:#}",
+                        target.device_id, target.windows_name, desired.0, desired.1, desired.2
+                    );
+                    if let Some(r) = ctx.recovery.as_ref() {
+                        r.append_diag_line(&msg);
+                    }
+                    eprintln!("[auto-fit] {msg}");
+                    crate::stream_admin::live_video_mode(host_fp, session_id, fp, None).ok()
+                }
+            }
+        }
+        (Some(fp), None) => {
+            crate::stream_admin::live_video_mode(host_fp, session_id, fp, None).ok()
         }
         _ => None,
     };

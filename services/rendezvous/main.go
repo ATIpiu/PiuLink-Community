@@ -143,6 +143,8 @@ type directory struct {
 	now            func() time.Time
 	webRooms       map[string]*webRoom
 	resolveLimiter *ipRateLimiter
+	webHostLimiter *ipRateLimiter
+	webIceLimiter  *ipRateLimiter
 }
 
 func (d *directory) resolveRateLimiter() *ipRateLimiter {
@@ -152,6 +154,22 @@ func (d *directory) resolveRateLimiter() *ipRateLimiter {
 		d.resolveLimiter = newIPRateLimiter(60, time.Minute, 4096)
 	}
 	return d.resolveLimiter
+}
+
+func (d *directory) webHostRateLimiterLocked() *ipRateLimiter {
+	if d.webHostLimiter == nil {
+		d.webHostLimiter = newIPRateLimiter(24, time.Minute, 4096)
+	}
+	return d.webHostLimiter
+}
+
+func (d *directory) webIceRateLimiter() *ipRateLimiter {
+	d.Lock()
+	defer d.Unlock()
+	if d.webIceLimiter == nil {
+		d.webIceLimiter = newIPRateLimiter(30, time.Minute, 4096)
+	}
+	return d.webIceLimiter
 }
 
 func (d *directory) pruneExpired(now time.Time) {
@@ -167,9 +185,17 @@ func (d *directory) pruneExpired(now time.Time) {
 		}
 	}
 	limiter := d.resolveLimiter
+	webHostLimiter := d.webHostLimiter
+	webIceLimiter := d.webIceLimiter
 	d.Unlock()
 	if limiter != nil {
 		limiter.prune(now)
+	}
+	if webHostLimiter != nil {
+		webHostLimiter.prune(now)
+	}
+	if webIceLimiter != nil {
+		webIceLimiter.prune(now)
 	}
 }
 

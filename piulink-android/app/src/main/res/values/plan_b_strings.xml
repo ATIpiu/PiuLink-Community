@@ -71,6 +71,8 @@
     <string name="stream_toast_lock_on_disconnect_on">Lock host on disconnect · On</string>
     <string name="stream_toast_lock_on_disconnect_off">Lock host on disconnect · Off</string>
     <string name="stream_toast_lock_on_disconnect_unsupported">Lock on disconnect is not supported by this host</string>
+    <string name="stream_send_host_osk">Host On-Screen Keyboard (Win+Ctrl+O)</string>
+    <string name="stream_toast_sent_host_osk">Sent Win+Ctrl+O</string>
     <string name="stream_send_ctrl_alt_del">Send Ctrl+Alt+Del</string>
     <string name="stream_toast_sent_ctrl_alt_del">Sent Ctrl+Alt+Del</string>
     <string name="stream_tool_game_look">3D game look</string>

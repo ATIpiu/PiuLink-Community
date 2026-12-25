@@ -44,6 +44,13 @@ pub trait InputSink: Send {
 pub trait HostPlatformBackend: Send + Sync {
     fn os_name(&self) -> &'static str;
     fn enumerate_displays(&self) -> Vec<DisplayInfo>;
+    fn media_helper(&self) -> String {
+        std::env::var("PIULINK_FFMPEG")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ffmpeg".into())
+    }
     fn spawn_ffmpeg_annexb(&self, req: &VideoCaptureRequest) -> Result<Child>;
     fn open_input_sink(&self, video: [u32; 2]) -> Box<dyn InputSink>;
     fn is_screen_locked(&self) -> bool {

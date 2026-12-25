@@ -26,6 +26,7 @@ mod routes;
 mod server;
 mod sessions;
 mod terminal;
+mod transfer_server;
 mod transport;
 
 #[cfg(test)]

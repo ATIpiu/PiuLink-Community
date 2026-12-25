@@ -1,4 +1,6 @@
-use piulink_windows_player::{Codec, Decoder, SetupRequest, VideoProfile};
+use piulink_windows_player::{
+    canonical_socket_addr, Codec, Decoder, SetupRequest, VideoProfile,
+};
 use serde::Deserialize;
 use std::{
     io::{self, BufRead, Read},
@@ -99,26 +101,48 @@ impl Config {
     }
 
     fn target(&self) -> io::Result<SocketAddr> {
+        let reject_unscoped_link_local = |addr: SocketAddr| -> io::Result<SocketAddr> {
+            let addr = canonical_socket_addr(addr);
+            if let SocketAddr::V6(v6) = &addr {
+                if v6.ip().is_unicast_link_local() && v6.scope_id() == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "Link-local IPv6 media peer is missing an interface zone ID",
+                    ));
+                }
+            }
+            Ok(addr)
+        };
         if let Some(address) = &self.peer_address {
-            return address
+            let parsed = address
                 .parse()
                 .or_else(|_| {
                     address
                         .parse::<IpAddr>()
-                        .map(|ip| SocketAddr::new(ip, 47989))
+                        .map(|ip| SocketAddr::new(ip.to_canonical(), 47989))
                 })
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "Invalid verified media peer")
-                });
+                })?;
+            return reject_unscoped_link_local(parsed);
         }
-        if let Ok(endpoint) = self.endpoint.parse() {
-            return Ok(endpoint);
+        if let Ok(endpoint) = self.endpoint.parse::<SocketAddr>() {
+            return reject_unscoped_link_local(endpoint);
         }
         let host = self.endpoint.trim_matches(['[', ']']);
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(SocketAddr::new(ip, 47989));
+            return reject_unscoped_link_local(SocketAddr::new(ip.to_canonical(), 47989));
         }
-        (host, 47989).to_socket_addrs()?.next().ok_or_else(|| {
+        let mut resolved = (host, 47989)
+            .to_socket_addrs()?
+            .map(canonical_socket_addr)
+            .filter(|addr| {
+                !matches!(
+                    addr,
+                    SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() && v6.scope_id() == 0
+                )
+            });
+        resolved.next().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 "Media peer address was unavailable",

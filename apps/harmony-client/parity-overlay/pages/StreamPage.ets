@@ -648,9 +648,9 @@ struct StreamPage {
       this.customKeyEditMode = !this.customKeyEditMode;
     };
     customKeyHost.hideCustomKeysFn = (): void => {
-      this.showCustomKeys = false;
+      this.setCustomKeysVisible(false);
     };
-    customKeyHost.onCustomKeysImportedFn = (): void => { this.showCustomKeys = true; };
+    customKeyHost.onCustomKeysImportedFn = (): void => { this.setCustomKeysVisible(true); };
     this.customKeyManager = new CustomKeyManager(customKeyHost);
     
     // 初始化输入处理器
@@ -1905,14 +1905,14 @@ struct StreamPage {
         }
       },
       onToggleCustomKeys: () => {
-        this.showCustomKeys = !this.showCustomKeys;
+        this.setCustomKeysVisible(!this.showCustomKeys);
         if (this.showCustomKeys) {
           // 延迟刷新命中测试区域（参见 ARKUI_TOUCH_HANDLING_LESSONS.md）
           this.scheduleManagedTimeout(() => { this.customKeyHitReady += 1; }, 100);
         }
       },
       onEditCustomKeys: () => {
-        this.showCustomKeys = true;
+        this.setCustomKeysVisible(true);
         this.customKeyEditMode = true;
         // 延迟刷新命中测试区域
         this.scheduleManagedTimeout(() => { this.customKeyHitReady += 1; }, 100);
@@ -2372,15 +2372,19 @@ struct StreamPage {
         this.setBottomShortcutBarVisible(!this.showBottomShortcutBar);
         break;
       case 'custom_keys':
-        this.showCustomKeys = !this.showCustomKeys;
-        PreferencesUtil.put('piulink.customKeys.visible', this.showCustomKeys).catch((err: Error) => {
-          Logger.warn('StreamPage', `Failed to save custom keys visibility: ${err?.message ?? err}`);
-          ToastQueue.show({ message: '保存自定义按键开关失败', duration: 1800 });
-        });
+        this.setCustomKeysVisible(!this.showCustomKeys);
         break;
       default:
         break;
     }
+  }
+
+  private setCustomKeysVisible(visible: boolean): void {
+    this.showCustomKeys = visible;
+    PreferencesUtil.put('piulink.customKeys.visible', visible).catch((err: Error) => {
+      Logger.warn('StreamPage', `Failed to save custom keys visibility: ${err?.message ?? err}`);
+      ToastQueue.show({ message: '保存自定义按键开关失败', duration: 1800 });
+    });
   }
 
   private setBottomShortcutBarVisible(visible: boolean): void {
@@ -2567,6 +2571,22 @@ struct StreamPage {
     if (this.gamepadOffsetX > maxX) this.gamepadOffsetX = maxX;
     if (this.gamepadOffsetY < -maxY) this.gamepadOffsetY = -maxY;
     if (this.gamepadOffsetY > maxY) this.gamepadOffsetY = maxY;
+  }
+
+  private clampLeftFloatingBallOffsetForContainer(): void {
+    const containerH = this.streamContainerHeightVp > 0
+      ? this.streamContainerHeightVp
+      : this.viewModel.displayInfo.screenHeight;
+    if (containerH <= 0) {
+      return;
+    }
+    const halfSpan = (containerH - 42) / 2;
+    const minOffset = -Math.max(0, halfSpan - 12);
+    const maxOffset = Math.max(0, halfSpan - 12 - this.bottomSafeHeight);
+    const clamped = Math.max(minOffset, Math.min(maxOffset, this.leftFloatingBallOffsetY));
+    if (clamped !== this.leftFloatingBallOffsetY) {
+      this.leftFloatingBallOffsetY = clamped;
+    }
   }
 
   private getGamepadBottomClearanceVp(): number {
@@ -3065,9 +3085,9 @@ struct StreamPage {
     const profile = await CustomKeyStore.cycleNextProfile();
     if (profile) {
       this.customKeyProfileVersion++;
-      // 保存游戏→配置关联
+      // 保存按 hostUuid + appId 隔离的游戏→配置关联
       if (this.appId > 0) {
-        CustomKeyStore.setGameProfile(this.appId, profile.name);
+        PreferencesUtil.put(this.hostPrefKey(`customKeyProfile.${this.appId}`), profile.name).catch(() => {});
       }
       ToastQueue.show({ message: `已切换到: ${profile.name}`, duration: 1500 });
     } else {
@@ -3394,6 +3414,7 @@ struct StreamPage {
       this.hideLeftFloatingBall = await PreferencesUtil.get<boolean>(FLOATING_HANDLE_HIDE_LEFT_PREF_KEY, false);
       this.hideRightQuickDock = await PreferencesUtil.get<boolean>(FLOATING_HANDLE_HIDE_RIGHT_PREF_KEY, false);
       this.leftFloatingBallOffsetY = await PreferencesUtil.get<number>(FLOATING_HANDLE_LEFT_OFFSET_Y_PREF_KEY, 0);
+      this.clampLeftFloatingBallOffsetForContainer();
       const savedOri = await PreferencesUtil.get<string>(STREAM_ORIENTATION_MODE_PREF_KEY, 'auto');
       this.screenOrientationMode = (savedOri === 'landscape' || savedOri === 'portrait') ? savedOri : 'auto';
       await this.loadGamepadLayout();
@@ -4763,11 +4784,13 @@ struct StreamPage {
             },
             onProfileSwitched: (): void => {
               this.customKeyProfileVersion++;
-              // 保存游戏→配置关联
+              // 保存按 hostUuid + appId 隔离的游戏→配置关联
               if (this.appId > 0) {
                 CustomKeyStore.getActiveProfileName().then((name) => {
-                  CustomKeyStore.setGameProfile(this.appId, name);
-                });
+                  if (name) {
+                    PreferencesUtil.put(this.hostPrefKey(`customKeyProfile.${this.appId}`), name).catch(() => {});
+                  }
+                }).catch(() => {});
               }
             },
             onAiRecommend: async (gameName: string): Promise<AiKeyRecommendation> => {
@@ -4871,6 +4894,7 @@ struct StreamPage {
           PanGesture({ direction: PanDirection.Vertical })
             .onActionStart(() => {
               this.resetFloatingHandleIdleTimer();
+              this.clampLeftFloatingBallOffsetForContainer();
               this.leftBallDragStartOffsetY = this.leftFloatingBallOffsetY;
             })
             .onActionUpdate((event: GestureEvent) => {
@@ -4954,6 +4978,7 @@ struct StreamPage {
             this.streamContainerWidthVp = areaW;
             this.streamContainerHeightVp = areaH;
             this.clampGamepadOffsetsForContainer();
+            this.clampLeftFloatingBallOffsetForContainer();
             if (hadPrevSize) {
               this.resetOrClampPanZoomForContainer(areaW, areaH);
             }

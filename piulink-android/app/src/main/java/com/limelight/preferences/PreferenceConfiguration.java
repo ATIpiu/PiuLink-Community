@@ -477,6 +477,16 @@ public class PreferenceConfiguration {
                 .putString(DISPLAY_SETTINGS_REVISION, java.util.UUID.randomUUID().toString()).apply();
     }
 
+    public static void restoreDisplaySettingsRevision(Context context, String revision) {
+        SharedPreferences.Editor editor = PreferenceManager.getDefaultSharedPreferences(context).edit();
+        if (revision == null || revision.isEmpty()) {
+            editor.remove(DISPLAY_SETTINGS_REVISION);
+        } else {
+            editor.putString(DISPLAY_SETTINGS_REVISION, revision);
+        }
+        editor.apply();
+    }
+
     private static FormatOption parseVideoFormat(String str) {
         if ("forceav1".equals(str)) {
             return FormatOption.FORCE_AV1;
@@ -809,6 +819,57 @@ public class PreferenceConfiguration {
         PreferenceConfiguration config = readPreferences(context);
         if (context == null || hostUuid == null || hostUuid.trim().isEmpty()) {
             return config;
+        }
+        boolean hasHostRes = HostStreamPreferences.has(context, hostUuid, RESOLUTION_PREF_STRING);
+        if (hasHostRes) {
+            String resStr = HostStreamPreferences.getString(context, hostUuid, RESOLUTION_PREF_STRING, DEFAULT_RESOLUTION);
+            if ("auto".equals(resStr) || "match_client".equals(resStr)) {
+                applySmartDisplayResolution(context, config);
+            } else {
+                config.width = getWidthFromResolutionString(resStr);
+                config.height = getHeightFromResolutionString(resStr);
+            }
+        }
+        if (HostStreamPreferences.has(context, hostUuid, FPS_PREF_STRING)) {
+            try {
+                config.fps = Integer.parseInt(
+                        HostStreamPreferences.getString(context, hostUuid, FPS_PREF_STRING, Integer.toString(config.fps)));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        if (HostStreamPreferences.has(context, hostUuid, SMART_DISPLAY_PREF_STRING)) {
+            config.smartDisplay = HostStreamPreferences.getBoolean(
+                    context, hostUuid, SMART_DISPLAY_PREF_STRING, config.smartDisplay);
+            if (config.smartDisplay) {
+                applySmartDisplayResolution(context, config);
+            } else if (!hasHostRes) {
+                SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+                String manualRes = prefs.getString(RESOLUTION_PREF_STRING, DEFAULT_RESOLUTION);
+                config.width = getWidthFromResolutionString(manualRes);
+                config.height = getHeightFromResolutionString(manualRes);
+            }
+        }
+        if (HostStreamPreferences.has(context, hostUuid, BITRATE_PREF_STRING)) {
+            int hostBitrate = HostStreamPreferences.getInt(context, hostUuid, BITRATE_PREF_STRING, config.bitrate);
+            if (hostBitrate > 0) {
+                config.bitrate = hostBitrate;
+            }
+        }
+        if (HostStreamPreferences.has(context, hostUuid, AUTO_BITRATE_PREF_STRING)) {
+            config.autoBitrate = HostStreamPreferences.getBoolean(
+                    context, hostUuid, AUTO_BITRATE_PREF_STRING, config.autoBitrate);
+        }
+        if (HostStreamPreferences.has(context, hostUuid, AUTO_BITRATE_MODE_PREF_STRING)) {
+            config.autoBitrateMode = HostStreamPreferences.getString(
+                    context, hostUuid, AUTO_BITRATE_MODE_PREF_STRING, config.autoBitrateMode);
+        }
+        if (HostStreamPreferences.has(context, hostUuid, ENABLE_HDR_PREF_STRING)) {
+            config.enableHdr = HostStreamPreferences.getBoolean(
+                    context, hostUuid, ENABLE_HDR_PREF_STRING, config.enableHdr) && !isShieldAtvFirmwareWithBrokenHdr();
+        }
+        if (HostStreamPreferences.has(context, hostUuid, STRETCH_PREF_STRING)) {
+            config.stretchVideo = HostStreamPreferences.getBoolean(
+                    context, hostUuid, STRETCH_PREF_STRING, config.stretchVideo);
         }
         if (HostStreamPreferences.has(context, hostUuid, VIDEO_FORMAT_PREF_STRING)) {
             config.videoFormat = parseVideoFormat(

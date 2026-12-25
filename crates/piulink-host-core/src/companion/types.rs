@@ -207,10 +207,21 @@ pub(super) struct ActiveDisplayLease {
     pub(super) expires_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ClipboardFileEntry {
+    pub(super) path: String,
+    pub(super) name: String,
+    pub(super) size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) modified_unix_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ClipboardSnapshotState {
     pub(super) sequence: u32,
     pub(super) text: Option<String>,
+    pub(super) files: Vec<ClipboardFileEntry>,
     pub(super) updated_at: String,
 }
 
@@ -219,6 +230,7 @@ impl Default for ClipboardSnapshotState {
         Self {
             sequence: 1,
             text: None,
+            files: Vec::new(),
             updated_at: utc_rfc3339_plus_secs(0),
         }
     }
@@ -359,6 +371,117 @@ where
 pub(super) fn read_os_clipboard_with_privacy_check() -> anyhow::Result<ClipboardReadOutcome> {
     read_os_clipboard_with_checker(is_windows_clipboard_privacy_blocked, get_clipboard_text)
 }
+
+#[cfg(windows)]
+pub(super) fn read_os_clipboard_files() -> Vec<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    const CF_HDROP_ID: u32 = 15;
+
+    if is_windows_clipboard_privacy_blocked() {
+        return Vec::new();
+    }
+    if unsafe { IsClipboardFormatAvailable(CF_HDROP_ID) } == 0 {
+        return Vec::new();
+    }
+    unsafe {
+        let mut opened = OpenClipboard(std::ptr::null_mut()) != 0;
+        if !opened {
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(10));
+                if OpenClipboard(std::ptr::null_mut()) != 0 {
+                    opened = true;
+                    break;
+                }
+            }
+        }
+        if !opened {
+            return Vec::new();
+        }
+        let mut paths = Vec::new();
+        let handle = GetClipboardData(CF_HDROP_ID);
+        if !handle.is_null() {
+            let hdrop = handle as HDROP;
+            let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+            for i in 0..count.min(256) {
+                let len = DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                let copied = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
+                if copied > 0 {
+                    let s = OsString::from_wide(&buf[..copied as usize]);
+                    paths.push(std::path::PathBuf::from(s));
+                }
+            }
+        }
+        CloseClipboard();
+        paths
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn read_os_clipboard_files() -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
+/// Cancels an in-progress remote Explorer drag (`Esc`) and copies the active selection (`Ctrl+C`)
+/// so the Host clipboard holds the dragged file(s) for on-demand virtual drag-out.
+#[cfg(windows)]
+pub(super) fn trigger_remote_drag_out_copy() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
+        VK_ESCAPE,
+    };
+
+    let make_key = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+
+    unsafe {
+        // 1. Cancel the active OLE drag in Explorer without dropping/moving the item.
+        let esc = [make_key(VK_ESCAPE, false), make_key(VK_ESCAPE, true)];
+        SendInput(
+            esc.len() as u32,
+            esc.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+    std::thread::sleep(Duration::from_millis(45));
+    unsafe {
+        // 2. Copy the currently selected item(s) to the OS clipboard as CF_HDROP.
+        const VK_C: u16 = 0x43;
+        let copy = [
+            make_key(VK_CONTROL, false),
+            make_key(VK_C, false),
+            make_key(VK_C, true),
+            make_key(VK_CONTROL, true),
+        ];
+        SendInput(
+            copy.len() as u32,
+            copy.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn trigger_remote_drag_out_copy() {}
 
 pub(super) fn is_valid_clipboard_text(text: &str) -> bool {
     !text.contains('\0')

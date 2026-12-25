@@ -63,8 +63,10 @@ public final class PcKeyboardView extends LinearLayout {
                 key.setMaxLines(1);
                 key.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
                 key.setLetterSpacing(0f);
-                key.setTextColor(Color.WHITE);
+                key.setTextColor(0xFF1E293B);
                 key.setTextSize(font);
+                key.setStateListAnimator(null);
+                key.setElevation(0f);
                 key.setBackgroundTintList(null);
                 key.setBackground(new InsetDrawable(getContext().getDrawable(R.drawable.bg_bottom_shortcut_key),
                         margin, 0, margin, 0));
@@ -129,8 +131,8 @@ public final class PcKeyboardView extends LinearLayout {
                 byte mod = KeyboardCustomization.modifier(KeyEvent.keyCodeFromString("KEYCODE_" + name));
                 boolean selected = (mod & modifiers) != 0;
                 key.setSelected(selected);
-                key.setBackgroundTintList(selected ? ColorStateList.valueOf(0xFFF2F2F5) : null);
-                key.setTextColor(selected ? 0xFF141517 : Color.WHITE);
+                key.setBackgroundTintList(selected ? ColorStateList.valueOf(0xFF2563EB) : null);
+                key.setTextColor(selected ? Color.WHITE : 0xFF1E293B);
                 key.setText(keyLabel(getResources(), name, shift));
             }
         }

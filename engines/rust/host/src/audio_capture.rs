@@ -1415,7 +1415,12 @@ impl Loopback {
             };
             match code {
                 wasapi::OK => return true,
-                wasapi::TIMEOUT => return false,
+                wasapi::TIMEOUT => {
+                    if self.continuous {
+                        frame.fill(0.);
+                    }
+                    return self.continuous;
+                }
                 _ => {
                     // Attempt one immediate re-open on transient invalidation
                     // before falling back to the 250ms retry backoff.
@@ -1433,7 +1438,12 @@ impl Loopback {
                             };
                             match code {
                                 wasapi::OK => return true,
-                                wasapi::TIMEOUT => return false,
+                                wasapi::TIMEOUT => {
+                                    if self.continuous {
+                                        frame.fill(0.);
+                                    }
+                                    return self.continuous;
+                                }
                                 _ => self.invalidate(),
                             }
                         }

@@ -1,5 +1,5 @@
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
-import { KeyOption, KeyPair, loadKeyMappings, saveKeyMappings } from '../service/KeyMappings';
+import { KeyMappingsLoadResult, KeyOption, KeyPair, loadKeyMappingsResult, saveKeyMappings } from '../service/KeyMappings';
 import { keyboardCatalog } from '../service/KeyMappingCatalog';
 
 const RESERVED_SYSTEM_KEYS = new Set<number>([
@@ -22,6 +22,8 @@ struct KeyMappingPage {
   @State private query: string = '';
   @State private error: string = '';
   @State private busy: boolean = false;
+  @State private loadFailed: boolean = false;
+  @State private loadErrorMessage: string = '';
   @State private isDarkMode: boolean = false;
 
   aboutToAppear(): void {
@@ -31,14 +33,36 @@ struct KeyMappingPage {
     } catch (_e) {
       this.isDarkMode = false;
     }
+    this.reloadMappings();
+  }
+
+  private async reloadMappings(): Promise<void> {
     this.busy = true;
-    loadKeyMappings().then((rows: KeyPair[]) => {
-      this.rows = rows;
-    }).catch((err: Error) => {
-      this.error = `读取映射失败: ${err?.message ?? err}`;
-    }).finally(() => {
+    this.error = '';
+    try {
+      const result: KeyMappingsLoadResult = await loadKeyMappingsResult();
+      if (result.status === 'ok' || result.status === 'empty') {
+        this.rows = result.rows;
+        this.loadFailed = false;
+        this.loadErrorMessage = '';
+      } else if (result.status === 'io_error') {
+        this.rows = [];
+        this.loadFailed = true;
+        this.loadErrorMessage = `读取键位映射失败：${result.errorMessage || '存储访问异常'}。为避免覆盖原配置，已禁止保存，请重试。`;
+      } else {
+        this.rows = [];
+        this.loadFailed = true;
+        this.loadErrorMessage = result.backupSaved
+          ? '键位映射配置已损坏，已保留原始备份。为避免覆盖原配置，当前已禁止保存，请重试。'
+          : '键位映射配置已损坏，且原始备份保存失败。为避免丢失原数据，当前已禁止保存，请重试。';
+      }
+    } catch (err) {
+      this.rows = [];
+      this.loadFailed = true;
+      this.loadErrorMessage = `读取映射失败: ${(err as Error)?.message ?? err}。已禁止保存，请重试。`;
+    } finally {
       this.busy = false;
-    });
+    }
   }
 
   private cBg(): string { return this.isDarkMode ? '#0E1420' : '#F5F7FB'; }
@@ -58,6 +82,10 @@ struct KeyMappingPage {
   }
 
   private start(from: number, to: number): void {
+    if (this.loadFailed) {
+      this.error = '当前配置未成功加载，请先重试加载后再编辑';
+      return;
+    }
     this.original = from;
     this.source = from;
     this.target = to;
@@ -78,6 +106,10 @@ struct KeyMappingPage {
   }
 
   private async persist(rows: KeyPair[]): Promise<void> {
+    if (this.loadFailed) {
+      this.error = '当前配置未成功加载，已禁止覆盖保存，请先重试加载';
+      return;
+    }
     this.busy = true;
     try {
       await saveKeyMappings(rows);
@@ -91,6 +123,10 @@ struct KeyMappingPage {
   }
 
   private async save(): Promise<void> {
+    if (this.loadFailed) {
+      this.error = '当前配置未成功加载，已禁止覆盖保存，请先重试加载';
+      return;
+    }
     if (this.source === 0 || this.target === 0 || this.source === this.target) {
       this.error = '请选择两个不同的按键';
       return;
@@ -239,7 +275,7 @@ struct KeyMappingPage {
                   .borderRadius(10)
                   .backgroundColor(this.cRose())
                   .fontColor(this.cRed())
-                  .enabled(!this.busy)
+                  .enabled(!this.busy && !this.loadFailed)
                   .onClick(() => {
                     this.persist(this.rows.filter((row: KeyPair) => row.from !== this.original));
                   })
@@ -261,7 +297,7 @@ struct KeyMappingPage {
                 .borderRadius(10)
                 .backgroundColor('#3261E7')
                 .fontColor('#FFFFFF')
-                .enabled(!this.busy)
+                .enabled(!this.busy && !this.loadFailed)
                 .onClick(() => { this.save(); })
             }.width('100%')
           }
@@ -276,7 +312,35 @@ struct KeyMappingPage {
             .fontColor(this.cSub())
             .lineHeight(20)
 
-          if (!this.busy && this.rows.length === 0) {
+          if (this.loadFailed) {
+            Column({ space: 10 }) {
+              Text('配置加载异常')
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.cRed())
+              Text(this.loadErrorMessage)
+                .fontSize(12.5)
+                .fontColor(this.cRed())
+                .lineHeight(18)
+                .width('100%')
+              Button('重试加载')
+                .height(38)
+                .fontSize(13.5)
+                .fontWeight(FontWeight.Medium)
+                .borderRadius(10)
+                .backgroundColor(this.cPaper())
+                .fontColor(this.cRed())
+                .border({ width: 1, color: this.cRed() })
+                .enabled(!this.busy)
+                .onClick(() => { this.reloadMappings(); })
+            }
+            .width('100%')
+            .padding(16)
+            .backgroundColor(this.cRose())
+            .borderRadius(14)
+            .border({ width: 1, color: this.cRed() })
+            .alignItems(HorizontalAlign.Start)
+          } else if (!this.busy && this.rows.length === 0) {
             Column({ space: 6 }) {
               Text('还没有按键映射')
                 .fontSize(14.5)
@@ -331,7 +395,7 @@ struct KeyMappingPage {
           }.layoutWeight(1).width('100%')
 
           Button('新增映射')
-            .enabled(!this.busy)
+            .enabled(!this.busy && !this.loadFailed)
             .width('100%')
             .height(46)
             .fontSize(15)

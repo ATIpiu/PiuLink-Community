@@ -404,7 +404,7 @@ fn run_mic_loop(
         return;
     }
 
-    let mut input = match AAudioInput::open_with_options(
+    let mut input = match AAudioInput::open_and_start_with_options(
         SAMPLE_RATE,
         1,
         preferred_input_device_id,
@@ -416,10 +416,6 @@ fn run_mic_loop(
             return;
         }
     };
-    if let Err(e) = input.start() {
-        set_stopped("capture_failed", e);
-        return;
-    }
     let mut input_rate = input.sample_rate().max(8_000);
     if input_rate != SAMPLE_RATE {
         eprintln!(
@@ -438,7 +434,7 @@ fn run_mic_loop(
     let mut samples = [0i16; FRAME_SAMPLES];
     let mut resampled = [0i16; FRAME_SAMPLES * 2];
     let mut frame_bytes = [0u8; FRAME_SAMPLES * 4];
-    let mut resample_frac_q16: u64 = 0;
+    let mut resample_phase_q16: u64 = 0;
     let mut resample_prev: i16 = 0;
     let mut last_ack = Instant::now();
     const REOPEN_BACKOFF_MS: [u64; 3] = [100, 250, 500];
@@ -451,25 +447,24 @@ fn run_mic_loop(
                     &samples[..count]
                 } else {
                     let step_q16 = ((input_rate as u64) << 16) / (SAMPLE_RATE as u64);
+                    let chunk_len_q16 = (count as u64) << 16;
                     let mut out_len = 0usize;
-                    let mut in_idx = 0usize;
-                    while out_len < resampled.len() && in_idx < count {
-                        let w1 = (resample_frac_q16 & 0xFFFF) as i32;
+                    while out_len < resampled.len() && resample_phase_q16 < chunk_len_q16 {
+                        let in_idx = (resample_phase_q16 >> 16) as usize;
+                        let w1 = (resample_phase_q16 & 0xFFFF) as i32;
                         let w0 = 65_536 - w1;
+                        let prev = if in_idx == 0 {
+                            resample_prev as i32
+                        } else {
+                            samples[in_idx - 1] as i32
+                        };
                         let cur = samples[in_idx] as i32;
-                        let prev = resample_prev as i32;
                         resampled[out_len] = ((prev * w0 + cur * w1) >> 16) as i16;
                         out_len += 1;
-                        let next_pos = resample_frac_q16 + step_q16;
-                        let adv = (next_pos >> 16) as usize;
-                        resample_frac_q16 = next_pos & 0xFFFF;
-                        for _ in 0..adv {
-                            if in_idx < count {
-                                resample_prev = samples[in_idx];
-                                in_idx += 1;
-                            }
-                        }
+                        resample_phase_q16 += step_q16;
                     }
+                    resample_prev = samples[count - 1];
+                    resample_phase_q16 = resample_phase_q16.saturating_sub(chunk_len_q16);
                     &resampled[..out_len]
                 };
                 for (i, s) in out_slice.iter().enumerate() {
@@ -501,16 +496,12 @@ fn run_mic_loop(
                     if stop_flag.load(Ordering::Relaxed) {
                         break;
                     }
-                    match AAudioInput::open_with_options(
+                    match AAudioInput::open_and_start_with_options(
                         SAMPLE_RATE,
                         1,
                         preferred_input_device_id,
                         use_voice_comm,
-                    )
-                    .and_then(|mut ni| {
-                        ni.start()?;
-                        Ok(ni)
-                    }) {
+                    ) {
                         Ok(ni) => {
                             reopened = Some(ni);
                             break;
@@ -522,7 +513,7 @@ fn run_mic_loop(
                 }
                 if let Some(ni) = reopened {
                     input_rate = ni.sample_rate().max(8_000);
-                    resample_frac_q16 = 0;
+                    resample_phase_q16 = 0;
                     resample_prev = 0;
                     input = ni;
                 } else if !stop_flag.load(Ordering::Relaxed) {

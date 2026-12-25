@@ -228,6 +228,18 @@ pub struct Decoder {
     _runtime: Runtime,
 }
 
+fn validate_output_stride(width: u32, pixel: PixelFormat, raw_stride: Option<u32>) -> Option<u32> {
+    let row_bytes = width.checked_mul(pixel.bytes_per_sample())?;
+    let stride = raw_stride.unwrap_or(row_bytes);
+    let effective = if pixel.packed444() {
+        stride.max(row_bytes)
+    } else {
+        stride
+    };
+    let max_stride = MAX_DIMENSION * 2 * pixel.bytes_per_sample();
+    (effective >= row_bytes && effective <= max_stride).then_some(effective)
+}
+
 impl Decoder {
     pub fn open(codec: Codec, width: u32, height: u32, fps: u16) -> Result<Self> {
         Self::open_mode(codec, width, height, fps, PixelFormat::Nv12, true)
@@ -439,20 +451,11 @@ impl Decoder {
         {
             return Err(Error::from(E_INVALIDARG));
         }
-        let row_bytes = self.width * self.pixel.bytes_per_sample();
-        let stride = output.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(row_bytes);
+        let raw_stride = output.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok();
         // DXVA returns the physical pitch when the packed texture is mapped.
         // A provisional media type may still contain the corresponding planar pitch.
-        self.stride = if self.pixel.packed444() {
-            stride.max(row_bytes)
-        } else {
-            stride
-        };
-        if self.stride < row_bytes
-            || self.stride > MAX_DIMENSION * 2 * self.pixel.bytes_per_sample()
-        {
-            return Err(Error::from(E_INVALIDARG));
-        }
+        self.stride = validate_output_stride(self.width, self.pixel, raw_stride)
+            .ok_or_else(|| Error::from(E_INVALIDARG))?;
         let prev_aperture = self.aperture;
         self.aperture = display_aperture(&output, self.width, self.height);
         if (prev_aperture.width, prev_aperture.height) != (self.aperture.width, self.aperture.height) {
@@ -491,18 +494,20 @@ impl Decoder {
         {
             return;
         }
+        let raw_stride = output.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok();
+        let Some(next_stride) = validate_output_stride(width, self.pixel, raw_stride) else {
+            return;
+        };
         let next_aperture = display_aperture(&output, width, height);
-        if width != self.width || height != self.height || next_aperture != self.aperture {
+        if width != self.width
+            || height != self.height
+            || next_stride != self.stride
+            || next_aperture != self.aperture
+        {
             let prev = self.aperture;
             self.width = width;
             self.height = height;
-            let row_bytes = width * self.pixel.bytes_per_sample();
-            let stride = output.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(row_bytes);
-            self.stride = if self.pixel.packed444() {
-                stride.max(row_bytes)
-            } else {
-                stride
-            };
+            self.stride = next_stride;
             self.aperture = next_aperture;
             if let Ok(info) = self.transform.GetOutputStreamInfo(0) {
                 self.output = info;
@@ -548,14 +553,15 @@ impl Decoder {
             drop(ManuallyDrop::take(&mut buffers[0].pEvents));
             match result {
                 Ok(()) => {
-                    if format_changed {
-                        self.configure_output()?;
-                    }
                     if let Some(sample) = sample {
                         frames.push(self.copy_frame(&sample)?);
                         produced += 1;
                     } else if !format_changed {
                         return Err(Error::from(E_UNEXPECTED));
+                    }
+                    if format_changed {
+                        stream_changes += 1;
+                        self.configure_output()?;
                     }
                 }
                 Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
@@ -1000,5 +1006,29 @@ mod tests {
         assert!(collect_exhausted_result(3).is_ok());
         let err = collect_exhausted_result(0).unwrap_err();
         assert_eq!(err.code(), E_UNEXPECTED);
+    }
+
+    #[test]
+    fn validate_output_stride_rejects_underflow_and_negative_dib_pitch() {
+        assert_eq!(validate_output_stride(1920, PixelFormat::Nv12, None), Some(1920));
+        assert_eq!(
+            validate_output_stride(1920, PixelFormat::Nv12, Some(2048)),
+            Some(2048)
+        );
+        assert_eq!(validate_output_stride(1920, PixelFormat::Nv12, Some(1024)), None);
+        // Negative INT32 stride cast to UINT32 (bottom-up DIB) exceeds max_stride.
+        assert_eq!(
+            validate_output_stride(1920, PixelFormat::Nv12, Some((-1920i32) as u32)),
+            None
+        );
+        // Packed 4:4:4 promotes planar pitch up to row_bytes while still rejecting negative/huge stride.
+        assert_eq!(
+            validate_output_stride(1920, PixelFormat::Ayuv, Some(1920)),
+            Some(1920 * 4)
+        );
+        assert_eq!(
+            validate_output_stride(1920, PixelFormat::Ayuv, Some((-7680i32) as u32)),
+            None
+        );
     }
 }

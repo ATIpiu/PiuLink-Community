@@ -174,7 +174,7 @@ impl VideoSurface {
         // Registration is shared by every player viewport within this process.
         let _ = RegisterClassW(&class);
         let window = CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY,
+            WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY | WS_EX_TRANSPARENT,
             name,
             null(),
             WS_CHILD | WS_DISABLED,

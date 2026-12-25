@@ -2271,7 +2271,12 @@ window.PiuLinkRender = next => {
   }
   lastMenu=nextMenu;
   if(inputRevision!==next.inputRevision) { inputRevision=next.inputRevision; if(next.inputAddress) { newAddress=next.inputAddress; seen.delete($('#p-modal-content')); } }
+  const prevSkippedVer = typeof state.skippedUpdateVersion === 'string' ? state.skippedUpdateVersion : null;
+  const prevDismissedJson = Array.isArray(state.dismissedAnnouncements) ? JSON.stringify(state.dismissedAnnouncements) : null;
   state=next;
+  if (typeof window.__plSyncNoticesFromNative === 'function') {
+    window.__plSyncNoticesFromNative(state, prevSkippedVer, prevDismissedJson);
+  }
   const demo = $('#piulink-demo');
   demo.dataset.piuTheme = state.theme || 'dark';
   demo.className=(state.transparent===false?'p-solid ':'')+(state.reducedMotion?'p-reduced-motion':'');
@@ -2976,12 +2981,15 @@ document.addEventListener('keydown', event => {
   let appleAnnouncements = [];
   let appleUpdate = null;
 
+  const hasNativeBridge = () => Boolean(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.piulink);
+
   function loadDismissed() {
     const out = new Set();
     if (Array.isArray(state.dismissedAnnouncements)) {
       for (const id of state.dismissedAnnouncements) {
         if (typeof id === 'string' && id.trim()) out.add(id.trim());
       }
+      if (hasNativeBridge()) return [...out];
     }
     try {
       const raw = JSON.parse(localStorage.getItem(KEY_DISMISSED) || '[]');
@@ -2998,8 +3006,10 @@ document.addEventListener('keydown', event => {
     try { localStorage.setItem(KEY_DISMISSED, JSON.stringify(list)); } catch (_) {}
   }
   function loadSkipped() {
-    const persisted = typeof state.skippedUpdateVersion === 'string' ? state.skippedUpdateVersion.trim() : '';
-    if (persisted) return persisted;
+    if (typeof state.skippedUpdateVersion === 'string') {
+      const persisted = state.skippedUpdateVersion.trim();
+      if (persisted || hasNativeBridge()) return persisted;
+    }
     try { return String(localStorage.getItem(KEY_SKIPPED) || '').trim(); } catch (_) { return ''; }
   }
   function saveSkipped(ver) {
@@ -3007,6 +3017,26 @@ document.addEventListener('keydown', event => {
     state.skippedUpdateVersion = trimmed;
     try { localStorage.setItem(KEY_SKIPPED, trimmed); } catch (_) {}
   }
+  window.__plSyncNoticesFromNative = function(nextState, prevSkippedVer, prevDismissedJson) {
+    let changed = false;
+    if (nextState && typeof nextState.skippedUpdateVersion === 'string') {
+      const syncedSkip = nextState.skippedUpdateVersion.trim();
+      try { localStorage.setItem(KEY_SKIPPED, syncedSkip); } catch (_) {}
+      if (prevSkippedVer !== null && prevSkippedVer.trim() !== syncedSkip) changed = true;
+    }
+    if (nextState && Array.isArray(nextState.dismissedAnnouncements)) {
+      const cleanList = nextState.dismissedAnnouncements
+        .filter(id => typeof id === 'string' && id.trim())
+        .map(id => id.trim());
+      try { localStorage.setItem(KEY_DISMISSED, JSON.stringify(cleanList)); } catch (_) {}
+      if (prevDismissedJson !== null && prevDismissedJson !== JSON.stringify(nextState.dismissedAnnouncements)) {
+        changed = true;
+      }
+    }
+    if (changed && typeof seen !== 'undefined' && typeof $ === 'function') {
+      seen.delete($('#p-home-content'));
+    }
+  };
   function itemId(t, b) {
     let h = 2166136261;
     const s = String(t) + '\n' + String(b);
@@ -3065,7 +3095,6 @@ document.addEventListener('keydown', event => {
       const list = loadDismissed();
       if (id && !list.includes(id)) { list.push(id); saveDismissed(list); }
       if (id) msg('dismiss-announcement', { id });
-      appleAnnouncements = appleAnnouncements.filter(a => a.id !== id);
       repaintHome();
       return;
     }
@@ -3074,7 +3103,6 @@ document.addEventListener('keydown', event => {
       const ver = skipBtn.getAttribute('data-apple-skip-ver');
       saveSkipped(ver);
       if (ver) msg('skip-update-version', { version: ver });
-      appleUpdate = null;
       repaintHome();
       return;
     }
@@ -3092,7 +3120,7 @@ document.addEventListener('keydown', event => {
         const data = await res.json();
         if (!data || data.version !== 1 || !Array.isArray(data.items)) continue;
         const items = [];
-        for (const entry of data.items.slice(0, 3)) {
+        for (const entry of data.items) {
           if (!entry) continue;
           const lang = (navigator.language || 'zh-CN').toLowerCase();
           const isZh = lang.startsWith('zh');
@@ -3126,7 +3154,9 @@ document.addEventListener('keydown', event => {
   }
   async function checkUpdates() {
     if (state.appStore) return;
-    const channel = state.isMac ? 'mac-arm64' : 'ios-client';
+    const channel = (typeof state.updateChannel === 'string' && state.updateChannel.trim())
+      ? state.updateChannel.trim()
+      : (state.isMac ? 'mac-arm64' : 'ios-client');
     const skipped = loadSkipped();
     for (const url of CHANNELS_URLS) {
       try {
@@ -3134,7 +3164,8 @@ document.addEventListener('keydown', event => {
         if (!res.ok) continue;
         const catalog = await res.json();
         const rel = catalog && catalog[channel];
-        if (rel && rel.version && isNewer(rel.version, state.version) && rel.version !== skipped) {
+        if (!rel || !rel.version) continue;
+        if (isNewer(rel.version, state.version) && rel.version !== skipped) {
           appleUpdate = { version: rel.version, tag: rel.tag || ('v' + rel.version) };
           repaintHome();
         }

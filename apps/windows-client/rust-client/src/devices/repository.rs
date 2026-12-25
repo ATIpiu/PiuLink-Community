@@ -166,10 +166,32 @@ impl Profile {
 
     pub(super) fn edit(&mut self, name: &str, address: &str, host_changed: bool) {
         self.0.insert("name".into(), json!(name));
+        self.0.insert("customName".into(), json!(true));
         self.0.insert("address".into(), json!(address));
         if host_changed {
             self.0.insert("macAddress".into(), Value::Null);
         }
+    }
+
+    pub(super) fn auto_rename_if_unchanged(
+        &mut self,
+        expected_name: &str,
+        new_name: &str,
+    ) -> bool {
+        if self
+            .0
+            .get("customName")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        let current = self.string("name").unwrap_or("").trim();
+        if current != expected_name.trim() {
+            return false;
+        }
+        self.0.insert("name".into(), json!(new_name));
+        true
     }
 
     pub(super) fn set_mac(&mut self, mac: &str) {

@@ -120,6 +120,27 @@ public final class VirtualCustomWheelView extends View {
         this.editListener = listener;
     }
 
+    public boolean isExpanded() {
+        return expanded;
+    }
+
+    public void refreshLayout() {
+        applyExpandedLayout(expanded);
+        if (expanded) {
+            float radius = currentExpandedRadius();
+            if (radius > 0f) {
+                float maxTravel = radius * 0.72f;
+                double dist = Math.hypot(knobOffsetX, knobOffsetY);
+                if (dist > maxTravel && dist > 0.0) {
+                    float scale = (float) (maxTravel / dist);
+                    knobOffsetX *= scale;
+                    knobOffsetY *= scale;
+                }
+            }
+        }
+        invalidate();
+    }
+
     public void releaseActiveInput() {
         releaseDirection();
         activePointerId = MotionEvent.INVALID_POINTER_ID;
@@ -344,6 +365,9 @@ public final class VirtualCustomWheelView extends View {
                 if (event.getPointerId(index) != activePointerId) {
                     return false;
                 }
+                float dx = pointerCoordX(event, index) - downRawX;
+                float dy = pointerCoordY(event, index) - downRawY;
+                updateVector(dx, dy);
                 if (item.holdUntilRelease && activeDirection != VirtualKeyDirection.DIRECTION_NONE) {
                     tapSlot(activeDirection);
                 }
@@ -395,9 +419,24 @@ public final class VirtualCustomWheelView extends View {
         setLayoutParams(lp);
     }
 
+    private float currentExpandedRadius() {
+        int collapsedSize = Math.round(dp(item.sizeDp));
+        int targetSize = Math.round(collapsedSize * EXPANDED_SCALE);
+        View parent = (View) getParent();
+        if (parent != null) {
+            int cw = parent.getWidth();
+            int ch = parent.getHeight();
+            if (cw > 0 && ch > 0) {
+                targetSize = Math.max(collapsedSize, Math.min(targetSize, Math.min(cw, ch)));
+            }
+        } else if (getWidth() > 0 && getHeight() > 0) {
+            targetSize = Math.min(getWidth(), getHeight());
+        }
+        return targetSize * 0.5f - dp(3f);
+    }
+
     private void updateVector(float dx, float dy) {
-        float expandedDiameter = dp(item.sizeDp) * EXPANDED_SCALE;
-        float radius = expandedDiameter * 0.5f - dp(3f);
+        float radius = currentExpandedRadius();
         if (radius <= 0f) {
             return;
         }

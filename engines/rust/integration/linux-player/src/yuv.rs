@@ -7,10 +7,13 @@ pub enum PixelFormat {
     Yuv444p,
     Yuvj444p,
     Yuv420p10le,
+    P010le,
 }
 
 impl PixelFormat {
     /// Converts an FFmpeg `AVPixelFormat` integer to `PixelFormat`.
+    /// Note: FFmpeg 7+/8+ (`libavutil.so.59/60`) values are listed here as static fallbacks;
+    /// `FfmpegApi` also resolves exact runtime enum values via `av_get_pix_fmt` for FFmpeg 4..8.
     pub fn from_av_pix_fmt(fmt: i32) -> Option<Self> {
         match fmt {
             0 => Some(Self::Yuv420p),      // AV_PIX_FMT_YUV420P
@@ -19,6 +22,7 @@ impl PixelFormat {
             14 => Some(Self::Yuvj444p),    // AV_PIX_FMT_YUVJ444P
             23 => Some(Self::Nv12),        // AV_PIX_FMT_NV12
             62 => Some(Self::Yuv420p10le), // AV_PIX_FMT_YUV420P10LE
+            158 => Some(Self::P010le),     // AV_PIX_FMT_P010LE (FFmpeg 7+/8+)
             _ => None,
         }
     }
@@ -67,15 +71,15 @@ fn yuv_limited_to_bgrx(y: u8, u: u8, v: u8) -> [u8; 4] {
     [b, g, r, 0xFF]
 }
 
-/// Full-range (JPEG/YUVJ) YUV to BGRX.
+/// BT.709 full-range YUV to BGRX (matching negotiated SDR Rec.709 color space).
 #[inline(always)]
 fn yuv_full_to_bgrx(y: u8, u: u8, v: u8) -> [u8; 4] {
     let yy = i32::from(y) << 8;
     let d = i32::from(u) - 128;
     let e = i32::from(v) - 128;
-    let r = clamp_u8((yy + 359 * e + 128) >> 8);
-    let g = clamp_u8((yy - 88 * d - 183 * e + 128) >> 8);
-    let b = clamp_u8((yy + 454 * d + 128) >> 8);
+    let r = clamp_u8((yy + 403 * e + 128) >> 8);
+    let g = clamp_u8((yy - 48 * d - 120 * e + 128) >> 8);
+    let b = clamp_u8((yy + 475 * d + 128) >> 8);
     [b, g, r, 0xFF]
 }
 
@@ -268,6 +272,134 @@ pub fn yuv420p10le_to_bgrx(
             };
             let off = col * 4;
             dst_row[off..off + 4].copy_from_slice(&px);
+        }
+    }
+}
+
+/// Converts 10-bit semi-planar P010LE (MSB-aligned 10-bit Y plane + interleaved UV plane)
+/// into 8-bit BGRX32.
+#[allow(clippy::too_many_arguments)]
+pub fn p010le_to_bgrx(
+    y_plane: &[u8],
+    uv_plane: &[u8],
+    y_stride: usize,
+    uv_stride: usize,
+    width: usize,
+    height: usize,
+    full_range: bool,
+    out_bgrx: &mut Vec<u8>,
+) {
+    let Some(out_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        out_bgrx.clear();
+        return;
+    };
+    let Some(y_row_bytes) = width.checked_mul(2) else {
+        out_bgrx.clear();
+        return;
+    };
+    let Some(uv_row_bytes) = width.div_ceil(2).checked_mul(4) else {
+        out_bgrx.clear();
+        return;
+    };
+    let chroma_h = height.div_ceil(2);
+    if !plane_has_bounds(y_plane.len(), y_stride, y_row_bytes, height)
+        || !plane_has_bounds(uv_plane.len(), uv_stride, uv_row_bytes, chroma_h)
+    {
+        out_bgrx.clear();
+        return;
+    }
+    out_bgrx.resize(out_len, 0);
+    for row in 0..height {
+        let y_row = &y_plane[row * y_stride..row * y_stride + y_row_bytes];
+        let uv_off_row = (row / 2) * uv_stride;
+        let uv_line = &uv_plane[uv_off_row..uv_off_row + uv_row_bytes];
+        let dst_row = &mut out_bgrx[row * width * 4..(row + 1) * width * 4];
+        for col in 0..width {
+            // P010LE stores 10-bit samples in the upper 10 bits (bits 6..15); >> 8 yields 8-bit.
+            let y8 = (u16::from_le_bytes([y_row[col * 2], y_row[col * 2 + 1]]) >> 8) as u8;
+            let uv_idx = (col / 2) * 4;
+            let u8_val = (u16::from_le_bytes([uv_line[uv_idx], uv_line[uv_idx + 1]]) >> 8) as u8;
+            let v8_val = (u16::from_le_bytes([uv_line[uv_idx + 2], uv_line[uv_idx + 3]]) >> 8) as u8;
+            let px = if full_range {
+                yuv_full_to_bgrx(y8, u8_val, v8_val)
+            } else {
+                yuv_limited_to_bgrx(y8, u8_val, v8_val)
+            };
+            let off = col * 4;
+            dst_row[off..off + 4].copy_from_slice(&px);
+        }
+    }
+}
+
+/// Converts 10-bit PQ HDR semi-planar P010LE (Rec.2020 limited-range, MSB-aligned)
+/// to tone-mapped sRGB BGRX32.
+#[allow(clippy::too_many_arguments)]
+pub fn p010le_hdr_to_bgrx(
+    y_plane: &[u8],
+    uv_plane: &[u8],
+    y_stride: usize,
+    uv_stride: usize,
+    width: usize,
+    height: usize,
+    out_bgrx: &mut Vec<u8>,
+) {
+    let Some(out_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        out_bgrx.clear();
+        return;
+    };
+    let Some(y_row_bytes) = width.checked_mul(2) else {
+        out_bgrx.clear();
+        return;
+    };
+    let Some(uv_row_bytes) = width.div_ceil(2).checked_mul(4) else {
+        out_bgrx.clear();
+        return;
+    };
+    let chroma_h = height.div_ceil(2);
+    if !plane_has_bounds(y_plane.len(), y_stride, y_row_bytes, height)
+        || !plane_has_bounds(uv_plane.len(), uv_stride, uv_row_bytes, chroma_h)
+    {
+        out_bgrx.clear();
+        return;
+    }
+    let pq_lut = pq_eotf_lut();
+    let srgb_lut = linear_to_srgb_lut();
+    out_bgrx.resize(out_len, 0);
+    for row in 0..height {
+        let y_row = &y_plane[row * y_stride..row * y_stride + y_row_bytes];
+        let uv_off_row = (row / 2) * uv_stride;
+        let uv_line = &uv_plane[uv_off_row..uv_off_row + uv_row_bytes];
+        let dst_row = &mut out_bgrx[row * width * 4..(row + 1) * width * 4];
+        for col in 0..width {
+            let y10 = (u16::from_le_bytes([y_row[col * 2], y_row[col * 2 + 1]]) >> 6) as f32;
+            let uv_idx = (col / 2) * 4;
+            let u10 = (u16::from_le_bytes([uv_line[uv_idx], uv_line[uv_idx + 1]]) >> 6) as f32;
+            let v10 = (u16::from_le_bytes([uv_line[uv_idx + 2], uv_line[uv_idx + 3]]) >> 6) as f32;
+
+            let y_n = ((y10 - 64.0) / 876.0).clamp(0.0, 1.0);
+            let cb = (u10 - 512.0) / 896.0;
+            let cr = (v10 - 512.0) / 896.0;
+            let r_pq = y_n + 1.4746 * cr;
+            let g_pq = y_n - 0.164_553 * cb - 0.571_353 * cr;
+            let b_pq = y_n + 1.8814 * cb;
+
+            let lr2020 = pq_eotf_to_sdr_scale(r_pq, pq_lut);
+            let lg2020 = pq_eotf_to_sdr_scale(g_pq, pq_lut);
+            let lb2020 = pq_eotf_to_sdr_scale(b_pq, pq_lut);
+
+            let lr709 = (1.6605 * lr2020 - 0.5876 * lg2020 - 0.0728 * lb2020).max(0.0);
+            let lg709 = (-0.1246 * lr2020 + 1.1329 * lg2020 - 0.0083 * lb2020).max(0.0);
+            let lb709 = (-0.0182 * lr2020 - 0.1006 * lg2020 + 1.1187 * lb2020).max(0.0);
+
+            let tm_r = lr709 / (1.0 + lr709);
+            let tm_g = lg709 / (1.0 + lg709);
+            let tm_b = lb709 / (1.0 + lb709);
+
+            let off = col * 4;
+            dst_row[off] = linear_to_srgb_u8(tm_b, srgb_lut);
+            dst_row[off + 1] = linear_to_srgb_u8(tm_g, srgb_lut);
+            dst_row[off + 2] = linear_to_srgb_u8(tm_r, srgb_lut);
+            dst_row[off + 3] = 0xFF;
         }
     }
 }
@@ -1220,6 +1352,39 @@ mod tests {
         out = vec![1, 2, 3, 4];
         yuv420p10le_hdr_to_bgrx(&[0; 4], &[0; 2], &[0; 2], 4, 2, 2, 2, 2, &mut out);
         assert!(out.is_empty());
+
+        out = vec![1, 2, 3, 4];
+        p010le_to_bgrx(&[0; 4], &[0; 4], 4, 4, 2, 2, false, &mut out);
+        assert!(out.is_empty());
+
+        out = vec![1, 2, 3, 4];
+        p010le_hdr_to_bgrx(&[0; 4], &[0; 4], 4, 4, 2, 2, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn converts_p010le_sdr_and_hdr_cleanly() {
+        // Limited-range white in P010LE (MSB-aligned): Y10 = 940 (235<<2) -> <<6 = 235<<8
+        let mut y = Vec::new();
+        for _ in 0..4 {
+            y.extend_from_slice(&(940u16 << 6).to_le_bytes());
+        }
+        let mut uv = Vec::new();
+        uv.extend_from_slice(&(512u16 << 6).to_le_bytes());
+        uv.extend_from_slice(&(512u16 << 6).to_le_bytes());
+        let mut out = Vec::new();
+        p010le_to_bgrx(&y, &uv, 4, 4, 2, 2, false, &mut out);
+        assert_eq!(out.len(), 16);
+        assert_eq!(&out[0..4], &[255, 255, 255, 255]);
+
+        let mut hdr_y = Vec::new();
+        hdr_y.extend_from_slice(&(64u16 << 6).to_le_bytes());
+        hdr_y.extend_from_slice(&(700u16 << 6).to_le_bytes());
+        hdr_y.extend_from_slice(&(64u16 << 6).to_le_bytes());
+        hdr_y.extend_from_slice(&(700u16 << 6).to_le_bytes());
+        p010le_hdr_to_bgrx(&hdr_y, &uv, 4, 4, 2, 2, &mut out);
+        assert_eq!(out[0], 0);
+        assert!(out[4] > 200);
     }
 
     #[test]

@@ -122,7 +122,6 @@ impl State {
         self.release(window);
         self.show_toolbar.set(false);
         let entered_fullscreen = if let Some(placement) = self.windowed.take() {
-            Chrome::set_fullscreen(window, false);
             SetWindowLongPtrW(
                 window,
                 GWL_STYLE,
@@ -138,6 +137,7 @@ impl State {
                 0,
                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
             );
+            Chrome::set_fullscreen(window, false);
             false
         } else {
             let mut placement = WINDOWPLACEMENT {
@@ -156,7 +156,6 @@ impl State {
                 return;
             }
             self.windowed.set(Some(placement));
-            Chrome::set_fullscreen(window, true);
             SetWindowLongPtrW(
                 window,
                 GWL_STYLE,
@@ -172,6 +171,7 @@ impl State {
                 rect.bottom - rect.top,
                 SWP_NOZORDER | SWP_FRAMECHANGED,
             );
+            Chrome::set_fullscreen(window, true);
             true
         };
         if entered_fullscreen {

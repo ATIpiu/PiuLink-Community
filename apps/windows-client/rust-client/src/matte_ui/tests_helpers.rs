@@ -20,6 +20,7 @@ pub(super)     fn sample_device(id: &str, name: &str, addr: &str) -> Device {
                 BTreeSet::from([1u32]),
             )])),
             has_unlock_credential: true,
+            custom_name: false,
         }
     }
 

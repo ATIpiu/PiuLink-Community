@@ -4,7 +4,7 @@ use crate::native_files::virtual_drag_bridge::{
 };
 use piulink_file_transfer::virtual_drag::{
     is_own_virtual_clipboard_sequence, system_clipboard_has_win_virtual_origin,
-    system_clipboard_sequence_number, VirtualFileClipboardSession,
+    system_clipboard_sequence_number,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,8 +12,9 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, TrySendError},
-        OnceLock,
+        Arc, OnceLock,
     },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -168,6 +169,106 @@ impl Drop for Snapshot {
     }
 }
 
+/// Owns an active Windows OLE virtual file clipboard session on a dedicated STA thread
+/// that continuously pumps Win32/COM messages (`PeekMessageW` + `DispatchMessageW`) so
+/// cross-process `OleGetClipboard` / `IDataObject::GetData` calls from Explorer never deadlock.
+struct VirtualClipboardPump {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl VirtualClipboardPump {
+    fn start(
+        host: crate::native_session::PairedHost,
+        port: u16,
+        files: Vec<RemoteClipboardFileSpec>,
+    ) -> Result<(Self, Option<u32>), String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let (tx, rx) = mpsc::channel::<Result<Option<u32>, String>>();
+        let handle = thread::Builder::new()
+            .name("piulink-ole-clip-sta".to_string())
+            .spawn(move || {
+                match place_remote_clipboard_files(true, host, port, &files) {
+                    Ok(mut session) => {
+                        let seq = system_clipboard_sequence_number().map(|s| s as u32);
+                        let _ = tx.send(Ok(seq));
+                        pump_sta_clipboard_until_stopped(&stop_bg, &session);
+                        let _ = session.clear();
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err.to_string()));
+                    }
+                }
+            })
+            .map_err(|err| format!("spawn OLE clipboard STA thread failed: {err}"))?;
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(seq)) => Ok((
+                Self {
+                    stop,
+                    thread: Some(handle),
+                },
+                seq,
+            )),
+            Ok(Err(err)) => {
+                stop.store(true, Ordering::Release);
+                let _ = handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Release);
+                let _ = handle.join();
+                Err("OLE clipboard STA thread timed out during placement".to_string())
+            }
+        }
+    }
+}
+
+impl Drop for VirtualClipboardPump {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn pump_sta_clipboard_until_stopped(
+    stop: &AtomicBool,
+    session: &piulink_file_transfer::virtual_drag::VirtualFileClipboardSession,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG,
+        PM_REMOVE, QS_ALLINPUT,
+    };
+    while !stop.load(Ordering::Acquire) {
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if stop.load(Ordering::Acquire) || !session.is_current() {
+            break;
+        }
+        unsafe {
+            MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 25, QS_ALLINPUT);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn pump_sta_clipboard_until_stopped(
+    stop: &AtomicBool,
+    _session: &piulink_file_transfer::virtual_drag::VirtualFileClipboardSession,
+) {
+    while !stop.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 pub(super) fn sync(
     lease: &Lease<'_>,
     prompts: &PromptBridge<'_>,
@@ -176,7 +277,7 @@ pub(super) fn sync(
     virtual_file_drag: bool,
 ) {
     let mut cursor = Cursor::default();
-    let mut active_virtual_clipboard: Option<VirtualFileClipboardSession> = None;
+    let mut active_virtual_clipboard: Option<VirtualClipboardPump> = None;
     let (file_tx, file_rx) = mpsc::sync_channel::<Vec<PathBuf>>(4);
     std::thread::scope(|scope| {
         scope.spawn(move || {
@@ -227,7 +328,7 @@ pub(super) fn sync(
 #[allow(clippy::too_many_arguments)]
 fn poll(
     cursor: &mut Cursor,
-    active_virtual_clipboard: &mut Option<VirtualFileClipboardSession>,
+    active_virtual_clipboard: &mut Option<VirtualClipboardPump>,
     lease: &Lease<'_>,
     prompts: &PromptBridge<'_>,
     file_tx: &mpsc::SyncSender<Vec<PathBuf>>,
@@ -343,10 +444,12 @@ fn poll(
             Ok((result.sequence, result.applied))
         },
         |files| {
-            match place_remote_clipboard_files(true, lease.host.clone(), lease.port, files) {
-                Ok(session) => {
-                    *active_virtual_clipboard = Some(session);
-                    Ok(system_clipboard_sequence_number().map(|s| s as u32))
+            // Stop any prior STA clipboard pump before replacing clipboard ownership.
+            *active_virtual_clipboard = None;
+            match VirtualClipboardPump::start(lease.host.clone(), lease.port, files.to_vec()) {
+                Ok((pump, seq)) => {
+                    *active_virtual_clipboard = Some(pump);
+                    Ok(seq)
                 }
                 Err(err) => {
                     eprintln!(

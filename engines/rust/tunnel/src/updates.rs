@@ -547,18 +547,25 @@ fn watermark_path(channel_dir: &Path) -> PathBuf {
     channel_dir.join(".watermark.json")
 }
 
-fn load_channel_watermark(channel_dir: &Path) -> Option<ChannelWatermark> {
-    let bytes = fs::read(watermark_path(channel_dir)).ok()?;
-    let wm: ChannelWatermark = serde_json::from_slice(&bytes).ok()?;
-    parse_version(&wm.version)?;
-    Some(wm)
+fn load_channel_watermark(channel_dir: &Path) -> Result<Option<ChannelWatermark>, String> {
+    let bytes = match fs::read(watermark_path(channel_dir)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to read persisted update watermark: {e}")),
+    };
+    let wm: ChannelWatermark = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("corrupted persisted update watermark: {e}"))?;
+    if parse_version(&wm.version).is_none() {
+        return Err("corrupted persisted update watermark: invalid version".into());
+    }
+    Ok(Some(wm))
 }
 
 fn save_channel_watermark(channel_dir: &Path, release: &Release) -> Result<(), String> {
     let Some(candidate) = parse_version(&release.version) else {
         return Err("invalid release version".into());
     };
-    if let Some(existing) = load_channel_watermark(channel_dir) {
+    if let Some(existing) = load_channel_watermark(channel_dir)? {
         if let Some(existing_ver) = parse_version(&existing.version) {
             if (release.epoch, candidate) < (existing.epoch, existing_ver) {
                 return Err("update rollback rejected against persisted watermark".into());
@@ -669,7 +676,10 @@ pub fn check(channel: &str, installed: &str) -> Result<Option<Release>, String> 
     if !safe_name(channel) {
         return Err("invalid update channel".into());
     }
-    let watermark = default_watermark_dir(channel).and_then(|d| load_channel_watermark(&d));
+    let watermark = match default_watermark_dir(channel) {
+        Some(d) => load_channel_watermark(&d)?,
+        None => None,
+    };
     try_metadata_origins(|origin| check_catalog(origin, channel, installed_ver, watermark.as_ref()))
 }
 
@@ -682,7 +692,7 @@ pub fn check_with_cache(channel: &str, installed: &str, cache: &str) -> Result<O
         return Err("invalid update directory".into());
     }
     remember_cache_root(cache_path);
-    let watermark = load_channel_watermark(&cache_path.join(channel));
+    let watermark = load_channel_watermark(&cache_path.join(channel))?;
     try_metadata_origins(|origin| check_catalog(origin, channel, installed_ver, watermark.as_ref()))
 }
 
@@ -1356,7 +1366,7 @@ mod tests {
             min_compatible_protocol_version: "0.7.0".into(),
         };
         save_channel_watermark(&ch_a, &rel_new).unwrap();
-        let wm_a = load_channel_watermark(&ch_a).unwrap();
+        let wm_a = load_channel_watermark(&ch_a).unwrap().unwrap();
 
         let catalog = serde_json::json!({
             "win-suite": {
@@ -1385,13 +1395,24 @@ mod tests {
                 .is_err()
         );
         // Same-epoch / lower-version on an independent channel (ch_b, no watermark) succeeds.
-        let wm_b = load_channel_watermark(&ch_b);
+        let wm_b = load_channel_watermark(&ch_b).unwrap();
         assert!(wm_b.is_none());
         assert!(
             check_catalog_bytes_with_watermark(&raw, "mac-arm64", [0, 7, 0], wm_b.as_ref())
                 .unwrap()
                 .is_some()
         );
+
+        // Corrupted persisted .watermark.json must fail closed rather than silently returning None.
+        fs::write(watermark_path(&ch_b), b"{corrupt").unwrap();
+        assert!(load_channel_watermark(&ch_b).is_err());
+        assert!(save_channel_watermark(&ch_b, &rel_new).is_err());
+        fs::write(
+            watermark_path(&ch_b),
+            br#"{"epoch":1,"version":"not-a-semver"}"#,
+        )
+        .unwrap();
+        assert!(load_channel_watermark(&ch_b).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

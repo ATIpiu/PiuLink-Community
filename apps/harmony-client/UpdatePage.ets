@@ -120,7 +120,7 @@ struct UpdatePage {
           if (dstStat.size > srcStat.size) {
             fs.truncateSync(target.fd, srcStat.size);
           }
-          try { fs.fsyncSync(target.fd); } catch (_syncErr) {}
+          fs.fsyncSync(target.fd);
           copySucceeded = true;
         } catch (copyErr) {
           if (!copySucceeded) {

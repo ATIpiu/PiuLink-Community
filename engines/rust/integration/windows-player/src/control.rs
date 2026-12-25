@@ -113,6 +113,7 @@ impl Control {
         negotiated: NegotiatedControl,
         stopped: &AtomicBool,
     ) -> io::Result<Self> {
+        let address = canonical_socket_addr(address);
         let socket = UdpSocket::bind(wildcard(address))?;
         let settings = HostSettings {
             peer_limit: 1,
@@ -411,6 +412,16 @@ impl Control {
             let event = match self.host.service() {
                 Ok(event) => event.map(Event::no_ref),
                 Err(error) if is_transient_udp_error(&error) => break,
+                Err(error) if error.raw_os_error() == Some(10022) => {
+                    // Winsock WSAEINVAL (10022) on an established UDP socket indicates the local
+                    // interface/route binding was invalidated (e.g., VPN/Wi-Fi adapter reset).
+                    // Surface as ConnectionAborted so the player triggers auto-reconnect (exit 10)
+                    // rather than exiting fatally with exit code 1.
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!("Control UDP socket invalidated during network transition ({error})"),
+                    ));
+                }
                 Err(error) => return Err(error),
             };
             match event {
@@ -548,7 +559,21 @@ pub(crate) fn is_transient_udp_error(error: &io::Error) -> bool {
     )
 }
 
+/// Normalizes IPv4-mapped IPv6 addresses (`[::ffff:a.b.c.d]:port`) to `SocketAddr::V4`
+/// while preserving `scope_id` and `flowinfo` on native IPv6 addresses.
+/// Prevents Windows `IPV6_V6ONLY=1` dual-stack family mismatches (`WSAEINVAL` / `os error 10022`).
+pub fn canonical_socket_addr(peer: SocketAddr) -> SocketAddr {
+    match peer {
+        SocketAddr::V4(_) => peer,
+        SocketAddr::V6(v6) => match v6.ip().to_canonical() {
+            IpAddr::V4(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            IpAddr::V6(_) => SocketAddr::V6(v6),
+        },
+    }
+}
+
 pub(crate) fn wildcard(peer: SocketAddr) -> (IpAddr, u16) {
+    let peer = canonical_socket_addr(peer);
     let local = if peer.is_ipv4() {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     } else {
@@ -596,5 +621,21 @@ mod udp_error_tests {
             io::ErrorKind::PermissionDenied,
             "denied"
         )));
+    }
+
+    #[test]
+    fn canonical_socket_addr_unmaps_ipv4_mapped_ipv6_and_preserves_scoped_ipv6() {
+        let mapped: SocketAddr = "[::ffff:192.168.1.46]:49010".parse().unwrap();
+        let canonical = canonical_socket_addr(mapped);
+        assert_eq!(canonical, "192.168.1.46:49010".parse::<SocketAddr>().unwrap());
+        assert_eq!(wildcard(mapped), (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+
+        let scoped: SocketAddr = "[fe80::1234%14]:49010".parse().unwrap();
+        let kept = canonical_socket_addr(scoped);
+        match kept {
+            SocketAddr::V6(v6) => assert_eq!(v6.scope_id(), 14),
+            SocketAddr::V4(_) => panic!("expected native IPv6 to stay V6"),
+        }
+        assert_eq!(wildcard(scoped), (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
     }
 }

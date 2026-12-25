@@ -113,7 +113,9 @@ pub fn require_pinned_host_fp(record: &ComputerRecord) -> Result<[u8; 32]> {
             record.uuid
         );
     };
-    gamestream::cert_pem_fingerprint_bytes(pem).ok_or_else(|| {
+    gamestream::cert_pem_spki_fingerprint_bytes(pem)
+        .or_else(|| gamestream::cert_pem_fingerprint_bytes(pem))
+        .ok_or_else(|| {
         anyhow::anyhow!(
             "host '{}' ({}) has invalid pinned TLS certificate PEM; re-run Authorize & Connect",
             record.name,
@@ -536,7 +538,9 @@ pub fn authorize_and_connect_host_with_options(
     }
     let probe_timeout = timeout.min(Duration::from_secs(8));
     let (pinned_fp_hex, is_existing_pin) = if let Some(pem) = record.server_cert_pem.as_deref() {
-        if let Some(fp_bytes) = gamestream::cert_pem_fingerprint_bytes(pem) {
+        if let Some(fp_bytes) = gamestream::cert_pem_spki_fingerprint_bytes(pem)
+            .or_else(|| gamestream::cert_pem_fingerprint_bytes(pem))
+        {
             let mut hex = String::with_capacity(64);
             for b in fp_bytes {
                 use std::fmt::Write;

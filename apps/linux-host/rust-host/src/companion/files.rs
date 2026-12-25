@@ -8,11 +8,21 @@
 use super::sessions::{ActiveSessionGuard, SessionKind};
 use super::transport::CompanionIo;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ClipboardFileEntry {
+    pub(super) path: String,
+    pub(super) name: String,
+    pub(super) size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) modified_unix_secs: Option<u64>,
+}
 
 const MAX_LIST_ENTRIES: usize = 1000;
 const MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
@@ -326,8 +336,76 @@ pub(super) fn handle_list<S: CompanionIo>(stream: &mut S, body: &[u8]) -> io::Re
     )
 }
 
+pub(super) fn parse_single_byte_range(raw: &str, total_size: u64) -> Option<(u64, u64)> {
+    if total_size == 0 {
+        return None;
+    }
+    let spec = raw.trim().strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_size.saturating_sub(suffix);
+        return Some((start, total_size - 1));
+    }
+    let start: u64 = start_str.parse().ok()?;
+    if start >= total_size {
+        return None;
+    }
+    let end = if end_str.is_empty() {
+        total_size - 1
+    } else {
+        end_str.parse::<u64>().ok()?.min(total_size - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+pub(super) fn authorize_clipboard_files(raw_paths: &[PathBuf]) -> Vec<ClipboardFileEntry> {
+    let mut out = Vec::new();
+    for raw in raw_paths.iter().take(64) {
+        let Some(raw_str) = raw.to_str() else {
+            continue;
+        };
+        let Ok(canonical) = resolve_validated_path(raw_str) else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&canonical) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_DOWNLOAD_BYTES {
+            continue;
+        }
+        let Some(name) = canonical.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let modified_unix_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        out.push(ClipboardFileEntry {
+            path: canonical.to_string_lossy().to_string(),
+            name: name.to_string(),
+            size: meta.len(),
+            modified_unix_secs,
+        });
+    }
+    out
+}
+
 pub(super) fn handle_download<S: CompanionIo>(
     stream: &mut S,
+    headers: &HashMap<String, String>,
     body: &[u8],
     owner: Option<&str>,
 ) -> io::Result<()> {
@@ -394,13 +472,28 @@ pub(super) fn handle_download<S: CompanionIo>(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "download.bin".to_string());
     let encoded_name = percent_encode_header(&file_name);
-    let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {file_len}\r\nX-File-Name: {encoded_name}\r\nConnection: close\r\n\r\n"
-    );
+    let range_bounds = headers
+        .get("range")
+        .and_then(|raw| parse_single_byte_range(raw, file_len));
+    let (start_offset, bytes_to_send, header) = if let Some((start, end)) = range_bounds {
+        let len = end - start + 1;
+        let hdr = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{file_len}\r\nContent-Length: {len}\r\nX-File-Name: {encoded_name}\r\nConnection: close\r\n\r\n"
+        );
+        (start, len, hdr)
+    } else {
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {file_len}\r\nX-File-Name: {encoded_name}\r\nConnection: close\r\n\r\n"
+        );
+        (0, file_len, hdr)
+    };
+    if start_offset > 0 {
+        file.seek(SeekFrom::Start(start_offset))?;
+    }
     stream.write_all(header.as_bytes())?;
 
     let _session_guard = ActiveSessionGuard::register(SessionKind::FileTransfer, owner);
-    let mut remaining = file_len;
+    let mut remaining = bytes_to_send;
     let mut chunk = [0u8; 65536];
     while remaining > 0 {
         if _session_guard.is_cancelled() {

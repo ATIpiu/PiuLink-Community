@@ -32,7 +32,10 @@ public final class InviteScanActivity extends CaptureActivity {
 
     @Override protected void attachBaseContext(android.content.Context base) {
         super.attachBaseContext(base);
-        applyOverrideConfiguration(UiHelper.themeOverride(base));
+        android.content.res.Configuration override = UiHelper.themeOverride(base);
+        if (override != null) {
+            applyOverrideConfiguration(override);
+        }
     }
 
     @Override protected DecoratedBarcodeView initializeContent() {

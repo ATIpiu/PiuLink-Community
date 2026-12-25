@@ -12,9 +12,9 @@ use piulink_macos_player::{
     ipc::{AutoFitStreamRequest, IpcBridge, IpcCommand, TelemetryMessage},
     keymap::{detect_hotkey, mac_keycode_to_moonlight_vk, PlayerHotkey},
     native::{
-        poll_gamepads, probe_native_capabilities, NativeWindow, EV_CLOSE, EV_KEY, EV_MOUSE_ABS,
-        EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_RESIZED, EV_SCROLL, EV_TOOLBAR, TOOLBAR_DISCONNECT,
-        TOOLBAR_FULLSCREEN, TOOLBAR_HUD, TOOLBAR_IDR, TOOLBAR_MOUSE_CAPTURE,
+        poll_gamepads, probe_native_capabilities, NativeWindow, EV_CLOSE, EV_FOCUS_LOST, EV_KEY,
+        EV_MOUSE_ABS, EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_RESIZED, EV_SCROLL, EV_TOOLBAR,
+        TOOLBAR_DISCONNECT, TOOLBAR_FULLSCREEN, TOOLBAR_HUD, TOOLBAR_IDR, TOOLBAR_MOUSE_CAPTURE,
         TOOLBAR_SHORTCUT_ALT_TAB, TOOLBAR_SHORTCUT_CAD, TOOLBAR_SHORTCUT_TASKMGR,
         TOOLBAR_SHORTCUT_WIN_D, TOOLBAR_VIEW_ONLY,
     },
@@ -322,6 +322,8 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
     let mut hud_mode: u8 = if cfg.show_performance_overlay { 1 } else { 0 };
     let mut view_only = false;
+    let mut held_keys: std::collections::HashSet<i16> = std::collections::HashSet::new();
+    let mut held_mouse_buttons: std::collections::HashSet<i8> = std::collections::HashSet::new();
     let mut last_fps_tick = Instant::now();
     let mut last_fps_frames = 0u64;
     let mut last_video_bytes = 0u64;
@@ -387,6 +389,14 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                     }
                     IpcCommand::ToggleViewOnly => {
                         view_only = !view_only;
+                        if view_only {
+                            for vk in held_keys.drain() {
+                                session::send_keyboard_input(vk, 0x04i8, 0, 0);
+                            }
+                            for btn in held_mouse_buttons.drain() {
+                                session::send_mouse_button(0x08i8, btn);
+                            }
+                        }
                         if let Some(ref win) = window {
                             win.set_view_only(view_only);
                             win.set_toolbar_status(&format_toolbar_status(
@@ -434,6 +444,14 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
             for ev in win.poll_events() {
                 match ev.kind {
                     EV_CLOSE => quit = true,
+                    EV_FOCUS_LOST => {
+                        for vk in held_keys.drain() {
+                            session::send_keyboard_input(vk, 0x04i8, 0, 0);
+                        }
+                        for btn in held_mouse_buttons.drain() {
+                            session::send_mouse_button(0x08i8, btn);
+                        }
+                    }
                     EV_KEY => {
                         let keycode = ev.a as u16;
                         let is_down = ev.b != 0;
@@ -476,18 +494,33 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                                 continue;
                             }
                         }
-                        if !view_only {
-                            if let Some(vk) = mac_keycode_to_moonlight_vk(keycode) {
-                                let action = if is_down { 0x03i8 } else { 0x04i8 };
-                                session::send_keyboard_input(vk, action, mods as i8, 0);
+                        if let Some(vk) = mac_keycode_to_moonlight_vk(keycode) {
+                            if is_down {
+                                if !view_only {
+                                    held_keys.insert(vk);
+                                    session::send_keyboard_input(vk, 0x03i8, mods as i8, 0);
+                                }
+                            } else {
+                                let was_held = held_keys.remove(&vk);
+                                if !view_only || was_held {
+                                    session::send_keyboard_input(vk, 0x04i8, mods as i8, 0);
+                                }
                             }
                         }
                     }
                     EV_MOUSE_BUTTON => {
-                        if !view_only {
-                            let button = ev.a as i8;
-                            let action = if ev.b != 0 { 0x07i8 } else { 0x08i8 };
-                            session::send_mouse_button(action, button);
+                        let button = ev.a as i8;
+                        let is_down = ev.b != 0;
+                        if is_down {
+                            if !view_only {
+                                held_mouse_buttons.insert(button);
+                                session::send_mouse_button(0x07i8, button);
+                            }
+                        } else {
+                            let was_held = held_mouse_buttons.remove(&button);
+                            if !view_only || was_held {
+                                session::send_mouse_button(0x08i8, button);
+                            }
                         }
                     }
                     EV_MOUSE_ABS => {
@@ -565,6 +598,14 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                         TOOLBAR_DISCONNECT => quit = true,
                         TOOLBAR_VIEW_ONLY => {
                             view_only = !view_only;
+                            if view_only {
+                                for vk in held_keys.drain() {
+                                    session::send_keyboard_input(vk, 0x04i8, 0, 0);
+                                }
+                                for btn in held_mouse_buttons.drain() {
+                                    session::send_mouse_button(0x08i8, btn);
+                                }
+                            }
                             win.set_view_only(view_only);
                             win.show_toast(
                                 if view_only {

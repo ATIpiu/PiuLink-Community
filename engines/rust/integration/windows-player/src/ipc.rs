@@ -150,6 +150,13 @@ impl Bridge {
         }))
     }
 
+    pub fn request_drag_out(&mut self) -> io::Result<()> {
+        self.send(serde_json::json!({
+            "protocolVersion": 1,
+            "requestDragOut": true,
+        }))
+    }
+
     pub fn poll(
         &mut self,
         fps: f64,

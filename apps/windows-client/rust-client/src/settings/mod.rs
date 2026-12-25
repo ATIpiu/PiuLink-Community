@@ -60,3 +60,7 @@ pub(crate) use theme::{
     save_matte_reduced_motion, save_matte_transparent,
 };
 pub(crate) const APPEARANCE_CHANGED: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 20;
+pub(super) const OFFICIAL_RENDEZVOUS_HOST: &str = "piulink.atipiu.org";
+pub(super) const OFFICIAL_RENDEZVOUS_AUTHORITY: &str = "piulink.atipiu.org:8443";
+#[cfg(test)]
+pub(super) const OFFICIAL_RENDEZVOUS_ORIGIN: &str = "https://piulink.atipiu.org:8443";

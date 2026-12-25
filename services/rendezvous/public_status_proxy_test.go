@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -164,5 +165,50 @@ func TestPublicStatusProxyCapsEmptyPeer(t *testing.T) {
 	}
 	if result["publicDirect"] != "" {
 		t.Fatalf("empty peer bypassed per-IP cap: got publicDirect=%q, want empty", result["publicDirect"])
+	}
+}
+
+func TestPublicStatusProxyAggregatesIPv6Slash64Quota(t *testing.T) {
+	now := time.Now()
+	tlsSrv := httptest.NewTLSServer(nil)
+	defer tlsSrv.Close()
+	cert := base64.StdEncoding.EncodeToString(tlsSrv.Certificate().Raw)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == prefix+"v2/host" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		sendJSON(w, map[string]string{"cert": cert})
+	}))
+	defer upstream.Close()
+	address, _ := url.Parse(upstream.URL)
+	proxy := publicStatusProxy(address, func() time.Time { return now })
+
+	hostID := "00000000-0000-4000-8000-000000000001"
+	for i := 0; i <= maxStatusProxyHostsPerIP; i++ {
+		owner := fmt.Sprintf("%064x", i+1)
+		body, _ := json.Marshal(map[string]string{"hostId": hostID, "cert": cert})
+		r := httptest.NewRequest("POST", prefix+"v2/host", strings.NewReader(string(body)))
+		r.RemoteAddr = fmt.Sprintf("[2001:db8:9999:1111::%x]:54321", i+1)
+		r.Header.Set("Authorization", "Bearer "+owner)
+		r.Header.Set("X-PiuLink-Public-Direct", "enabled")
+		w := httptest.NewRecorder()
+		proxy.ServeHTTP(w, r)
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("host %d returned %d", i, w.Code)
+		}
+	}
+
+	overflowRoom := roomKey(fmt.Sprintf("%064x", maxStatusProxyHostsPerIP+1), hostID)
+	r := httptest.NewRequest("POST", prefix+"v2/identity", nil)
+	r.Header.Set("Authorization", "Bearer "+overflowRoom)
+	w := httptest.NewRecorder()
+	proxy.ServeHTTP(w, r)
+	var result map[string]string
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil {
+		t.Fatalf("unexpected identity response: %d %q", w.Code, w.Body.String())
+	}
+	if result["publicDirect"] != "" {
+		t.Fatalf("IPv6 /64 rotation bypassed per-subnet cap: got publicDirect=%q, want empty", result["publicDirect"])
 	}
 }

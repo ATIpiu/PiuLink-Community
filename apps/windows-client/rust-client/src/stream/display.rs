@@ -388,6 +388,9 @@ pub(super) struct Lease<'a> {
     pub display_id: String,
     pub remote_os: Option<String>,
     pub exclusive: bool,
+    virtual_mode: Option<Mode>,
+    gather_windows: Option<bool>,
+    scale_percent: Option<u16>,
     armed: bool,
 }
 
@@ -429,6 +432,9 @@ impl<'a> Lease<'a> {
             display_id: String::new(),
             remote_os: None,
             exclusive: privacy,
+            virtual_mode: None,
+            gather_windows: None,
+            scale_percent: None,
             armed: false,
         }
     }
@@ -454,15 +460,45 @@ impl<'a> Lease<'a> {
             .iter()
             .any(|d| d.device_id.starts_with("macos:"))
             .then(|| "macos".to_owned());
+        let exclusive = display.exclusive_virtual();
         let lease = Self {
             host,
             port,
             id: Uuid::new_v4().to_string(),
             display_id: display.device_id.clone(),
             remote_os,
-            exclusive: display.exclusive_virtual(),
+            exclusive,
+            virtual_mode: if exclusive {
+                display.resolve_virtual_mode(mode)
+            } else {
+                None
+            },
+            gather_windows: gather.then_some(true),
+            scale_percent: (settings.extras.display_scale_percent != 0)
+                .then_some(settings.extras.display_scale_percent),
             armed: true,
         };
+        lease.claim_selection(permit, cancel)?;
+        Ok(lease)
+    }
+
+    pub(super) fn rearm(
+        &self,
+        permit: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        if !self.armed || self.id.is_empty() || self.port == 0 {
+            return Ok(());
+        }
+        self.claim_selection(permit, cancel)
+            .map_err(PrepareError::message)
+    }
+
+    fn claim_selection(
+        &self,
+        permit: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<(), PrepareError> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Selection<'a> {
@@ -480,25 +516,20 @@ impl<'a> Lease<'a> {
         }
         let body = Zeroizing::new(
             serde_json::to_vec(&Selection {
-                device_id: &lease.display_id,
-                exclusive: lease.exclusive,
-                request_id: &lease.id,
-                virtual_mode: if lease.exclusive {
-                    display.resolve_virtual_mode(mode)
-                } else {
-                    None
-                },
+                device_id: &self.display_id,
+                exclusive: self.exclusive,
+                request_id: &self.id,
+                virtual_mode: self.virtual_mode,
                 access_permit: permit,
-                gather_windows: gather.then_some(true),
-                scale_percent: (settings.extras.display_scale_percent != 0)
-                    .then_some(settings.extras.display_scale_percent),
+                gather_windows: self.gather_windows,
+                scale_percent: self.scale_percent,
             })
             .map_err(|_| "无法编码屏幕选择。")?,
         );
         for attempt in 0..40 {
             cancelled(cancel)?;
-            let response = host.request_cancellable(
-                port,
+            let response = self.host.request_cancellable(
+                self.port,
                 "POST",
                 "/v1/displays/select",
                 CONTENT,
@@ -559,7 +590,7 @@ impl<'a> Lease<'a> {
                 return Err("Host 尚未确认屏幕准备完成。".into());
             }
             cancelled(cancel)?;
-            return Ok(lease);
+            return Ok(());
         }
         unreachable!("bounded display claim loop returns on its last attempt")
     }

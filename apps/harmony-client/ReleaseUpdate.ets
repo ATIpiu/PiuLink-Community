@@ -640,6 +640,8 @@ async function prepare(r: HapRelease, cache: string, installed: string, bundleDi
   const path = dir + '/' + r.name;
   try {
     if (canAccess(path) && (await fileHash.hash(path, 'sha256')).toLowerCase() === r.sha256) {
+      const staleFull = path + '.tmp.full';
+      try { if (canAccess(staleFull)) fs.unlinkSync(staleFull); } catch {}
       return { path: path, downloaded: 0, reused: r.bytes };
     }
   } catch { /* ignore unreadable cached target and redownload */ }

@@ -589,7 +589,7 @@ struct SettingsPageV2 {
     return Math.round(getRecommendedBitrate(width, height, fps) / 1000);
   }
 
-  private async loadSettings(): Promise<void> {
+  private async loadSettings(): Promise<boolean> {
     try {
       // 视频设置
       this.smartDisplay = await this.loadBoolean('piulink.smartDisplay', false);
@@ -779,11 +779,13 @@ struct SettingsPageV2 {
       
       // 备份
       this.autoBackupEnabled = await SettingsBackupService.isAutoBackupEnabled();
+      return true;
     } catch (error) {
       Logger.error('SettingsPageV2', 'Failed to load settings:', error);
       if (!this.appearanceSettingsReady && this.settingsPageVisible) {
         this.showToast('覆盖层设置加载失败，请重新打开设置页');
       }
+      return false;
     } finally {
       this.isLoading = false;
       setTimeout(() => {
@@ -4069,8 +4071,12 @@ struct SettingsPageV2 {
             const appearance: OverlayAppearanceValues = { padding: 12, fontSize: 12 };
             await this.appearanceSettingsWriter.replacePreferences((): Promise<void> => PreferencesUtil.clear(context),
               appearance);
-            await this.loadSettings();
-            this.showToast('已还原默认设置');
+            const loaded = await this.loadSettings();
+            if (loaded) {
+              this.showToast('已还原默认设置');
+            } else {
+              this.showToast('已还原默认设置，但重新加载失败，请重新打开设置页');
+            }
           } catch (e) {
             this.appearanceSettingsReady = appearanceWasReady;
             this.showToast('还原失败，请重试');

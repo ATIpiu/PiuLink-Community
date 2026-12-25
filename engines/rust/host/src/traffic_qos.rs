@@ -124,13 +124,28 @@ impl<'a> Flow<'a> {
         if !requested {
             return None;
         }
+        static QWAVE_UNAVAILABLE_LOGGED: std::sync::atomic::AtomicU8 =
+            std::sync::atomic::AtomicU8::new(0);
+        let bit = match traffic {
+            Traffic::Audio => 1u8,
+            Traffic::Video => 2u8,
+            Traffic::Control => 4u8,
+        };
         match Qwave::open().and_then(|api| Self::register(socket, peer, traffic, api)) {
             Ok(flow) => {
+                QWAVE_UNAVAILABLE_LOGGED.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
                 eprintln!("qWAVE {traffic:?} flow registered");
                 Some(flow)
             }
             Err(error) => {
-                eprintln!("qWAVE {traffic:?} unavailable: {error}");
+                if (QWAVE_UNAVAILABLE_LOGGED.fetch_or(bit, std::sync::atomic::Ordering::Relaxed)
+                    & bit)
+                    == 0
+                {
+                    eprintln!(
+                        "qWAVE {traffic:?} unavailable: {error} (suppressing repeats)"
+                    );
+                }
                 None
             }
         }

@@ -323,9 +323,9 @@ impl State {
             stream_bar::SEND_SHORTCUT_PRESET => {
                 if !self.view_only() {
                     let presets = if controls.is_macos_host {
-                        &stream_bar::MACOS_BUILTIN_SHORTCUTS
+                        &stream_bar::MACOS_BUILTIN_SHORTCUTS[..]
                     } else {
-                        &stream_bar::BUILTIN_SHORTCUTS
+                        &stream_bar::BUILTIN_SHORTCUTS[..]
                     };
                     if let Some(preset) = presets.get(action.value as usize) {
                         self.send_key_chord(preset.vk, preset.modifiers, preset.zh);

@@ -2,6 +2,7 @@ use super::approvals::{ApprovalDecision, PendingApprovalQueue, PendingApprovalSu
 use super::auth::{canonical_peer_ip, is_paired_or_dev_loopback, match_paired_client_cert};
 use super::device_access::handle_device_access_v1;
 use super::routes::{handle_http_request_io, refresh_displays_if_configured};
+use super::transfer_server::LinuxFileTransferServer;
 use super::transport::{
     build_tls_server_config, set_remaining_read_timeout, write_http_json, PrefixedStream,
 };
@@ -175,6 +176,7 @@ pub struct CompanionServer {
     display_refresher: DisplayRefresherCell,
     lock_state_probe: LockStateProbeCell,
     stream_disconnect: StreamDisconnectCell,
+    transfer_server: Option<LinuxFileTransferServer>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -462,6 +464,24 @@ impl CompanionServer {
             }
         });
 
+        let transfer_server = if bind_addr.port() != 0 {
+            match LinuxFileTransferServer::start(
+                bind_addr.ip(),
+                state.clone(),
+                tls_config.clone(),
+            ) {
+                Ok(srv) => Some(srv),
+                Err(err) => {
+                    eprintln!(
+                        "[piulink-linux-host] WARN: failed to start file transfer server on port 48012: {err}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             addr,
             stop,
@@ -473,6 +493,7 @@ impl CompanionServer {
             display_refresher,
             lock_state_probe,
             stream_disconnect,
+            transfer_server,
             thread: Some(thread),
         })
     }
@@ -566,6 +587,9 @@ impl CompanionServer {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.approvals.notify_all_shutdown();
+        if let Some(mut ft) = self.transfer_server.take() {
+            ft.stop();
+        }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }

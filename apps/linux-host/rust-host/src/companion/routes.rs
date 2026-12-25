@@ -1037,14 +1037,44 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
             super::files::handle_list(stream, &body)?;
         }
         ("POST", "/v1/transfer/download") => {
-            super::files::handle_download(stream, &body, owner)?;
+            super::files::handle_download(stream, &headers, &body, owner)?;
+        }
+        ("POST", "/v1/displays/drag-out") => {
+            super::clipboard::trigger_drag_out_copy();
+            let mut files = Vec::new();
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(30));
+                let raw = super::clipboard::read_files();
+                if !raw.is_empty() {
+                    files = super::files::authorize_clipboard_files(&raw);
+                    if !files.is_empty() {
+                        break;
+                    }
+                }
+            }
+            let resp = serde_json::json!({ "files": files });
+            write_http_json(
+                stream,
+                200,
+                "OK",
+                &serde_json::to_vec(&resp).unwrap(),
+            )?;
         }
         ("GET", "/v1/displays/clipboard") => {
+            let raw_files = super::clipboard::read_files();
+            let files = super::files::authorize_clipboard_files(&raw_files);
+            let file_paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+            let file_seq = super::clipboard::bump_sequence_if_files_changed(&file_paths);
             match super::clipboard::read_text() {
                 Ok((text, sequence)) => {
                     let resp = serde_json::json!({
+                        "status": "accepted",
+                        "accepted": true,
+                        "available": true,
+                        "applied": false,
                         "text": text,
-                        "sequence": sequence,
+                        "files": files,
+                        "sequence": sequence.max(file_seq),
                     });
                     write_http_json(
                         stream,
@@ -1054,13 +1084,31 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                     )?;
                 }
                 Err(code) => {
-                    let resp = serde_json::json!({ "error": code });
-                    write_http_json(
-                        stream,
-                        503,
-                        "Service Unavailable",
-                        &serde_json::to_vec(&resp).unwrap(),
-                    )?;
+                    if !files.is_empty() {
+                        let resp = serde_json::json!({
+                            "status": "accepted",
+                            "accepted": true,
+                            "available": true,
+                            "applied": false,
+                            "text": serde_json::Value::Null,
+                            "files": files,
+                            "sequence": file_seq,
+                        });
+                        write_http_json(
+                            stream,
+                            200,
+                            "OK",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )?;
+                    } else {
+                        let resp = serde_json::json!({ "error": code });
+                        write_http_json(
+                            stream,
+                            503,
+                            "Service Unavailable",
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )?;
+                    }
                 }
             }
         }
@@ -1070,8 +1118,12 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                 Some(text) => match super::clipboard::write_text(text) {
                     Ok(sequence) => {
                         let resp = serde_json::json!({
-                            "status": "ok",
+                            "status": "accepted",
+                            "accepted": true,
+                            "available": true,
+                            "applied": true,
                             "sequence": sequence,
+                            "text": serde_json::Value::Null,
                         });
                         write_http_json(
                             stream,
@@ -1096,6 +1148,48 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                         )?;
                     }
                 },
+                None if parsed.is_ok() => {
+                    let raw_files = super::clipboard::read_files();
+                    let files = super::files::authorize_clipboard_files(&raw_files);
+                    let file_paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+                    let file_seq = super::clipboard::bump_sequence_if_files_changed(&file_paths);
+                    match super::clipboard::read_text() {
+                        Ok((text, sequence)) => {
+                            let resp = serde_json::json!({
+                                "status": "accepted",
+                                "accepted": true,
+                                "available": true,
+                                "applied": false,
+                                "sequence": sequence.max(file_seq),
+                                "text": text,
+                                "files": files,
+                            });
+                            write_http_json(
+                                stream,
+                                200,
+                                "OK",
+                                &serde_json::to_vec(&resp).unwrap(),
+                            )?;
+                        }
+                        Err(_) => {
+                            let resp = serde_json::json!({
+                                "status": "accepted",
+                                "accepted": true,
+                                "available": !files.is_empty(),
+                                "applied": false,
+                                "sequence": file_seq,
+                                "text": serde_json::Value::Null,
+                                "files": files,
+                            });
+                            write_http_json(
+                                stream,
+                                200,
+                                "OK",
+                                &serde_json::to_vec(&resp).unwrap(),
+                            )?;
+                        }
+                    }
+                }
                 None => {
                     let resp = serde_json::json!({ "error": "invalid_request" });
                     write_http_json(
@@ -1148,7 +1242,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                 Ok(val) => {
                     let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("status");
                     match action {
-                        "status" | "inventory" => {
+                        "status" | "inventory" | "list" => {
                             let fresh = refresh_displays_if_configured(state, refresher, &snapshot.displays);
                             let inv = build_companion_inventory(&fresh, snapshot.selected_display_id.as_deref());
                             let resp = serde_json::json!({

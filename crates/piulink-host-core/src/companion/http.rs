@@ -1,8 +1,8 @@
 use super::context::CompanionContext;
 use super::http_aux::{
-    handle_displays_clipboard_route, handle_displays_microphone_route,
-    handle_input_status_route, handle_microphone_route, handle_ssh_authorize_route,
-    handle_ssh_route, handle_transfer_pair_route,
+    handle_displays_clipboard_route, handle_displays_drag_out_route,
+    handle_displays_microphone_route, handle_input_status_route, handle_microphone_route,
+    handle_ssh_authorize_route, handle_ssh_route, handle_transfer_pair_route,
 };
 use super::http_display_session::handle_displays_session_route;
 use super::http_files::{
@@ -787,6 +787,9 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
         ("GET", "/v1/displays/clipboard") | ("POST", "/v1/displays/clipboard") => {
             handle_displays_clipboard_route(ctx, method, reader, content_length)
         }
+        ("POST", "/v1/displays/drag-out") => {
+            handle_displays_drag_out_route(ctx, reader, content_length, paired_tls, peer_fp)
+        }
         ("GET", "/v1/microphone") => handle_microphone_route(ctx, reader, paired_tls, &headers),
         ("GET", "/v1/ssh") => handle_ssh_route(ctx, reader, paired_tls, peer_ip, &headers),
         ("POST", "/v1/ssh/authorize") => {
@@ -808,7 +811,7 @@ pub(super) fn handle_http_request<S: TerminalHttpStream>(
             handle_transfer_list_route(ctx, reader, content_length, paired_tls, peer_fp)
         }
         ("POST", "/v1/transfer/download") => {
-            handle_transfer_download_route(ctx, reader, content_length, paired_tls, peer_fp)
+            handle_transfer_download_route(ctx, reader, &headers, content_length, paired_tls, peer_fp)
         }
         ("POST", _) if route_path == "/v1/transfer/upload" => handle_transfer_upload_route(
             ctx,

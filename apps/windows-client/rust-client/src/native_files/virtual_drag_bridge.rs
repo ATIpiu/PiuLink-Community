@@ -131,8 +131,60 @@ pub(crate) fn fetch_remote_file_range(
     }
 }
 
+/// Queries the remote Host Companion `POST /v1/displays/drag-out` endpoint to capture
+/// the currently dragged/selected file(s) from the remote desktop for virtual drag-out.
+pub(crate) fn request_remote_drag_out(
+    host: &PairedHost,
+    companion_port: u16,
+    cancelled: &AtomicBool,
+) -> Result<Vec<RemoteClipboardFileSpec>, String> {
+    if companion_port == 0 {
+        return Ok(Vec::new());
+    }
+    let response = host.request_cancellable(
+        companion_port,
+        "POST",
+        "/v1/displays/drag-out",
+        &[("Content-Type", "application/json")],
+        b"{}",
+        128 * 1024,
+        Instant::now() + Duration::from_secs(3),
+        Some(cancelled),
+    )?;
+    if !matches!(response.status, 200..=299) {
+        return Err(format!("远端主机不支持拖出文件（HTTP {}）。", response.status));
+    }
+    #[derive(Deserialize)]
+    struct DragOutResponse {
+        #[serde(default)]
+        files: Vec<RemoteClipboardFileSpec>,
+    }
+    let parsed: DragOutResponse = serde_json::from_slice(&response.body)
+        .map_err(|_| "远端主机返回了无效的拖出文件响应。".to_string())?;
+    Ok(parsed.files)
+}
+
+#[cfg(windows)]
+fn foreground_owner_thread_id() -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return None;
+        }
+        let tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+        (tid != 0).then_some(tid)
+    }
+}
+
+#[cfg(not(windows))]
+fn foreground_owner_thread_id() -> Option<u32> {
+    None
+}
+
 /// Starts a background STA OLE `DoDragDrop` virtual file drag-out session when `virtualFileDrag` is enabled.
-#[allow(dead_code)]
 pub(crate) fn start_virtual_drag_out(
     enabled: bool,
     files: Vec<VirtualFileDescriptor>,
@@ -143,7 +195,30 @@ pub(crate) fn start_virtual_drag_out(
             feature: "virtualFileDrag disabled in profile settings",
         });
     }
-    spawn_virtual_file_drag_out(files, reader, None)
+    spawn_virtual_file_drag_out(files, reader, foreground_owner_thread_id())
+}
+
+/// Starts a remote-to-local OLE virtual file drag-out session for the given remote files.
+pub(crate) fn start_remote_drag_out(
+    enabled: bool,
+    host: PairedHost,
+    companion_port: u16,
+    files: &[RemoteClipboardFileSpec],
+) -> Result<VirtualFileDragHandle, VirtualFileError> {
+    let (remote_paths, descriptors) = build_remote_clipboard_descriptors(files);
+    if descriptors.is_empty() || companion_port == 0 {
+        return Err(VirtualFileError::InvalidFileName {
+            raw: String::new(),
+            reason: "empty remote drag-out metadata or invalid companion port".into(),
+        });
+    }
+    let reader = Arc::new(RemoteFileRangeReader::new(
+        remote_paths,
+        Arc::new(move |remote_path, offset, length, cancel| {
+            fetch_remote_file_range(&host, companion_port, remote_path, offset, length, cancel)
+        }),
+    ));
+    start_virtual_drag_out(enabled, descriptors, reader)
 }
 
 /// Places lazy virtual file descriptors onto the Windows OLE clipboard when `virtualFileDrag` is enabled.

@@ -188,7 +188,8 @@ final class GameReconnectController {
 
     void replacePreparedStream(int attempt, int width, int height, int fps, String requestId, boolean superScreen) {
         if (attempt > 0 && !superScreen) {
-            PreferenceConfiguration currentPrefs = PreferenceConfiguration.readPreferences(game);
+            PreferenceConfiguration currentPrefs = PreferenceConfiguration.readPreferences(
+                    game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID));
             if ((currentPrefs.width != game.initialPrefWidth ||
                     currentPrefs.height != game.initialPrefHeight ||
                     currentPrefs.fps != game.initialPrefFps) &&

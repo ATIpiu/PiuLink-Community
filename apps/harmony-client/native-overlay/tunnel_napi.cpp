@@ -160,6 +160,9 @@ bool ExtractBytes(napi_env env, napi_value value, std::vector<uint8_t>& out) {
         napi_value ab = nullptr;
         size_t offset = 0;
         if (napi_get_typedarray_info(env, value, &taType, &len, &data, &ab, &offset) == napi_ok) {
+            if (taType != napi_uint8_array) {
+                return false;
+            }
             if (len == 0) {
                 return true;
             }
@@ -789,9 +792,14 @@ napi_value TunnelNapi_SendFile(napi_env env, napi_callback_info info) {
         if (napi_typeof(env, args[8], &t8) == napi_ok && t8 == napi_number) {
             int32_t taskId = 0;
             if (napi_get_value_int32(env, args[8], &taskId) == napi_ok && taskId > 0) {
-                ctx->taskId = taskId;
                 std::lock_guard<std::mutex> lock(g_uploadMutex);
-                g_uploadCancelFlags[taskId] = ctx->cancelFlag;
+                if (g_uploadCancelFlags.find(taskId) != g_uploadCancelFlags.end()) {
+                    delete ctx;
+                    RejectDeferredChecked(env, deferred, "Duplicate active upload taskId", "TunnelNapi_SendFile");
+                    return promise;
+                }
+                ctx->taskId = taskId;
+                g_uploadCancelFlags.emplace(taskId, ctx->cancelFlag);
             }
         }
     }

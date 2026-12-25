@@ -66,6 +66,7 @@ impl Drop for NegotiatedLaunch<'_> {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn negotiate<'a>(
     lease: &'a Lease<'_>,
     endpoint: &'a str,
@@ -77,6 +78,35 @@ pub(super) fn negotiate<'a>(
     cancel: &AtomicBool,
     expected_app: Option<u32>,
     selected_app: Option<u32>,
+) -> Result<NegotiatedLaunch<'a>, String> {
+    negotiate_with_permit(
+        lease,
+        endpoint,
+        app,
+        settings,
+        mode,
+        label,
+        bridge,
+        cancel,
+        expected_app,
+        selected_app,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn negotiate_with_permit<'a>(
+    lease: &'a Lease<'_>,
+    endpoint: &'a str,
+    app: &str,
+    settings: &'a StreamSettings,
+    mode: Mode,
+    label: &str,
+    bridge: &PromptBridge<'_>,
+    cancel: &AtomicBool,
+    expected_app: Option<u32>,
+    selected_app: Option<u32>,
+    renew_permit: Option<&dyn Fn() -> Result<Option<Zeroizing<String>>, String>>,
 ) -> Result<NegotiatedLaunch<'a>, String> {
     let host = lease.host;
     let application = published_application(host, app, selected_app.or(expected_app), cancel)?;
@@ -167,11 +197,22 @@ pub(super) fn negotiate<'a>(
         "{verb}?appid={app_id}&mode={}x{}x{}&additionalStates=1&sops=1&rikey={}&rikeyid={}{}&localAudioPlayMode={audio_mode}&continuousAudio=1&surroundAudioInfo={surround}&remoteControllersBitmap=1&gcmap=1&gcpersist=1{gamepad_query}{display_query}&corever=1",
         mode.width, mode.height, mode.fps, *key_hex, *key_id, hdr,
     ));
+    let mut active_request = request;
     let mut response = host.game_request_cancellable(
-        &request,
+        &active_request,
         Instant::now() + Duration::from_secs(20),
         Some(cancel),
     )?;
+    let mut retried_gate = false;
+    if !lease.id.is_empty() && is_launch_gate_not_ready(&response) {
+        retried_gate = true;
+        rearm_launch_gate_once(lease, renew_permit, cancel)?;
+        response = host.game_request_cancellable(
+            &active_request,
+            Instant::now() + Duration::from_secs(20),
+            Some(cancel),
+        )?;
+    }
     if resume && is_resume_rejected(&response) {
         if let Err(err) = end_other_app(host, cancel) {
             crate::settings::record_event_detail(
@@ -179,12 +220,20 @@ pub(super) fn negotiate<'a>(
                 format!("end_other_app before launch fallback failed: {err}"),
             );
         }
-        let launch_request = Zeroizing::new(request.replacen("resume?", "launch?", 1));
+        active_request = Zeroizing::new(active_request.replacen("resume?", "launch?", 1));
         response = host.game_request_cancellable(
-            &launch_request,
+            &active_request,
             Instant::now() + Duration::from_secs(20),
             Some(cancel),
         )?;
+        if !retried_gate && !lease.id.is_empty() && is_launch_gate_not_ready(&response) {
+            rearm_launch_gate_once(lease, renew_permit, cancel)?;
+            response = host.game_request_cancellable(
+                &active_request,
+                Instant::now() + Duration::from_secs(20),
+                Some(cancel),
+            )?;
+        }
         result = "gamesession";
     }
     let xml = successful_xml(&response)?;
@@ -206,7 +255,7 @@ pub(super) fn negotiate<'a>(
         endpoint,
         peer_address: match peer {
             std::net::SocketAddr::V6(addr) if addr.scope_id() != 0 => addr.to_string(),
-            address => address.ip().to_string(),
+            address => address.ip().to_canonical().to_string(),
         },
         rtsp_url,
         ri_key: *key,
@@ -643,6 +692,49 @@ fn is_resume_rejected(response: &HttpResponse) -> bool {
     };
     let root = doc.root_element();
     root.attribute("status_code") == Some("503") || node(root, "resume") == Some("0")
+}
+
+fn is_launch_gate_not_ready(response: &HttpResponse) -> bool {
+    let Ok(doc) = read_xml(&response.body) else {
+        return false;
+    };
+    let root = doc.root_element();
+    let is_403 = response.status == 403 || root.attribute("status_code") == Some("403");
+    if !is_403 {
+        return false;
+    }
+    if let Some(code) = node(root, "error").map(str::trim) {
+        if matches!(
+            code,
+            "launch_gate_not_ready" | "display_not_prepared" | "launch_permit_missing"
+        ) {
+            return true;
+        }
+    }
+    root.attribute("status_message")
+        .map(str::trim)
+        .is_some_and(|msg| {
+            msg.contains("Launch permit and display preparation gate are not ready")
+                || msg.contains("Display preparation gate is not ready")
+                || msg.contains("Launch permit is missing or expired")
+        })
+}
+
+fn rearm_launch_gate_once(
+    lease: &Lease<'_>,
+    renew_permit: Option<&dyn Fn() -> Result<Option<Zeroizing<String>>, String>>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    crate::settings::record_event_detail(
+        "connect.host",
+        "launch gate not ready (403); waiting briefly and re-arming display gate once",
+    );
+    wait(cancel, Duration::from_millis(250))?;
+    let renewed = match renew_permit {
+        Some(renew) => renew()?,
+        None => None,
+    };
+    lease.rearm(renewed.as_deref().map(String::as_str), cancel)
 }
 
 fn format_host_rejection(

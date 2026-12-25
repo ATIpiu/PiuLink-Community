@@ -566,6 +566,13 @@ public final class VirtualKeyButtonView extends View {
                 activePointerId = MotionEvent.INVALID_POINTER_ID;
                 stopBackspaceRepeat();
                 if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
+                    float y = event.getY(index);
+                    float dy = y - lastScrollY;
+                    lastScrollY = y;
+                    byte clicks = scrollGesture.consume(dy, dp(VirtualScrollGesture.DEFAULT_STEP_DP));
+                    if (clicks != 0) {
+                        dispatcher.sendMouseScroll(clicks);
+                    }
                     scrollGesture.reset();
                 } else if (isMouseDrag()) {
                     if (mouseDragGesture.update(pointerCoordX(event, index), pointerCoordY(event, index))) {
@@ -616,6 +623,7 @@ public final class VirtualKeyButtonView extends View {
                 if (VirtualKeyItem.TYPE_SCROLL_PAD.equals(item.type)) {
                     int index = event.findPointerIndex(activePointerId);
                     if (index < 0) {
+                        releaseActiveInput();
                         return false;
                     }
                     float y = event.getY(index);
@@ -628,6 +636,7 @@ public final class VirtualKeyButtonView extends View {
                 } else if (isMouseDrag()) {
                     int index = event.findPointerIndex(activePointerId);
                     if (index < 0) {
+                        releaseActiveInput();
                         return false;
                     }
                     dragVisualTracked = true;

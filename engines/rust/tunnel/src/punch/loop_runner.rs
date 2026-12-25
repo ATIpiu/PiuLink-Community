@@ -31,6 +31,43 @@ use tokio::{
 };
 
 const MAX_OBSERVED_SRC_TASKS: usize = 64;
+const STAGE3_SYNC_RETRY_DELAYS_MS: &[u64] = &[400, 600, 800];
+
+/// Sends a Stage 3 `StageSync` immediately and retransmits on `retry_delays_ms`
+/// until either the peer echoes Stage 3 `StageSync` (via `ack_rx`), signaling is
+/// cancelled/unsupported, or retries are exhausted. Non-blocking for the caller
+/// when spawned in `sig_tasks`, and backward-compatible with older Hosts (which
+/// ignore duplicate Stage 3 messages or never advertise `stage3_swap`).
+async fn send_stage3_sync_with_retries(
+    sig: Arc<SignalV3Client>,
+    sync: StageSyncPayload,
+    mut ack_rx: tokio::sync::watch::Receiver<bool>,
+    retry_delays_ms: &[u64],
+) {
+    let mut attempt = 0usize;
+    loop {
+        if *ack_rx.borrow() {
+            break;
+        }
+        match sig.send_stage_sync(&sync).await {
+            Err(crate::signal_v3::SignalError::Cancelled)
+            | Err(crate::signal_v3::SignalError::V3Unsupported) => break,
+            Ok(_) | Err(crate::signal_v3::SignalError::Fatal(_)) => {}
+        }
+        let Some(&delay_ms) = retry_delays_ms.get(attempt) else {
+            break;
+        };
+        attempt += 1;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+            changed = ack_rx.changed() => {
+                if changed.is_err() || *ack_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
 
 /// Computes how long Stage 1 waits before aborting and escalating to Stage 2.
 /// Asymmetric `PredictDelta` needs at least 900ms (plus half signaling RTT) so
@@ -98,8 +135,13 @@ pub(super) async fn run_punch_loop(
     let mut confirming: Option<(usize, SocketAddr, i32, tokio::time::Instant, u8)> = None;
     let mut confirmed_peers: std::collections::HashSet<(usize, SocketAddr)> =
         std::collections::HashSet::new();
+    let mut confirm_failures: HashMap<(usize, SocketAddr), u8> = HashMap::new();
+    let mut confirm_cooldown_until: HashMap<(usize, SocketAddr), tokio::time::Instant> =
+        HashMap::new();
     let mut source_acked: Option<(usize, SocketAddr)> = None;
     let mut host_acked: Option<(usize, SocketAddr)> = None;
+    let mut host_ack_keepalive: Option<(usize, SocketAddr, PunchFrame, tokio::time::Instant, u8)> =
+        None;
     let mut host_confirmed_pairs: std::collections::HashSet<(usize, SocketAddr)> =
         std::collections::HashSet::new();
     let mut peer_punch_win: Option<SocketAddr> = None;
@@ -110,10 +152,14 @@ pub(super) async fn run_punch_loop(
     let mut rx_pong: u64 = 0;
     let mut rx_confirm: u64 = 0;
     let mut rx_ack: u64 = 0;
+    let mut confirm_sent: u64 = 0;
+    let mut confirm_timeouts: u64 = 0;
+    let mut host_confirm_acks: u64 = 0;
     let mut last_spray_sockets: usize = 0;
     let v4_ttl_lock = Arc::new(AsyncMutex::new(()));
     let lan_netmask = probe.v4_iface.as_ref().and_then(|iface| iface.netmask);
     let mut sig_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let (stage3_ack_tx, stage3_ack_rx) = tokio::sync::watch::channel(false);
     let enqueue_stage_sync = |sig_tasks: &mut Vec<JoinHandle<()>>, sync: StageSyncPayload| {
         let sig_c = sig.clone();
         sig_tasks.push(tokio::spawn(async move {
@@ -252,8 +298,13 @@ pub(super) async fn run_punch_loop(
             abort_all(&mut stage0_tasks).await;
             abort_all(&mut spray_tasks).await;
             abort_all(&mut sig_tasks).await;
+            let confirm_diag = if role == Role::Host {
+                format!("host_confirm_acks={host_confirm_acks}")
+            } else {
+                format!("confirm_sent={confirm_sent}, confirm_timeouts={confirm_timeouts}")
+            };
             return Err(format!(
-                "direct punch v3 timed out (local={:?}, remote={:?}, stage={}, remote_delta={:?}, remote_cands={}, rx_packets={}, rx_ping={}, rx_pong={}, rx_confirm={}, rx_ack={}, spray_sockets={}, remote_egress={})",
+                "direct punch v3 timed out (local={:?}, remote={:?}, stage={}, remote_delta={:?}, remote_cands={}, rx_packets={}, rx_ping={}, rx_pong={}, rx_confirm={}, rx_ack={}, {}, spray_sockets={}, remote_egress={})",
                 probe.profile.v4_kind,
                 remote_hello.as_ref().map(|h| h.nat.v4_kind),
                 stage,
@@ -264,6 +315,7 @@ pub(super) async fn run_punch_loop(
                 rx_pong,
                 rx_confirm,
                 rx_ack,
+                confirm_diag,
                 last_spray_sockets,
                 remote_hello.as_ref().map(|h| h.nat.v4_egress.len()).unwrap_or(0)
             ));
@@ -286,7 +338,19 @@ pub(super) async fn run_punch_loop(
             if let Some((sidx, peer, _score, ref mut next_send, ref mut count)) = confirming {
                 if tokio::time::Instant::now() >= *next_send {
                     if *count >= 24 {
-                        // Timed out confirming, keep in confirmed_peers for late ConfirmAck and allow another path
+                        // Timed out confirming: record failure and cool down/penalize this path
+                        // so subsequent Pongs try another candidate instead of looping on a dead one.
+                        confirm_timeouts = confirm_timeouts.saturating_add(1);
+                        let fails = confirm_failures
+                            .entry((sidx, peer))
+                            .and_modify(|c| *c = c.saturating_add(1))
+                            .or_insert(1);
+                        let cooldown_ms = (2000u64.saturating_mul(u64::from(*fails))).min(6000);
+                        confirm_cooldown_until.insert(
+                            (sidx, peer),
+                            tokio::time::Instant::now() + Duration::from_millis(cooldown_ms),
+                        );
+                        // Keep in confirmed_peers for late ConfirmAck and allow another path.
                         confirming = None;
                         best_win = None;
                         converge_at = None;
@@ -302,8 +366,29 @@ pub(super) async fn run_punch_loop(
                         tx_seq += 1;
                         let sock = pool.entries[sidx].sock.clone();
                         let _ = sock.send_to(&frame.encode(crypto), peer).await;
+                        confirm_sent = confirm_sent.saturating_add(1);
                         *count += 1;
                         *next_send = tokio::time::Instant::now() + Duration::from_millis(80);
+                    }
+                }
+            }
+        }
+
+        // Host periodically resends ConfirmAck while waiting for Source's PunchWin or QUIC Initial
+        // so bursty ConfirmAck loss after Source stops sending Confirm cannot cause split-brain timeout.
+        if role == Role::Host {
+            if let Some((sidx, peer, ack_frame, ref mut next_send, ref mut count)) =
+                host_ack_keepalive
+            {
+                if tokio::time::Instant::now() >= *next_send {
+                    if *count >= 32 {
+                        host_ack_keepalive = None;
+                    } else {
+                        let sock = pool.entries[sidx].sock.clone();
+                        let _ = sock.send_to(&ack_frame.encode(crypto), peer).await;
+                        host_confirm_acks = host_confirm_acks.saturating_add(1);
+                        *count += 1;
+                        *next_send = tokio::time::Instant::now() + Duration::from_millis(120);
                     }
                 }
             }
@@ -545,17 +630,15 @@ tokio::task::yield_now().await;
                         let remaining_ms = deadline
                             .saturating_duration_since(now_after_s2)
                             .as_millis() as u64;
-                        if should_enable_stage3_swap(
+                        stage_timer = match compute_stage2_window_ms(
                             probe.profile.v4_kind,
                             r_hello.nat.v4_kind,
                             r_hello.stage3_swap,
-                        ) && remaining_ms >= 5500
-                        {
-                            let s2_window = (remaining_ms / 2).clamp(3500, 6500);
-                            stage_timer = now_after_s2 + Duration::from_millis(s2_window);
-                        } else {
-                            stage_timer = now_after_s2 + opts.total_timeout;
-                        }
+                            remaining_ms,
+                        ) {
+                            Some(s2_window) => now_after_s2 + Duration::from_millis(s2_window),
+                            None => now_after_s2 + opts.total_timeout,
+                        };
                     } else if !opts.disable_sym_birthday
                         && !stage2_done
                         && !all_v4_srflx(&remote_cands).is_empty()
@@ -603,7 +686,19 @@ tokio::task::yield_now().await;
                             started,
                             crypto,
                         );
-                        stage_timer = tokio::time::Instant::now() + opts.total_timeout;
+                        let now_after_s2 = tokio::time::Instant::now();
+                        let remaining_ms = deadline
+                            .saturating_duration_since(now_after_s2)
+                            .as_millis() as u64;
+                        stage_timer = match compute_stage2_window_ms(
+                            probe.profile.v4_kind,
+                            r_hello.nat.v4_kind,
+                            r_hello.stage3_swap,
+                            remaining_ms,
+                        ) {
+                            Some(s2_window) => now_after_s2 + Duration::from_millis(s2_window),
+                            None => now_after_s2 + opts.total_timeout,
+                        };
                     }
                 } else if stage == 1 && now >= stage_timer && !opts.disable_sym_birthday && !stage2_done {
                     stage = 2;
@@ -677,8 +772,27 @@ tokio::task::yield_now().await;
                             started,
                             crypto,
                         );
-                        stage3_done = true;
-                        stage_timer = tokio::time::Instant::now() + opts.total_timeout;
+                        let now_after_s2 = tokio::time::Instant::now();
+                        let remaining_ms = deadline
+                            .saturating_duration_since(now_after_s2)
+                            .as_millis() as u64;
+                        if let Some(s2_window) = compute_stage2_window_ms(
+                            probe.profile.v4_kind,
+                            r_hello.nat.v4_kind,
+                            r_hello.stage3_swap,
+                            remaining_ms,
+                        ) {
+                            stage_timer = now_after_s2 + Duration::from_millis(s2_window);
+                        } else {
+                            if !should_enable_stage3_swap(
+                                probe.profile.v4_kind,
+                                r_hello.nat.v4_kind,
+                                r_hello.stage3_swap,
+                            ) {
+                                stage3_done = true;
+                            }
+                            stage_timer = now_after_s2 + opts.total_timeout;
+                        }
                     }
                 } else if stage == 2 && now >= stage_timer && !opts.disable_sym_birthday && !stage3_done {
                     stage = 3;
@@ -718,7 +832,12 @@ tokio::task::yield_now().await;
                         probe_count,
                         port_pool: probe.profile.v4_port_hint,
                     };
-                    enqueue_stage_sync(&mut sig_tasks, sync);
+                    sig_tasks.push(tokio::spawn(send_stage3_sync_with_retries(
+                        sig.clone(),
+                        sync,
+                        stage3_ack_rx.clone(),
+                        STAGE3_SYNC_RETRY_DELAYS_MS,
+                    )));
                     tokio::task::yield_now().await;
                     launch_birthday_side_with_opts(
                         role,
@@ -752,6 +871,7 @@ tokio::task::yield_now().await;
             },
             converge_at.filter(|_| confirming.is_none()),
             confirming.map(|(_, _, _, t, _)| t),
+            host_ack_keepalive.map(|(_, _, _, t, _)| t),
         ]
         .into_iter()
         .flatten()
@@ -1227,6 +1347,23 @@ tokio::task::yield_now().await;
                                                 r_hello.nat.v4_kind,
                                                 r_hello.stage3_swap,
                                             );
+                                        if is_stage3 {
+                                            // Echo Stage 3 entry so Source stops retransmitting
+                                            // Stage 3 StageSync; older Sources safely ignore this.
+                                            enqueue_stage_sync(
+                                                &mut sig_tasks,
+                                                StageSyncPayload {
+                                                    stage: 3,
+                                                    mode: SyncMode::BirthdaySpray,
+                                                    start_after_ms: 0,
+                                                    anchor_addr: None,
+                                                    delta: 0,
+                                                    spray_sockets: bounded_sockets,
+                                                    probe_count: bounded_probes,
+                                                    port_pool: probe.profile.v4_port_hint,
+                                                },
+                                            );
+                                        }
                                         launch_birthday_side_with_opts(
                                             role,
                                             factory.as_ref(),
@@ -1245,6 +1382,8 @@ tokio::task::yield_now().await;
                                             is_stage3,
                                         );
                                     }
+                                } else if role == Role::Source && is_stage3 {
+                                    let _ = stage3_ack_tx.send(true);
                                 }
                             }
                         }
@@ -1381,11 +1520,22 @@ tokio::task::yield_now().await;
                     FrameKind::Pong => {
                         rx_pong = rx_pong.saturating_add(1);
                         if role == Role::Source {
+                            let now_inst = tokio::time::Instant::now();
+                            if confirm_cooldown_until
+                                .get(&(sock_idx, src))
+                                .is_some_and(|until| now_inst < *until)
+                            {
+                                continue;
+                            }
                             let rtt = (started.elapsed().as_millis() as u32)
                                 .saturating_sub(frame.send_ts_ms)
                                 .min(5000);
                             let kind = remote_cand_kinds.get(&src).copied();
-                            let score = path_bonus(kind, src) - rtt as i32;
+                            let fail_penalty = i32::from(
+                                confirm_failures.get(&(sock_idx, src)).copied().unwrap_or(0),
+                            )
+                            .saturating_mul(1000);
+                            let score = path_bonus(kind, src) - rtt as i32 - fail_penalty;
                             // Once Source has emitted Confirm and entered confirming state, never
                             // preempt it on a higher-scoring Pong (prevents split-brain with Host).
                             // Reselection is only allowed if confirming times out without ConfirmAck.
@@ -1454,13 +1604,21 @@ tokio::task::yield_now().await;
                             let encoded = ack.encode(crypto);
                             let _ = sock.send_to(&encoded, src).await;
                             let _ = sock.send_to(&encoded, src).await;
-                            tokio::spawn(async move {
+                            host_confirm_acks = host_confirm_acks.saturating_add(4);
+                            stage0_tasks.push(tokio::spawn(async move {
                                 tokio::time::sleep(Duration::from_millis(15)).await;
                                 let _ = sock.send_to(&encoded, src).await;
                                 tokio::time::sleep(Duration::from_millis(30)).await;
                                 let _ = sock.send_to(&encoded, src).await;
-                            });
+                            }));
                             host_acked = Some((sock_idx, src));
+                            host_ack_keepalive = Some((
+                                sock_idx,
+                                src,
+                                ack,
+                                tokio::time::Instant::now() + Duration::from_millis(120),
+                                0,
+                            ));
                             host_confirmed_pairs.insert((sock_idx, src));
                             // Keep SocketPool alive and continue answering any new Confirm until
                             // Source sends either a valid non-punch packet (QUIC Initial) or
@@ -1511,11 +1669,21 @@ tokio::task::yield_now().await;
                                 ));
                                 let sig_win = sig.clone();
                                 tokio::spawn(async move {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_millis(1500),
-                                        sig_win.send_punch_win(&PunchWinPayload { cand_addr: src }),
-                                    )
-                                    .await;
+                                    for attempt in 0..2 {
+                                        let res = tokio::time::timeout(
+                                            Duration::from_millis(1500),
+                                            sig_win.send_punch_win(&PunchWinPayload {
+                                                cand_addr: src,
+                                            }),
+                                        )
+                                        .await;
+                                        if matches!(res, Ok(Ok(_))) {
+                                            break;
+                                        }
+                                        if attempt == 0 {
+                                            tokio::time::sleep(Duration::from_millis(100)).await;
+                                        }
+                                    }
                                 });
                                 abort_all(&mut stage0_tasks).await;
                                 abort_all(&mut spray_tasks).await;
@@ -1564,6 +1732,26 @@ pub(super) fn compute_birthday_start_delays(
             (compute_start_after(local_sig_rtt, remote_sig_rtt) + 180).min(400)
         };
         (local_wait, 0)
+    }
+}
+
+/// Computes the Stage 2 `BirthdaySpray` duration before escalating to Stage 3
+/// role-swap. Returns `Some(window_ms)` when Stage 3 role-swap is eligible and
+/// at least 5500ms remain before the punch deadline, splitting the remaining
+/// budget (clamped to `3500..=6500` ms); otherwise returns `None` so Stage 2
+/// uses the full remaining timeout.
+pub(super) fn compute_stage2_window_ms(
+    local_kind: NatKind,
+    remote_kind: NatKind,
+    peer_supports_stage3_swap: bool,
+    remaining_ms: u64,
+) -> Option<u64> {
+    if should_enable_stage3_swap(local_kind, remote_kind, peer_supports_stage3_swap)
+        && remaining_ms >= 5500
+    {
+        Some((remaining_ms / 2).clamp(3500, 6500))
+    } else {
+        None
     }
 }
 
@@ -1641,5 +1829,141 @@ mod tests {
         );
         assert_eq!(local, compute_start_after(40, 40));
         assert_eq!(peer, 0);
+    }
+
+    #[test]
+    fn stage2_window_ms_splits_budget_only_when_stage3_swap_eligible() {
+        // Eligible MultiWan <-> Cone with stage3_swap support splits remaining budget, clamped [3500, 6500].
+        assert_eq!(
+            compute_stage2_window_ms(NatKind::MultiWan, NatKind::Cone, true, 16_000),
+            Some(6500)
+        );
+        assert_eq!(
+            compute_stage2_window_ms(NatKind::Cone, NatKind::Unknown, true, 10_000),
+            Some(5000)
+        );
+        assert_eq!(
+            compute_stage2_window_ms(NatKind::MultiWan, NatKind::Open, true, 5_500),
+            Some(3500)
+        );
+        // Tight remaining budget (< 5500ms) keeps full Stage 2 window.
+        assert_eq!(
+            compute_stage2_window_ms(NatKind::MultiWan, NatKind::Cone, true, 5_499),
+            None
+        );
+        // Peer without stage3_swap or non-ambiguous pairs do not shrink Stage 2.
+        assert_eq!(
+            compute_stage2_window_ms(NatKind::MultiWan, NatKind::Cone, false, 12_000),
+            None
+        );
+        assert_eq!(
+            compute_stage2_window_ms(NatKind::SymHard, NatKind::Cone, true, 12_000),
+            None
+        );
+        assert_eq!(
+            compute_stage2_window_ms(NatKind::Cone, NatKind::Cone, true, 12_000),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn stage3_sync_retries_on_loss_and_stops_on_peer_ack() {
+        use crate::nat_probe::PortPoolHint;
+        use crate::signal_v3::{
+            PeerMode, PollBatch, SignalAck, SignalEnvelope, SignalError, SignalTransport,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingTransport {
+            sends: AtomicUsize,
+            fail_first: usize,
+        }
+
+        #[async_trait::async_trait]
+        impl SignalTransport for CountingTransport {
+            async fn send_signal(
+                &self,
+                _id: &str,
+                _ticket: &str,
+                _envelope: SignalEnvelope,
+            ) -> Result<SignalAck, SignalError> {
+                let n = self.sends.fetch_add(1, Ordering::SeqCst);
+                if n < self.fail_first {
+                    return Err(SignalError::Fatal("simulated loss".into()));
+                }
+                Ok(SignalAck {
+                    ack_seq: (n + 1) as u32,
+                    peer_mode: PeerMode::V3,
+                    extra_stun: Vec::new(),
+                    rtt_ms: 5,
+                })
+            }
+
+            async fn poll_signals(
+                &self,
+                _id: &str,
+                _ticket: &str,
+                _after_seq: u32,
+                _wait_ms: u32,
+            ) -> Result<PollBatch, SignalError> {
+                Ok(PollBatch {
+                    peer_mode: PeerMode::V3,
+                    events: Vec::new(),
+                })
+            }
+        }
+
+        let sync = StageSyncPayload {
+            stage: 3,
+            mode: SyncMode::BirthdaySpray,
+            start_after_ms: 0,
+            anchor_addr: None,
+            delta: 0,
+            spray_sockets: 48,
+            probe_count: 1536,
+            port_pool: PortPoolHint::Full,
+        };
+
+        // Case 1: Without peer ack, initial send fails then retries proceed through all intervals.
+        let transport = Arc::new(CountingTransport {
+            sends: AtomicUsize::new(0),
+            fail_first: 1,
+        });
+        let sig = SignalV3Client::new(
+            transport.clone(),
+            "inv".into(),
+            "tkt".into(),
+            [7u8; 32],
+            Role::Source,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (_ack_tx, ack_rx) = tokio::sync::watch::channel(false);
+        send_stage3_sync_with_retries(sig, sync.clone(), ack_rx, &[10, 10, 10]).await;
+        assert_eq!(transport.sends.load(Ordering::SeqCst), 4);
+
+        // Case 2: Peer ack arrives right after first send -> stops immediately without extra retries.
+        let transport2 = Arc::new(CountingTransport {
+            sends: AtomicUsize::new(0),
+            fail_first: 0,
+        });
+        let sig2 = SignalV3Client::new(
+            transport2.clone(),
+            "inv".into(),
+            "tkt".into(),
+            [7u8; 32],
+            Role::Source,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (ack_tx2, ack_rx2) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(send_stage3_sync_with_retries(
+            sig2,
+            sync,
+            ack_rx2,
+            &[200, 200, 200],
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = ack_tx2.send(true);
+        handle.await.unwrap();
+        assert_eq!(transport2.sends.load(Ordering::SeqCst), 1);
     }
 }

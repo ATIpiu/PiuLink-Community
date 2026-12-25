@@ -631,6 +631,8 @@ pub(super) struct State {
     pub(super) auto_fit_debouncer: RefCell<piulink_client_app::AdaptiveResizeDebouncer>,
     pub(super) drop_hover: Cell<Option<DropHoverState>>,
     pub(super) drop_receiver: RefCell<Option<mpsc::Receiver<DropSignal>>>,
+    pub(super) lmb_drag_origin: Cell<Option<(i32, i32)>>,
+    pub(super) drag_out_emitted: Cell<bool>,
 }
 
 pub(super) struct Controls {
@@ -671,6 +673,7 @@ pub(super) struct Controls {
     pub(super) av1_supported: bool,
     pub(super) auto_fit_intent: Mutex<Option<piulink_client_app::AutoFitTarget>>,
     pub(super) pending_drops: Mutex<VecDeque<DroppedFilesEvent>>,
+    pub(super) drag_out_intent: AtomicBool,
     pub(super) virtual_file_drag: bool,
     pub(super) foundation_microphone: bool,
     pub(super) microphone_port: AtomicU16,
@@ -916,6 +919,7 @@ pub(super) fn new_state(
         av1_supported,
         auto_fit_intent: Mutex::new(None),
         pending_drops: Mutex::new(VecDeque::new()),
+        drag_out_intent: AtomicBool::new(false),
         virtual_file_drag: !std::env::var_os("PIULINK_VIRTUAL_FILE_DRAG")
             .is_some_and(|value| value == "0"),
         foundation_microphone: std::env::var_os("PIULINK_SESSION_MICROPHONE")
@@ -988,6 +992,8 @@ pub(super) fn new_state(
         auto_fit_debouncer: RefCell::new(piulink_client_app::AdaptiveResizeDebouncer::default()),
         drop_hover: Cell::new(None),
         drop_receiver: RefCell::new(None),
+        lmb_drag_origin: Cell::new(None),
+        drag_out_emitted: Cell::new(false),
         fullscreen_on_ready: Cell::new(matches!(
             config.display_mode.as_str(),
             "fullscreen" | "borderless"

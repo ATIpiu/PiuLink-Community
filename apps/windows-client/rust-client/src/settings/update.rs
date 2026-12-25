@@ -88,6 +88,7 @@ pub(super) fn prepare(
     ensure_no_reparse_point(&directory)?;
     let target = directory.join(&release.name);
     if verify_file(&target, &release, cancelled)? {
+        cleanup_old_cached_installers(&directory, &release.name);
         return Ok(Prepared {
             path: target,
             downloaded: 0,
@@ -114,7 +115,7 @@ pub(super) fn prepare(
     }
     // Binary blocks are strictly SHA-256 verified against the signed chunk map, so
     // prefer the fast CDN proxy first and fall back to direct GitHub Release origin.
-    fallback(&release.cdn_url(), &release.address(), |address| {
+    let prepared = fallback(&release.cdn_url(), &release.address(), |address| {
         assemble(
             &target,
             release.clone(),
@@ -124,7 +125,33 @@ pub(super) fn prepare(
             cancelled,
             |output, span| fetch_range(address, output, span, release.bytes, cancelled),
         )
-    })
+    })?;
+    drop(source);
+    cleanup_old_cached_installers(&directory, &prepared.release.name);
+    Ok(prepared)
+}
+
+fn cleanup_old_cached_installers(directory: &Path, keep_name: &str) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name == keep_name {
+            continue;
+        }
+        if (safe_name(&name) && name.ends_with(".exe")) || name.starts_with(".part-") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn seed_installer(
@@ -545,7 +572,7 @@ fn allowed(uri: &Uri, origin: Origin) -> bool {
         return false;
     }
     match origin {
-        Origin::Official => authority == "piulink.atipiu.org:8443",
+        Origin::Official => authority == super::OFFICIAL_RENDEZVOUS_AUTHORITY,
         Origin::Cdn => authority == "gh-proxy.org" || github(authority),
         Origin::Github => github(authority),
     }
@@ -970,5 +997,24 @@ mod tests {
         let missing = PathBuf::from(r"C:\nonexistent\piulink-missing-seed-installer.exe");
         assert!(open_seed_source(Some(&missing)).is_none());
         assert!(open_seed_source(None).is_none());
+    }
+
+    #[test]
+    fn cleanup_old_cached_installers_prunes_prior_exes_and_orphaned_parts() {
+        let directory =
+            std::env::temp_dir().join(format!("piulink-update-prune-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("PiuLink-v0.7.5-win-x64.exe"), b"old").unwrap();
+        fs::write(directory.join("PiuLink-v0.7.6-win-x64.exe"), b"current").unwrap();
+        fs::write(directory.join(".part-stale-temp"), b"part").unwrap();
+        fs::write(directory.join(".watermark.json"), b"{\"version\":\"0.7.6\"}").unwrap();
+
+        cleanup_old_cached_installers(&directory, "PiuLink-v0.7.6-win-x64.exe");
+
+        assert!(!directory.join("PiuLink-v0.7.5-win-x64.exe").exists());
+        assert!(!directory.join(".part-stale-temp").exists());
+        assert!(directory.join("PiuLink-v0.7.6-win-x64.exe").exists());
+        assert!(directory.join(".watermark.json").exists());
+        let _ = fs::remove_dir_all(&directory);
     }
 }

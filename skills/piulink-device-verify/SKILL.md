@@ -9,18 +9,18 @@ description: PiuLink 全端真机实测与跨端联调标准手册（蜂群模�
 
 ## 1. 标准测试拓扑、默认访问密码与工具链
 
-- **测试环境统一访问密码**：`11111111`（八个 `1`）。在执行自动化配对与跨端授权实测前，将测试被控端访问密码统一配置为 `11111111`，便于各端一致地完成真机配对与重连验证。
+- **测试环境统一访问密码**：`<TEST_PAIR_PIN>`（从私有测试环境配置或本地环境变量读取）。在执行自动化配对与跨端授权实测前，将测试被控端访问密码统一配置为 `<TEST_PAIR_PIN>`，便于各端一致地完成真机配对与重连验证。
 
 | 平台 | 设备 / SSH 别名 | 地址 / 序列号 | 标准构建与校验工具 |
 | --- | --- | --- | --- |
-| Windows | 本机 `ATIPIU-5090` | 局域网 `192.168.1.8`（以实时 `ipconfig` 为准） | Cargo（`%USERPROFILE%\.cargo\bin`）、PowerShell 7、Node.js |
-| Android | 平板 `M367FC`（`yingtian`） | ADB `04029091C2A03540` | `AndroidSdk`、Python（`C:\Users\15227\.hub\runtimes\python`）、Gradle |
+| Windows | 本机 `ATIPIU-5090` | 局域网 `<WIN_LAN_IP>`（以实时 `ipconfig` 为准） | Cargo（`%USERPROFILE%\.cargo\bin`）、PowerShell 7、Node.js |
+| Android | 平板 `M367FC`（`yingtian`） | ADB `<ANDROID_ADB_SERIAL>` | `AndroidSdk`、Python（`C:\Users\15227\.hub\runtimes\python`）、Gradle |
 | macOS | `mac`（`atipiu`） | `192.168.1.46`（arm64 / macOS 15.3.1） | Xcode CLT、`~/.cargo/bin`、`build-bundle.py` |
 | Linux | `atipiu-home-lan`（`atipiu-home`） | `192.168.1.30`（x86_64） | `rustc` / `cargo`、systemd user service |
 
 执行前先完成全端探活：
 
-- **Android**：`adb -s 04029091C2A03540 devices -l`（确认 `device` 状态）与 `shell ip route` 获取平板 IP。
+- **Android**：`adb -s <ANDROID_ADB_SERIAL> devices -l`（确认 `device` 状态）与 `shell ip route` 获取平板 IP。
 - **macOS / Linux**：`ssh -o ConnectTimeout=5 -o BatchMode=yes <别名> "hostname; uname -m"` 确认免密可达。
 - **Windows**：确认局域网 IP、运行中的 PiuLink 进程及监听端口（`48989`、`48984`、`49010`、`48011`）。
 
@@ -56,7 +56,7 @@ description: PiuLink 全端真机实测与跨端联调标准手册（蜂群模�
 **放行门禁**：全部 9 组均须达到 **出画面 + 帧率无异常 + 音频无异常 + 时间/延迟无异常** 后方可判定通过；任意一组未出画面、帧率异常、无声/破音/持续欠载或存在阻塞错误，均判定为未通过并继续修复复测。
 
 每组按“先连通、再出画面与声音、再核查串流日志”的顺序完成验收：
-1. **端口与身份握手**：互相探测 `48989`（HTTP `/serverinfo` 返回 `200`）、`48984`（HTTPS）、`49010`（RTSP，按需监听平台在 `/launch` 后复核）与 `48011`（Companion `0x02` 主机指纹与 TLS 握手），使用统一测试密码 `11111111` 完成首次配对授权。
+1. **端口与身份握手**：互相探测 `48989`（HTTP `/serverinfo` 返回 `200`）、`48984`（HTTPS）、`49010`（RTSP，按需监听平台在 `/launch` 后复核）与 `48011`（Companion `0x02` 主机指纹与 TLS 握手），使用统一测试密码 `<TEST_PAIR_PIN>` 完成首次配对授权。
 2. **真机出画面与交互**：真实建立串流会话并留存截图证据，确认画面清晰连续；完成键鼠/快捷栏交互、设置项逐项点击，以及热切屏（不断连）验收。
 3. **真机出声音**：确认音频管线正常建立（如 Android `Rust AAudio`、Windows WASAPI、Linux PipeWire/PulseAudio、macOS CoreAudio），实测播放音源时对端真实出声，无静音、无明显破音或断续。
 4. **串流日志与时序核查（log + 详细 HUD）**：在串流过程中实时采集客户端与被控端日志及详细 HUD 指标，逐项确认：
@@ -75,7 +75,7 @@ description: PiuLink 全端真机实测与跨端联调标准手册（蜂群模�
 
 每轮实测结束后统一按以下结构输出结论，全部基于真实命令输出：
 
-1. **环境快照**：各端主机/设备、IP/序列号、源码 commit、已安装版本、测试密码统一状态（`11111111`）。
+1. **环境快照**：各端主机/设备、IP/序列号占位或脱敏摘要、源码 commit、已安装版本、测试密码统一配置状态（`<TEST_PAIR_PIN>`）。
 2. **9 组跨端互联矩阵与音画/日志结论**：逐组列出端口与 Companion 握手、出画面截图、出声音状态、串流 log 与 HUD 关键指标（接收/解码/渲染帧率、丢帧率、编解码与排队耗时、RTT、端到端估算延迟、音频通道与稳定性）。
 3. **通过项**：真实命令、返回码及关键输出摘要（单测计数、HTTP 状态码、端口状态）。
 4. **发现的问题 / 差异项**：按影响分级记录（旧版本驻留、异常 CPU 占用、桌面端与手机端行为差异、音画或时序异常等）。

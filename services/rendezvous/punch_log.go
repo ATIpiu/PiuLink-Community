@@ -93,6 +93,7 @@ type punchPeerSummary struct {
 	PortPool    string               `json:"pool,omitempty"`
 	V6          *bool                `json:"v6,omitempty"`
 	Upnp        *bool                `json:"upnp,omitempty"`
+	EgressCount int                  `json:"egressCount,omitempty"`
 	Candidates  *punchCandidateStats `json:"cands,omitempty"`
 	PrivateNets []string             `json:"priv,omitempty"`
 	Outcome     string               `json:"outcome,omitempty"`
@@ -105,6 +106,7 @@ type punchNatSummary struct {
 	V4PortHint  string `json:"v4PortHint,omitempty"`
 	V6Reachable bool   `json:"v6Reachable"`
 	UpnpMapped  bool   `json:"upnpMapped"`
+	EgressCount int    `json:"egressCount,omitempty"`
 }
 
 type punchCandidateStats struct {
@@ -900,8 +902,17 @@ type signalEnvelopeMeta struct {
 	Body json.RawMessage `json:"body"`
 }
 
+type helloNatPayload struct {
+	V4Kind      string            `json:"v4Kind,omitempty"`
+	V4Delta     int               `json:"v4Delta"`
+	V4PortHint  string            `json:"v4PortHint,omitempty"`
+	V6Reachable bool              `json:"v6Reachable"`
+	UpnpMapped  bool              `json:"upnpMapped"`
+	V4Egress    []json.RawMessage `json:"v4Egress,omitempty"`
+}
+
 type helloSignalBody struct {
-	Nat         *punchNatSummary `json:"nat"`
+	Nat         *helloNatPayload `json:"nat"`
 	SignalRttMs *uint32          `json:"signalRttMs"`
 	Candidates  []struct {
 		Kind string `json:"kind"`
@@ -994,6 +1005,7 @@ func (c *call) recordV3Signal(role int, peerHeader string, rawPayload []byte, no
 						V4PortHint:  normalizePortPool(body.Nat.V4PortHint),
 						V6Reachable: body.Nat.V6Reachable,
 						UpnpMapped:  body.Nat.UpnpMapped,
+						EgressCount: len(body.Nat.V4Egress),
 					}
 					p.nat = natCopy
 				}
@@ -1098,6 +1110,7 @@ func (c *call) buildPeerSummary(role int, fullIP bool) punchPeerSummary {
 		upnp := p.nat.UpnpMapped
 		summary.V6 = &v6
 		summary.Upnp = &upnp
+		summary.EgressCount = p.nat.EgressCount
 	}
 	if p.report != nil {
 		if p.report.Outcome != "" {

@@ -20,6 +20,7 @@ pub(super) struct Enet {
 
 impl Enet {
     pub(super) fn connect(address: SocketAddr, stopped: &AtomicBool) -> io::Result<Self> {
+        let address = crate::control::canonical_socket_addr(address);
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         check_deadline(stopped, deadline)?;
         let mut host = Host::new(

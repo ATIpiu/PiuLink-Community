@@ -32,6 +32,7 @@ typedef enum {
     PL_EV_SCROLL = 6,
     PL_EV_RESIZED = 7,
     PL_EV_TOOLBAR = 8,
+    PL_EV_FOCUS_LOST = 9,
 } PLWindowEventKind;
 
 typedef struct {
@@ -281,6 +282,20 @@ static void pl_layout_hud(PLPlayerView *view) {
     }
 }
 
+static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
+
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    (void)notification;
+    if (!self.owner) return;
+    pl_sync_auto_mouse_capture(self.owner);
+}
+
+- (void)appDidBecomeActive:(NSNotification *)notification {
+    (void)notification;
+    if (!self.owner) return;
+    pl_sync_auto_mouse_capture(self.owner);
+}
+
 - (void)windowDidResignKey:(NSNotification *)notification {
     (void)notification;
     if (!self.owner) return;
@@ -305,6 +320,8 @@ static void pl_layout_hud(PLPlayerView *view) {
             pl_push_event(self.owner, ev);
         }
     }
+    PLWindowEvent focusLostEv = { PL_EV_FOCUS_LOST, 0, 0, 0, 0 };
+    pl_push_event(self.owner, focusLostEv);
     if (!self.owner->mouse_captured) return;
     self.owner->mouse_captured = false;
     self.owner->auto_mouse_captured = false;
@@ -316,6 +333,10 @@ static void pl_layout_hud(PLPlayerView *view) {
     if (self.owner->view && self.owner->view.barController) {
         [self.owner->view.barController syncLabels];
     }
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 @end
 
@@ -1046,7 +1067,8 @@ static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
 - (void)mouseDown:(NSEvent *)event {
     if (self.owner) {
         self.owner->ungrab_chord_tainted = true;
-        if (self.owner->auto_capture_escaped) {
+        if (self.owner->auto_capture_escaped ||
+            (!self.owner->mouse_captured && self.owner->cursor_shape == 14)) {
             self.owner->auto_capture_escaped = false;
             pl_sync_auto_mouse_capture(self.owner);
         }
@@ -1061,7 +1083,8 @@ static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
     pl_push_event(self.owner, ev);
 }
 - (void)rightMouseDown:(NSEvent *)event {
-    if (self.owner && self.owner->auto_capture_escaped) {
+    if (self.owner && (self.owner->auto_capture_escaped ||
+            (!self.owner->mouse_captured && self.owner->cursor_shape == 14))) {
         self.owner->auto_capture_escaped = false;
         pl_sync_auto_mouse_capture(self.owner);
     }
@@ -1182,6 +1205,14 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
 
         PLWindowDelegate *del = [[PLWindowDelegate alloc] init];
         del.owner = h;
+        [[NSNotificationCenter defaultCenter] addObserver:del
+                                                 selector:@selector(appDidBecomeActive:)
+                                                     name:NSApplicationDidBecomeActiveNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:del
+                                                 selector:@selector(windowDidResignKey:)
+                                                     name:NSApplicationDidResignActiveNotification
+                                                   object:nil];
         [win setDelegate:del];
         [win setContentView:view];
         [win makeFirstResponder:view];
@@ -1283,8 +1314,13 @@ void pl_window_present_pixelbuffer(PLWindowHandle *h, CVPixelBufferRef pb) {
             if (latest) {
                 IOSurfaceRef surface = CVPixelBufferGetIOSurface(latest);
                 if (surface) {
+                    OSType pixFmt = CVPixelBufferGetPixelFormatType(latest);
+                    BOOL wantsEdr = (pixFmt != kCVPixelFormatType_32BGRA);
                     [CATransaction begin];
                     [CATransaction setDisableActions:YES];
+                    if ([view.layer respondsToSelector:@selector(setWantsExtendedDynamicRangeContent:)]) {
+                        [(id)view.layer setValue:@(wantsEdr) forKey:@"wantsExtendedDynamicRangeContent"];
+                    }
                     view.layer.contents = (__bridge id)surface;
                     [CATransaction commit];
                     CVPixelBufferRef prevDisplayed = view.displayedPixelBuffer;
@@ -1392,6 +1428,11 @@ static void pl_release_mouse_capture(PLWindowHandle *h, bool openToolbar) {
 void pl_window_set_view_only(PLWindowHandle *h, bool view_only) {
     if (!h) return;
     h->view_only = view_only;
+    if (view_only) {
+        pl_release_mouse_capture(h, false);
+    } else {
+        pl_sync_auto_mouse_capture(h);
+    }
     if (h->view && h->view.barController) {
         PLStreamBarController *bar = h->view.barController;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1425,6 +1466,10 @@ void pl_window_set_status(PLWindowHandle *h, const char *text_utf8) {
 
 void pl_window_toggle_mouse_capture(PLWindowHandle *h) {
     if (!h || !h->view) return;
+    if (h->view_only) {
+        pl_release_mouse_capture(h, false);
+        return;
+    }
     h->auto_capture_escaped = false;
     if (h->mouse_captured) {
         h->desktop_mouse_mode = true;
@@ -1481,6 +1526,7 @@ void pl_window_destroy(PLWindowHandle *h) {
             h->has_sleep_assertion = false;
         }
         if (h->delegate) {
+            [[NSNotificationCenter defaultCenter] removeObserver:h->delegate];
             h->delegate.owner = NULL;
         }
         if (h->window) {
@@ -1981,19 +2027,106 @@ static bool pl_vt_ensure_session(PLVtDecoder *dec) {
         st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
             kCFAllocatorDefault, 3, ps, sizes, 4, NULL, &desc);
     } else if (dec->codec == PL_CODEC_AV1) {
-        // Build av1C box with accurate profile / bit-depth / chroma flags and Sequence Header OBU in configOBUs.
+        if (!dec->sps || dec->sps_len == 0) return false;
+        // Build av1C box with accurate profile / level / tier / bit-depth / chroma flags and Sequence Header OBU in configOBUs.
         // VIDEO_FORMAT_AV1_MAIN10 = 0x2000, HIGH8_444 = 0x4000, HIGH10_444 = 0x8000.
         bool is_10bit = (dec->video_format & (0x2000 | 0x8000)) != 0;
         bool is_444 = (dec->video_format & (0x4000 | 0x8000)) != 0;
         uint8_t seq_profile = is_444 ? 1 : 0;
-        uint8_t seq_level_idx_0 = 13; // Level 5.1
-        uint8_t byte1 = (uint8_t)((seq_profile << 5) | (seq_level_idx_0 & 0x1F));
-        uint8_t byte2 = (uint8_t)((is_10bit ? 0x40 : 0x00) | (is_444 ? 0x00 : 0x0C));
+        uint8_t seq_level_idx_0 = 13; // fallback Level 5.1
+        uint8_t seq_tier_0 = 0;
+        // Parse seq_profile / seq_level_idx_0 / seq_tier_0 from the actual Sequence Header OBU.
+        if (dec->sps_len >= 4) {
+            size_t off = 1;
+            uint8_t hdr = dec->sps[0];
+            bool has_ext = (hdr & 0x04) != 0;
+            bool has_size = (hdr & 0x02) != 0;
+            if (has_ext && off < dec->sps_len) off++;
+            if (has_size) {
+                for (int leb = 0; leb < 8 && off < dec->sps_len; leb++) {
+                    uint8_t b = dec->sps[off++];
+                    if ((b & 0x80) == 0) break;
+                }
+            }
+            if (off + 2 <= dec->sps_len) {
+                const uint8_t *p = dec->sps + off;
+                size_t bit_len = (dec->sps_len - off) * 8;
+                __block size_t bp = 0;
+                __block bool bit_err = false;
+                uint32_t (^read_bits)(int) = ^uint32_t(int n) {
+                    if (bit_err || n < 0 || bp + (size_t)n > bit_len) {
+                        bit_err = true;
+                        return 0u;
+                    }
+                    uint32_t v = 0;
+                    for (int i = 0; i < n; i++, bp++) {
+                        v = (v << 1) | ((p[bp >> 3] >> (7 - (bp & 7))) & 1);
+                    }
+                    return v;
+                };
+                uint32_t (^read_uvlc)(void) = ^uint32_t(void) {
+                    uint32_t leading_zeros = 0;
+                    while (!bit_err) {
+                        if (read_bits(1) != 0) break;
+                        leading_zeros++;
+                        if (leading_zeros >= 32) {
+                            // AV1 spec 4.10.3: if leadingZeros >= 32, read 32 bits and return 0xFFFFFFFF
+                            (void)read_bits(32);
+                            return 0xFFFFFFFFu;
+                        }
+                    }
+                    if (bit_err || leading_zeros == 0) return 0u;
+                    uint32_t val = read_bits((int)leading_zeros);
+                    return val + (1u << leading_zeros) - 1u;
+                };
+                uint8_t parsed_profile = (uint8_t)read_bits(3);
+                (void)read_bits(1); // still_picture
+                uint32_t reduced = read_bits(1);
+                if (!bit_err) {
+                    seq_profile = parsed_profile;
+                    if (reduced) {
+                        uint8_t parsed_lvl = (uint8_t)read_bits(5);
+                        if (!bit_err) {
+                            seq_level_idx_0 = parsed_lvl;
+                            seq_tier_0 = 0;
+                        }
+                    } else {
+                        uint32_t timing_present = read_bits(1);
+                        if (timing_present) {
+                            (void)read_bits(32); // num_units_in_display_tick
+                            (void)read_bits(32); // time_scale
+                            if (read_bits(1)) {  // equal_picture_interval
+                                (void)read_uvlc(); // num_ticks_per_picture_minus_1
+                            }
+                            if (read_bits(1)) {  // decoder_model_info_present_flag
+                                (void)read_bits(5);  // buffer_delay_length_minus_1
+                                (void)read_bits(32); // num_units_in_decoding_tick
+                                (void)read_bits(5);  // buffer_removal_time_length_minus_1
+                                (void)read_bits(5);  // frame_presentation_time_length_minus_1
+                            }
+                        }
+                        (void)read_bits(1);  // initial_display_delay_present_flag
+                        (void)read_bits(5);  // operating_points_cnt_minus_1
+                        (void)read_bits(12); // operating_point_idc[0]
+                        uint8_t parsed_lvl = (uint8_t)read_bits(5);
+                        if (!bit_err) {
+                            seq_level_idx_0 = parsed_lvl;
+                            if (seq_level_idx_0 > 7) {
+                                uint8_t parsed_tier = (uint8_t)read_bits(1);
+                                if (!bit_err) seq_tier_0 = parsed_tier;
+                            } else {
+                                seq_tier_0 = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        uint8_t byte1 = (uint8_t)(((seq_profile & 0x07) << 5) | (seq_level_idx_0 & 0x1F));
+        uint8_t byte2 = (uint8_t)(((seq_tier_0 & 0x01) << 7) | (is_10bit ? 0x40 : 0x00) | (is_444 ? 0x00 : 0x0C));
         uint8_t av1c_hdr[4] = { 0x81, byte1, byte2, 0x00 };
         NSMutableData *av1c_data = [NSMutableData dataWithBytes:av1c_hdr length:4];
-        if (dec->sps && dec->sps_len > 0) {
-            [av1c_data appendBytes:dec->sps length:dec->sps_len];
-        }
+        [av1c_data appendBytes:dec->sps length:dec->sps_len];
         NSDictionary *atoms = @{ @"av1C": av1c_data };
         NSDictionary *ext = @{
             (__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: atoms,
@@ -2016,8 +2149,13 @@ static bool pl_vt_ensure_session(PLVtDecoder *dec) {
     NSDictionary *decoder_spec = @{
         (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES,
     };
+    // VIDEO_FORMAT_H265_MAIN10 = 0x0200, H265_REXT10_444 = 0x0800, AV1_MAIN10 = 0x2000, AV1_HIGH10_444 = 0x8000.
+    bool stream_is_10bit = (dec->video_format & (0x0200 | 0x0800 | 0x2000 | 0x8000)) != 0;
+    OSType preferred_pix_fmt = stream_is_10bit
+        ? kCVPixelFormatType_64RGBAHalf
+        : kCVPixelFormatType_32BGRA;
     NSDictionary *dst_attrs = @{
-        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(preferred_pix_fmt),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
     };
 
@@ -2033,6 +2171,19 @@ static bool pl_vt_ensure_session(PLVtDecoder *dec) {
         (__bridge CFDictionaryRef)dst_attrs,
         &cb,
         &sess);
+    if ((st != noErr || !sess) && stream_is_10bit) {
+        NSDictionary *fallback_attrs = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        };
+        st = VTDecompressionSessionCreate(
+            kCFAllocatorDefault,
+            desc,
+            (__bridge CFDictionaryRef)decoder_spec,
+            (__bridge CFDictionaryRef)fallback_attrs,
+            &cb,
+            &sess);
+    }
     if (st != noErr || !sess) {
         fprintf(stderr, "PiuLinkStream: VTDecompressionSessionCreate failed (codec=%d st=%d)\n",
                 dec->codec, (int)st);

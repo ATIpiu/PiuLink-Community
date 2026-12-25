@@ -33,7 +33,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
             android:fontFamily="sans-serif-medium"
-            android:textColor="@android:color/white"
+            android:textColor="@color/home_ink"
             android:textSize="20sp" />
     </LinearLayout>
 </LinearLayout>

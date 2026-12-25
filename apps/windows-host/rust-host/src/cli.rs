@@ -161,6 +161,48 @@ fn read_recovery_log_tail(config: &HostConfig, max_lines: usize) -> (PathBuf, Ve
     (path, lines)
 }
 
+fn load_driver_install_warnings(config: &HostConfig, explicit_data_dir: bool) -> Vec<String> {
+    use piulink_host_core::virtual_devices::VirtualDeviceInstallState;
+
+    let mut candidate_paths = vec![config.root_dir.join("virtual-devices-state.json")];
+    if !explicit_data_dir {
+        #[cfg(windows)]
+        if let Some(pd) = std::env::var_os("ProgramData") {
+            let pd_state = PathBuf::from(pd)
+                .join("PiuLink")
+                .join("virtual-devices-state.json");
+            if !candidate_paths.contains(&pd_state) {
+                candidate_paths.push(pd_state);
+            }
+        }
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    for path in candidate_paths {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(state) = serde_json::from_slice::<VirtualDeviceInstallState>(&bytes) else {
+            continue;
+        };
+        for item in [
+            state.display_error,
+            state.microphone_error,
+            state.speaker_error,
+            state.last_error,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && !warnings.iter().any(|w| w == trimmed) {
+                warnings.push(trimmed.to_string());
+            }
+        }
+    }
+    warnings
+}
+
 fn parse_lines_arg(
     args: &mut Vec<String>,
     default: usize,
@@ -574,6 +616,7 @@ fn run_inner(raw_args: &[String]) -> Result<u8> {
 
             let displays = collect_displays();
             let (recovery_log_path, recovery_log) = read_recovery_log_tail(&config, 15);
+            let driver_warnings = load_driver_install_warnings(&config, data_dir.is_some());
             let stream_log_path = locate_stream_log_path(&config, data_dir.is_some());
             let stream_lines = stream_log_path
                 .as_deref()
@@ -588,6 +631,7 @@ fn run_inner(raw_args: &[String]) -> Result<u8> {
                     "localAccessRunning": local_access_running,
                     "state": state,
                     "displays": displays,
+                    "driverInstallWarnings": driver_warnings,
                     "recoveryLogPath": recovery_log_path.display().to_string(),
                     "recoveryLog": recovery_log,
                     "streamLog": {
@@ -600,6 +644,12 @@ fn run_inner(raw_args: &[String]) -> Result<u8> {
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 print!("{}", HostDiagnosticsService::format_report(&snapshot));
+                if !driver_warnings.is_empty() {
+                    println!("Driver setup warnings ({}):", driver_warnings.len());
+                    for warn in &driver_warnings {
+                        println!("  [WARN] {warn}");
+                    }
+                }
                 print_port_table(&config);
                 println!(
                     "LocalAccess pipe ({pipe_name}): {}",
@@ -918,6 +968,27 @@ mod tests {
         ]);
         assert_eq!(code, 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_driver_install_warnings_reads_persisted_msi_custom_action_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-cli-drvwarn-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = HostConfig::new(dir.clone());
+        std::fs::write(
+            dir.join("virtual-devices-state.json"),
+            r#"{"displayPhase":"failed","displayError":"--msi-install-display: pnputil failed (exit Some(5))","lastError":"--msi-install-display: pnputil failed (exit Some(5))"}"#,
+        )
+        .unwrap();
+        let warnings = load_driver_install_warnings(&cfg, true);
+        assert_eq!(
+            warnings,
+            vec!["--msi-install-display: pnputil failed (exit Some(5))".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

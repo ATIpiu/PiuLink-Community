@@ -4,14 +4,15 @@ use windows_sys::Win32::{
     Foundation::{ERROR_SUCCESS, HWND, RECT},
     Graphics::{
         Dwm::{
-            DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE,
-            DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-            DWMWCP_DONOTROUND, DWMWCP_ROUND,
+            DwmExtendFrameIntoClientArea, DwmIsCompositionEnabled, DwmSetWindowAttribute,
+            DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE, DWMWA_TEXT_COLOR,
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+            DWMWCP_ROUND,
         },
         Gdi::*,
     },
     System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ},
-    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+    UI::{Controls::MARGINS, HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
 };
 
 const TITLE: u32 = rgb(16, 17, 19);
@@ -102,7 +103,28 @@ impl Chrome {
         );
     }
 
-    pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
+    pub(crate) unsafe fn dwm_composition_enabled() -> bool {
+    let mut enabled = 0i32;
+    DwmIsCompositionEnabled(&mut enabled) >= 0 && enabled != 0
+}
+
+pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
+        let margins = if fullscreen {
+            MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            }
+        } else {
+            MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 1,
+            }
+        };
+        let _ = DwmExtendFrameIntoClientArea(window, &margins);
         let corners = if fullscreen {
             DWMWCP_DONOTROUND
         } else {
@@ -487,13 +509,23 @@ impl Chrome {
         );
     }
 
-    pub fn performance_panel(&self, area: RECT, simple: bool) -> Option<RECT> {
+    pub fn performance_panel(
+        &self,
+        area: RECT,
+        simple: bool,
+        toolbar: Option<RECT>,
+    ) -> Option<RECT> {
         let margin = self.s(8);
         let max_width = if simple { self.s(264) } else { self.s(318) };
         let width = max_width.min(area.right - area.left - 2 * margin);
         let height = if simple { self.s(54) } else { self.s(94) };
         let left = area.left + margin;
-        let top = area.top + margin;
+        let mut top = area.top + margin;
+        if let Some(bar) = toolbar {
+            if left + width + margin > bar.left && top < bar.bottom + self.s(4) {
+                top = bar.bottom + self.s(6);
+            }
+        }
         (width >= self.s(200) && top + height + margin <= area.bottom)
             .then(|| rect(left, top, width, height))
     }

@@ -16,7 +16,9 @@ pub use hud::{
     DEFAULT_GLOBAL_LOG_MAX_BYTES, JOINT_DIAGNOSTICS_UPLOAD_PATH,
 };
 pub use prefs::{AudioConfigPref, FramePacingPref, StreamPrefs, VideoCodecPref};
-pub use registry::{ComputerRecord, ComputerRegistry, ComputerState, PairState};
+pub use registry::{
+    ComputerRecord, ComputerRegistry, ComputerState, PairState, StreamPrefsOverrides,
+};
 pub use viewport::{
     align_stream_dimensions, dpi_percent_from_dpi, dpi_percent_from_scale,
     AdaptiveResizeDebouncer, AutoFitTarget, CodecAlignment, DEFAULT_DISPATCH_RETRY_COOLDOWN,

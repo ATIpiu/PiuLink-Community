@@ -934,17 +934,43 @@ mod win {
         if untrusted_sids.is_empty() {
             return true;
         }
-        // Everyone owning an object grants implicit WRITE_DAC to any principal; reject it,
-        // without falsely rejecting normal user-owned portable/custom directories.
-        if let Some(ref world) = world_sid {
-            if unsafe { EqualSid(owner, world.as_ptr().cast_mut().cast()) } != 0 {
-                return true;
-            }
-        }
         let trusted_sids: Vec<Vec<u8>> = [WinLocalSystemSid, WinBuiltinAdministratorsSid]
             .into_iter()
             .filter_map(make_well_known_sid)
             .collect();
+        // NT SERVICE\TrustedInstaller: S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464
+        #[repr(C)]
+        struct Sid6 {
+            revision: u8,
+            sub_authority_count: u8,
+            identifier_authority: [u8; 6],
+            sub_authority: [u32; 6],
+        }
+        const TRUSTED_INSTALLER_SID: Sid6 = Sid6 {
+            revision: 1,
+            sub_authority_count: 6,
+            identifier_authority: [0, 0, 0, 0, 0, 5],
+            sub_authority: [
+                80,
+                956_008_885,
+                3_418_522_649,
+                1_831_038_044,
+                1_853_292_631,
+                2_271_478_464,
+            ],
+        };
+        let owner_trusted = trusted_sids
+            .iter()
+            .any(|t| unsafe { EqualSid(owner, t.as_ptr().cast_mut().cast()) } != 0)
+            || unsafe {
+                EqualSid(
+                    owner,
+                    (&TRUSTED_INSTALLER_SID as *const Sid6).cast_mut().cast(),
+                )
+            } != 0;
+        if !owner_trusted {
+            return true;
+        }
 
         let mut info = ACL_SIZE_INFORMATION::default();
         if unsafe {
@@ -974,10 +1000,25 @@ mod win {
                     continue;
                 }
                 let sid_ptr = (&ace.SidStart as *const u32) as PSID;
-                for (i, u) in untrusted_sids.iter().enumerate() {
-                    if unsafe { EqualSid(sid_ptr, u.as_ptr().cast_mut().cast()) } != 0
-                        && (ace.Mask & !denied_masks[i] & WRITE_MASK) != 0
-                    {
+                let sid_is_trusted = trusted_sids
+                    .iter()
+                    .any(|t| unsafe { EqualSid(sid_ptr, t.as_ptr().cast_mut().cast()) } != 0)
+                    || unsafe {
+                        EqualSid(
+                            sid_ptr,
+                            (&TRUSTED_INSTALLER_SID as *const Sid6).cast_mut().cast(),
+                        )
+                    } != 0;
+                if !sid_is_trusted {
+                    let matched_denied = untrusted_sids
+                        .iter()
+                        .enumerate()
+                        .find(|(_, u)| {
+                            unsafe { EqualSid(sid_ptr, u.as_ptr().cast_mut().cast()) != 0 }
+                        })
+                        .map(|(i, _)| denied_masks[i])
+                        .unwrap_or(0);
+                    if (ace.Mask & !matched_denied & WRITE_MASK) != 0 {
                         return true;
                     }
                 }
@@ -1128,23 +1169,11 @@ mod win {
             return false;
         }
         if path_writable_by_untrusted_principal(parent) {
-            let in_exe_dir = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
-                .is_some_and(|exe_dir| parent == exe_dir || parent == exe_dir.join("engine"));
-            if in_exe_dir {
-                eprintln!(
-                    "[piulink-host] warning: usb dll {} parent directory {} is writable by untrusted principal; allowing because DLL itself passed ACL check and is colocated with host exe",
-                    dll.display(),
-                    parent.display()
-                );
-            } else {
-                eprintln!(
-                    "[piulink-host] rejected usb dll {}: parent directory is writable by untrusted principal or has deny ACE",
-                    dll.display()
-                );
-                return false;
-            }
+            eprintln!(
+                "[piulink-host] rejected usb dll {}: parent directory is writable by untrusted principal, untrusted owner, or has deny ACE",
+                dll.display()
+            );
+            return false;
         }
         #[cfg(all(not(debug_assertions), not(test)))]
         {
@@ -1186,26 +1215,27 @@ mod win {
                 continue;
             }
             unsafe {
-                if let Some(abi_sym) =
+                let Some(abi_sym) =
                     GetProcAddress(module, b"piulink_usb_abi_version\0".as_ptr())
-                {
-                    let abi_version: AbiVersionFn = std::mem::transmute(abi_sym);
-                    let actual = abi_version();
-                    if actual != EXPECTED_USB_ABI_VERSION {
-                        eprintln!(
-                            "[piulink-host] rejected usb dll {}: ABI version mismatch (got {}, expected {})",
-                            candidate.display(),
-                            actual,
-                            EXPECTED_USB_ABI_VERSION
-                        );
-                        FreeLibrary(module);
-                        continue;
-                    }
-                } else {
+                else {
                     eprintln!(
-                        "[piulink-host] warning: usb dll {} lacks piulink_usb_abi_version; allowing legacy ABI",
+                        "[piulink-host] rejected usb dll {}: missing required piulink_usb_abi_version symbol",
                         candidate.display()
                     );
+                    FreeLibrary(module);
+                    continue;
+                };
+                let abi_version: AbiVersionFn = std::mem::transmute(abi_sym);
+                let actual = abi_version();
+                if actual != EXPECTED_USB_ABI_VERSION {
+                    eprintln!(
+                        "[piulink-host] rejected usb dll {}: ABI version mismatch (got {}, expected {})",
+                        candidate.display(),
+                        actual,
+                        EXPECTED_USB_ABI_VERSION
+                    );
+                    FreeLibrary(module);
+                    continue;
                 }
                 let (Some(probe), Some(open), Some(alive), Some(requested), Some(pcm), Some(close)) = (
                     GetProcAddress(module, b"piulink_usb_probe\0".as_ptr()),
@@ -1531,8 +1561,7 @@ mod tests {
         let fake_dll = dir.join("piulink_usb_devices.dll");
         assert!(!win::is_trusted_usb_dll(&fake_dll));
         std::fs::write(&fake_dll, b"MZfake").unwrap();
-        // Verify ancestor/reparse/DACL check runs cleanly without panicking.
-        let _ = win::is_trusted_usb_dll(&fake_dll);
+        assert!(!win::is_trusted_usb_dll(&fake_dll));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

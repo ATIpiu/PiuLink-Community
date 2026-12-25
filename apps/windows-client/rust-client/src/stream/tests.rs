@@ -426,3 +426,144 @@ fn response(
     .unwrap();
     stream.flush().unwrap();
 }
+
+#[test]
+fn launch_gate_not_ready_403_waits_rearms_display_gate_and_retries_once() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let peer = listener.local_addr().unwrap();
+    let (host, tls) = crate::native_session::paired_fixture(peer, HOST_ID);
+    let server = thread::spawn(move || {
+        let mut lease_id: Option<String> = None;
+        for phase in 0..8 {
+            match phase {
+                0 => response(&listener, &tls, |method, url, _| {
+                    assert_eq!((method, url), ("GET", "/v1/displays"));
+                    (
+                        200,
+                        json!({
+                            "displays": [{
+                                "deviceId": DISPLAY_ID,
+                                "name": "主屏幕",
+                                "captureIndex": 0,
+                                "isPrimary": true,
+                                "isVirtual": false,
+                            }],
+                            "virtualResolutions": [],
+                            "virtualRefreshRates": [],
+                            "supportsSessionDisplays": true,
+                        })
+                        .to_string(),
+                    )
+                }),
+                1 => response(&listener, &tls, |method, url, body| {
+                    assert_eq!((method, url), ("POST", "/v1/displays/select"));
+                    let body: Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(body["accessPermit"], "initial-permit");
+                    let id = body["requestId"].as_str().unwrap().to_owned();
+                    lease_id = Some(id);
+                    (200, json!({"status": "ready"}).to_string())
+                }),
+                2 => response(&listener, &tls, |method, url, _| {
+                    assert_eq!(method, "GET");
+                    assert!(url.starts_with("/applist?uniqueid="));
+                    (
+                        200,
+                        "<root status_code=\"200\"><App><ID>7</ID><AppTitle>Desktop</AppTitle></App></root>"
+                            .into(),
+                    )
+                }),
+                3 => response(&listener, &tls, |method, url, _| {
+                    assert_eq!(method, "GET");
+                    assert!(url.starts_with("/serverinfo?uniqueid="));
+                    (
+                        200,
+                        format!(
+                            "<root status_code=\"200\"><uniqueid>{HOST_ID}</uniqueid><PairStatus>1</PairStatus><currentgame>0</currentgame><state>SUNSHINE_SERVER_FREE</state><appversion>7.1.431.-1</appversion></root>"
+                        ),
+                    )
+                }),
+                4 => response(&listener, &tls, |method, url, _| {
+                    assert_eq!(method, "GET");
+                    assert!(url.starts_with("/launch?uniqueid="));
+                    (
+                        403,
+                        "<root status_code=\"403\" status_message=\"Launch permit and display preparation gate are not ready\"><gamesession>0</gamesession><error>launch_gate_not_ready</error></root>"
+                            .into(),
+                    )
+                }),
+                5 => response(&listener, &tls, |method, url, body| {
+                    assert_eq!((method, url), ("POST", "/v1/displays/select"));
+                    let body: Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(body["requestId"].as_str(), lease_id.as_deref());
+                    assert_eq!(body["accessPermit"], "renewed-permit");
+                    (200, json!({"status": "ready"}).to_string())
+                }),
+                6 => response(&listener, &tls, |method, url, _| {
+                    assert_eq!(method, "GET");
+                    assert!(url.starts_with("/launch?uniqueid="));
+                    assert!(url.contains(&format!("piulinkPrepared={}", lease_id.as_deref().unwrap())));
+                    (
+                        200,
+                        format!(
+                            "<root status_code=\"200\"><gamesession>1</gamesession><sessionUrl0>{RTSP}</sessionUrl0></root>"
+                        ),
+                    )
+                }),
+                7 => response(&listener, &tls, |method, url, body| {
+                    assert_eq!((method, url), ("POST", "/v1/displays/lease"));
+                    let body: Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(body["requestId"].as_str(), lease_id.as_deref());
+                    assert_eq!(body["action"], "abort");
+                    (200, "{}".into())
+                }),
+                _ => unreachable!(),
+            }
+        }
+    });
+
+    let cancel = AtomicBool::new(false);
+    let profile = StreamSettings::default();
+    let mode = Mode::parse(&profile).unwrap();
+    let inventory = Inventory::read(
+        &host,
+        peer.port(),
+        Instant::now() + Duration::from_secs(3),
+        &cancel,
+    )
+    .unwrap();
+    let lease = Lease::prepare(
+        &host,
+        peer.port(),
+        &inventory,
+        None,
+        mode,
+        &profile,
+        false,
+        Some("initial-permit"),
+        &cancel,
+    )
+    .unwrap();
+    let prompts = PromptBridge {
+        send: &|_, _| panic!("unexpected prompt"),
+        sequence: AtomicU64::new(1),
+    };
+    let renew = || Ok(Some(Zeroizing::new("renewed-permit".to_owned())));
+    let launched = launch::negotiate_with_permit(
+        &lease,
+        "localhost",
+        "Desktop",
+        &profile,
+        mode,
+        "Desktop",
+        &prompts,
+        &cancel,
+        None,
+        None,
+        Some(&renew),
+    )
+    .expect("must recover after launch_gate_not_ready 403");
+    assert_eq!(launched.rtsp_url, RTSP);
+    drop(launched);
+    lease.finish().unwrap();
+    server.join().unwrap();
+}

@@ -1198,6 +1198,25 @@ fn edit_profile(
     profiles[index].device()
 }
 
+pub(crate) fn auto_rename_if_placeholder(
+    id: &str,
+    expected_name: &str,
+    new_name: &str,
+    cancelled: &AtomicBool,
+) -> Result<bool, String> {
+    check_cancelled(cancelled)?;
+    let id = id
+        .parse::<Uuid>()
+        .map_err(|_| repository::MISSING.to_owned())?;
+    let new_name = validate_name(new_name)?;
+    Repository::local()?.mutate(cancelled, |profiles| {
+        let Some(profile) = profiles.iter_mut().find(|p| p.id() == Some(id)) else {
+            return Ok(false);
+        };
+        Ok(profile.auto_rename_if_unchanged(expected_name, new_name))
+    })
+}
+
 pub(crate) fn set_unlock_credential(
     id: &str,
     credential: Option<&str>,

@@ -1217,7 +1217,10 @@ fn dispatch_api(
                 .launch_for_host(&cfg, Some(uuid.to_string()))?;
             Ok(serde_json::to_value(session)?)
         }
-        "stream/sessions" => Ok(serde_json::to_value(state.players.list())?),
+        "stream/sessions" => {
+            let sessions = enrich_sessions_with_effective_prefs(&state.paths, state.players.list());
+            Ok(serde_json::to_value(sessions)?)
+        }
         "stream/stop" => {
             let id = body["sessionId"].as_str().unwrap_or("");
             let stopped = state.players.stop(id)?;
@@ -1276,25 +1279,44 @@ fn dispatch_api(
                 return Ok(json!({ "ok": true, "command": command }));
             }
             send_res?;
+            let sessions = state.players.list();
+            let target_session = if let Some(sid) = session_id {
+                sessions.into_iter().find(|s| s.session_id == sid)
+            } else {
+                sessions.into_iter().find(|s| s.running)
+            };
+            if let Some(ref sess) = target_session {
+                let live_bitrate = if command == "setBitrateKbps" {
+                    body.get("value")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|v| *v > 0)
+                } else {
+                    None
+                };
+                let live_privacy = if command == "setPrivacyScreen" {
+                    body.get("enabled").and_then(Value::as_bool)
+                } else {
+                    None
+                };
+                let live_lock = if command == "setLockOnDisconnect" {
+                    body.get("enabled").and_then(Value::as_bool)
+                } else {
+                    None
+                };
+                state.players.update_session_control_state(
+                    &sess.session_id,
+                    live_bitrate,
+                    live_privacy,
+                    live_lock,
+                );
+            }
             let host_uuid = body
                 .get("hostUuid")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
-                .or_else(|| {
-                    let sessions = state.players.list();
-                    if let Some(sid) = session_id {
-                        sessions
-                            .into_iter()
-                            .find(|s| s.session_id == sid)
-                            .and_then(|s| s.host_uuid)
-                    } else {
-                        sessions
-                            .into_iter()
-                            .find(|s| s.running)
-                            .and_then(|s| s.host_uuid)
-                    }
-                });
+                .or_else(|| target_session.and_then(|s| s.host_uuid));
             persist_stream_control_pref_for_host(
                 &state.paths,
                 host_uuid.as_deref(),
@@ -1877,17 +1899,59 @@ fn dispatch_api(
                 };
             }
             save_prefs(&state.paths, &prefs)?;
+            let mut out = serde_json::to_value(&prefs)?;
             if prefs.bitrate_kbps != prev_bitrate {
-                let _ = state.players.send_stream_ipc_command(
-                    None,
-                    &json!({
-                        "protocolVersion": 1,
-                        "command": "setBitrateKbps",
-                        "value": prefs.bitrate_kbps,
-                    }),
+                let sessions = state.players.list();
+                let (reg_opt, reg_err) = match load_registry(&state.paths) {
+                    Ok(reg) => (Some(reg), None),
+                    Err(err) => {
+                        crate::append_client_log(&format!(
+                            "[WARN] prefs/save failed to load host registry for live bitrate sync: {err}"
+                        ));
+                        (None, Some(err.to_string()))
+                    }
+                };
+                let cmd = json!({
+                    "protocolVersion": 1,
+                    "command": "setBitrateKbps",
+                    "value": prefs.bitrate_kbps,
+                });
+                let report = apply_global_bitrate_to_sessions(
+                    &sessions,
+                    reg_opt.as_ref(),
+                    reg_err.as_deref(),
+                    |sid| {
+                        state.players.send_stream_ipc_command(Some(sid), &cmd)?;
+                        state.players.update_session_control_state(
+                            sid,
+                            Some(prefs.bitrate_kbps),
+                            None,
+                            None,
+                        );
+                        Ok(())
+                    },
                 );
+                for fail in &report.failed_sessions {
+                    crate::append_client_log(&format!(
+                        "[WARN] prefs/save live bitrate sync failed for session {}: {}",
+                        fail.session_id, fail.error
+                    ));
+                }
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("liveBitrateSync".into(), serde_json::to_value(&report)?);
+                    if !report.failed_sessions.is_empty() {
+                        obj.insert("ipcDeferred".into(), json!(true));
+                        let note = report
+                            .failed_sessions
+                            .iter()
+                            .map(|f| format!("{}: {}", f.session_id, f.error))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        obj.insert("ipcNote".into(), json!(note));
+                    }
+                }
             }
-            Ok(serde_json::to_value(prefs)?)
+            Ok(out)
         }
         "diagnose" => Ok(serde_json::to_value(run_diagnostics(&state.paths)?)?),
         "notices/fetch" => {
@@ -2073,18 +2137,29 @@ fn resolve_ipc_ssh_command(
 }
 
 fn is_sensitive_client_path(path: &Path) -> bool {
-    let normalized = path
-        .to_string_lossy()
+    let raw_str = path.to_string_lossy();
+    if raw_str.contains('\0') {
+        return true;
+    }
+    let normalized = raw_str
         .replace('\\', "/")
+        .trim_end_matches('/')
         .to_ascii_lowercase();
     for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return true;
+        }
         if let Component::Normal(seg) = comp {
-            if let Some(s) = seg.to_str() {
-                if s.starts_with('.') {
-                    return true;
-                }
+            if seg.to_str() == Some("..") {
+                return true;
             }
         }
+    }
+    if normalized
+        .split('/')
+        .any(|seg| seg == "..")
+    {
+        return true;
     }
     const SENSITIVE_PREFIXES: &[&str] = &[
         "/etc/shadow",
@@ -2107,23 +2182,39 @@ fn is_sensitive_client_path(path: &Path) -> bool {
         "/.aws",
         "/.kube",
         "/.docker",
+        "/.config/gcloud",
+        "/.azure",
+        "/.cargo/credentials",
+        "/.cargo/credentials.toml",
         "/.git-credentials",
         "/.netrc",
         "/.npmrc",
         "/.pypirc",
+        "/.pki",
         "/.local/share/keyrings",
+        "/.local/share/kwalletd",
         "/.config/piulink",
         "/.config/google-chrome",
         "/.config/chromium",
+        "/.config/bravesoftware",
+        "/.config/microsoft-edge",
         "/.mozilla",
         "/.bashrc",
         "/.bash_profile",
+        "/.bash_logout",
         "/.bash_history",
         "/.zshrc",
+        "/.zprofile",
         "/.zsh_history",
         "/.profile",
+        "/.xauthority",
+        "/.iceauthority",
     ];
-    SENSITIVE_SEGMENTS.iter().any(|s| normalized.contains(s))
+    SENSITIVE_SEGMENTS.iter().any(|s| {
+        normalized == *s
+            || normalized.ends_with(s)
+            || normalized.contains(&format!("{s}/"))
+    })
 }
 
 fn safe_client_upload_roots() -> Vec<PathBuf> {
@@ -2168,8 +2259,12 @@ fn resolve_safe_download_dest_dir(requested: Option<&str>) -> Result<PathBuf> {
             let canon_parent = std::fs::canonicalize(parent)?;
             if canon_parent.starts_with(&canonical_default) {
                 if let Some(name) = req_path.file_name() {
-                    if !name.to_string_lossy().starts_with('.') {
-                        return Ok(canon_parent.join(name));
+                    let name_str = name.to_string_lossy();
+                    if name_str != "." && name_str != ".." {
+                        let candidate = canon_parent.join(name);
+                        if !is_sensitive_client_path(&candidate) {
+                            return Ok(candidate);
+                        }
                     }
                 }
             }
@@ -2276,57 +2371,163 @@ fn write_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u
     Ok(())
 }
 
-/// Persists in-stream control changes. When a `host_uuid` is present and registered in
-/// `hosts.json`, updates ONLY that host's per-host settings override so live adjustments never
-/// bleed across hosts or clobber global defaults. Falls back to global prefs only when no host
-/// context is available.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalBitrateSyncReport {
+    applied_session_ids: Vec<String>,
+    skipped_overridden_session_ids: Vec<String>,
+    failed_sessions: Vec<GlobalBitrateSyncFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalBitrateSyncFailure {
+    session_id: String,
+    error: String,
+}
+
+/// Applies a global bitrate update to all running sessions whose host does NOT have an explicit
+/// per-host bitrate override. Sessions with a host override are skipped; send errors are recorded
+/// rather than discarded.
+fn apply_global_bitrate_to_sessions<F>(
+    sessions: &[player::ActiveStreamSession],
+    registry: Option<&piulink_client_app::ComputerRegistry>,
+    registry_err: Option<&str>,
+    mut send_to_session: F,
+) -> GlobalBitrateSyncReport
+where
+    F: FnMut(&str) -> Result<()>,
+{
+    let mut report = GlobalBitrateSyncReport::default();
+    for session in sessions.iter().filter(|s| s.running) {
+        if let Some(host_uuid) = session
+            .host_uuid
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            match registry {
+                Some(reg) => {
+                    if let Some(rec) = reg.get_by_uuid(host_uuid) {
+                        if rec.has_bitrate_override() {
+                            report
+                                .skipped_overridden_session_ids
+                                .push(session.session_id.clone());
+                            continue;
+                        }
+                    }
+                }
+                None => {
+                    let reason = registry_err.unwrap_or("host registry unavailable");
+                    report.failed_sessions.push(GlobalBitrateSyncFailure {
+                        session_id: session.session_id.clone(),
+                        error: format!(
+                            "skipped live sync because host override could not be verified ({reason})"
+                        ),
+                    });
+                    continue;
+                }
+            }
+        }
+        match send_to_session(&session.session_id) {
+            Ok(()) => report.applied_session_ids.push(session.session_id.clone()),
+            Err(err) => report.failed_sessions.push(GlobalBitrateSyncFailure {
+                session_id: session.session_id.clone(),
+                error: err.to_string(),
+            }),
+        }
+    }
+    report
+}
+
+/// Enriches active stream sessions with each host's effective bitrate and override status so the
+/// stream control panel displays the session's own effective settings instead of global defaults.
+fn enrich_sessions_with_effective_prefs(
+    paths: &ClientPaths,
+    mut sessions: Vec<player::ActiveStreamSession>,
+) -> Vec<player::ActiveStreamSession> {
+    let global_prefs = load_prefs(paths).unwrap_or_default();
+    let reg = load_registry(paths).ok();
+    for session in &mut sessions {
+        let host_rec = session
+            .host_uuid
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .and_then(|uuid| reg.as_ref().and_then(|r| r.get_by_uuid(uuid)));
+        if let Some(rec) = host_rec {
+            session.has_bitrate_override = rec.has_bitrate_override();
+            if session.bitrate_kbps == 0 {
+                session.bitrate_kbps = rec.effective_stream_prefs(&global_prefs).bitrate_kbps;
+            }
+        } else {
+            session.has_bitrate_override = false;
+            if session.bitrate_kbps == 0 {
+                session.bitrate_kbps = global_prefs.bitrate_kbps;
+            }
+        }
+    }
+    sessions
+}
+
+/// Persists in-stream control changes. When a `host_uuid` is present, updates ONLY that host's
+/// per-host settings override so live adjustments never bleed across hosts or clobber global
+/// defaults — and if the registry cannot be loaded or the host record is missing, returns an error
+/// without mutating global prefs. Falls back to global prefs ONLY when `host_uuid` is `None`/empty.
 fn persist_stream_control_pref_for_host(
     paths: &ClientPaths,
     host_uuid: Option<&str>,
     command: &str,
     body: &Value,
 ) -> Result<()> {
-    if let Some(uuid) = host_uuid.filter(|u| !u.trim().is_empty()) {
-        if let Ok(mut reg) = load_registry(paths) {
-            if let Some(rec) = reg.get_by_uuid_mut(uuid) {
-                match command {
-                    "setBitrateKbps" => {
-                        if let Some(v) = body.get("value").and_then(Value::as_i64) {
-                            if v <= 0 {
-                                anyhow::bail!("bitrateKbps must be positive");
-                            }
-                            let mut prefs = match rec.stream_prefs.clone() {
-                                Some(existing) => existing,
-                                None => load_prefs(paths)?,
-                            };
-                            prefs.bitrate_kbps = u32::try_from(v)
-                                .map_err(|_| anyhow::anyhow!("bitrateKbps out of range"))?;
-                            prefs.validate()?;
-                            rec.stream_prefs = Some(prefs);
-                            save_registry(paths, &reg)?;
-                        }
-                        return Ok(());
-                    }
-                    "setPrivacyScreen" => {
-                        if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
-                            rec.privacy_screen = Some(enabled);
-                            save_registry(paths, &reg)?;
-                        }
-                        return Ok(());
-                    }
-                    "setLockOnDisconnect" => {
-                        if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
-                            rec.lock_on_disconnect = Some(enabled);
-                            save_registry(paths, &reg)?;
-                        }
-                        return Ok(());
-                    }
-                    _ => return Ok(()),
-                }
-            }
-        }
+    let Some(uuid) = host_uuid.map(str::trim).filter(|u| !u.is_empty()) else {
+        return persist_stream_control_pref(paths, command, body);
+    };
+    if !matches!(
+        command,
+        "setBitrateKbps" | "setPrivacyScreen" | "setLockOnDisconnect"
+    ) {
+        return Ok(());
     }
-    persist_stream_control_pref(paths, command, body)
+    let mut reg = load_registry(paths).with_context(|| {
+        format!(
+            "failed to load host registry while persisting {command} for host '{uuid}'; global defaults unchanged"
+        )
+    })?;
+    let Some(rec) = reg.get_by_uuid_mut(uuid) else {
+        anyhow::bail!(
+            "host '{uuid}' not found in registry while persisting {command}; global defaults unchanged"
+        );
+    };
+    match command {
+        "setBitrateKbps" => {
+            if let Some(v) = body.get("value").and_then(Value::as_i64) {
+                if v <= 0 {
+                    anyhow::bail!("bitrateKbps must be positive");
+                }
+                let kbps = u32::try_from(v)
+                    .map_err(|_| anyhow::anyhow!("bitrateKbps out of range"))?;
+                rec.set_bitrate_override(kbps)?;
+                save_registry(paths, &reg)?;
+            }
+            Ok(())
+        }
+        "setPrivacyScreen" => {
+            if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                rec.privacy_screen = Some(enabled);
+                save_registry(paths, &reg)?;
+            }
+            Ok(())
+        }
+        "setLockOnDisconnect" => {
+            if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                rec.lock_on_disconnect = Some(enabled);
+                save_registry(paths, &reg)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Persists global fallback stream control changes when no per-host session UUID is available.
@@ -2486,16 +2687,281 @@ mod tests {
         assert_eq!(crate::load_ui_prefs(&paths).privacy_screen, ui_before.privacy_screen);
         assert_eq!(crate::load_ui_prefs(&paths).lock_on_disconnect, ui_before.lock_on_disconnect);
 
-        // Host B has its isolated overrides; Host A remains clean.
+        // Host B has its isolated per-field overrides; Host A remains clean.
         let reloaded = load_registry(&paths).unwrap();
         let a = reloaded.get_by_uuid("host-a").unwrap();
         let b = reloaded.get_by_uuid("host-b").unwrap();
         assert!(a.stream_prefs.is_none());
+        assert!(!a.has_bitrate_override());
         assert!(a.privacy_screen.is_none());
         assert!(a.lock_on_disconnect.is_none());
-        assert_eq!(b.stream_prefs.as_ref().unwrap().bitrate_kbps, 12000);
+        assert!(
+            b.stream_prefs.is_none(),
+            "per-host bitrate adjustment must not snapshot full stream_prefs"
+        );
+        assert!(b.has_bitrate_override());
+        assert_eq!(
+            b.stream_prefs_overrides.as_ref().and_then(|o| o.bitrate_kbps),
+            Some(12000)
+        );
         assert_eq!(b.privacy_screen, Some(true));
         assert_eq!(b.lock_on_disconnect, Some(true));
+
+        // Subsequent global changes (width, fps, codec) must still be inherited by Host B
+        // while Host B keeps its 12000 kbps bitrate override.
+        let mut updated_global = load_prefs(&paths).unwrap();
+        updated_global.width = 2560;
+        updated_global.height = 1440;
+        updated_global.fps = 120;
+        updated_global.codec = VideoCodecPref::Hevc;
+        updated_global.bitrate_kbps = 45000;
+        save_prefs(&paths, &updated_global).unwrap();
+
+        let effective_b = b.effective_stream_prefs(&updated_global);
+        assert_eq!(effective_b.bitrate_kbps, 12000);
+        assert_eq!(effective_b.width, 2560);
+        assert_eq!(effective_b.height, 1440);
+        assert_eq!(effective_b.fps, 120);
+        assert_eq!(effective_b.codec, VideoCodecPref::Hevc);
+
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn stream_control_with_known_host_never_falls_back_to_global_when_missing_or_unreadable() {
+        use piulink_client_app::{ComputerRecord, ComputerRegistry};
+        let paths = test_paths("known-host-no-global-fallback");
+        let mut reg = ComputerRegistry::new();
+        reg.upsert(ComputerRecord::new("host-a", "Host A", "192.168.1.10"))
+            .unwrap();
+        save_registry(&paths, &reg).unwrap();
+
+        let global_before = load_prefs(&paths).unwrap();
+        let ui_before = crate::load_ui_prefs(&paths);
+
+        // 1. Known host UUID that is missing from hosts.json must error and NOT touch globals.
+        assert!(persist_stream_control_pref_for_host(
+            &paths,
+            Some("host-missing"),
+            "setBitrateKbps",
+            &json!({ "value": 9000 }),
+        )
+        .is_err());
+        assert!(persist_stream_control_pref_for_host(
+            &paths,
+            Some("host-missing"),
+            "setPrivacyScreen",
+            &json!({ "enabled": true }),
+        )
+        .is_err());
+        assert_eq!(
+            load_prefs(&paths).unwrap().bitrate_kbps,
+            global_before.bitrate_kbps
+        );
+        assert_eq!(
+            crate::load_ui_prefs(&paths).privacy_screen,
+            ui_before.privacy_screen
+        );
+
+        // 2. Corrupt/unreadable hosts.json with known host UUID must error and NOT touch globals.
+        std::fs::write(paths.hosts_file(), "{not-valid-json").unwrap();
+        assert!(persist_stream_control_pref_for_host(
+            &paths,
+            Some("host-a"),
+            "setBitrateKbps",
+            &json!({ "value": 8000 }),
+        )
+        .is_err());
+        assert!(persist_stream_control_pref_for_host(
+            &paths,
+            Some("host-a"),
+            "setLockOnDisconnect",
+            &json!({ "enabled": true }),
+        )
+        .is_err());
+        assert_eq!(
+            load_prefs(&paths).unwrap().bitrate_kbps,
+            global_before.bitrate_kbps
+        );
+        assert_eq!(
+            crate::load_ui_prefs(&paths).lock_on_disconnect,
+            ui_before.lock_on_disconnect
+        );
+
+        // 3. Genuine None host context falls back to global prefs.
+        persist_stream_control_pref_for_host(
+            &paths,
+            None,
+            "setBitrateKbps",
+            &json!({ "value": 32000 }),
+        )
+        .unwrap();
+        assert_eq!(load_prefs(&paths).unwrap().bitrate_kbps, 32000);
+
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn global_bitrate_sync_targets_only_non_overridden_running_sessions_and_tracks_errors() {
+        use piulink_client_app::{ComputerRecord, ComputerRegistry};
+
+        let mut reg = ComputerRegistry::new();
+        reg.upsert(ComputerRecord::new("host-inherit-1", "H1", "192.168.1.11"))
+            .unwrap();
+        let mut host_override = ComputerRecord::new("host-override", "H2", "192.168.1.12");
+        host_override.set_bitrate_override(12000).unwrap();
+        reg.upsert(host_override).unwrap();
+        let mut host_legacy = ComputerRecord::new("host-legacy", "H3", "192.168.1.13");
+        host_legacy.stream_prefs = Some(StreamPrefs::default());
+        reg.upsert(host_legacy).unwrap();
+        reg.upsert(ComputerRecord::new("host-fail", "H4", "192.168.1.14"))
+            .unwrap();
+
+        let mk_session = |sid: &str, host_uuid: Option<&str>, running: bool| {
+            player::ActiveStreamSession {
+                session_id: sid.to_string(),
+                host_uuid: host_uuid.map(str::to_string),
+                pid: 100,
+                endpoint: "192.168.1.10".to_string(),
+                title: sid.to_string(),
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                codec: "hevc".to_string(),
+                bitrate_kbps: 20000,
+                has_bitrate_override: false,
+                privacy_screen: false,
+                lock_on_disconnect: false,
+                running,
+                ipc_socket: None,
+                exit_code: None,
+                last_error: None,
+                telemetry: None,
+                should_reconnect: false,
+            }
+        };
+
+        let sessions = vec![
+            mk_session("s-inherit-1", Some("host-inherit-1"), true),
+            mk_session("s-override", Some("host-override"), true),
+            mk_session("s-legacy", Some("host-legacy"), true),
+            mk_session("s-fail", Some("host-fail"), true),
+            mk_session("s-anon", None, true),
+            mk_session("s-stopped", Some("host-inherit-1"), false),
+        ];
+
+        let mut sent = Vec::new();
+        let report = apply_global_bitrate_to_sessions(&sessions, Some(&reg), None, |sid| {
+            sent.push(sid.to_string());
+            if sid == "s-fail" {
+                anyhow::bail!("ipc pipe broken");
+            }
+            Ok(())
+        });
+
+        assert_eq!(sent, vec!["s-inherit-1", "s-fail", "s-anon"]);
+        assert_eq!(report.applied_session_ids, vec!["s-inherit-1", "s-anon"]);
+        assert_eq!(
+            report.skipped_overridden_session_ids,
+            vec!["s-override", "s-legacy"]
+        );
+        assert_eq!(report.failed_sessions.len(), 1);
+        assert_eq!(report.failed_sessions[0].session_id, "s-fail");
+        assert!(report.failed_sessions[0].error.contains("ipc pipe broken"));
+
+        // When registry is unavailable, host-scoped sessions are not clobbered; errors recorded.
+        let mut sent_no_reg = Vec::new();
+        let report_no_reg = apply_global_bitrate_to_sessions(
+            &sessions,
+            None,
+            Some("disk read error"),
+            |sid| {
+                sent_no_reg.push(sid.to_string());
+                Ok(())
+            },
+        );
+        assert_eq!(sent_no_reg, vec!["s-anon"]);
+        assert_eq!(report_no_reg.applied_session_ids, vec!["s-anon"]);
+        assert_eq!(report_no_reg.failed_sessions.len(), 4);
+    }
+
+    #[test]
+    fn enrich_sessions_and_ui_script_preserve_per_session_bitrate_and_dirty_guard() {
+        use piulink_client_app::{ComputerRecord, ComputerRegistry};
+
+        let paths = test_paths("enrich-sessions");
+        let mut global = StreamPrefs::default();
+        global.bitrate_kbps = 35000;
+        save_prefs(&paths, &global).unwrap();
+
+        let mut reg = ComputerRegistry::new();
+        let mut host_b = ComputerRecord::new("host-b", "Host B", "192.168.1.20");
+        host_b.set_bitrate_override(12000).unwrap();
+        reg.upsert(host_b).unwrap();
+        reg.upsert(ComputerRecord::new("host-a", "Host A", "192.168.1.10"))
+            .unwrap();
+        save_registry(&paths, &reg).unwrap();
+
+        let enriched = enrich_sessions_with_effective_prefs(
+            &paths,
+            vec![
+                player::ActiveStreamSession {
+                    session_id: "s-b".into(),
+                    host_uuid: Some("host-b".into()),
+                    pid: 1,
+                    endpoint: "192.168.1.20".into(),
+                    title: "Host B".into(),
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    codec: "hevc".into(),
+                    bitrate_kbps: 0,
+                    has_bitrate_override: false,
+                    privacy_screen: false,
+                    lock_on_disconnect: false,
+                    running: true,
+                    ipc_socket: None,
+                    exit_code: None,
+                    last_error: None,
+                    telemetry: None,
+                    should_reconnect: false,
+                },
+                player::ActiveStreamSession {
+                    session_id: "s-a".into(),
+                    host_uuid: Some("host-a".into()),
+                    pid: 2,
+                    endpoint: "192.168.1.10".into(),
+                    title: "Host A".into(),
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    codec: "hevc".into(),
+                    bitrate_kbps: 0,
+                    has_bitrate_override: false,
+                    privacy_screen: false,
+                    lock_on_disconnect: false,
+                    running: true,
+                    ipc_socket: None,
+                    exit_code: None,
+                    last_error: None,
+                    telemetry: None,
+                    should_reconnect: false,
+                },
+            ],
+        );
+
+        assert_eq!(enriched[0].bitrate_kbps, 12000);
+        assert!(enriched[0].has_bitrate_override);
+        assert_eq!(enriched[1].bitrate_kbps, 35000);
+        assert!(!enriched[1].has_bitrate_override);
+
+        // Verify generated UI script uses session bitrate + dirty guard and does not clobber
+        // ctrl-bitrate-select from global refreshPrefs().
+        let html = crate::ui_assets::render_index_html("tok", false, false, "zh-CN", "dark");
+        assert!(html.contains("function syncInStreamControlsFromSession(session, force)"));
+        assert!(html.contains("CTRL_BITRATE_DIRTY"));
+        assert!(html.contains("syncInStreamControlsFromSession(activeControlSession(), sessionChanged)"));
+        assert!(!html.contains("syncInStreamControlsFromPrefs(p, ui)"));
 
         let _ = std::fs::remove_dir_all(&paths.data_dir);
     }
@@ -2540,7 +3006,15 @@ mod tests {
         assert!(resolve_ipc_ssh_command(&prof, Some("rmRf"), "").is_err());
         assert!(is_sensitive_client_path(Path::new("/home/alice/.ssh/id_ed25519")));
         assert!(is_sensitive_client_path(Path::new("/home/alice/.kube/config")));
+        assert!(is_sensitive_client_path(Path::new("/home/alice/.gnupg/private-keys-v1.d")));
+        assert!(is_sensitive_client_path(Path::new("/home/alice/.config/piulink/hosts.json")));
         assert!(is_sensitive_client_path(Path::new("/etc/shadow")));
+        assert!(is_sensitive_client_path(Path::new("/home/alice/Downloads/../.ssh/id_rsa")));
+        assert!(is_sensitive_client_path(Path::new("../outside.txt")));
+        // Legitimate dot-prefixed project directories/files must NOT be over-blocked
+        assert!(!is_sensitive_client_path(Path::new("/home/alice/Documents/repo/.github/workflows/ci.yml")));
+        assert!(!is_sensitive_client_path(Path::new("/home/alice/Documents/repo/.gitignore")));
+        assert!(!is_sensitive_client_path(Path::new("/home/alice/Downloads/.clang-format")));
         assert!(resolve_safe_download_dest_dir(Some("/etc")).is_err());
         assert!(resolve_safe_download_dest_dir(None).is_ok());
 

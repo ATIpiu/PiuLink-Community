@@ -422,7 +422,7 @@ fn run_stream(
                 return Err("Sunshine 主机没有公布虚拟显示驱动支持，无法启动隐私屏。".into());
             }
             let lease = Lease::foundation(host, port, request.privacy);
-            return playback(&player, &lease, &address, app, &request, mode, label, false, prompts, cancel, &session_id, started);
+            return playback(&player, &lease, &address, app, &request, mode, label, false, None, prompts, cancel, &session_id, started);
         }
     }
     // Only a route already authenticated with the profile's original certificate
@@ -541,6 +541,7 @@ fn run_stream(
         mode,
         label,
         inventory.live(),
+        Some(&authorize),
         prompts,
         cancel,
         &session_id,
@@ -614,6 +615,7 @@ fn run_stream(
             mode,
             label,
             inventory.live(),
+            Some(&authorize),
             prompts,
             cancel,
             &session_id,
@@ -648,6 +650,7 @@ fn playback(
     mode: Mode,
     label: &str,
     live: bool,
+    renew_permit: Option<&dyn Fn() -> Result<Option<Zeroizing<String>>, String>>,
     prompts: &PromptBridge<'_>,
     cancel: &AtomicBool,
     session_id: &str,
@@ -657,7 +660,7 @@ fn playback(
     let reconfigure = request.reconfigure;
     (request.on_progress)("正在启动远端应用…");
     let mut pipe = EnginePipe::new()?;
-    let parameters = launch::negotiate(
+    let parameters = launch::negotiate_with_permit(
         lease,
         endpoint,
         app,
@@ -668,6 +671,7 @@ fn playback(
         cancel,
         request.reconfigure_app_id,
         request.app_id,
+        renew_permit,
     )
     .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.rtsp", format!("rtsp_negotiate: {err}")))?;
     let application = parameters.application.clone();
@@ -1013,7 +1017,7 @@ fn control(
                             let drop_nx = dropped.drop_nx;
                             let drop_ny = dropped.drop_ny;
                             scope.spawn(move || {
-                                if let Err(err) = crate::native_files::send_dropped_files_on(
+                                let send_result = crate::native_files::send_dropped_files_on(
                                     lease.host,
                                     lease.port,
                                     &paths,
@@ -1021,13 +1025,99 @@ fn control(
                                     drop_ny,
                                     cancel,
                                     |_progress| {},
-                                ) {
+                                );
+                                match send_result {
+                                    Ok(acks) => {
+                                        let count = acks.len().max(paths.len());
+                                        let dest_label = acks
+                                            .first()
+                                            .map(|a| match a.target_kind.as_str() {
+                                                "desktop" => "远端桌面",
+                                                "explorer_folder" => "远端当前文件夹",
+                                                "inbox_with_clipboard" => "远端接收目录（已复制，可 Ctrl+V）",
+                                                _ => "远端接收目录",
+                                            })
+                                            .unwrap_or("远端主机");
+                                        prompts.notify_toast(&format!(
+                                            "已拖入 {count} 个文件至{dest_label}"
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "[piulink-client] WARN: direct drop file transfer failed: {err}"
+                                        );
+                                        prompts.notify_toast(&format!("拖入文件失败：{err}"));
+                                    }
+                                }
+                                cleanup_staged_drop_paths(&paths);
+                            });
+                        } else if !paths.is_empty() {
+                            cleanup_staged_drop_paths(&paths);
+                        }
+                    }
+                    if message.request_drag_out && settings.extras.virtual_file_drag && lease.port != 0 {
+                        scope.spawn(move || {
+                            match crate::native_files::virtual_drag_bridge::request_remote_drag_out(
+                                lease.host,
+                                lease.port,
+                                cancel,
+                            ) {
+                                Ok(files) if !files.is_empty() => {
+                                    let count = files.len();
+                                    match crate::native_files::virtual_drag_bridge::start_remote_drag_out(
+                                        true,
+                                        lease.host.clone(),
+                                        lease.port,
+                                        &files,
+                                    ) {
+                                        Ok(handle) => {
+                                            let mut outcome = None;
+                                            while !cancel.load(Ordering::Acquire) {
+                                                if let Some(res) = handle.try_take_outcome() {
+                                                    outcome = Some(res);
+                                                    break;
+                                                }
+                                                if handle.is_finished() {
+                                                    outcome = handle.try_take_outcome();
+                                                    break;
+                                                }
+                                                std::thread::sleep(Duration::from_millis(40));
+                                            }
+                                            if cancel.load(Ordering::Acquire) {
+                                                handle.cancel();
+                                            }
+                                            match outcome {
+                                                Some(Ok(piulink_file_transfer::virtual_drag::VirtualFileDragOutcome::DroppedCopy)) => {
+                                                    prompts.notify_toast(&format!(
+                                                        "已从远端拖出 {count} 个文件"
+                                                    ));
+                                                }
+                                                Some(Err(err)) => {
+                                                    eprintln!(
+                                                        "[piulink-client] WARN: virtual drag-out failed: {err}"
+                                                    );
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[piulink-client] WARN: virtual drag-out start failed: {err}"
+                                            );
+                                            prompts.notify_toast(&format!(
+                                                "拖出远端文件失败：{err}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
                                     eprintln!(
-                                        "[piulink-client] WARN: direct drop file transfer failed: {err}"
+                                        "[piulink-client] WARN: remote drag-out query failed: {err}"
                                     );
                                 }
-                            });
-                        }
+                            }
+                        });
                     }
                     if let Some(coordinator) = &mut coordinator {
                         if let Some(auto_fit) = message.auto_fit_stream {
@@ -1122,6 +1212,8 @@ struct Telemetry {
     auto_fit_stream: Option<AutoFitStreamRequest>,
     #[serde(default)]
     send_dropped_files: Option<DroppedFilesTelemetry>,
+    #[serde(default)]
+    request_drag_out: bool,
 }
 
 fn normalize_switch_codec(raw: &str) -> Option<&'static str> {
@@ -1130,6 +1222,24 @@ fn normalize_switch_codec(raw: &str) -> Option<&'static str> {
         "hevc" | "h265" | "h.265" => Some("HEVC"),
         "av1" => Some("AV1"),
         _ => None,
+    }
+}
+
+fn cleanup_staged_drop_paths(paths: &[std::path::PathBuf]) {
+    let temp_root = std::env::temp_dir();
+    let mut cleaned = std::collections::HashSet::new();
+    for p in paths {
+        if let Ok(rel) = p.strip_prefix(&temp_root) {
+            if let Some(first) = rel.components().next() {
+                let seg = first.as_os_str().to_string_lossy();
+                if seg.starts_with("piulink-drop-stage-") {
+                    let stage_dir = temp_root.join(first.as_os_str());
+                    if cleaned.insert(stage_dir.clone()) {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                    }
+                }
+            }
+        }
     }
 }
 

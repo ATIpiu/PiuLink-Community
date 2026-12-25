@@ -1205,6 +1205,25 @@ mod imp {
             device_id: Option<i32>,
             use_voice_comm: bool,
         ) -> Result<Self, String> {
+            Self::open_internal(sample_rate, channel_count, device_id, use_voice_comm, false)
+        }
+
+        pub fn open_and_start_with_options(
+            sample_rate: i32,
+            channel_count: i32,
+            device_id: Option<i32>,
+            use_voice_comm: bool,
+        ) -> Result<Self, String> {
+            Self::open_internal(sample_rate, channel_count, device_id, use_voice_comm, true)
+        }
+
+        fn open_internal(
+            sample_rate: i32,
+            channel_count: i32,
+            device_id: Option<i32>,
+            use_voice_comm: bool,
+            start_immediately: bool,
+        ) -> Result<Self, String> {
             let (api_opt, caps) = init_api();
             let api = api_opt.as_ref().ok_or_else(|| {
                 caps.error
@@ -1258,6 +1277,15 @@ mod imp {
                             }
                             continue;
                         }
+                        if start_immediately {
+                            let rc = unsafe { (api.request_start)(stream) };
+                            if rc != AAUDIO_OK {
+                                unsafe {
+                                    let _ = (api.close)(stream);
+                                }
+                                continue;
+                            }
+                        }
                         return Ok(Self {
                             api,
                             stream,
@@ -1265,12 +1293,16 @@ mod imp {
                             actual_channels: actual_channels_raw as usize,
                             actual_format,
                             raw_buf: Vec::new(),
-                            started: false,
+                            started: start_immediately,
                         });
                     }
                 }
             }
-            Err("AAudio input stream failed to open".into())
+            Err(if start_immediately {
+                "AAudio input stream failed to open or start".into()
+            } else {
+                "AAudio input stream failed to open".into()
+            })
         }
 
         pub fn sample_rate(&self) -> i32 {
@@ -1487,6 +1519,14 @@ mod imp {
             Err("AAudio is only available on Android".into())
         }
         pub fn open_with_options(
+            _sample_rate: i32,
+            _channel_count: i32,
+            _device_id: Option<i32>,
+            _use_voice_comm: bool,
+        ) -> Result<Self, String> {
+            Err("AAudio is only available on Android".into())
+        }
+        pub fn open_and_start_with_options(
             _sample_rate: i32,
             _channel_count: i32,
             _device_id: Option<i32>,

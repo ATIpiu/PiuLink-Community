@@ -207,6 +207,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(val);
         }
+        ctx.touch_session_display_lease(&cmd.session_id);
 
         let displays_now = ctx.current_displays();
         let selected_now = ctx
@@ -356,7 +357,9 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                         &serde_json::json!({"error": "output_unavailable"}),
                     );
                 };
-                match super::auto_fit::handle_auto_fit_stream(
+                let mut hold_guard =
+                    acquire_topology_hold(host_fp, &cmd.session_id, peer_fp, 7000);
+                let auto_fit_res = super::auto_fit::handle_auto_fit_stream(
                     ctx,
                     &cmd.session_id,
                     peer_fp,
@@ -366,7 +369,9 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                     cmd.fps,
                     cmd.client_dpi_percent,
                     cmd.fullscreen.unwrap_or(false),
-                ) {
+                );
+                hold_guard.release_now();
+                match auto_fit_res {
                     Ok(outcome) => {
                         auto_fit_kind = Some(outcome.resize_kind);
                         active_override = outcome.active_override;

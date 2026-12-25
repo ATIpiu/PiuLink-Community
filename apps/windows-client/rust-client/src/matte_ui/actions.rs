@@ -240,7 +240,7 @@ pub(super) fn spawn_probe_host_codecs_for(
                 probed_displays = Some(list.into_iter().map(Display::from).collect());
             }
             crate::stream::launch::gamepad_modes(peer, &cancel).ok()
-        }).unwrap_or_default();
+        });
         let adv_probe = route.and_then(|route| {
                 route
                     .paired_peer

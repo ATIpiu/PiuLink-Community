@@ -123,7 +123,7 @@ pub(crate) struct BuiltinShortcut {
     pub modifiers: u8,
 }
 
-pub(crate) const BUILTIN_SHORTCUTS: [BuiltinShortcut; 6] = [
+pub(crate) const BUILTIN_SHORTCUTS: [BuiltinShortcut; 7] = [
     BuiltinShortcut {
         en: "Ctrl+Alt+Del",
         zh: "Ctrl+Alt+Del",
@@ -159,6 +159,12 @@ pub(crate) const BUILTIN_SHORTCUTS: [BuiltinShortcut; 6] = [
         zh: "Alt+F4（关闭窗口）",
         vk: 0x73,
         modifiers: MOD_ALT,
+    },
+    BuiltinShortcut {
+        en: "Win+Ctrl+O (Host on-screen keyboard)",
+        zh: "Win+Ctrl+O（主机屏幕键盘）",
+        vk: 0x4F,
+        modifiers: MOD_META | MOD_CTRL,
     },
 ];
 

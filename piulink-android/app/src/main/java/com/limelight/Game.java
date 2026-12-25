@@ -725,6 +725,7 @@ PerformanceOverlayView performanceOverlayView;
         streamView = findViewById(R.id.surfaceView);
         touchCursor = findViewById(R.id.touchpadLocalCursor);
         layoutPrefs = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
+        usePcKeyboard = layoutPrefs.getBoolean(StreamLayout.PC, false);
         viewport.setKeepKeyboardZoom(com.limelight.preferences.HostStreamPreferences.getBoolean(
                 this, initialHostUuid, StreamLayout.KEEP_KEYBOARD_ZOOM,
                 layoutPrefs.getBoolean(StreamLayout.KEEP_KEYBOARD_ZOOM, false)));
@@ -2781,7 +2782,7 @@ PerformanceOverlayView performanceOverlayView;
         if (inputHints != null) inputHints.setRunning(connected && activityResumed && !leavingStream && !inPictureInPicture());
     }
     private boolean canAutoShowKeyboard() {
-        return prefConfig.autoTextKeyboard && canSendRemoteText() && !softwareKeyboardVisible && !hasPhysicalKeyboard();
+        return prefConfig.autoTextKeyboard && canSendRemoteText() && !softwareKeyboardVisible && !pcKeyboardVisible() && !hasPhysicalKeyboard();
     }
 
     private void enableStreamInputCapture() {
@@ -2915,6 +2916,12 @@ PerformanceOverlayView performanceOverlayView;
             usePcKeyboard = enabled;
             prefs.edit().putBoolean(StreamLayout.PC, enabled).apply();
             showStreamToast(enabled ? "已切换内置 PC 键盘" : "已切换系统输入法");
+            setStreamMenuOpen(false, false);
+            if (enabled) {
+                showPcKeyboard();
+            } else {
+                hidePcKeyboard();
+            }
         });
         GameStreamBentoUiHelper.addChipRow(this, keyboardCard, "快捷开关", null, kbChips);
     }
@@ -3935,7 +3942,8 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     void updatePointerTracking() {
-        if (inputHints != null && UiHelper.isTouchscreenClient(this)) inputHints.trackViewport(softwareKeyboardVisible,
+        if (inputHints != null && UiHelper.isTouchscreenClient(this)) inputHints.trackViewport(
+                softwareKeyboardVisible || pcKeyboardVisible(),
                 viewport.isZoomed() || (touchCursorAck && !touchPointerKnown));
     }
 
@@ -5627,6 +5635,13 @@ PerformanceOverlayView performanceOverlayView;
             setupBottomShortcuts(keyboardCard);
         }
         addInputQuickActionPair(keyboardCard);
+        addStreamBentoRow(keyboardCard, R.drawable.ic_stream_keyboard, R.string.stream_send_host_osk,
+                false, view -> {
+                    sendTouchChord(KeyEvent.KEYCODE_O,
+                            (byte) (KeyboardPacket.MODIFIER_META | KeyboardPacket.MODIFIER_CTRL));
+                    setStreamMenuOpen(false, false);
+                    showStreamToast(getString(R.string.stream_toast_sent_host_osk));
+                });
         addStreamBentoRow(keyboardCard, R.drawable.ic_stream_keyboard, R.string.stream_send_ctrl_alt_del,
                 false, view -> sendCtrlAltDel());
         streamInputShortcutsCard = keyboardCard;

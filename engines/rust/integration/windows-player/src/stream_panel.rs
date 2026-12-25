@@ -382,13 +382,19 @@ impl PanelLayout {
         let mouse_hint_rect = rect(pad, y, inner_w, s(18));
         y += s(24);
 
-        // Row 4: Shortcut keycaps (2 rows x 3 cols)
+        // Row 4: Shortcut keycaps (3 cols)
         let shortcut_label_rect = rect(pad, y, inner_w, s(18));
         y += s(22);
         let k_gap = s(6);
         let k_w = (inner_w - k_gap * 2) / 3;
         let k_h = s(28);
-        for idx in 0..6 {
+        let preset_count = if snap.is_macos_host {
+            stream_bar::MACOS_BUILTIN_SHORTCUTS.len()
+        } else {
+            stream_bar::BUILTIN_SHORTCUTS.len()
+        };
+        let b_rows = preset_count.div_ceil(3) as i32;
+        for idx in 0..preset_count {
             let row = (idx / 3) as i32;
             let col = (idx % 3) as i32;
             slots.push(HitSlot {
@@ -396,7 +402,7 @@ impl PanelLayout {
                 bounds: rect(pad + col * (k_w + k_gap), y + row * (k_h + k_gap), k_w, k_h),
             });
         }
-        y += k_h * 2 + k_gap;
+        y += b_rows * k_h + (b_rows.saturating_sub(1)) * k_gap;
         let custom_total = snap.custom_shortcuts.len();
         if custom_total > 0 {
             y += k_gap;
@@ -1381,13 +1387,14 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
         DT_LEFT,
     );
 
-    const WIN_SHORTCUT_LABELS: [&str; 6] = [
+    const WIN_SHORTCUT_LABELS: [&str; 7] = [
         "Ctrl+Alt+Del",
         "Win+L 锁屏",
         "Alt+Tab",
         "任务管理器",
         "Win+D 桌面",
         "Alt+F4",
+        "主机键盘",
     ];
     const MAC_SHORTCUT_LABELS: [&str; 6] = [
         "Cmd+Space",
@@ -1397,7 +1404,7 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
         "F11 桌面",
         "Cmd+Q 退出",
     ];
-    let shortcut_labels = if snap.is_macos_host {
+    let shortcut_labels: &[&str] = if snap.is_macos_host {
         &MAC_SHORTCUT_LABELS
     } else {
         &WIN_SHORTCUT_LABELS

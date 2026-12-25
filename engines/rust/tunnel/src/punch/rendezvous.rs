@@ -623,7 +623,7 @@ pub(super) fn path_bonus(kind: Option<CandidateKind>, peer: SocketAddr) -> i32 {
     }
 }
 
-const MAX_FAIL_DETAIL_CHARS: usize = 160;
+const MAX_FAIL_DETAIL_CHARS: usize = 256;
 
 fn classify_and_sanitize_fail_detail(err: &str) -> (&'static str, String) {
     let reason = if err.starts_with("direct punch v3 timed out") {
@@ -798,7 +798,7 @@ mod tests {
         assert_eq!(reason, "timeout");
         assert_eq!(detail, timeout_msg);
 
-        let long_cn = "打洞失败".repeat(60);
+        let long_cn = "打洞失败".repeat(80);
         let (_, truncated) = classify_and_sanitize_fail_detail(&long_cn);
         assert_eq!(truncated.chars().count(), MAX_FAIL_DETAIL_CHARS);
     }

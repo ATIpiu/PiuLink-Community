@@ -29,6 +29,8 @@ pub struct Device {
     pub favorite_apps: Option<BTreeMap<String, BTreeSet<u32>>>,
     #[serde(default)]
     pub has_unlock_credential: bool,
+    #[serde(default)]
+    pub custom_name: bool,
 }
 
 fn optional_metadata<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>

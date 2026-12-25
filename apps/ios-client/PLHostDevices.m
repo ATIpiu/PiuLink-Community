@@ -28,6 +28,7 @@ static NSString *PLGamepadKey(NSData *certificate) {
 NSString *PLRequestedGamepad(NSData *certificate, NSArray<NSString *> *available) {
     NSString *key = PLGamepadKey(certificate);
     NSString *choice = key ? [NSUserDefaults.standardUserDefaults stringForKey:key] : nil;
+    if ([choice isEqualToString:@"default"]) return nil;
     if (choice && [available containsObject:choice]) return choice;
     // Fall back to global Matte preference PiuLink.HostGamepadMode when no per-host override exists.
     NSString *globalMode = [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.HostGamepadMode"];
@@ -57,8 +58,7 @@ void PLChooseGamepad(UIViewController *owner, UIView *source, NSData *certificat
     for (NSString *mode in [@[@"default"] arrayByAddingObjectsFromArray:available]) {
         NSString *title = [mode isEqual:selected] ? [names[mode] stringByAppendingString:@" ✓"] : names[mode];
         [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            if ([mode isEqual:@"default"]) [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
-            else [NSUserDefaults.standardUserDefaults setObject:mode forKey:key];
+            [NSUserDefaults.standardUserDefaults setObject:mode forKey:key];
         }]];
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];

@@ -494,6 +494,7 @@ pub struct X11Window {
     capture_system_keys: bool,
     keyboard_grabbed: bool,
     has_focus: bool,
+    view_only: bool,
     suppress_next_warp: bool,
 }
 
@@ -629,6 +630,7 @@ impl X11Window {
             capture_system_keys,
             keyboard_grabbed: false,
             has_focus: true,
+            view_only: false,
             suppress_next_warp: false,
         };
         if fullscreen {
@@ -734,7 +736,36 @@ impl X11Window {
         self.sync_keyboard_grab();
     }
 
+    pub fn set_view_only(&mut self, view_only: bool) {
+        self.view_only = view_only;
+        if view_only {
+            self.auto_relative_grab = false;
+            self.relative_mouse = false;
+            self.desktop_mouse_mode = true;
+            self.ungrab_pointer();
+            self.sync_keyboard_grab();
+        } else {
+            self.sync_keyboard_grab();
+            if self.desktop_mouse_mode
+                && self.remote_cursor_locked
+                && self.has_focus
+                && !self.auto_capture_escaped
+                && !self.pointer_grabbed
+                && self.grab_pointer()
+            {
+                self.relative_mouse = true;
+                self.auto_relative_grab = true;
+            }
+        }
+    }
+
     pub fn toggle_mouse_capture(&mut self) {
+        if self.view_only {
+            self.auto_relative_grab = false;
+            self.relative_mouse = false;
+            self.ungrab_pointer();
+            return;
+        }
         if self.auto_relative_grab && self.pointer_grabbed {
             // Manual ungrab chord (`Ctrl+Alt+Shift+Z`) while auto-captured by a 3D game:
             // release pointer until the user clicks back inside the stream window.
@@ -746,26 +777,32 @@ impl X11Window {
         }
         self.auto_capture_escaped = false;
         self.auto_relative_grab = false;
-        self.relative_mouse = !self.relative_mouse;
-        self.desktop_mouse_mode = !self.relative_mouse;
-        if self.relative_mouse {
-            self.grab_pointer();
+        let want_relative = !self.relative_mouse;
+        if want_relative {
+            if self.grab_pointer() {
+                self.relative_mouse = true;
+                self.desktop_mouse_mode = false;
+            }
         } else {
+            self.relative_mouse = false;
+            self.desktop_mouse_mode = true;
             self.ungrab_pointer();
         }
     }
 
     pub fn set_remote_cursor_shape(&mut self, shape: i32, view_only: bool) {
+        self.view_only = view_only;
         let locked = shape == 14;
         self.remote_cursor_locked = locked;
         if !self.desktop_mouse_mode {
             return;
         }
         if locked {
-            if !view_only && !self.auto_capture_escaped && !self.pointer_grabbed {
-                self.relative_mouse = true;
-                self.auto_relative_grab = true;
-                self.grab_pointer();
+            if self.has_focus && !self.view_only && !self.auto_capture_escaped && !self.pointer_grabbed {
+                if self.grab_pointer() {
+                    self.relative_mouse = true;
+                    self.auto_relative_grab = true;
+                }
             }
         } else {
             self.auto_capture_escaped = false;
@@ -777,9 +814,9 @@ impl X11Window {
         }
     }
 
-    fn grab_pointer(&mut self) {
+    fn grab_pointer(&mut self) -> bool {
         if self.pointer_grabbed {
-            return;
+            return true;
         }
         let mask = (BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK) as c_uint;
         let rc = unsafe {
@@ -798,6 +835,9 @@ impl X11Window {
         if rc == 0 {
             self.pointer_grabbed = true;
             self.warp_to_center();
+            true
+        } else {
+            false
         }
     }
 
@@ -843,7 +883,9 @@ impl X11Window {
     }
 
     fn sync_keyboard_grab(&mut self) {
-        if should_grab_system_keys(self.capture_system_keys, self.fullscreen, self.has_focus) {
+        if !self.view_only
+            && should_grab_system_keys(self.capture_system_keys, self.fullscreen, self.has_focus)
+        {
             self.grab_keyboard();
         } else {
             self.ungrab_keyboard();
@@ -947,6 +989,16 @@ impl X11Window {
                 FOCUS_IN => {
                     self.has_focus = true;
                     self.sync_keyboard_grab();
+                    if self.desktop_mouse_mode
+                        && self.remote_cursor_locked
+                        && !self.view_only
+                        && !self.auto_capture_escaped
+                        && !self.pointer_grabbed
+                        && self.grab_pointer()
+                    {
+                        self.relative_mouse = true;
+                        self.auto_relative_grab = true;
+                    }
                 }
                 FOCUS_OUT => {
                     self.has_focus = false;
@@ -982,16 +1034,15 @@ impl X11Window {
                 }
                 BUTTON_PRESS | BUTTON_RELEASE => {
                     let be = unsafe { &*(&raw as *const XEventRaw as *const XButtonEvent) };
-                    if ev_type == BUTTON_PRESS {
+                    if ev_type == BUTTON_PRESS && !self.view_only && self.has_focus {
                         if self.desktop_mouse_mode && self.remote_cursor_locked {
                             self.auto_capture_escaped = false;
-                            if !self.pointer_grabbed {
+                            if !self.pointer_grabbed && self.grab_pointer() {
                                 self.relative_mouse = true;
                                 self.auto_relative_grab = true;
-                                self.grab_pointer();
                             }
                         } else if self.relative_mouse && !self.pointer_grabbed {
-                            self.grab_pointer();
+                            let _ = self.grab_pointer();
                         }
                     }
                     if let Some(mapped) = map_x11_button(be.button) {
@@ -1134,37 +1185,87 @@ impl X11Window {
             self.xdnd_state = XdndState::default();
             return None;
         }
-        let mut actual_type: c_ulong = 0;
-        let mut actual_format: c_int = 0;
-        let mut nitems: c_ulong = 0;
-        let mut bytes_after: c_ulong = 0;
-        let mut prop_ptr: *mut u8 = null_mut();
-        let rc = unsafe {
-            (self.api.x_get_window_property)(
-                self.display,
-                self.window,
-                se.property,
-                0,
-                16 * 1024,
-                1,
-                ANY_PROPERTY_TYPE,
-                &mut actual_type,
-                &mut actual_format,
-                &mut nitems,
-                &mut bytes_after,
-                &mut prop_ptr,
-            )
-        };
-        let paths = if rc == 0 && !prop_ptr.is_null() && actual_format == 8 && nitems > 0 {
-            let bytes = unsafe { std::slice::from_raw_parts(prop_ptr, nitems as usize) };
-            let text = String::from_utf8_lossy(bytes);
-            let parsed = parse_xdnd_uri_list(&text);
+        const MAX_XDND_BYTES: usize = 4 * 1024 * 1024;
+        let mut raw_bytes: Vec<u8> = Vec::new();
+        let mut long_offset: c_long = 0;
+        let mut truncated = false;
+        loop {
+            let mut actual_type: c_ulong = 0;
+            let mut actual_format: c_int = 0;
+            let mut nitems: c_ulong = 0;
+            let mut bytes_after: c_ulong = 0;
+            let mut prop_ptr: *mut u8 = null_mut();
+            let rc = unsafe {
+                (self.api.x_get_window_property)(
+                    self.display,
+                    self.window,
+                    se.property,
+                    long_offset,
+                    16 * 1024,
+                    0,
+                    ANY_PROPERTY_TYPE,
+                    &mut actual_type,
+                    &mut actual_format,
+                    &mut nitems,
+                    &mut bytes_after,
+                    &mut prop_ptr,
+                )
+            };
+            if rc != 0 || prop_ptr.is_null() || actual_format != 8 || nitems == 0 {
+                if !prop_ptr.is_null() {
+                    unsafe { (self.api.x_free)(prop_ptr.cast()) };
+                }
+                break;
+            }
+            let chunk = unsafe { std::slice::from_raw_parts(prop_ptr, nitems as usize) };
+            if raw_bytes.len().saturating_add(chunk.len()) > MAX_XDND_BYTES {
+                truncated = true;
+                unsafe { (self.api.x_free)(prop_ptr.cast()) };
+                break;
+            }
+            raw_bytes.extend_from_slice(chunk);
             unsafe { (self.api.x_free)(prop_ptr.cast()) };
-            parsed
-        } else {
+            if bytes_after == 0 {
+                break;
+            }
+            let advance = (nitems as usize) / 4;
+            if advance == 0 {
+                truncated = true;
+                break;
+            }
+            long_offset = long_offset.saturating_add(advance as c_long);
+        }
+        // Delete the transfer property now that we finished reading all chunks.
+        {
+            let mut actual_type: c_ulong = 0;
+            let mut actual_format: c_int = 0;
+            let mut nitems: c_ulong = 0;
+            let mut bytes_after: c_ulong = 0;
+            let mut prop_ptr: *mut u8 = null_mut();
+            let _ = unsafe {
+                (self.api.x_get_window_property)(
+                    self.display,
+                    self.window,
+                    se.property,
+                    0,
+                    0,
+                    1,
+                    ANY_PROPERTY_TYPE,
+                    &mut actual_type,
+                    &mut actual_format,
+                    &mut nitems,
+                    &mut bytes_after,
+                    &mut prop_ptr,
+                )
+            };
             if !prop_ptr.is_null() {
                 unsafe { (self.api.x_free)(prop_ptr.cast()) };
             }
+        }
+        let paths = if !truncated && !raw_bytes.is_empty() {
+            let text = String::from_utf8_lossy(&raw_bytes);
+            parse_xdnd_uri_list(&text)
+        } else {
             Vec::new()
         };
 

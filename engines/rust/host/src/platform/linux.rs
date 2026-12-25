@@ -583,13 +583,82 @@ fn find_vaapi_render_device() -> Option<String> {
         .then(|| "/dev/dri/renderD128".to_string())
 }
 
+fn probe_ffmpeg_hw_encoder(ffmpeg: &Path, encoder: &str, vaapi_dev: Option<&str>) -> bool {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if encoder.ends_with("_vaapi") {
+        if let Some(dev) = vaapi_dev {
+            cmd.args(["-vaapi_device", dev]);
+        }
+    }
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:d=0.05",
+        "-frames:v",
+        "1",
+    ]);
+    if encoder.ends_with("_vaapi") {
+        cmd.args(["-vf", "format=nv12,hwupload"]);
+    } else {
+        cmd.args(["-pix_fmt", "yuv420p"]);
+    }
+    cmd.args(["-c:v", encoder, "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn validate_explicit_encoder(encoder: &str, codec: VideoCodec) -> Result<()> {
+    let lower = encoder.to_ascii_lowercase();
+    let looks_hevc = lower.contains("hevc") || lower.contains("265");
+    let looks_h264 = lower.contains("h264") || lower.contains("264") || lower.contains("avc");
+    match codec {
+        VideoCodec::H264 if looks_hevc && !looks_h264 => {
+            anyhow::bail!(
+                "explicit PIULINK_ENCODER '{encoder}' is HEVC-only and incompatible with negotiated H.264 stream"
+            );
+        }
+        VideoCodec::Hevc if looks_h264 && !looks_hevc => {
+            anyhow::bail!(
+                "explicit PIULINK_ENCODER '{encoder}' is H.264-only and incompatible with negotiated HEVC stream"
+            );
+        }
+        _ => Ok(()),
+    }
+}
+
 fn detect_ffmpeg_hw_encoder(ffmpeg: &Path, codec: VideoCodec) -> String {
     use std::sync::Mutex;
-    static DETECTED: Mutex<Option<(String, String, Option<String>)>> = Mutex::new(None);
+    static DETECTED: Mutex<Option<(String, String, Option<String>, bool)>> = Mutex::new(None);
     let current_vaapi = find_vaapi_render_device();
+    let has_nvidia = Path::new("/dev/nvidia0").exists();
     if let Ok(guard) = DETECTED.lock() {
-        if let Some((h264, hevc, cached_vaapi)) = guard.as_ref() {
-            if *cached_vaapi == current_vaapi {
+        if let Some((h264, hevc, cached_vaapi, cached_nv)) = guard.as_ref() {
+            if *cached_vaapi == current_vaapi && *cached_nv == has_nvidia {
                 return match codec {
                     VideoCodec::H264 => h264.clone(),
                     VideoCodec::Hevc => hevc.clone(),
@@ -613,28 +682,42 @@ fn detect_ffmpeg_hw_encoder(ffmpeg: &Path, codec: VideoCodec) -> String {
             };
         }
     };
-    let has_nvidia = Path::new("/dev/nvidia0").exists();
-    let has_vaapi = current_vaapi.is_some();
-    if has_nvidia && output.contains(" h264_nvenc ") {
-        h264 = "h264_nvenc".into();
-    } else if has_vaapi && output.contains(" h264_vaapi ") {
-        h264 = "h264_vaapi".into();
-    } else if has_vaapi && output.contains(" h264_qsv ") {
-        h264 = "h264_qsv".into();
+    let vaapi_ref = current_vaapi.as_deref();
+    let has_vaapi = vaapi_ref.is_some();
+    for cand in ["h264_nvenc", "h264_vaapi", "h264_qsv"] {
+        let dev_ok = if cand.ends_with("_nvenc") {
+            has_nvidia
+        } else {
+            has_vaapi
+        };
+        if dev_ok
+            && output.contains(&format!(" {cand} "))
+            && probe_ffmpeg_hw_encoder(ffmpeg, cand, vaapi_ref)
+        {
+            h264 = cand.into();
+            break;
+        }
     }
-    if has_nvidia && output.contains(" hevc_nvenc ") {
-        hevc = "hevc_nvenc".into();
-    } else if has_vaapi && output.contains(" hevc_vaapi ") {
-        hevc = "hevc_vaapi".into();
-    } else if has_vaapi && output.contains(" hevc_qsv ") {
-        hevc = "hevc_qsv".into();
+    for cand in ["hevc_nvenc", "hevc_vaapi", "hevc_qsv"] {
+        let dev_ok = if cand.ends_with("_nvenc") {
+            has_nvidia
+        } else {
+            has_vaapi
+        };
+        if dev_ok
+            && output.contains(&format!(" {cand} "))
+            && probe_ffmpeg_hw_encoder(ffmpeg, cand, vaapi_ref)
+        {
+            hevc = cand.into();
+            break;
+        }
     }
     eprintln!(
-        "[piulink-linux] auto-selected ffmpeg encoders: h264={h264}, hevc={hevc}, vaapi={:?}",
+        "[piulink-linux] auto-selected ffmpeg encoders (verified): h264={h264}, hevc={hevc}, nvidia={has_nvidia}, vaapi={:?}",
         current_vaapi
     );
     if let Ok(mut guard) = DETECTED.lock() {
-        *guard = Some((h264.clone(), hevc.clone(), current_vaapi));
+        *guard = Some((h264.clone(), hevc.clone(), current_vaapi, has_nvidia));
     }
     match codec {
         VideoCodec::H264 => h264,
@@ -821,6 +904,10 @@ impl HostPlatformBackend for LinuxHostBackend {
         }]
     }
 
+    fn media_helper(&self) -> String {
+        resolve_media_helper()
+    }
+
     fn spawn_ffmpeg_annexb(&self, req: &VideoCaptureRequest) -> Result<Child> {
         let explicit_ffmpeg = env::var("PIULINK_FFMPEG")
             .ok()
@@ -861,6 +948,7 @@ impl HostPlatformBackend for LinuxHostBackend {
         let (encoder, muxer) = match req.codec {
             VideoCodec::Hevc => {
                 let enc = if !preferred_enc.is_empty() && preferred_enc != "auto" {
+                    validate_explicit_encoder(&preferred_enc, req.codec)?;
                     preferred_enc.clone()
                 } else {
                     detect_ffmpeg_hw_encoder(Path::new(&ffmpeg), VideoCodec::Hevc)
@@ -869,6 +957,7 @@ impl HostPlatformBackend for LinuxHostBackend {
             }
             VideoCodec::H264 => {
                 let enc = if !preferred_enc.is_empty() && preferred_enc != "auto" {
+                    validate_explicit_encoder(&preferred_enc, req.codec)?;
                     preferred_enc.clone()
                 } else {
                     detect_ffmpeg_hw_encoder(Path::new(&ffmpeg), VideoCodec::H264)
@@ -992,7 +1081,10 @@ impl HostPlatformBackend for LinuxHostBackend {
                 "1",
             ]);
         } else if encoder.ends_with("_vaapi") {
-            cmd.args(["-bf", "0", "-rc_mode", "CBR"]);
+            // Use VBR (bounded by -b:v/-maxrate/-bufsize) to avoid CBR filler-data NAL bloat
+            // and native `-aud 1` instead of `h264_metadata=aud=insert` (which fails on VAAPI
+            // filler NAL unit type 12 in FFmpeg 8+ and drops all subsequent frames).
+            cmd.args(["-bf", "0", "-rc_mode", "VBR", "-aud", "1"]);
         } else if encoder.ends_with("_qsv") {
             cmd.args([
                 "-preset",
@@ -1025,11 +1117,14 @@ impl HostPlatformBackend for LinuxHostBackend {
                 "info=0:repeat-headers=1:scenecut=0:open-gop=0",
             ]);
         }
-        let delimiter = match req.codec {
-            VideoCodec::H264 => "h264_metadata=aud=insert",
-            VideoCodec::Hevc => "hevc_metadata=aud=insert",
-        };
-        cmd.args(["-bsf:v", delimiter, "-f", muxer, "pipe:1"])
+        if !encoder.ends_with("_vaapi") {
+            let delimiter = match req.codec {
+                VideoCodec::H264 => "h264_metadata=aud=insert",
+                VideoCodec::Hevc => "hevc_metadata=aud=insert",
+            };
+            cmd.args(["-bsf:v", delimiter]);
+        }
+        cmd.args(["-f", muxer, "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());

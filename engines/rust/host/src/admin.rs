@@ -1234,7 +1234,7 @@ mod tests {
             let lease = grants.display.as_ref().unwrap();
             assert!(lease.ready);
             let remaining = lease.expires.saturating_duration_since(Instant::now());
-            assert!(remaining > Duration::from_secs(50), "expected refreshed ~60s display TTL, got {remaining:?}");
+            assert!(remaining > Duration::from_secs(15), "expected refreshed ~20s display TTL, got {remaining:?}");
         }
     }
     #[test]

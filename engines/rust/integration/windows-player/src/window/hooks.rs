@@ -240,6 +240,10 @@ impl PlaybackHooks for Hooks {
                 .lock()
                 .map(|mut queue| queue.drain(..).collect())
                 .unwrap_or_default();
+            let drag_out = self
+                .controls
+                .drag_out_intent
+                .swap(false, Ordering::AcqRel);
             let allow_file_ops = !self.controls.view_only.load(Ordering::Relaxed);
             let mut pipe_failed = false;
             if microphone != 0 {
@@ -292,6 +296,12 @@ impl PlaybackHooks for Hooks {
                 }
                 if drop_failed {
                     stream_bar::push_hot_apply_toast("拖拽文件传输发送失败，请重试");
+                }
+                if drag_out {
+                    if let Err(err) = pipe.request_drag_out() {
+                        eprintln!("WARN: drag-out IPC request failed: {err}");
+                        pipe_failed = true;
+                    }
                 }
             }
             let poll_result = pipe.poll(

@@ -348,41 +348,67 @@ impl HostIdentity {
     }
 
     pub fn verify_access_password(&self, peer_key: &str, candidate: &str) -> bool {
-        use subtle::ConstantTimeEq;
-        const MAX_BACKOFF_ENTRIES: usize = 64;
+        const MAX_BACKOFF_ENTRIES: usize = 256;
         const IDLE_TTL: Duration = Duration::from_secs(600);
 
-        let now = Instant::now();
-        {
-            let guard = self.password_backoff.lock().unwrap();
-            if let Some(&(_, Some(until), _)) = guard.get(peer_key) {
-                if now < until {
-                    return false;
-                }
+        Self::verify_access_password_inner(
+            &self.password_backoff,
+            &self.access_password,
+            peer_key,
+            candidate,
+            Instant::now(),
+            MAX_BACKOFF_ENTRIES,
+            IDLE_TTL,
+        )
+    }
+
+    fn verify_access_password_inner(
+        backoff_mutex: &Mutex<HashMap<String, (u32, Option<Instant>, Instant)>>,
+        expected_password: &str,
+        peer_key: &str,
+        candidate: &str,
+        now: Instant,
+        max_entries: usize,
+        idle_ttl: Duration,
+    ) -> bool {
+        use subtle::ConstantTimeEq;
+
+        let bucket_key = normalize_backoff_peer_key(peer_key);
+        let mut guard = backoff_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, &mut (_, until, last_seen)| {
+            until.is_some_and(|u| u > now)
+                || now.saturating_duration_since(last_seen) < idle_ttl
+        });
+
+        if let Some(&(_, Some(until), _)) = guard.get(&bucket_key) {
+            if now < until {
+                return false;
             }
         }
-        let a = self.access_password.trim().as_bytes();
+
+        if !guard.contains_key(&bucket_key) && guard.len() >= max_entries {
+            let evictable_key = guard
+                .iter()
+                .filter(|(_, (_, until, _))| until.map_or(true, |u| u <= now))
+                .min_by_key(|(_, (_, _, last_seen))| *last_seen)
+                .map(|(k, _)| k.clone());
+            if let Some(oldest_unlocked) = evictable_key {
+                guard.remove(&oldest_unlocked);
+            } else {
+                // Every slot holds an active lockout (`until > now`): never evict an active
+                // lockout and fail closed so an attacker cannot bypass backoff via table saturation.
+                return false;
+            }
+        }
+
+        let a = expected_password.trim().as_bytes();
         let b = candidate.trim().as_bytes();
         let ok = !a.is_empty() && a.len() == b.len() && bool::from(a.ct_eq(b));
-        let mut guard = self.password_backoff.lock().unwrap();
         if ok {
-            guard.remove(peer_key);
+            guard.remove(&bucket_key);
         } else {
-            guard.retain(|_, &mut (_, until, last_seen)| {
-                until.is_some_and(|u| u > now)
-                    || now.saturating_duration_since(last_seen) < IDLE_TTL
-            });
-            if !guard.contains_key(peer_key) && guard.len() >= MAX_BACKOFF_ENTRIES {
-                if let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, (_, _, last_seen))| *last_seen)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&oldest_key);
-                }
-            }
             let entry = guard
-                .entry(peer_key.to_string())
+                .entry(bucket_key)
                 .or_insert((0, None, now));
             entry.0 = entry.0.saturating_add(1);
             entry.2 = now;
@@ -592,4 +618,117 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn normalize_backoff_peer_key(peer_key: &str) -> String {
+    use std::net::{IpAddr, SocketAddr};
+
+    let trimmed = peer_key.trim();
+    let parsed_ip = trimmed
+        .parse::<SocketAddr>()
+        .map(|sa| sa.ip())
+        .ok()
+        .or_else(|| {
+            let unbracketed = trimmed
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(trimmed);
+            let without_zone = unbracketed
+                .split_once('%')
+                .map(|(ip, _)| ip)
+                .unwrap_or(unbracketed);
+            without_zone.parse::<IpAddr>().ok()
+        });
+
+    match parsed_ip {
+        Some(IpAddr::V4(v4)) => v4.to_string(),
+        Some(IpAddr::V6(v6)) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                mapped_v4.to_string()
+            } else {
+                let segs = v6.segments();
+                format!(
+                    "v6:{:04x}:{:04x}:{:04x}:{:04x}::/64",
+                    segs[0], segs[1], segs[2], segs[3]
+                )
+            }
+        }
+        None => trimmed.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_addresses_share_same_slash64_backoff_bucket() {
+        let backoff = Mutex::new(HashMap::new());
+        let now = Instant::now();
+        let ttl = Duration::from_secs(600);
+        for i in 0..5 {
+            let peer = format!("2001:db8:abcd:1234::{:x}", i + 1);
+            assert!(!HostIdentity::verify_access_password_inner(
+                &backoff, "654321", &peer, "000000", now, 16, ttl
+            ));
+        }
+        // A 6th host address inside the same /64 must immediately hit the active lockout even with valid password.
+        assert!(!HostIdentity::verify_access_password_inner(
+            &backoff,
+            "654321",
+            "2001:db8:abcd:1234:ffff:eeee:dddd:cccc%wlan0",
+            "654321",
+            now + Duration::from_secs(1),
+            16,
+            ttl,
+        ));
+    }
+
+    #[test]
+    fn active_lockouts_are_never_evicted_by_peer_spray() {
+        let backoff = Mutex::new(HashMap::new());
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(600);
+        let max_entries = 4;
+
+        // Lock out victim IP (5 failures -> locked until t0 + 5s).
+        for _ in 0..5 {
+            assert!(!HostIdentity::verify_access_password_inner(
+                &backoff, "654321", "192.168.1.50", "111111", t0, max_entries, ttl
+            ));
+        }
+        // Spray single failures from 10 other IPs at t0 + 1s: unlocked entries rotate,
+        // but 192.168.1.50 must remain locked out.
+        for i in 0..10 {
+            let spray_ip = format!("10.0.0.{}", i + 1);
+            assert!(!HostIdentity::verify_access_password_inner(
+                &backoff,
+                "654321",
+                &spray_ip,
+                "111111",
+                t0 + Duration::from_secs(1),
+                max_entries,
+                ttl,
+            ));
+        }
+        assert!(!HostIdentity::verify_access_password_inner(
+            &backoff,
+            "654321",
+            "192.168.1.50",
+            "654321",
+            t0 + Duration::from_secs(2),
+            max_entries,
+            ttl,
+        ));
+        // Once lockout expires (t0 + 6s), valid password succeeds.
+        assert!(HostIdentity::verify_access_password_inner(
+            &backoff,
+            "654321",
+            "192.168.1.50",
+            "654321",
+            t0 + Duration::from_secs(6),
+            max_entries,
+            ttl,
+        ));
+    }
 }

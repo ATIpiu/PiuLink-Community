@@ -1,7 +1,7 @@
 use crate::dynlib::DynLib;
 use crate::yuv::{
-    nv12_to_bgrx, yuv420p10le_hdr_to_bgrx, yuv420p10le_to_bgrx, yuv420p_to_bgrx, yuv444p_to_bgrx,
-    PixelFormat,
+    nv12_to_bgrx, p010le_hdr_to_bgrx, p010le_to_bgrx, yuv420p10le_hdr_to_bgrx,
+    yuv420p10le_to_bgrx, yuv420p_to_bgrx, yuv444p_to_bgrx, PixelFormat,
 };
 use serde::Serialize;
 use std::ffi::{c_char, c_int, c_void, CString};
@@ -49,6 +49,129 @@ struct AvFrameHead {
     format: c_int,
 }
 
+/// FFmpeg 4.x (`libavutil.so.56`) `AVFrame` layout up to `color_range` on 64-bit.
+#[repr(C)]
+struct AvFrame56 {
+    head: AvFrameHead,
+    key_frame: c_int,
+    pict_type: c_int,
+    sample_aspect_ratio: [c_int; 2],
+    pts: i64,
+    pkt_pts: i64,
+    pkt_dts: i64,
+    coded_picture_number: c_int,
+    display_picture_number: c_int,
+    quality: c_int,
+    opaque: *mut c_void,
+    error: [u64; 8],
+    repeat_pict: c_int,
+    interlaced_frame: c_int,
+    top_field_first: c_int,
+    palette_has_changed: c_int,
+    reordered_opaque: i64,
+    sample_rate: c_int,
+    channel_layout: u64,
+    buf: [*mut c_void; 8],
+    extended_buf: *mut *mut c_void,
+    nb_extended_buf: c_int,
+    side_data: *mut *mut c_void,
+    nb_side_data: c_int,
+    flags: c_int,
+    color_range: c_int,
+}
+
+/// FFmpeg 5.x / 6.x (`libavutil.so.57` and `libavutil.so.58`) `AVFrame` layout up to `color_range`.
+#[repr(C)]
+struct AvFrame57_58 {
+    head: AvFrameHead,
+    key_frame: c_int,
+    pict_type: c_int,
+    sample_aspect_ratio: [c_int; 2],
+    pts: i64,
+    pkt_dts: i64,
+    time_base: [c_int; 2],
+    coded_picture_number: c_int,
+    display_picture_number: c_int,
+    quality: c_int,
+    opaque: *mut c_void,
+    repeat_pict: c_int,
+    interlaced_frame: c_int,
+    top_field_first: c_int,
+    palette_has_changed: c_int,
+    reordered_opaque: i64,
+    sample_rate: c_int,
+    channel_layout: u64,
+    buf: [*mut c_void; 8],
+    extended_buf: *mut *mut c_void,
+    nb_extended_buf: c_int,
+    side_data: *mut *mut c_void,
+    nb_side_data: c_int,
+    flags: c_int,
+    color_range: c_int,
+}
+
+/// FFmpeg 7.x (`libavutil.so.59`) `AVFrame` layout up to `color_range`.
+#[repr(C)]
+struct AvFrame59 {
+    head: AvFrameHead,
+    key_frame: c_int,
+    pict_type: c_int,
+    sample_aspect_ratio: [c_int; 2],
+    pts: i64,
+    pkt_dts: i64,
+    time_base: [c_int; 2],
+    quality: c_int,
+    opaque: *mut c_void,
+    repeat_pict: c_int,
+    interlaced_frame: c_int,
+    top_field_first: c_int,
+    palette_has_changed: c_int,
+    sample_rate: c_int,
+    buf: [*mut c_void; 8],
+    extended_buf: *mut *mut c_void,
+    nb_extended_buf: c_int,
+    side_data: *mut *mut c_void,
+    nb_side_data: c_int,
+    flags: c_int,
+    color_range: c_int,
+}
+
+/// FFmpeg 8.x+ (`libavutil.so.60`) `AVFrame` layout up to `color_range`.
+#[repr(C)]
+struct AvFrame60 {
+    head: AvFrameHead,
+    pict_type: c_int,
+    sample_aspect_ratio: [c_int; 2],
+    pts: i64,
+    pkt_dts: i64,
+    time_base: [c_int; 2],
+    quality: c_int,
+    opaque: *mut c_void,
+    repeat_pict: c_int,
+    sample_rate: c_int,
+    buf: [*mut c_void; 8],
+    extended_buf: *mut *mut c_void,
+    nb_extended_buf: c_int,
+    side_data: *mut *mut c_void,
+    nb_side_data: c_int,
+    flags: c_int,
+    color_range: c_int,
+}
+
+unsafe fn read_avframe_color_range(frame_ptr: *const c_void, avutil_major: u32) -> Option<c_int> {
+    if frame_ptr.is_null() {
+        return None;
+    }
+    let val = match avutil_major {
+        56 => (&*(frame_ptr as *const AvFrame56)).color_range,
+        57 | 58 => (&*(frame_ptr as *const AvFrame57_58)).color_range,
+        59 => (&*(frame_ptr as *const AvFrame59)).color_range,
+        60 => (&*(frame_ptr as *const AvFrame60)).color_range,
+        _ => return None,
+    };
+    Some(val)
+}
+
 type FnFindDecoderByName = unsafe extern "C" fn(*const c_char) -> *const c_void;
 type FnAllocContext3 = unsafe extern "C" fn(*const c_void) -> *mut c_void;
 type FnOpen2 = unsafe extern "C" fn(*mut c_void, *const c_void, *mut *mut c_void) -> c_int;
@@ -67,10 +190,48 @@ type FnDictSet =
     unsafe extern "C" fn(*mut *mut c_void, *const c_char, *const c_char, c_int) -> c_int;
 type FnDictFree = unsafe extern "C" fn(*mut *mut c_void);
 type FnOptGetInt = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut i64) -> c_int;
-type FnFrameGetColorRange = unsafe extern "C" fn(*const c_void) -> c_int;
+type FnAvutilVersion = unsafe extern "C" fn() -> u32;
+type FnGetPixFmt = unsafe extern "C" fn(*const c_char) -> c_int;
 
 const AVCOL_RANGE_MPEG: c_int = 1;
 const AVCOL_RANGE_JPEG: c_int = 2;
+
+#[derive(Clone, Copy, Debug)]
+struct RuntimePixFmtTable {
+    entries: [(c_int, PixelFormat); 7],
+}
+
+impl RuntimePixFmtTable {
+    fn from_loader(get_pix_fmt: Option<FnGetPixFmt>) -> Self {
+        let lookup = |name: &[u8], fallback: c_int| -> c_int {
+            if let Some(f) = get_pix_fmt {
+                let id = unsafe { f(name.as_ptr() as *const c_char) };
+                if id >= 0 {
+                    return id;
+                }
+            }
+            fallback
+        };
+        Self {
+            entries: [
+                (lookup(b"yuv420p\0", 0), PixelFormat::Yuv420p),
+                (lookup(b"yuv444p\0", 5), PixelFormat::Yuv444p),
+                (lookup(b"yuvj420p\0", 12), PixelFormat::Yuvj420p),
+                (lookup(b"yuvj444p\0", 14), PixelFormat::Yuvj444p),
+                (lookup(b"nv12\0", 23), PixelFormat::Nv12),
+                (lookup(b"yuv420p10le\0", 62), PixelFormat::Yuv420p10le),
+                (lookup(b"p010le\0", 158), PixelFormat::P010le),
+            ],
+        }
+    }
+
+    fn resolve(&self, av_fmt: c_int) -> Option<PixelFormat> {
+        self.entries
+            .iter()
+            .find_map(|&(id, fmt)| (id == av_fmt).then_some(fmt))
+            .or_else(|| PixelFormat::from_av_pix_fmt(av_fmt))
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,7 +272,8 @@ struct FfmpegApi {
     av_dict_set: Option<FnDictSet>,
     av_dict_free: Option<FnDictFree>,
     av_opt_get_int: Option<FnOptGetInt>,
-    av_frame_get_color_range: Option<FnFrameGetColorRange>,
+    avutil_major: u32,
+    pix_fmts: RuntimePixFmtTable,
 }
 
 impl FfmpegApi {
@@ -119,6 +281,19 @@ impl FfmpegApi {
         let avutil = DynLib::open_first(AVUTIL_CANDIDATES)?;
         let avcodec = DynLib::open_first(AVCODEC_CANDIDATES)?;
         unsafe {
+            let avutil_version_fn: Option<FnAvutilVersion> = avutil.symbol("avutil_version").ok();
+            let avutil_major = avutil_version_fn
+                .map(|f| f() >> 16)
+                .unwrap_or_else(|| {
+                    avutil
+                        .name()
+                        .rsplit('.')
+                        .next()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0)
+                });
+            let get_pix_fmt: Option<FnGetPixFmt> = avutil.symbol("av_get_pix_fmt").ok();
+            let pix_fmts = RuntimePixFmtTable::from_loader(get_pix_fmt);
             Ok(Self {
                 avcodec_find_decoder_by_name: avcodec.symbol("avcodec_find_decoder_by_name")?,
                 avcodec_alloc_context3: avcodec.symbol("avcodec_alloc_context3")?,
@@ -137,7 +312,8 @@ impl FfmpegApi {
                 av_dict_set: avutil.symbol("av_dict_set").ok(),
                 av_dict_free: avutil.symbol("av_dict_free").ok(),
                 av_opt_get_int: avutil.symbol("av_opt_get_int").ok(),
-                av_frame_get_color_range: avutil.symbol("av_frame_get_color_range").ok(),
+                avutil_major,
+                pix_fmts,
                 _avcodec: avcodec,
                 _avutil: avutil,
             })
@@ -373,10 +549,8 @@ impl FfmpegDecoder {
                 return Err(rc);
             }
             let ctx_full_range = self.context_color_range_is_full();
-            let frame_color_range = self
-                .api
-                .av_frame_get_color_range
-                .map(|f| unsafe { f(self.frame) });
+            let frame_color_range =
+                unsafe { read_avframe_color_range(self.frame, self.api.avutil_major) };
             let decoded = unsafe {
                 extract_frame(
                     self.frame,
@@ -384,6 +558,7 @@ impl FfmpegDecoder {
                     hdr_active,
                     frame_color_range,
                     ctx_full_range,
+                    Some(&self.api.pix_fmts),
                     &mut self.bgrx_scratch,
                 )
             };
@@ -404,6 +579,7 @@ unsafe fn extract_frame(
     hdr_active: bool,
     frame_color_range: Option<c_int>,
     ctx_full_range: bool,
+    pix_fmts: Option<&RuntimePixFmtTable>,
     bgrx: &mut Vec<u8>,
 ) -> Option<DecodedFrame> {
     let f = &*(frame_ptr as *const AvFrameHead);
@@ -419,8 +595,12 @@ unsafe fn extract_frame(
             bgrx: Vec::new(),
         });
     }
+    let expected_bgrx_len = width.checked_mul(height)?.checked_mul(4)?;
 
-    let pix_fmt = PixelFormat::from_av_pix_fmt(f.format)?;
+    let pix_fmt = match pix_fmts {
+        Some(table) => table.resolve(f.format)?,
+        None => PixelFormat::from_av_pix_fmt(f.format)?,
+    };
     let full_range = if pix_fmt.is_jpeg_full_range() {
         true
     } else {
@@ -517,6 +697,32 @@ unsafe fn extract_frame(
                 );
             }
         }
+        PixelFormat::P010le => {
+            if f.data[0].is_null() || f.data[1].is_null() {
+                return None;
+            }
+            let ys = usize::try_from(f.linesize[0]).ok()?;
+            let uvs = usize::try_from(f.linesize[1]).ok()?;
+            let y_min = width.checked_mul(2)?;
+            let uv_min = width.div_ceil(2).checked_mul(4)?;
+            let chroma_h = height.div_ceil(2);
+            if ys < y_min || uvs < uv_min {
+                return None;
+            }
+            let y_len = ys.checked_mul(height)?;
+            let uv_len = uvs.checked_mul(chroma_h)?;
+            let y_slice = std::slice::from_raw_parts(f.data[0], y_len);
+            let uv_slice = std::slice::from_raw_parts(f.data[1], uv_len);
+            if hdr_active {
+                p010le_hdr_to_bgrx(y_slice, uv_slice, ys, uvs, width, height, bgrx);
+            } else {
+                p010le_to_bgrx(y_slice, uv_slice, ys, uvs, width, height, full_range, bgrx);
+            }
+        }
+    }
+    if bgrx.len() != expected_bgrx_len {
+        bgrx.clear();
+        return None;
     }
     Some(DecodedFrame {
         width,
@@ -553,6 +759,93 @@ mod tests {
         assert_eq!(std::mem::offset_of!(AvFrameHead, width), 104);
         assert_eq!(std::mem::offset_of!(AvFrameHead, height), 108);
         assert_eq!(std::mem::offset_of!(AvFrameHead, format), 116);
+        assert_eq!(std::mem::offset_of!(AvFrame56, color_range), 384);
+        assert_eq!(std::mem::offset_of!(AvFrame57_58, color_range), 320);
+        assert_eq!(std::mem::offset_of!(AvFrame59, color_range), 296);
+        assert_eq!(std::mem::offset_of!(AvFrame60, color_range), 280);
+    }
+
+    #[test]
+    fn extract_frame_supports_p010le_and_returns_none_on_invalid_bounds() {
+        let mut y = Vec::new();
+        for _ in 0..4 {
+            y.extend_from_slice(&(940u16 << 6).to_le_bytes());
+        }
+        let mut uv = Vec::new();
+        uv.extend_from_slice(&(512u16 << 6).to_le_bytes());
+        uv.extend_from_slice(&(512u16 << 6).to_le_bytes());
+
+        let mut frame = AvFrame60 {
+            head: AvFrameHead {
+                data: [
+                    y.as_mut_ptr(),
+                    uv.as_mut_ptr(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                ],
+                linesize: [4, 4, 0, 0, 0, 0, 0, 0],
+                extended_data: null_mut(),
+                width: 2,
+                height: 2,
+                nb_samples: 0,
+                format: 158, // AV_PIX_FMT_P010LE
+            },
+            pict_type: 0,
+            sample_aspect_ratio: [0, 1],
+            pts: 0,
+            pkt_dts: 0,
+            time_base: [0, 1],
+            quality: 0,
+            opaque: null_mut(),
+            repeat_pict: 0,
+            sample_rate: 0,
+            buf: [null_mut(); 8],
+            extended_buf: null_mut(),
+            nb_extended_buf: 0,
+            side_data: null_mut(),
+            nb_side_data: 0,
+            flags: 0,
+            color_range: AVCOL_RANGE_MPEG,
+        };
+
+        let mut scratch = Vec::new();
+        let cr = unsafe { read_avframe_color_range((&frame as *const AvFrame60).cast(), 60) };
+        assert_eq!(cr, Some(AVCOL_RANGE_MPEG));
+        let decoded = unsafe {
+            extract_frame(
+                (&frame as *const AvFrame60).cast(),
+                true,
+                false,
+                cr,
+                false,
+                None,
+                &mut scratch,
+            )
+        }
+        .expect("valid P010LE frame must decode");
+        assert_eq!(decoded.width, 2);
+        assert_eq!(decoded.height, 2);
+        assert_eq!(decoded.bgrx.len(), 16);
+        assert_eq!(&decoded.bgrx[0..4], &[255, 255, 255, 255]);
+
+        // Under-sized stride must return None rather than Some with empty bgrx
+        frame.head.linesize[1] = 2;
+        let bad = unsafe {
+            extract_frame(
+                (&frame as *const AvFrame60).cast(),
+                true,
+                false,
+                cr,
+                false,
+                None,
+                &mut scratch,
+            )
+        };
+        assert!(bad.is_none());
     }
 
     #[test]

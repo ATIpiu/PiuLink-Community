@@ -55,9 +55,10 @@ func publicStatusProxy(upstream *url.URL, now func() time.Time) http.Handler {
 				}
 				if current.Before(request.host.until) {
 					if _, exists := hosts[request.room]; !exists {
+						reqPeerKey := normalizePeerKey(request.host.peer)
 						peerCount := 0
 						for _, entry := range hosts {
-							if entry.peer == request.host.peer {
+							if normalizePeerKey(entry.peer) == reqPeerKey {
 								peerCount++
 							}
 						}
@@ -139,7 +140,7 @@ func publicStatusProxy(upstream *url.URL, now func() time.Time) http.Handler {
 				cert:         host.Cert,
 				until:        now().Add(publicStatusHostTTL),
 				publicDirect: status,
-				peer:         resolvePeerIP(r),
+				peer:         normalizePeerKey(resolvePeerIP(r)),
 			}
 		}
 		proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), statusRequestKey{}, request)))

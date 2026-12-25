@@ -190,6 +190,57 @@ pub(super) fn apply_win32_display_mode(
 }
 
 #[cfg(windows)]
+fn resolve_supported_win32_mode(
+    candidates: &[windows_sys::Win32::Graphics::Gdi::DEVMODEW],
+    fallback: windows_sys::Win32::Graphics::Gdi::DEVMODEW,
+    mut test_mode: impl FnMut(&windows_sys::Win32::Graphics::Gdi::DEVMODEW) -> i32,
+) -> Result<windows_sys::Win32::Graphics::Gdi::DEVMODEW> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        DISP_CHANGE_BADMODE, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY,
+    };
+
+    let mut last_res = DISP_CHANGE_SUCCESSFUL;
+    let probe = |candidate: &windows_sys::Win32::Graphics::Gdi::DEVMODEW,
+                 test_fn: &mut dyn FnMut(&windows_sys::Win32::Graphics::Gdi::DEVMODEW) -> i32|
+     -> Result<windows_sys::Win32::Graphics::Gdi::DEVMODEW, i32> {
+        let res = test_fn(candidate);
+        if res == DISP_CHANGE_SUCCESSFUL {
+            return Ok(*candidate);
+        }
+        if res == DISP_CHANGE_BADMODE && (candidate.dmFields & DM_DISPLAYFREQUENCY) != 0 {
+            let mut relaxed = *candidate;
+            relaxed.dmFields &= !DM_DISPLAYFREQUENCY;
+            relaxed.dmDisplayFrequency = 0;
+            let relaxed_res = test_fn(&relaxed);
+            if relaxed_res == DISP_CHANGE_SUCCESSFUL {
+                return Ok(relaxed);
+            }
+            return Err(relaxed_res);
+        }
+        Err(res)
+    };
+
+    if !candidates.is_empty() {
+        for cand in candidates {
+            match probe(cand, &mut test_mode) {
+                Ok(mode) => return Ok(mode),
+                Err(code) => last_res = code,
+            }
+        }
+    } else {
+        match probe(&fallback, &mut test_mode) {
+            Ok(mode) => return Ok(mode),
+            Err(code) => last_res = code,
+        }
+    }
+
+    if last_res == DISP_CHANGE_BADMODE {
+        bail!("display_mode_unsupported: ChangeDisplaySettingsExW test failed with code {last_res}");
+    }
+    bail!("ChangeDisplaySettingsExW test failed with code {last_res}");
+}
+
+#[cfg(windows)]
 fn apply_win32_display_mode_with_flags(
     windows_name: &str,
     width: u32,
@@ -245,37 +296,31 @@ fn apply_win32_display_mode_with_flags(
         }
     }
 
-    let dm = if !candidates.is_empty() {
+    if !candidates.is_empty() {
         candidates.sort_by_key(|c| {
             let hz = normalize_win32_refresh_hz(c.dmDisplayFrequency);
             let diff = (hz as i64 - target_hz as i64).abs();
             (diff, std::cmp::Reverse(hz))
         });
-        candidates[0]
-    } else {
-        let mut fallback = current;
-        fallback.dmPelsWidth = width;
-        fallback.dmPelsHeight = height;
-        fallback.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
-        if let Some(hz) = refresh_rate {
-            fallback.dmDisplayFrequency = hz;
-            fallback.dmFields |= DM_DISPLAYFREQUENCY;
-        }
-        fallback
-    };
+    }
+    let mut fallback = current;
+    fallback.dmPelsWidth = width;
+    fallback.dmPelsHeight = height;
+    fallback.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
+    if let Some(hz) = refresh_rate {
+        fallback.dmDisplayFrequency = hz;
+        fallback.dmFields |= DM_DISPLAYFREQUENCY;
+    }
 
-    let test_res = unsafe {
+    let dm = resolve_supported_win32_mode(&candidates, fallback, |candidate| unsafe {
         ChangeDisplaySettingsExW(
             dev_wide.as_ptr(),
-            &dm,
+            candidate,
             std::ptr::null_mut(),
             CDS_TEST,
             std::ptr::null(),
         )
-    };
-    if test_res != DISP_CHANGE_SUCCESSFUL {
-        bail!("ChangeDisplaySettingsExW test failed with code {test_res}");
-    }
+    })?;
 
     if set_primary {
         let flags = CDS_UPDATEREGISTRY | CDS_NORESET | CDS_SET_PRIMARY;
@@ -1236,5 +1281,42 @@ mod tests {
         assert!(win32_mode_matches_fast_path(1920, 1080, 1, 32, 1920, 1080, 59));
         assert!(!win32_mode_matches_fast_path(2560, 1440, 58, 32, 2560, 1440, 60));
         assert!(!win32_mode_matches_fast_path(2560, 1440, 60, 16, 2560, 1440, 60));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_supported_win32_mode_strips_frequency_on_badmode_and_reports_unsupported() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            DEVMODEW, DISP_CHANGE_BADMODE, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY,
+            DM_PELSHEIGHT, DM_PELSWIDTH,
+        };
+
+        let mut fallback: DEVMODEW = unsafe { std::mem::zeroed() };
+        fallback.dmPelsWidth = 2560;
+        fallback.dmPelsHeight = 1440;
+        fallback.dmDisplayFrequency = 120;
+        fallback.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+
+        let mut seen_fields = Vec::new();
+        let resolved = resolve_supported_win32_mode(&[], fallback, |dm| {
+            seen_fields.push(dm.dmFields & DM_DISPLAYFREQUENCY);
+            if (dm.dmFields & DM_DISPLAYFREQUENCY) != 0 {
+                DISP_CHANGE_BADMODE
+            } else {
+                DISP_CHANGE_SUCCESSFUL
+            }
+        })
+        .expect("fallback without forced DM_DISPLAYFREQUENCY should succeed");
+        assert_eq!(seen_fields, vec![DM_DISPLAYFREQUENCY, 0]);
+        assert_eq!(resolved.dmFields & DM_DISPLAYFREQUENCY, 0);
+        assert_eq!(resolved.dmDisplayFrequency, 0);
+
+        let err = resolve_supported_win32_mode(&[], fallback, |_| DISP_CHANGE_BADMODE)
+            .err()
+            .expect("persistent BADMODE should return unsupported error");
+        assert!(
+            err.to_string().contains("display_mode_unsupported"),
+            "unexpected error: {err}"
+        );
     }
 }

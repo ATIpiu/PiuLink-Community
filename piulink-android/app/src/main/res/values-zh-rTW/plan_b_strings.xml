@@ -79,4 +79,6 @@
     <string name="stream_toast_gamepad_on">虛擬手把 · 已開啟</string>
     <string name="stream_toast_gamepad_off">虛擬手把 · 已關閉</string>
     <string name="stream_toast_virtual_controls_off">虛擬手把 / 虛擬按鍵 · 已關閉</string>
+    <string name="stream_send_host_osk">主機螢幕鍵盤 (Win+Ctrl+O)</string>
+    <string name="stream_toast_sent_host_osk">已傳送 Win+Ctrl+O</string>
 </resources>

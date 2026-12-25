@@ -503,7 +503,7 @@ impl Rtsp<'_> {
             }
         }
         let mut stream = self.connect(deadline)?;
-        stream.set_nodelay(true)?;
+        let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(POLL))?;
         stream.set_write_timeout(Some(POLL))?;
         for chunk in message.chunks(536) {
@@ -682,10 +682,11 @@ fn offers_microphone(description: &str) -> bool {
 }
 
 fn server_address(
-    mut peer: SocketAddr,
+    peer: SocketAddr,
     response: &Response,
     fallback: Option<u16>,
 ) -> io::Result<SocketAddr> {
+    let mut peer = crate::control::canonical_socket_addr(peer);
     let port = response
         .get("transport")
         .and_then(|value| {
@@ -730,10 +731,11 @@ fn sdp_value(description: &str, name: &str) -> Option<u32> {
 }
 
 fn session_peer(
-    mut peer: SocketAddr,
+    peer: SocketAddr,
     url: &str,
     legacy_enet: bool,
 ) -> io::Result<(SocketAddr, bool)> {
+    let mut peer = crate::control::canonical_socket_addr(peer);
     if url.len() > 1024 || !url.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(invalid("Invalid RTSP session URL"));
     }

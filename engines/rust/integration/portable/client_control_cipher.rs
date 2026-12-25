@@ -146,6 +146,7 @@ pub unsafe extern "C" fn pl_client_control_open(
             replay.reset_for_key(key_arr);
         }
         if !replay.accept(seq) {
+            wire[24..].zeroize();
             return 0;
         }
     }
@@ -205,8 +206,10 @@ mod tests {
         assert_eq!(open(&key, &mut wire), 3);
         assert_eq!(&wire[V1_OFFSET..], &[0x15, 0x55, 0x22]);
 
-        // Replaying the same authenticated packet must be rejected.
-        assert_eq!(open(&key, &mut valid_wire.clone()), 0);
+        // Replaying the same authenticated packet must be rejected and decrypted bytes zeroized.
+        let mut replay_wire = valid_wire.clone();
+        assert_eq!(open(&key, &mut replay_wire), 0);
+        assert!(replay_wire[24..].iter().all(|&b| b == 0));
 
         // Explicit reset allows same-key reconnects starting back at seq=0.
         pl_client_control_open_reset();

@@ -105,6 +105,14 @@ pub struct ActiveStreamSession {
     pub height: u32,
     pub fps: u16,
     pub codec: String,
+    #[serde(default)]
+    pub bitrate_kbps: u32,
+    #[serde(default)]
+    pub has_bitrate_override: bool,
+    #[serde(default)]
+    pub privacy_screen: bool,
+    #[serde(default)]
+    pub lock_on_disconnect: bool,
     pub running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipc_socket: Option<String>,
@@ -524,6 +532,10 @@ impl PlayerManager {
             height: config.height,
             fps: config.fps,
             codec: config.codec.clone(),
+            bitrate_kbps: config.bitrate_kbps,
+            has_bitrate_override: false,
+            privacy_screen: config.privacy_screen,
+            lock_on_disconnect: config.lock_on_disconnect,
             running: true,
             ipc_socket: ipc_socket_path
                 .as_ref()
@@ -606,6 +618,30 @@ impl PlayerManager {
                 }
             }
             bail!("player IPC socket not connected yet");
+        }
+    }
+
+    /// Updates cached live control fields (bitrate / privacy screen / lock-on-disconnect) on a
+    /// tracked session after a live IPC command succeeds so `stream/sessions` reflects the active
+    /// session's current state immediately.
+    pub fn update_session_control_state(
+        &self,
+        session_id: &str,
+        bitrate_kbps: Option<u32>,
+        privacy_screen: Option<bool>,
+        lock_on_disconnect: Option<bool>,
+    ) {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(session_id) {
+            if let Some(kbps) = bitrate_kbps {
+                entry.meta.bitrate_kbps = kbps;
+            }
+            if let Some(enabled) = privacy_screen {
+                entry.meta.privacy_screen = enabled;
+            }
+            if let Some(enabled) = lock_on_disconnect {
+                entry.meta.lock_on_disconnect = enabled;
+            }
         }
     }
 

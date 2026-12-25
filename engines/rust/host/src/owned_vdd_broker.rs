@@ -426,15 +426,43 @@ fn path_writable_by_untrusted_principal(path: &Path) -> bool {
     if untrusted_sids.is_empty() {
         return true;
     }
-    if let Some(ref world) = world_sid {
-        if unsafe { EqualSid(owner, world.as_ptr().cast_mut().cast()) } != 0 {
-            return true;
-        }
-    }
     let trusted_sids: Vec<Vec<u8>> = [WinLocalSystemSid, WinBuiltinAdministratorsSid]
         .into_iter()
         .filter_map(make_well_known_sid)
         .collect();
+    // NT SERVICE\TrustedInstaller: S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464
+    #[repr(C)]
+    struct Sid6 {
+        revision: u8,
+        sub_authority_count: u8,
+        identifier_authority: [u8; 6],
+        sub_authority: [u32; 6],
+    }
+    const TRUSTED_INSTALLER_SID: Sid6 = Sid6 {
+        revision: 1,
+        sub_authority_count: 6,
+        identifier_authority: [0, 0, 0, 0, 0, 5],
+        sub_authority: [
+            80,
+            956_008_885,
+            3_418_522_649,
+            1_831_038_044,
+            1_853_292_631,
+            2_271_478_464,
+        ],
+    };
+    let owner_trusted = trusted_sids
+        .iter()
+        .any(|t| unsafe { EqualSid(owner, t.as_ptr().cast_mut().cast()) } != 0)
+        || unsafe {
+            EqualSid(
+                owner,
+                (&TRUSTED_INSTALLER_SID as *const Sid6).cast_mut().cast(),
+            )
+        } != 0;
+    if !owner_trusted {
+        return true;
+    }
     let mut info = ACL_SIZE_INFORMATION::default();
     if unsafe {
         GetAclInformation(
@@ -463,10 +491,23 @@ fn path_writable_by_untrusted_principal(path: &Path) -> bool {
                 continue;
             }
             let sid_ptr = (&ace.SidStart as *const u32) as PSID;
-            for (i, u) in untrusted_sids.iter().enumerate() {
-                if unsafe { EqualSid(sid_ptr, u.as_ptr().cast_mut().cast()) } != 0
-                    && (ace.Mask & !denied_masks[i] & WRITE_MASK) != 0
-                {
+            let sid_is_trusted = trusted_sids
+                .iter()
+                .any(|t| unsafe { EqualSid(sid_ptr, t.as_ptr().cast_mut().cast()) } != 0)
+                || unsafe {
+                    EqualSid(
+                        sid_ptr,
+                        (&TRUSTED_INSTALLER_SID as *const Sid6).cast_mut().cast(),
+                    )
+                } != 0;
+            if !sid_is_trusted {
+                let matched_denied = untrusted_sids
+                    .iter()
+                    .enumerate()
+                    .find(|(_, u)| unsafe { EqualSid(sid_ptr, u.as_ptr().cast_mut().cast()) } != 0)
+                    .map(|(i, _)| denied_masks[i])
+                    .unwrap_or(0);
+                if (ace.Mask & !matched_denied & WRITE_MASK) != 0 {
                     return true;
                 }
             }

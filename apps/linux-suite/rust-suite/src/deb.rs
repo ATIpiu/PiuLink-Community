@@ -423,7 +423,7 @@ pub fn stage_deb_tree(opts: &PackageDebOptions, stage_root: &Path) -> Result<Sta
             "    if [ -L \"$unit\" ] && [ ! -e \"$unit\" ]; then\n",
             "      rm -f \"$unit\" >/dev/null 2>&1 || true\n",
             "    elif [ -f \"$unit\" ]; then\n",
-            "      if grep -qE '^ExecStart=.*piulink-host( |$)' \"$unit\" 2>/dev/null || grep -qE '^ExecStart=.*(/\\.local/bin/piulink-linux-host|/usr/bin/piulink-linux-host)( |$)' \"$unit\" 2>/dev/null; then\n",
+            "      if grep -qE '^ExecStart=.*piulink-host( |$)' \"$unit\" 2>/dev/null || grep -qE '^ExecStart=.*/\\.local/bin/piulink-linux-host( |$)' \"$unit\" 2>/dev/null; then\n",
             "        rm -f \"$unit\" >/dev/null 2>&1 || true\n",
             "      fi\n",
             "    fi\n",

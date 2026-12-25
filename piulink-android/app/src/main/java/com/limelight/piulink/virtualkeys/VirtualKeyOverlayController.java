@@ -334,6 +334,10 @@ public final class VirtualKeyOverlayController {
             return;
         }
         for (View view : controlViews) {
+            if (view instanceof VirtualCustomWheelView && ((VirtualCustomWheelView) view).isExpanded()) {
+                ((VirtualCustomWheelView) view).refreshLayout();
+                continue;
+            }
             VirtualKeyItem item = itemOf(view);
             if (item == null) continue;
             int sizePx = dp(item.sizeDp);
@@ -378,6 +382,10 @@ public final class VirtualKeyOverlayController {
     private void updateItemLayout(VirtualKeyItem item) {
         View view = viewFor(item.id);
         if (view != null) {
+            if (view instanceof VirtualCustomWheelView && ((VirtualCustomWheelView) view).isExpanded()) {
+                ((VirtualCustomWheelView) view).refreshLayout();
+                return;
+            }
             int cw = container.getWidth();
             int ch = container.getHeight();
             if (cw > 0 && ch > 0) {

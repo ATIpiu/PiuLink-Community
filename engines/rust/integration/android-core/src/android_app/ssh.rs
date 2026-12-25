@@ -152,6 +152,7 @@ pub enum SshConnectStep {
 }
 
 const PENDING_CONNECT_TTL: Duration = Duration::from_secs(120);
+const MAX_PENDING_CONNECTS: usize = 32;
 
 struct PendingSshConnect {
     created_at: Instant,
@@ -355,6 +356,16 @@ pub fn begin_connect_shell(
         });
     }
 
+    {
+        let mut map = pending_connects()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        prune_expired_pending_connects(&mut map);
+        if map.len() >= MAX_PENDING_CONNECTS {
+            bail!("too many pending SSH host key confirmations");
+        }
+    }
+
     let (ready_tx, ready_rx) = oneshot::channel::<(String, String)>();
     let (decision_tx, decision_rx) = oneshot::channel::<bool>();
     let (result_tx, mut result_rx) =
@@ -393,6 +404,10 @@ pub fn begin_connect_shell(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     prune_expired_pending_connects(&mut map);
+                    if map.len() >= MAX_PENDING_CONNECTS {
+                        let _ = decision_tx.send(false);
+                        bail!("too many pending SSH host key confirmations");
+                    }
                     map.insert(
                         pending_id.clone(),
                         PendingSshConnect {
@@ -569,5 +584,36 @@ mod tests {
             res
         });
         assert!(!accepted);
+    }
+
+    #[test]
+    fn begin_connect_shell_rejects_when_pending_connects_at_capacity() {
+        let pair = generate_ed25519_keypair("cap-test").unwrap();
+        {
+            let mut map = pending_connects()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.clear();
+            let now = Instant::now();
+            for i in 0..MAX_PENDING_CONNECTS {
+                let (dtx, _drx) = oneshot::channel();
+                let (_rtx, rrx) = oneshot::channel();
+                map.insert(
+                    format!("cap-{i}"),
+                    PendingSshConnect {
+                        created_at: now,
+                        decision_tx: dtx,
+                        result_rx: rrx,
+                    },
+                );
+            }
+        }
+        let err = begin_connect_shell("127.0.0.1", 22, "u", &pair.private_pem, None, 80, 24)
+            .expect_err("must reject when pending table is full");
+        assert!(err.to_string().contains("too many pending SSH"));
+        pending_connects()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }

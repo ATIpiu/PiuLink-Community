@@ -35,18 +35,80 @@ export class MappedKeyboardEvent {
   }
 }
 
-export async function loadKeyMappings(): Promise<KeyPair[]> {
-  let raw = '[]';
+export type KeyMappingsLoadStatus = 'ok' | 'empty' | 'corrupt' | 'io_error';
+
+export class KeyMappingsLoadResult {
+  status: KeyMappingsLoadStatus;
+  rows: KeyPair[];
+  errorMessage: string;
+  backupSaved: boolean;
+
+  constructor(
+    status: KeyMappingsLoadStatus,
+    rows: KeyPair[],
+    errorMessage: string = '',
+    backupSaved: boolean = false
+  ) {
+    this.status = status;
+    this.rows = rows;
+    this.errorMessage = errorMessage;
+    this.backupSaved = backupSaved;
+  }
+}
+
+async function backupCorruptKeyMappings(raw: string): Promise<boolean> {
+  if (!raw || raw.trim().length === 0) {
+    return false;
+  }
   try {
-    raw = await PreferencesUtil.get<string>(SETTINGS_KEY, '[]');
+    await PreferencesUtil.put(CORRUPT_BACKUP_KEY, raw);
+    return true;
+  } catch (backupErr) {
+    Logger.warn('KeyMappings', `Failed to back up corrupt mappings: ${(backupErr as Error)?.message ?? backupErr}`);
+    return false;
+  }
+}
+
+export async function loadKeyMappingsResult(): Promise<KeyMappingsLoadResult> {
+  let raw = '';
+  try {
+    raw = await PreferencesUtil.get<string>(SETTINGS_KEY, '');
+  } catch (error) {
+    const message = (error as Error)?.message ?? String(error);
+    Logger.warn('KeyMappings', `loadKeyMappings I/O read failed: ${message}`);
+    ToastQueue.show({ message: '自定义键位映射读取失败，请重试', duration: 2500 });
+    return new KeyMappingsLoadResult('io_error', [], message, false);
+  }
+
+  if (typeof raw !== 'string') {
+    const serialized = String(raw ?? '');
+    const backupSaved = await backupCorruptKeyMappings(serialized);
+    Logger.warn('KeyMappings', `loadKeyMappings: stored value is not a string; backupSaved=${backupSaved}`);
+    ToastQueue.show({
+      message: backupSaved
+        ? '自定义键位映射配置异常，已保留原始备份'
+        : '自定义键位映射配置异常，备份保存失败，已禁止覆盖保存',
+      duration: 2500
+    });
+    return new KeyMappingsLoadResult('corrupt', [], 'stored value is not a string', backupSaved);
+  }
+
+  if (raw.trim().length === 0) {
+    return new KeyMappingsLoadResult('empty', [], '', false);
+  }
+
+  try {
     const parsed = JSON.parse(raw) as Object;
     if (!Array.isArray(parsed)) {
-      if (raw && raw.trim().length > 0) {
-        await PreferencesUtil.put(CORRUPT_BACKUP_KEY, raw).catch(() => {});
-        Logger.warn('KeyMappings', 'loadKeyMappings: stored value is not an array; backed up');
-        ToastQueue.show({ message: '自定义键位映射配置异常，已保留原始备份', duration: 2500 });
-      }
-      return [];
+      const backupSaved = await backupCorruptKeyMappings(raw);
+      Logger.warn('KeyMappings', `loadKeyMappings: stored value is not an array; backupSaved=${backupSaved}`);
+      ToastQueue.show({
+        message: backupSaved
+          ? '自定义键位映射配置异常，已保留原始备份'
+          : '自定义键位映射配置异常，备份保存失败，已禁止覆盖保存',
+        duration: 2500
+      });
+      return new KeyMappingsLoadResult('corrupt', [], 'stored value is not an array', backupSaved);
     }
     const rows = parsed as KeyPair[];
     const seenFrom = new Set<number>();
@@ -61,15 +123,24 @@ export async function loadKeyMappings(): Promise<KeyPair[]> {
         valid.push(new KeyPair(row.from, row.to));
       }
     }
-    return valid;
+    return new KeyMappingsLoadResult('ok', valid, '', false);
   } catch (error) {
-    if (raw && raw.trim().length > 0) {
-      await PreferencesUtil.put(CORRUPT_BACKUP_KEY, raw).catch(() => {});
-    }
-    Logger.warn('KeyMappings', `loadKeyMappings JSON parse failed: ${(error as Error).message}`);
-    ToastQueue.show({ message: '自定义键位映射读取异常，已保留原始备份', duration: 2500 });
-    return [];
+    const message = (error as Error)?.message ?? String(error);
+    const backupSaved = await backupCorruptKeyMappings(raw);
+    Logger.warn('KeyMappings', `loadKeyMappings JSON parse failed: ${message}; backupSaved=${backupSaved}`);
+    ToastQueue.show({
+      message: backupSaved
+        ? '自定义键位映射配置已损坏，已保留原始备份'
+        : '自定义键位映射配置已损坏，备份保存失败，已禁止覆盖保存',
+      duration: 2500
+    });
+    return new KeyMappingsLoadResult('corrupt', [], message, backupSaved);
   }
+}
+
+export async function loadKeyMappings(): Promise<KeyPair[]> {
+  const result = await loadKeyMappingsResult();
+  return result.rows;
 }
 
 export async function saveKeyMappings(rows: KeyPair[]): Promise<void> {

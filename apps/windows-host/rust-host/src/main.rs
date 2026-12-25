@@ -1481,10 +1481,13 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("PiuLink.Host error: {err}");
             if err.downcast_ref::<AlreadyRunningError>().is_some() {
+                if !raw_args.iter().any(|a| a.eq_ignore_ascii_case("--silent")) {
+                    eprintln!("PiuLink.Host error: {err}");
+                }
                 ExitCode::from(EXIT_ALREADY_RUNNING)
             } else {
+                eprintln!("PiuLink.Host error: {err}");
                 ExitCode::FAILURE
             }
         }

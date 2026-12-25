@@ -33,7 +33,7 @@
     <string name="vk_config_not_set">未設定</string>
     <string name="vk_config_key_title">選擇按鍵</string>
     <string name="vk_config_name_title">顯示名稱</string>
-    <string name="vk_config_hold_release">鬆手後釋放</string>
+    <string name="vk_config_hold_release">鬆手時觸發</string>
     <string-array name="vk_direction_names">
         <item>上</item>
         <item>右上</item>

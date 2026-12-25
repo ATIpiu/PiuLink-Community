@@ -192,9 +192,6 @@ fn init_crash_log() {
         OPEN_ALWAYS,
         sddl,
     ) {
-        if sddl.is_some() {
-            let _ = harden_file_admin_system_only(&path);
-        }
         use std::os::windows::io::IntoRawHandle;
         let raw = file.into_raw_handle();
         let prev = CRASH_LOG_HANDLE.swap(raw, Ordering::AcqRel);
@@ -431,7 +428,10 @@ fn prelogin_profile_record_path() -> std::path::PathBuf {
 
 #[cfg(windows)]
 fn write_prelogin_profile_if_changed(record: &Path, content: &str) -> io::Result<bool> {
-    if let Ok(mut f) = open_regular_file_no_reparse(record, FILE_GENERIC_READ, OPEN_EXISTING) {
+    let sddl = is_system_or_elevated_admin().then_some(ADMIN_SYSTEM_FILE_SDDL);
+    if let Ok(mut f) =
+        open_regular_file_no_reparse_with_sddl(record, FILE_GENERIC_READ, OPEN_EXISTING, sddl)
+    {
         use std::io::Read;
         let mut existing = String::new();
         if f.read_to_string(&mut existing).is_ok() && existing == content {
@@ -442,7 +442,6 @@ fn write_prelogin_profile_if_changed(record: &Path, content: &str) -> io::Result
         let base = parent.parent().unwrap_or(parent);
         ensure_programdata_piulink_dir(base, parent)?;
     }
-    let sddl = is_system_or_elevated_admin().then_some(ADMIN_SYSTEM_FILE_SDDL);
     let mut file = open_regular_file_no_reparse_with_sddl(
         record,
         FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -452,10 +451,6 @@ fn write_prelogin_profile_if_changed(record: &Path, content: &str) -> io::Result
     use std::io::Write;
     file.write_all(content.as_bytes())?;
     file.flush()?;
-    drop(file);
-    if sddl.is_some() {
-        let _ = harden_file_admin_system_only(record);
-    }
     Ok(true)
 }
 
@@ -786,10 +781,17 @@ fn open_regular_file_no_reparse_with_sddl(
     } else {
         null()
     };
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    let acl_access = if sddl_str.is_some() {
+        READ_CONTROL | WRITE_DAC
+    } else {
+        0
+    };
     let handle = unsafe {
         CreateFileW(
             w.as_ptr(),
-            desired_access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            desired_access | acl_access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             sa_ptr,
             creation_disposition,
@@ -814,6 +816,11 @@ fn open_regular_file_no_reparse_with_sddl(
             io::ErrorKind::PermissionDenied,
             "refusing hard-linked file target",
         ));
+    }
+    // `CreateFileW` ignores `lpSecurityDescriptor` when opening an already-existing file;
+    // explicitly enforce the protected DACL directly on the verified open file handle.
+    if let Some(sddl) = sddl_str {
+        apply_protected_sddl(owned.as_raw_handle(), sddl)?;
     }
     Ok(std::fs::File::from(owned))
 }

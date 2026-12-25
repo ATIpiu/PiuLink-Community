@@ -311,6 +311,18 @@ pub fn cert_pem_fingerprint_bytes(pem: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Computes the uppercase-hex-compatible SHA-256 of the certificate's SubjectPublicKeyInfo (SPKI),
+/// matching Companion TCP Marker `0x02` and `piulink-device-access-v1` transcripts across all hosts.
+pub fn cert_pem_spki_fingerprint_bytes(pem: &str) -> Option<[u8; 32]> {
+    let certs = certificates_from_pem(pem.as_bytes()).ok()?;
+    let der = certs.first()?;
+    let (_, parsed) = x509_parser::parse_x509_certificate(der.as_ref()).ok()?;
+    let digest = Sha256::digest(parsed.tbs_certificate.subject_pki.raw);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Some(out)
+}
+
 fn cert_fingerprint_hex(pem: &[u8]) -> Result<String> {
     let certs =
         certificates_from_pem(pem).map_err(|_| anyhow::anyhow!("decode PEM cert failed"))?;

@@ -47,6 +47,9 @@ public final class FileTransferClient implements AutoCloseable {
     private final String host;
     private final String deviceId;
     private volatile boolean cancelled;
+    private final Object socketLock = new Object();
+    private final java.util.Set<Socket> inFlightSockets =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private volatile Socket activeSocket;
     private volatile HttpURLConnection activePairing;
     private String token;
@@ -280,6 +283,13 @@ public final class FileTransferClient implements AutoCloseable {
             throw new IOException("文件名或传输授权无效");
         String cleanHost = NetHelper.stripIpv6Zone(host);
         try (Socket socket = openReceiver(cleanHost, operationId)) {
+            synchronized (socketLock) {
+                if (cancelled) {
+                    try { socket.close(); } catch (IOException ignored) { }
+                    throw new InterruptedIOException("传输已取消");
+                }
+                activeSocket = socket;
+            }
             LimeLog.infoEvent("transfer.android.connected", "file-transfer", "connected to file receiver", operationId, LimeLog.fields("port", port));
             socket.setSoTimeout(180000); socket.setTcpNoDelay(true); socket.setKeepAlive(true);
             AtomicLong progress = new AtomicLong(System.nanoTime());
@@ -320,7 +330,9 @@ public final class FileTransferClient implements AutoCloseable {
                 throw error;
             } finally { guard.cancel(false); }
         } finally {
-            activeSocket = null;
+            synchronized (socketLock) {
+                activeSocket = null;
+            }
         }
     }
 
@@ -395,7 +407,13 @@ public final class FileTransferClient implements AutoCloseable {
                         Socket candidate = done.get();
                         if (candidate == null) continue;
                         winner = candidate;
-                        activeSocket = winner;
+                        synchronized (socketLock) {
+                            if (cancelled) {
+                                try { winner.close(); } catch (IOException ignored) { }
+                                throw new InterruptedIOException("传输已取消");
+                            }
+                            activeSocket = winner;
+                        }
                         for (Future<Socket> f : futures) {
                             if (f != done) f.cancel(true);
                         }
@@ -432,22 +450,53 @@ public final class FileTransferClient implements AutoCloseable {
         Network network = NetHelper.getBindableLocalNetworkForAddress(context, address);
         for (;;) {
             Socket transport = new Socket();
-            activeSocket = transport;
+            synchronized (socketLock) {
+                if (cancelled) {
+                    try { transport.close(); } catch (IOException ignored) { }
+                    throw new InterruptedIOException("传输已取消");
+                }
+                inFlightSockets.add(transport);
+            }
+            Socket verified = null;
             try {
                 ensureOpen();
                 if (network != null) network.bindSocket(transport);
                 transport.connect(new InetSocketAddress(address, targetPort), timeout);
                 transport.setSoTimeout(timeout);
-                Socket verified = FileTransferTls.handshake(context, transport,
+                verified = FileTransferTls.handshake(context, transport,
                         java.util.Collections.singletonList(pairedComputer), true);
+                synchronized (socketLock) {
+                    if (cancelled) {
+                        try { verified.close(); } catch (IOException ignored) { }
+                        try { transport.close(); } catch (IOException ignored) { }
+                        throw new InterruptedIOException("传输已取消");
+                    }
+                    inFlightSockets.add(verified);
+                }
                 verified.setSoTimeout(DEFAULT_TRANSFER_SO_TIMEOUT_MS);
                 return verified;
             } catch (Exception failure) {
+                synchronized (socketLock) {
+                    inFlightSockets.remove(transport);
+                    if (verified != null) {
+                        inFlightSockets.remove(verified);
+                    }
+                }
+                if (verified != null) {
+                    try { verified.close(); } catch (IOException ignored) { }
+                }
                 try { transport.close(); } catch (IOException ignored) { }
                 if (network == null || cancelled || (!(failure instanceof SecurityException)
                         && (!(failure instanceof IOException) || !NetHelper.isNetworkBindingDenied(failure)))) throw failure;
                 NetHelper.noteDirectNetworkBindingDenied(network);
                 network = null;
+            } finally {
+                if (verified != null) {
+                    synchronized (socketLock) {
+                        inFlightSockets.remove(transport);
+                        inFlightSockets.remove(verified);
+                    }
+                }
             }
         }
     }
@@ -457,8 +506,22 @@ public final class FileTransferClient implements AutoCloseable {
     }
     @Override public void close() {
         cancelled = true;
-        Socket socket = activeSocket;
-        if (socket != null) try { socket.close(); } catch (IOException ignored) { }
+        Socket currentActive;
+        java.util.List<Socket> pendingSockets;
+        synchronized (socketLock) {
+            currentActive = activeSocket;
+            activeSocket = null;
+            pendingSockets = new java.util.ArrayList<>(inFlightSockets);
+            inFlightSockets.clear();
+        }
+        if (currentActive != null) {
+            try { currentActive.close(); } catch (IOException ignored) { }
+        }
+        for (Socket s : pendingSockets) {
+            if (s != null && s != currentActive) {
+                try { s.close(); } catch (IOException ignored) { }
+            }
+        }
         HttpURLConnection connection = activePairing;
         if (connection != null) connection.disconnect();
     }

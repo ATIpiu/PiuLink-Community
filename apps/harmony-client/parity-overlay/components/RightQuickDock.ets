@@ -158,7 +158,7 @@ export async function loadRightDockItems(): Promise<RightDockItem[]> {
       .filter((item) => {
         if (!item || typeof item.id !== 'string') return false;
         if (item.type === 'function') return typeof item.action === 'string';
-        if (item.type === 'shortcut') return Array.isArray(item.keyCodes) && item.keyCodes.length > 0;
+        if (item.type === 'shortcut') return Array.isArray(item.keyCodes);
         return false;
       })
       .map((item): RightDockItem => ({
@@ -170,6 +170,7 @@ export async function loadRightDockItems(): Promise<RightDockItem[]> {
         icon: typeof item.icon === 'string' ? item.icon : '',
         label: typeof item.label === 'string' ? item.label : '',
       }))
+      .filter((item): boolean => item.type !== 'shortcut' || item.keyCodes.length > 0)
       .slice(0, RIGHT_DOCK_MAX_ITEMS);
     return valid.length > 0 ? valid : defaultRightDockItems();
   } catch {

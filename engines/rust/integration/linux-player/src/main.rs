@@ -9,8 +9,9 @@ use piulink_linux_player::{
     ffmpeg::{probe_ffmpeg, DecodedFrame},
     ipc::{IpcBridge, IpcCommand, TelemetryMessage},
     keymap::{
-        encode_moonlight_key, PlayerHotkey, BUTTON_ACTION_PRESS, BUTTON_LEFT, KEY_ACTION_DOWN,
-        KEY_ACTION_UP, KEY_PREFIX, MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_META, MODIFIER_SHIFT,
+        encode_moonlight_key, PlayerHotkey, BUTTON_ACTION_PRESS, BUTTON_ACTION_RELEASE,
+        BUTTON_LEFT, KEY_ACTION_DOWN, KEY_ACTION_UP, KEY_PREFIX, MODIFIER_ALT, MODIFIER_CTRL,
+        MODIFIER_META, MODIFIER_SHIFT,
     },
     x11::{probe_x11, WindowEvent, X11Window},
     yuv::{
@@ -331,6 +332,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut hovered_action: Option<FloatingBarAction> = None;
     let mut local_press_consumed = false;
     let mut held_keys: std::collections::HashSet<i16> = std::collections::HashSet::new();
+    let mut held_mouse_buttons: std::collections::HashSet<i8> = std::collections::HashSet::new();
     let mut last_cursor_shape = 0i32;
     let pacing_mode = parse_frame_pacing_mode(&cfg.frame_pacing);
     let target_frame_interval = Duration::from_secs_f64(1.0 / f64::from(cfg.fps.max(1)));
@@ -464,6 +466,17 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     }
                     IpcCommand::ToggleViewOnly => {
                         view_only = !view_only;
+                        if let Some(ref mut win) = window {
+                            win.set_view_only(view_only);
+                        }
+                        if view_only {
+                            for vk in held_keys.drain() {
+                                session::send_keyboard_input(vk, KEY_ACTION_UP, 0, 0);
+                            }
+                            for btn in held_mouse_buttons.drain() {
+                                session::send_mouse_button(BUTTON_ACTION_RELEASE, btn);
+                            }
+                        }
                         active_toast = Some((
                             if view_only {
                                 "VIEW-ONLY: ON (INPUT PAUSED)".to_string()
@@ -542,6 +555,9 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     WindowEvent::FocusOut => {
                         for vk in held_keys.drain() {
                             session::send_keyboard_input(vk, KEY_ACTION_UP, 0, 0);
+                        }
+                        for btn in held_mouse_buttons.drain() {
+                            session::send_mouse_button(BUTTON_ACTION_RELEASE, btn);
                         }
                     }
                     WindowEvent::Resized { .. } => {}
@@ -639,8 +655,16 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             local_press_consumed = false;
                             continue;
                         }
-                        if !view_only {
-                            session::send_mouse_button(action, button);
+                        if action == BUTTON_ACTION_PRESS {
+                            if !view_only {
+                                held_mouse_buttons.insert(button);
+                                session::send_mouse_button(action, button);
+                            }
+                        } else {
+                            let was_held = held_mouse_buttons.remove(&button);
+                            if !view_only || was_held {
+                                session::send_mouse_button(action, button);
+                            }
                         }
                     }
                     WindowEvent::MouseAbsolute {

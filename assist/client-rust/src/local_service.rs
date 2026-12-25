@@ -4,7 +4,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -27,6 +28,8 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADER_LINES: usize = 64;
 const MAX_CONCURRENT_CONNS: usize = 8;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x00000001;
 const MOVEFILE_WRITE_THROUGH: u32 = 0x00000008;
 
@@ -37,6 +40,12 @@ extern "system" {
         lpNewFileName: *const u16,
         dwFlags: u32,
     ) -> i32;
+    fn GetFinalPathNameByHandleW(
+        hFile: *mut std::ffi::c_void,
+        lpszFilePath: *mut u16,
+        cchFilePath: u32,
+        dwFlags: u32,
+    ) -> u32;
 }
 
 fn system_root_dir() -> PathBuf {
@@ -612,7 +621,12 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                 }
             }
             let tmp = dest.with_extension(format!("tmp.{:08x}", rand::random::<u32>()));
-            let mut file = match File::create(&tmp) {
+            let mut file = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&tmp)
+            {
                 Ok(f) => f,
                 Err(e) => {
                     let resp = serde_json::json!({ "ok": false, "error": format!("create file failed: {e}") });
@@ -620,6 +634,13 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                     return;
                 }
             };
+            if let Err(msg) = verify_open_handle_within_allowed_roots(&file, false) {
+                drop(file);
+                let _ = fs::remove_file(&tmp);
+                let resp = serde_json::json!({ "ok": false, "error": msg });
+                write_json(&mut stream, 400, &resp.to_string());
+                return;
+            }
             let mut hasher = Sha256::new();
             let mut remaining = content_len;
             let mut buf = [0u8; 64 * 1024];
@@ -657,6 +678,12 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                 return;
             }
             drop(file);
+            if let Err(msg) = verify_replace_destination_safe(&dest) {
+                let _ = fs::remove_file(&tmp);
+                let resp = serde_json::json!({ "ok": false, "error": msg });
+                write_json(&mut stream, 400, &resp.to_string());
+                return;
+            }
             if let Err(e) = atomic_replace_file(&tmp, &dest) {
                 let _ = fs::remove_file(&tmp);
                 let resp = serde_json::json!({ "ok": false, "error": format!("rename failed: {e}") });
@@ -680,7 +707,11 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                     return;
                 }
             };
-            let mut file = match File::open(&src) {
+            let mut file = match OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&src)
+            {
                 Ok(f) => f,
                 Err(e) => {
                     let resp = serde_json::json!({ "ok": false, "error": format!("open failed: {e}") });
@@ -698,6 +729,11 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
             };
             if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 write_json(&mut stream, 400, r#"{"ok":false,"error":"not a regular file"}"#);
+                return;
+            }
+            if let Err(msg) = verify_open_handle_within_allowed_roots(&file, false) {
+                let resp = serde_json::json!({ "ok": false, "error": msg });
+                write_json(&mut stream, 400, &resp.to_string());
                 return;
             }
             let len = meta.len();
@@ -812,9 +848,15 @@ fn allowed_transfer_roots() -> Vec<PathBuf> {
     out
 }
 
+fn normalize_dos_compare_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.to_ascii_lowercase()
+}
+
 fn canonical_path_within_root(path: &Path, root: &Path) -> bool {
-    let p = path.to_string_lossy().to_ascii_lowercase();
-    let r = root.to_string_lossy().to_ascii_lowercase();
+    let p = normalize_dos_compare_path(path);
+    let r = normalize_dos_compare_path(root);
     if p == r {
         return true;
     }
@@ -824,6 +866,78 @@ fn canonical_path_within_root(path: &Path, root: &Path) -> bool {
         format!("{r}\\")
     };
     p.starts_with(&r_slash)
+}
+
+fn final_path_by_handle(file: &File) -> Result<PathBuf, &'static str> {
+    // `VOLUME_NAME_DOS | FILE_NAME_NORMALIZED == 0`
+    let raw_handle = file.as_raw_handle() as *mut std::ffi::c_void;
+    let needed = unsafe { GetFinalPathNameByHandleW(raw_handle, std::ptr::null_mut(), 0, 0) };
+    if needed == 0 || needed > 32768 {
+        return Err("cannot resolve final handle path");
+    }
+    let mut buf = vec![0u16; needed as usize + 2];
+    let written =
+        unsafe { GetFinalPathNameByHandleW(raw_handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+    if written == 0 || written as usize >= buf.len() {
+        return Err("cannot resolve final handle path");
+    }
+    let final_str = String::from_utf16_lossy(&buf[..written as usize]);
+    if final_str.starts_with(r"\\?\UNC\") {
+        return Err("UNC and device paths are not allowed");
+    }
+    Ok(PathBuf::from(final_str))
+}
+
+fn verify_open_handle_within_allowed_roots_against(
+    file: &File,
+    expect_dir: bool,
+    roots: &[PathBuf],
+) -> Result<PathBuf, &'static str> {
+    let meta = file.metadata().map_err(|_| "stat failed")?;
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err("reparse points and symlinks are not allowed");
+    }
+    if expect_dir {
+        if !meta.is_dir() {
+            return Err("invalid destination parent directory");
+        }
+    } else if !meta.is_file() {
+        return Err("not a regular file");
+    }
+    let final_path = final_path_by_handle(file)?;
+    if !roots
+        .iter()
+        .any(|r| canonical_path_within_root(&final_path, r))
+    {
+        return Err("path outside allowed assist transfer directories");
+    }
+    Ok(final_path)
+}
+
+fn verify_open_handle_within_allowed_roots(
+    file: &File,
+    expect_dir: bool,
+) -> Result<PathBuf, &'static str> {
+    let roots = allowed_transfer_roots();
+    verify_open_handle_within_allowed_roots_against(file, expect_dir, &roots)
+}
+
+fn verify_replace_destination_safe(dest: &Path) -> Result<(), &'static str> {
+    let Some(parent) = dest.parent() else {
+        return Err("invalid destination parent directory");
+    };
+    let parent_dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(parent)
+        .map_err(|_| "cannot open destination parent directory")?;
+    verify_open_handle_within_allowed_roots(&parent_dir, true)?;
+    if let Ok(dest_meta) = fs::symlink_metadata(dest) {
+        if dest_meta.is_dir() || (dest_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err("reparse points and symlinks are not allowed");
+        }
+    }
+    Ok(())
 }
 
 fn validate_transfer_path(raw: &str) -> Result<PathBuf, &'static str> {
@@ -977,5 +1091,37 @@ mod tests {
             Some(r"C:\Temp\a.txt")
         );
         assert_eq!(query_param("onlyflag", "path"), None);
+    }
+
+    #[test]
+    fn verify_open_handle_checks_final_resolved_path_against_roots() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink_assist_toctou_{:08x}",
+            rand::random::<u32>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("probe.txt");
+        fs::write(&file_path, b"hello").unwrap();
+
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&file_path)
+            .unwrap();
+        let canon_dir = fs::canonicalize(&dir).unwrap();
+        assert!(verify_open_handle_within_allowed_roots_against(
+            &f,
+            false,
+            std::slice::from_ref(&canon_dir)
+        )
+        .is_ok());
+
+        let unrelated_root = PathBuf::from(r"C:\Program Files\NonExistentAllowedRoot");
+        assert_eq!(
+            verify_open_handle_within_allowed_roots_against(&f, false, &[unrelated_root]),
+            Err("path outside allowed assist transfer directories")
+        );
+        drop(f);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

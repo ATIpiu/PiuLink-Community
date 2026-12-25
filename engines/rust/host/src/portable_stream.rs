@@ -373,47 +373,53 @@ impl PortableStream {
             codec,
             display_id: None,
         })?);
-        let ffmpeg = std::env::var_os("PIULINK_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+        let ffmpeg = platform.media_helper();
         let monitor =
             std::env::var("PIULINK_AUDIO_MONITOR").unwrap_or_else(|_| "@DEFAULT_MONITOR@".into());
-        let capture_audio = ChildGuard(
-            Command::new(ffmpeg)
-                .args([
-                    "-nostdin",
-                    "-loglevel",
-                    "error",
-                    "-f",
-                    "pulse",
-                    "-fragment_size",
-                    &audio_frame_bytes.to_string(),
-                    "-i",
-                    &monitor,
-                    "-map",
-                    "0:a:0",
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    &audio_channels.to_string(),
-                    "-c:a",
-                    "libopus",
-                    "-application",
-                    "lowdelay",
-                    "-vbr",
-                    "off",
-                    "-frame_duration",
-                    &offer.packet_duration.to_string(),
-                    "-b:a",
-                    &format!("{}k", audio_bitrate_bps / 1000),
-                    "-f",
-                    "data",
-                    "-flush_packets",
-                    "1",
-                    "pipe:1",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .spawn()?,
-        );
+        let capture_audio = Command::new(&ffmpeg)
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "pulse",
+                "-fragment_size",
+                &audio_frame_bytes.to_string(),
+                "-i",
+                &monitor,
+                "-map",
+                "0:a:0",
+                "-ar",
+                "48000",
+                "-ac",
+                &audio_channels.to_string(),
+                "-c:a",
+                "libopus",
+                "-application",
+                "lowdelay",
+                "-vbr",
+                "off",
+                "-frame_duration",
+                &offer.packet_duration.to_string(),
+                "-b:a",
+                &format!("{}k", audio_bitrate_bps / 1000),
+                "-f",
+                "data",
+                "-flush_packets",
+                "1",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map(ChildGuard)
+            .map_err(|err| {
+                eprintln!(
+                    "[piulink-portable] WARN: audio capture unavailable ({ffmpeg}): {err}; continuing video-only"
+                );
+                err
+            })
+            .ok();
         let mut pacer = UdpVideoPacer::new();
         let stop = self.stopped.clone();
         let video_control = Arc::clone(&self.control);
@@ -456,30 +462,32 @@ impl PortableStream {
                 Ok(())
             },
         )?);
-        let opus_bytes = audio.opus_bytes;
-        let audio_stop = self.stopped.clone();
-        self.workers.push(start_worker(
-            "piulink-linux-audio",
-            capture_audio,
-            self.audio.take().context("audio socket already consumed")?,
-            self.stopped.clone(),
-            false,
-            move |mut pipe| {
-                move || {
-                    let mut packet = vec![0; opus_bytes];
-                    pipe.read_exact(&mut packet)?;
-                    Ok(Some(packet))
-                }
-            },
-            move |endpoint, peer, bytes| {
-                for packet in audio.packetize(bytes)? {
-                    send_audio_packet_with_retry(&audio_stop, || {
-                        endpoint.socket().send_to(&packet, peer)
-                    })?;
-                }
-                Ok(())
-            },
-        )?);
+        if let Some(capture_audio) = capture_audio {
+            let opus_bytes = audio.opus_bytes;
+            let audio_stop = self.stopped.clone();
+            self.workers.push(start_worker(
+                "piulink-linux-audio",
+                capture_audio,
+                self.audio.take().context("audio socket already consumed")?,
+                self.stopped.clone(),
+                false,
+                move |mut pipe| {
+                    move || {
+                        let mut packet = vec![0; opus_bytes];
+                        pipe.read_exact(&mut packet)?;
+                        Ok(Some(packet))
+                    }
+                },
+                move |endpoint, peer, bytes| {
+                    for packet in audio.packetize(bytes)? {
+                        send_audio_packet_with_retry(&audio_stop, || {
+                            endpoint.socket().send_to(&packet, peer)
+                        })?;
+                    }
+                    Ok(())
+                },
+            )?);
+        }
         self.input_sender
             .send(platform.open_input_sink([offer.width as u32, offer.height as u32]))
             .map_err(|_| anyhow::anyhow!("control channel closed before PLAY"))?;
@@ -585,13 +593,29 @@ where
                         }
                     }
                 })?;
+            let mut sent_any_frame = false;
             let transfer = (|| -> Result<()> {
                 while !stop.load(Ordering::Acquire) {
                     match rx.recv_timeout(Duration::from_millis(40)) {
-                        Ok(bytes) => send(&endpoint, peer, &bytes)?,
+                        Ok(bytes) => {
+                            send(&endpoint, peer, &bytes)?;
+                            sent_any_frame = true;
+                        }
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            anyhow::bail!("encoder output closed")
+                            let exit_info = child
+                                .0
+                                .try_wait()
+                                .ok()
+                                .flatten()
+                                .map(|s| format!("exit={s}"))
+                                .unwrap_or_else(|| "still running/EOF".into());
+                            if !sent_any_frame {
+                                anyhow::bail!(
+                                    "encoder initialization failed before first frame ({exit_info})"
+                                );
+                            }
+                            anyhow::bail!("encoder output closed mid-stream ({exit_info})")
                         }
                     }
                 }

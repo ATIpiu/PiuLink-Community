@@ -171,6 +171,11 @@ impl MacAgentController {
                             if !connected_announced {
                                 drop(guard);
                                 if has_established_remote_tcp(child_pid) {
+                                    let guard = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                    if guard.generation != gen || guard.child.is_none() {
+                                        return;
+                                    }
+                                    drop(guard);
                                     connected_announced = true;
                                     unsafe { piulink_ui_on_connected(gen) };
                                 }

@@ -127,6 +127,7 @@ pub(super) fn authorize_http_route_with_transport(
         | ("POST", "/v1/displays/microphone")
         | ("GET", "/v1/displays/clipboard")
         | ("POST", "/v1/displays/clipboard")
+        | ("POST", "/v1/displays/drag-out")
         | ("GET", "/v1/microphone")
         | ("POST", "/v1/transfer/pair")
         | ("GET", "/v1/transfer/roots")

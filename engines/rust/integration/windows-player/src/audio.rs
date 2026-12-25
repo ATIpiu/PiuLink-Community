@@ -1122,7 +1122,6 @@ fn open_output_with_notice(
 ) -> (Option<Output>, Instant) {
     match Output::open(channels) {
         Ok(out) => {
-            reopen_backoff.reset();
             if out.downmix_to_stereo {
                 eprintln!(
                     "[piulink-windows-player] WASAPI {}-channel init fell back to stereo downmix",
@@ -1250,6 +1249,7 @@ fn run_render_loop(
             match write_result {
                 Ok(true) => {
                     write_backoff.record_frame_written();
+                    reopen_backoff.reset();
                 }
                 Ok(false) => {}
                 Err(err) if err.code() == AUDCLNT_E_DEVICE_INVALIDATED => {

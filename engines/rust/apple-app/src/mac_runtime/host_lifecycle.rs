@@ -355,7 +355,9 @@ impl MacRuntime {
             };
         }
         if let Ok(out) = run_bounded_cmd(&self.paths.microphone_bin, &["--list"], Duration::from_secs(3)) {
-            state.live_stream.mic_available = true;
+            // macOS client microphone uplink is not implemented yet; keep live_stream.mic_available
+            // aligned with MacStreamBar.mm so MatteWorkspace does not enable an unsupported toggle.
+            state.live_stream.mic_available = false;
             state.host_settings.microphone_status = if out.trim().starts_with('[') {
                 "就绪".into()
             } else {

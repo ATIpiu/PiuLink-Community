@@ -130,6 +130,14 @@ pub struct VirtualDeviceInstallState {
     pub microphone_phase: Option<String>,
     #[serde(default)]
     pub speaker_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microphone_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     pub saved_audio_snapshot: Option<SavedAudioSnapshot>,
     pub last_action: Option<String>,
     pub updated_at: Option<String>,
@@ -272,6 +280,46 @@ impl VirtualDeviceManager {
         }
     }
 
+    fn save_state_with_machine_mirror(
+        &self,
+        state: &VirtualDeviceInstallState,
+        mirror_programdata: bool,
+    ) -> Result<()> {
+        self.save_state(state)?;
+        #[cfg(windows)]
+        if mirror_programdata {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if let Some(pd) = std::env::var_os("ProgramData").map(PathBuf::from) {
+                let dir = pd.join("PiuLink");
+                let pd_safe = fs::symlink_metadata(&pd)
+                    .is_ok_and(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0);
+                if pd_safe {
+                    let _ = fs::create_dir_all(&dir);
+                    let dir_safe = fs::symlink_metadata(&dir).is_ok_and(|m| {
+                        m.is_dir() && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                    });
+                    let target = dir.join("virtual-devices-state.json");
+                    let target_safe = match fs::symlink_metadata(&target) {
+                        Ok(m) => {
+                            m.is_file()
+                                && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                        }
+                        Err(_) => true,
+                    };
+                    if dir_safe && target_safe && target != self.state_path {
+                        if let Ok(bytes) = serde_json::to_vec_pretty(state) {
+                            let _ = atomic_write(&target, &bytes);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = mirror_programdata;
+        Ok(())
+    }
+
     /// Handles `--msi-{install|rollback|commit}-{display|microphone|speaker}` with deterministic state transitions.
     pub fn handle_msi_action(&self, action: MsiDeviceAction) -> Result<VirtualDeviceInstallState> {
         self.handle_msi_action_with_os(action, false)
@@ -283,43 +331,84 @@ impl VirtualDeviceManager {
         action: MsiDeviceAction,
         real_os: bool,
     ) -> Result<VirtualDeviceInstallState> {
-        if real_os {
-            self.execute_real_msi_driver_action(action)?;
-        }
         let mut state = self.load_state();
         let now = now_rfc3339();
+        if real_os {
+            if let Err(err) = self.execute_real_msi_driver_action(action) {
+                let err_msg = format!("{}: {err:#}", action.flag_name());
+                match action {
+                    MsiDeviceAction::InstallDisplay
+                    | MsiDeviceAction::RollbackDisplay
+                    | MsiDeviceAction::CommitDisplay => {
+                        state.display_phase = Some("failed".to_string());
+                        state.display_error = Some(err_msg.clone());
+                    }
+                    MsiDeviceAction::InstallMicrophone
+                    | MsiDeviceAction::RollbackMicrophone
+                    | MsiDeviceAction::CommitMicrophone => {
+                        state.microphone_phase = Some("failed".to_string());
+                        state.microphone_error = Some(err_msg.clone());
+                    }
+                    MsiDeviceAction::InstallSpeaker
+                    | MsiDeviceAction::RollbackSpeaker
+                    | MsiDeviceAction::CommitSpeaker => {
+                        state.speaker_phase = Some("failed".to_string());
+                        state.speaker_error = Some(err_msg.clone());
+                    }
+                }
+                state.last_error = Some(err_msg);
+                state.last_action = Some(action.flag_name().to_string());
+                state.updated_at = Some(now);
+                let _ = self.save_state_with_machine_mirror(&state, true);
+                return Err(err);
+            }
+        }
         match action {
             MsiDeviceAction::InstallDisplay => {
                 state.display_phase = Some("installed".to_string());
+                state.display_error = None;
             }
             MsiDeviceAction::RollbackDisplay => {
                 state.display_phase = Some("rolled-back".to_string());
+                state.display_error = None;
             }
             MsiDeviceAction::CommitDisplay => {
                 state.display_phase = Some("committed".to_string());
+                state.display_error = None;
             }
             MsiDeviceAction::InstallMicrophone => {
                 state.microphone_phase = Some("installed".to_string());
+                state.microphone_error = None;
             }
             MsiDeviceAction::RollbackMicrophone => {
                 state.microphone_phase = Some("rolled-back".to_string());
+                state.microphone_error = None;
             }
             MsiDeviceAction::CommitMicrophone => {
                 state.microphone_phase = Some("committed".to_string());
+                state.microphone_error = None;
             }
             MsiDeviceAction::InstallSpeaker => {
                 state.speaker_phase = Some("installed".to_string());
+                state.speaker_error = None;
             }
             MsiDeviceAction::RollbackSpeaker => {
                 state.speaker_phase = Some("rolled-back".to_string());
+                state.speaker_error = None;
             }
             MsiDeviceAction::CommitSpeaker => {
                 state.speaker_phase = Some("committed".to_string());
+                state.speaker_error = None;
             }
         }
+        state.last_error = state
+            .display_error
+            .clone()
+            .or_else(|| state.microphone_error.clone())
+            .or_else(|| state.speaker_error.clone());
         state.last_action = Some(action.flag_name().to_string());
         state.updated_at = Some(now);
-        self.save_state(&state)?;
+        self.save_state_with_machine_mirror(&state, real_os)?;
         Ok(state)
     }
 

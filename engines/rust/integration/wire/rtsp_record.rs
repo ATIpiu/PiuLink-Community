@@ -65,7 +65,7 @@ pub fn open_checked_with_seq(
     Ok(seq)
 }
 
-pub(crate) fn open_checked_inner(key: &[u8], host: bool, msg: &mut [u8]) -> Result<u32, OpenError> {
+pub fn open_checked_inner(key: &[u8], host: bool, msg: &mut [u8]) -> Result<u32, OpenError> {
     if msg.len() <= HEADER {
         return Err(OpenError::ShortHeader);
     }

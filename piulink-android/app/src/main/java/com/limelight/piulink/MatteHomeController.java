@@ -117,6 +117,7 @@ public final class MatteHomeController {
     private String activePairingJson;
     private volatile boolean noticesInFlight;
     private long lastNoticesFetchMs;
+    private static final boolean PHONE_HOST_BRIDGE_ENABLED = false;
     private volatile String lastAnnouncementsJson = "[]";
     private volatile String lastUpdateJson = "null";
     private final com.limelight.piulink.host.PhoneHostService.StatusListener phoneHostListener = snapshot -> pushPhoneHostState(snapshot);
@@ -177,8 +178,10 @@ public final class MatteHomeController {
                 pushAnnouncements(lastAnnouncementsJson);
                 pushUpdateAvailable(lastUpdateJson);
                 refreshNoticesAsync(false);
-                com.limelight.piulink.host.PhoneHostService.addStatusListener(phoneHostListener);
-                pushPhoneHostState(com.limelight.piulink.host.PhoneHostService.getLatestSnapshot());
+                if (PHONE_HOST_BRIDGE_ENABLED) {
+                    com.limelight.piulink.host.PhoneHostService.addStatusListener(phoneHostListener);
+                    pushPhoneHostState(com.limelight.piulink.host.PhoneHostService.getLatestSnapshot());
+                }
                 java.util.List<String> queued;
                 synchronized (pendingJsScripts) {
                     queued = new java.util.ArrayList<>(pendingJsScripts);
@@ -264,6 +267,9 @@ public final class MatteHomeController {
     }
 
     private void pushPhoneHostState(com.limelight.piulink.host.PhoneHostService.HostSnapshot snap) {
+        if (!PHONE_HOST_BRIDGE_ENABLED) {
+            return;
+        }
         try {
             JSONObject obj = new JSONObject();
             boolean running = snap != null && snap.running;
@@ -787,6 +793,10 @@ public final class MatteHomeController {
 
         @JavascriptInterface
         public void openPhoneHost() {
+            if (!PHONE_HOST_BRIDGE_ENABLED) {
+                LimeLog.warning("MatteHomeController.openPhoneHost blocked: PhoneHost UI disabled");
+                return;
+            }
             runOnUi(() -> {
                 Intent intent = new Intent(activity, com.limelight.piulink.host.PhoneHostActivity.class);
                 activity.startActivity(intent);
@@ -795,6 +805,10 @@ public final class MatteHomeController {
 
         @JavascriptInterface
         public void togglePhoneHost(boolean enable) {
+            if (!PHONE_HOST_BRIDGE_ENABLED) {
+                LimeLog.warning("MatteHomeController.togglePhoneHost blocked: PhoneHost UI disabled");
+                return;
+            }
             runOnUi(() -> {
                 if (enable) {
                     String name = com.limelight.piulink.host.PhoneHostService.getSavedDeviceName(activity);
@@ -808,6 +822,9 @@ public final class MatteHomeController {
 
         @JavascriptInterface
         public void copyPhoneHostAddress() {
+            if (!PHONE_HOST_BRIDGE_ENABLED) {
+                return;
+            }
             appsExecutor.execute(() -> {
                 String ip = "127.0.0.1";
                 int port = com.limelight.piulink.host.PhoneHostService.getSavedBasePort(activity);
@@ -833,6 +850,9 @@ public final class MatteHomeController {
 
         @JavascriptInterface
         public void togglePhoneHostInvite() {
+            if (!PHONE_HOST_BRIDGE_ENABLED) {
+                return;
+            }
             appsExecutor.execute(() -> {
                 try {
                     JSONObject cur = new JSONObject(com.limelight.piulink.host.HostNativeBridge.updateInvite("status", ""));
@@ -860,6 +880,9 @@ public final class MatteHomeController {
 
         @JavascriptInterface
         public void submitPhoneHostPin(String pin) {
+            if (!PHONE_HOST_BRIDGE_ENABLED) {
+                return;
+            }
             appsExecutor.execute(() -> {
                 com.limelight.piulink.host.HostNativeBridge.submitPin(pin != null ? pin.trim() : "");
                 runOnUi(() -> pushPhoneHostState(com.limelight.piulink.host.PhoneHostService.getLatestSnapshot()));
@@ -868,6 +891,9 @@ public final class MatteHomeController {
 
         @JavascriptInterface
         public void cancelPhoneHostPin() {
+            if (!PHONE_HOST_BRIDGE_ENABLED) {
+                return;
+            }
             appsExecutor.execute(() -> {
                 com.limelight.piulink.host.HostNativeBridge.cancelPin();
                 runOnUi(() -> pushPhoneHostState(com.limelight.piulink.host.PhoneHostService.getLatestSnapshot()));
@@ -876,6 +902,9 @@ public final class MatteHomeController {
 
         @JavascriptInterface
         public void decidePhoneHostApproval(boolean allow) {
+            if (!PHONE_HOST_BRIDGE_ENABLED) {
+                return;
+            }
             appsExecutor.execute(() -> {
                 com.limelight.piulink.host.HostNativeBridge.decideApproval(allow);
                 runOnUi(() -> pushPhoneHostState(com.limelight.piulink.host.PhoneHostService.getLatestSnapshot()));
@@ -1091,6 +1120,8 @@ public final class MatteHomeController {
             if (key == null || val == null) return;
             SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
             SharedPreferences.Editor editor = prefs.edit();
+            boolean displaySettingChanged = false;
+            String previousDisplayRevision = PreferenceConfiguration.displaySettingsRevision(activity);
             switch (key) {
                 case PREF_DISPLAY_THEME:
                     if ("light".equals(val) || "dark".equals(val) || "system".equals(val)) {
@@ -1128,6 +1159,7 @@ public final class MatteHomeController {
                     editor.putString(key, trimmed);
                     val = trimmed;
                     PreferenceConfiguration.noteDisplaySettingsChanged(activity);
+                    displaySettingChanged = true;
                     break;
                 }
                 case "list_fps": {
@@ -1147,6 +1179,7 @@ public final class MatteHomeController {
                     editor.putString(key, trimmed);
                     val = trimmed;
                     PreferenceConfiguration.noteDisplaySettingsChanged(activity);
+                    displaySettingChanged = true;
                     break;
                 }
                 case "video_format":
@@ -1157,6 +1190,7 @@ public final class MatteHomeController {
                     }
                     editor.putString(key, val);
                     PreferenceConfiguration.noteDisplaySettingsChanged(activity);
+                    displaySettingChanged = true;
                     break;
                 case "seekbar_bitrate_kbps":
                     try {
@@ -1197,6 +1231,7 @@ public final class MatteHomeController {
                 case "checkbox_smart_display":
                     editor.putBoolean(key, Boolean.parseBoolean(val));
                     PreferenceConfiguration.noteDisplaySettingsChanged(activity);
+                    displaySettingChanged = true;
                     break;
                 case "checkbox_touchscreen_trackpad": {
                     boolean enabled = Boolean.parseBoolean(val);
@@ -1258,6 +1293,9 @@ public final class MatteHomeController {
                     else if (previousValue instanceof String) revert.putString(key, (String) previousValue);
                     else revert.remove(key);
                     revert.apply();
+                    if (displaySettingChanged) {
+                        PreferenceConfiguration.restoreDisplaySettingsRevision(activity, previousDisplayRevision);
+                    }
                     reloadSettings();
                 }
             }

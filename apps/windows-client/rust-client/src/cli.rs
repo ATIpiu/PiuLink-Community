@@ -1112,12 +1112,74 @@ fn hud_latest_summary(record: &serde_json::Value) -> serde_json::Value {
 }
 
 fn read_hud_log_file(path: &std::path::Path, max_lines: usize) -> HudLogData {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(_) => {
+            return HudLogData {
+                exists: false,
+                records: Vec::new(),
+                latest: None,
+            };
+        }
+    };
+    let file_len = match file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(_) => {
+            return HudLogData {
+                exists: false,
+                records: Vec::new(),
+                latest: None,
+            };
+        }
+    };
+    if max_lines == 0 || file_len == 0 {
         return HudLogData {
-            exists: false,
+            exists: true,
             records: Vec::new(),
             latest: None,
         };
+    }
+
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const MAX_HUD_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+    let mut window = (max_lines.saturating_mul(1024)).clamp(64 * 1024, MAX_HUD_TAIL_BYTES as usize) as u64;
+    let content = loop {
+        let offset = file_len.saturating_sub(window);
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            return HudLogData {
+                exists: true,
+                records: Vec::new(),
+                latest: None,
+            };
+        }
+        let read_len = (file_len - offset) as usize;
+        let mut buf = Vec::with_capacity(read_len);
+        if (&mut file).take(read_len as u64).read_to_end(&mut buf).is_err() {
+            return HudLogData {
+                exists: true,
+                records: Vec::new(),
+                latest: None,
+            };
+        }
+        let slice = if offset > 0 {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(pos) => &buf[pos + 1..],
+                None => &[][..],
+            }
+        } else {
+            buf.as_slice()
+        };
+        let non_empty_lines = slice
+            .split(|&b| b == b'\n')
+            .filter(|line| line.iter().any(|b| !b.is_ascii_whitespace()))
+            .count();
+        if non_empty_lines >= max_lines || offset == 0 || window >= MAX_HUD_TAIL_BYTES {
+            break String::from_utf8_lossy(slice).into_owned();
+        }
+        window = (window.saturating_mul(2)).min(MAX_HUD_TAIL_BYTES);
     };
     let tail: Vec<&str> = content
         .lines()
@@ -1645,6 +1707,24 @@ mod tests {
         assert_eq!(latest["host_encode_ms"], 1.8);
         assert_eq!(latest["avg_decode_ms"], 1.1);
         assert_eq!(latest["queue_render_ms"], 0.5);
+
+        // Large file (> 128 KiB) exercises the tail-seek reader without reading from byte 0.
+        let large_file = dir.join("stream-hud-large.jsonl");
+        let mut large = String::with_capacity(180 * 1024);
+        for i in 1..=900u64 {
+            large.push_str(&format!(
+                "{{\"ts_ms\":{},\"width\":2560,\"height\":1440,\"codec\":\"AV1\",\"received_fps\":60.0,\"rendered_fps\":60.0,\"bitrate_mbps\":25.0,\"rtt_ms\":3,\"host_encode_ms\":1.5,\"avg_decode_ms\":0.9,\"queue_render_ms\":0.4,\"pad\":\"{}\"}}\n",
+                i * 1000,
+                "x".repeat(80)
+            ));
+        }
+        std::fs::write(&large_file, large).unwrap();
+        let tail_data = read_hud_log_file(&large_file, 15);
+        assert!(tail_data.exists);
+        assert_eq!(tail_data.records.len(), 15);
+        assert_eq!(tail_data.records.first().unwrap()["ts_ms"], 886_000);
+        assert_eq!(tail_data.records.last().unwrap()["ts_ms"], 900_000);
+        assert_eq!(tail_data.latest.unwrap()["ts_ms"], 900_000);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

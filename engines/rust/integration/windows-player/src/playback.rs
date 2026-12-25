@@ -9,7 +9,7 @@ use crate::{
 use std::{
     collections::VecDeque,
     io,
-    net::UdpSocket,
+    net::{SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicU8, Ordering},
         mpsc, Arc,
@@ -1759,41 +1759,85 @@ fn wait_udp_readable(_socket: &UdpSocket, timeout: Duration) {
 
 struct MediaSocket {
     socket: UdpSocket,
+    peer: SocketAddr,
     payload: Option<[u8; 16]>,
     sequence: u32,
 }
 
 impl MediaSocket {
-    fn open(channel: Channel) -> io::Result<Self> {
-        let socket = UdpSocket::bind(wildcard(channel.peer))?;
+    fn bind_connected(peer: SocketAddr) -> io::Result<UdpSocket> {
+        let peer = crate::control::canonical_socket_addr(peer);
+        let socket = UdpSocket::bind(wildcard(peer))?;
         // Windows defaults UDP SO_RCVBUF to 64 KiB, which overflows on LAN IDR bursts
         // while the playback loop is decoding/presenting a frame.
         set_udp_recv_buffer(&socket, 4 * 1024 * 1024);
-        socket.connect(channel.peer)?;
+        socket.connect(peer)?;
         // Keep the socket permanently nonblocking and use select() when idle.
         // Avoids per-burst FIONBIO/SO_RCVTIMEO toggling, which can trigger
         // Winsock ERROR_IO_PENDING (os error 997) under Windows LSP/WFP drivers.
         socket.set_nonblocking(true)?;
+        Ok(socket)
+    }
+
+    fn open(channel: Channel) -> io::Result<Self> {
+        let peer = crate::control::canonical_socket_addr(channel.peer);
+        let socket = Self::bind_connected(peer)?;
         Ok(Self {
             socket,
+            peer,
             payload: channel.ping,
             sequence: 0,
         })
     }
 
-    fn ping(&mut self) -> io::Result<()> {
-        let result = if let Some(payload) = self.payload {
-            self.sequence = self.sequence.wrapping_add(1);
+    fn rebind_after_invalidation(&mut self) -> io::Result<()> {
+        let fresh = Self::bind_connected(self.peer).map_err(|err| {
+            if err.raw_os_error() == Some(10022) {
+                io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    format!("Media UDP socket invalidated during network transition ({err})"),
+                )
+            } else {
+                err
+            }
+        })?;
+        self.socket = fresh;
+        Ok(())
+    }
+
+    fn send_ping_datagram(&self, seq: u32) -> io::Result<usize> {
+        if let Some(payload) = self.payload {
             let mut ping = [0; 20];
             ping[..16].copy_from_slice(&payload);
-            ping[16..].copy_from_slice(&self.sequence.to_be_bytes());
+            ping[16..].copy_from_slice(&seq.to_be_bytes());
             self.socket.send(&ping)
         } else {
             self.socket.send(b"PING")
+        }
+    }
+
+    fn ping(&mut self) -> io::Result<()> {
+        let seq = if self.payload.is_some() {
+            self.sequence = self.sequence.wrapping_add(1);
+            self.sequence
+        } else {
+            0
         };
-        match result {
+        match self.send_ping_datagram(seq) {
             Ok(_) => Ok(()),
             Err(error) if is_transient_media_udp_error(&error) => Ok(()),
+            Err(error) if error.raw_os_error() == Some(10022) => {
+                self.rebind_after_invalidation()?;
+                match self.send_ping_datagram(seq) {
+                    Ok(_) => Ok(()),
+                    Err(err) if is_transient_media_udp_error(&err) => Ok(()),
+                    Err(err) if err.raw_os_error() == Some(10022) => Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!("Media UDP send failed after rebind ({err})"),
+                    )),
+                    Err(err) => Err(err),
+                }
+            }
             Err(error) => Err(error),
         }
     }
@@ -1802,11 +1846,15 @@ impl MediaSocket {
         wait_udp_readable(&self.socket, timeout);
     }
 
-    fn receive(&self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+    fn receive(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
         match self.socket.recv(buffer) {
             Ok(0) => Ok(None),
             Ok(size) => Ok(Some(size)),
             Err(error) if is_transient_media_udp_error(&error) => Ok(None),
+            Err(error) if error.raw_os_error() == Some(10022) => {
+                self.rebind_after_invalidation()?;
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }

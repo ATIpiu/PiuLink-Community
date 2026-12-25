@@ -347,12 +347,23 @@ public final class RemoteFileBrowserClient {
         File f = new File(dir, name);
         if (!f.exists()) return f;
         int dot = name.lastIndexOf('.');
-        String stem = dot > 0 ? name.substring(0, dot) : name;
-        String ext = dot > 0 ? name.substring(dot) : "";
+        String stem = (dot > 0 && dot < name.length() - 1) ? name.substring(0, dot) : name;
+        String ext = (dot > 0 && dot < name.length() - 1) ? name.substring(dot) : "";
+        int extBytes = ext.getBytes(StandardCharsets.UTF_8).length;
+        if (extBytes > 32 || extBytes >= 240) {
+            stem = name;
+            ext = "";
+            extBytes = 0;
+        }
         for (int i = 2; i < 1000; i++) {
-            File next = new File(dir, stem + " (" + i + ")" + ext);
+            String suffix = " (" + i + ")";
+            int maxStemBytes = Math.max(1, 255 - extBytes - suffix.getBytes(StandardCharsets.UTF_8).length);
+            String candidate = truncateUtf8Filename(stem, maxStemBytes) + suffix + ext;
+            File next = new File(dir, candidate);
             if (!next.exists()) return next;
         }
-        return new File(dir, stem + "_" + System.currentTimeMillis() + ext);
+        String tsSuffix = "_" + System.currentTimeMillis();
+        int maxStemBytes = Math.max(1, 255 - extBytes - tsSuffix.getBytes(StandardCharsets.UTF_8).length);
+        return new File(dir, truncateUtf8Filename(stem, maxStemBytes) + tsSuffix + ext);
     }
 }

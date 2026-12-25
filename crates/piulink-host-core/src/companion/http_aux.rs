@@ -546,6 +546,17 @@ pub(super) fn handle_displays_clipboard_route<S: TerminalHttpStream>(
             None
         };
 
+        let os_files = if ctx.allow_os_clipboard && ctx.clipboard_reader.is_none() {
+            let raw = read_os_clipboard_files();
+            if raw.is_empty() {
+                Vec::new()
+            } else {
+                super::http_files::authorize_clipboard_files(ctx, &raw)
+            }
+        } else {
+            Vec::new()
+        };
+
         let mut available = true;
         let mut privacy_blocked = false;
         let _current_seq = {
@@ -560,14 +571,28 @@ pub(super) fn handle_displays_clipboard_route<S: TerminalHttpStream>(
                     }
                     Ok(ClipboardReadOutcome::Text(os_text)) => {
                         let filtered = os_text.filter(|t| is_valid_clipboard_text(t));
-                        if filtered != state.text {
+                        let text_changed = filtered != state.text;
+                        let files_changed =
+                            ctx.allow_os_clipboard && ctx.clipboard_reader.is_none() && os_files != state.files;
+                        if text_changed || files_changed {
                             state.text = filtered;
+                            if ctx.allow_os_clipboard && ctx.clipboard_reader.is_none() {
+                                state.files = os_files;
+                            }
                             state.sequence = state.sequence.saturating_add(1).max(1);
                             state.updated_at = utc_rfc3339_plus_secs(0);
                         }
                     }
                     Err(_) => {
-                        available = false;
+                        if !os_files.is_empty() {
+                            if os_files != state.files {
+                                state.files = os_files;
+                                state.sequence = state.sequence.saturating_add(1).max(1);
+                                state.updated_at = utc_rfc3339_plus_secs(0);
+                            }
+                        } else {
+                            available = false;
+                        }
                     }
                 }
             }
@@ -659,6 +684,11 @@ pub(super) fn handle_displays_clipboard_route<S: TerminalHttpStream>(
         } else {
             state.text.as_deref()
         };
+        let response_files: &[ClipboardFileEntry] = if privacy_blocked {
+            &[]
+        } else {
+            &state.files
+        };
         write_json_response(
             reader.into_inner(),
             200,
@@ -670,9 +700,61 @@ pub(super) fn handle_displays_clipboard_route<S: TerminalHttpStream>(
                 "privacyBlocked": privacy_blocked,
                 "sequence": state.sequence,
                 "text": response_text,
+                "files": response_files,
                 "updatedAt": state.updated_at,
             }),
         )
+}
+
+pub(super) fn handle_displays_drag_out_route<S: TerminalHttpStream>(
+    ctx: &CompanionContext,
+    mut reader: BufReader<&mut S>,
+    content_length: usize,
+    paired_tls: bool,
+    peer_fp: Option<&str>,
+) -> std::io::Result<()> {
+    if !paired_tls {
+        return write_json_response(
+            reader.into_inner(),
+            403,
+            &serde_json::json!({"error": "paired_tls_required"}),
+        );
+    }
+    if !super::http_files::is_permanently_trusted_peer(ctx, peer_fp) {
+        return write_json_response(
+            reader.into_inner(),
+            403,
+            &serde_json::json!({"error": "permanent_trust_required"}),
+        );
+    }
+    if content_length > 0 && content_length <= MAX_HTTP_BODY_BYTES {
+        let mut discard = vec![0u8; content_length];
+        let _ = reader.read_exact(&mut discard);
+    }
+    let files = if ctx.allow_os_clipboard {
+        trigger_remote_drag_out_copy();
+        let mut collected = Vec::new();
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let raw = read_os_clipboard_files();
+            if !raw.is_empty() {
+                collected = super::http_files::authorize_clipboard_files(ctx, &raw);
+                if !collected.is_empty() {
+                    break;
+                }
+            }
+        }
+        collected
+    } else {
+        Vec::new()
+    };
+    write_json_response(
+        reader.into_inner(),
+        200,
+        &serde_json::json!({
+            "files": files,
+        }),
+    )
 }
 
 pub(super) fn handle_microphone_route<S: TerminalHttpStream>(

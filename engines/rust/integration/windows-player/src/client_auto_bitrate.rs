@@ -204,6 +204,7 @@ pub struct AutoBitrate {
     healthy: u32,
     last_sample_ms: Option<u64>,
     last_change_ms: Option<u64>,
+    last_unacked_ms: Option<u64>,
     last_probe_ms: Option<u64>,
     recovery_backoff: u32,
     qos_ceiling: Option<u32>,
@@ -259,6 +260,7 @@ impl AutoBitrate {
             healthy: 0,
             last_sample_ms: None,
             last_change_ms: None,
+            last_unacked_ms: None,
             last_probe_ms: None,
             recovery_backoff: 0,
             qos_ceiling: None,
@@ -368,9 +370,12 @@ impl AutoBitrate {
                 self.last_probe_ms = Some(now_ms);
             }
             // A changed acknowledgement is authoritative even when the encoder
-            // chose a different rate. A stale one must not freeze the policy.
+            // chose a different rate. A stale one must not freeze the policy,
+            // though an unresponsive Host still gets one cooldown pause before
+            // resending another unacknowledged command.
             self.pending = None;
             self.last_change_ms = Some(now_ms);
+            self.last_unacked_ms = waiting.then_some(now_ms);
             self.pressure.clear();
             self.healthy = 0;
         }
@@ -438,14 +443,23 @@ impl AutoBitrate {
             let failed_probe = self
                 .last_probe_ms
                 .is_some_and(|probe| now_ms - probe < PROBE_FAILURE_MS);
-            if self
-                .last_change_ms
-                .is_some_and(|last| now_ms.saturating_sub(last) < DOWNGRADE_COOLDOWN_MS)
-                && !(failed_probe || qos_policer_hit)
+            let unacked_cooldown = self
+                .last_unacked_ms
+                .is_some_and(|last| now_ms.saturating_sub(last) < DOWNGRADE_COOLDOWN_MS);
+            if unacked_cooldown
+                || (self
+                    .last_change_ms
+                    .is_some_and(|last| now_ms.saturating_sub(last) < DOWNGRADE_COOLDOWN_MS)
+                    && !(emergency || failed_probe))
             {
                 return 0;
             }
-            let floor = (self.initial / 2).clamp(MIN_KBPS, SAFE_FLOOR_KBPS);
+            let standard_floor = (self.initial / 2).clamp(MIN_KBPS, SAFE_FLOOR_KBPS);
+            let floor = if emergency && acknowledged <= standard_floor {
+                MIN_KBPS
+            } else {
+                standard_floor
+            };
             let (downgrade_num, downgrade_den) = self.preference.downgrade_factor();
             let mut next = if emergency {
                 (acknowledged / 4).min(10_000).max(floor.min(acknowledged))
@@ -1097,5 +1111,18 @@ mod tests {
             }
         }
         assert_eq!(recovered, 2_203);
+    }
+
+    #[test]
+    fn emergency_decode_overload_bypasses_cooldown_and_steps_below_safe_floor_when_sustained() {
+        let mut state = AutoBitrate::new(45_000, 45_000, 60).unwrap();
+        // t=0: severe decode backlog (40ms decode, 5 fps) immediately cuts 45 Mbps -> 10 Mbps.
+        assert_eq!(sample(&mut state, 0, 45_000, 5.0, 0.0, 0.0, 40.0, 2.0), 10_000);
+        // t=1s (inside 5s DOWNGRADE_COOLDOWN_MS): Host ACKed 10 Mbps, but decode is STILL 40ms.
+        // Emergency bypasses cooldown and cuts to standard_floor (8_000 kbps).
+        assert_eq!(sample(&mut state, 1_000, 10_000, 5.0, 0.0, 0.0, 40.0, 2.0), 8_000);
+        // t=2s (still inside cooldown): Host ACKed 8 Mbps, decode is STILL severely overloaded.
+        // Sustained emergency at/below standard_floor drops floor to MIN_KBPS -> 2_000 kbps.
+        assert_eq!(sample(&mut state, 2_000, 8_000, 5.0, 0.0, 0.0, 40.0, 2.0), 2_000);
     }
 }

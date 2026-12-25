@@ -26,7 +26,7 @@ const CLEANUP_INTERVAL_SECS: u64 = 15 * 60;
 const BREADCRUMB_CAP: usize = 128;
 const MAX_RECENT_EVENTS: usize = 48;
 const DIAGNOSTIC_EVENTS: &str = include_str!("../../../../../services/diagnostics/events.txt");
-const ENDPOINT: &str = "https://47.93.41.226:8443/piulink/v1/diagnostics";
+const ENDPOINT: &str = "https://piulink.atipiu.org:8443/piulink/v1/diagnostics";
 const MIN_VALID_TIMESTAMP: i64 = 946_684_800;
 const MAX_VALID_TIMESTAMP: i64 = 4_102_444_800;
 const MAX_EVENTS: usize = 96;
@@ -121,58 +121,66 @@ fn event_log_level(code: &str) -> &'static str {
 }
 
 fn record_inner(code: &str, detail: &str) -> Result<(), String> {
-    let directory = directory()?;
-    create_log_directory(&directory)?;
-    let now = OffsetDateTime::now_utc();
-    let stem = format!(
-        "piulink-client-{:04}{:02}{:02}-rust",
-        now.year(),
-        u8::from(now.month()),
-        now.day()
-    );
-    let timestamp = now.format(&Rfc3339).map_err(|_| "无法格式化日志时间。")?;
-    let trimmed = detail.trim();
-    let bounded_detail: String = trimmed.chars().take(1024).collect();
-    push_breadcrumb(now.unix_timestamp(), code, &bounded_detail);
-    let mut obj = serde_json::json!({
-        "ts": timestamp,
-        "level": event_log_level(code),
-        "event": code,
-        "module": "native-client"
-    });
-    if !bounded_detail.is_empty() {
-        obj["detail"] = serde_json::Value::String(bounded_detail);
+    #[cfg(test)]
+    {
+        let _ = (code, detail);
+        return Ok(());
     }
-    let row = obj.to_string() + "\r\n";
-    let mut rotated = false;
-    for segment in 0..32 {
-        let path = directory.join(format!("{stem}-{segment:02}.jsonl"));
-        if fs::symlink_metadata(&path).is_ok_and(|metadata| !plain(&metadata)) {
-            continue;
+    #[cfg(not(test))]
+    {
+        let directory = directory()?;
+        create_log_directory(&directory)?;
+        let now = OffsetDateTime::now_utc();
+        let stem = format!(
+            "piulink-client-{:04}{:02}{:02}-rust",
+            now.year(),
+            u8::from(now.month()),
+            now.day()
+        );
+        let timestamp = now.format(&Rfc3339).map_err(|_| "无法格式化日志时间。")?;
+        let trimmed = detail.trim();
+        let bounded_detail: String = trimmed.chars().take(1024).collect();
+        push_breadcrumb(now.unix_timestamp(), code, &bounded_detail);
+        let mut obj = serde_json::json!({
+            "ts": timestamp,
+            "level": event_log_level(code),
+            "event": code,
+            "module": "native-client"
+        });
+        if !bounded_detail.is_empty() {
+            obj["detail"] = serde_json::Value::String(bounded_detail);
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .open(&path)
-            .map_err(io_error)?;
-        let initial_len = file.metadata().map_err(io_error)?.len();
-        if initial_len < SEGMENT_LIMIT {
-            file.write_all(row.as_bytes()).map_err(io_error)?;
-            rotated = segment > 0 && initial_len == 0;
-            break;
+        let row = obj.to_string() + "\r\n";
+        let mut rotated = false;
+        for segment in 0..32 {
+            let path = directory.join(format!("{stem}-{segment:02}.jsonl"));
+            if fs::symlink_metadata(&path).is_ok_and(|metadata| !plain(&metadata)) {
+                continue;
+            }
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(&path)
+                .map_err(io_error)?;
+            let initial_len = file.metadata().map_err(io_error)?.len();
+            if initial_len < SEGMENT_LIMIT {
+                file.write_all(row.as_bytes()).map_err(io_error)?;
+                rotated = segment > 0 && initial_len == 0;
+                break;
+            }
         }
+        let now_secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let prev = LAST_CLEANUP_SECS.load(Ordering::Relaxed);
+        if code == "app.start" || rotated || now_secs.saturating_sub(prev) >= CLEANUP_INTERVAL_SECS {
+            LAST_CLEANUP_SECS.store(now_secs, Ordering::Relaxed);
+            let _ = prune_directory(&directory, SystemTime::now(), RETENTION, MAX_TOTAL_BYTES);
+        }
+        Ok(())
     }
-    let now_secs = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let prev = LAST_CLEANUP_SECS.load(Ordering::Relaxed);
-    if code == "app.start" || rotated || now_secs.saturating_sub(prev) >= CLEANUP_INTERVAL_SECS {
-        LAST_CLEANUP_SECS.store(now_secs, Ordering::Relaxed);
-        let _ = prune_directory(&directory, SystemTime::now(), RETENTION, MAX_TOTAL_BYTES);
-    }
-    Ok(())
 }
 
 fn prune_directory(
@@ -1164,7 +1172,11 @@ mod tests {
 
     #[test]
     fn diagnostics_endpoint_uses_canonical_rendezvous_origin() {
-        assert_eq!(ENDPOINT, "https://47.93.41.226:8443/piulink/v1/diagnostics");
+        assert!(ENDPOINT.starts_with(super::super::OFFICIAL_RENDEZVOUS_ORIGIN));
+        assert_eq!(
+            ENDPOINT,
+            "https://piulink.atipiu.org:8443/piulink/v1/diagnostics"
+        );
     }
 
     #[test]

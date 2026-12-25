@@ -152,11 +152,21 @@ impl Sender {
             .wrapping_add(1);
         (0..count)
             .map(|index| {
-                let seq = self
-                    .sequence
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                    .ok()?
-                    + 1;
+                let seq = {
+                    let mut cur = self.sequence.load(Ordering::Relaxed);
+                    loop {
+                        let next = cur.checked_add(1)?;
+                        match self.sequence.compare_exchange_weak(
+                            cur,
+                            next,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break next,
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                };
                 let mut header = [0u8; HEADER_LEN];
                 header[..2].copy_from_slice(&[MAGIC, 1]);
                 header[2..4].copy_from_slice(&port.to_be_bytes());

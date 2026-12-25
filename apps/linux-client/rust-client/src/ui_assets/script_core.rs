@@ -635,6 +635,38 @@ pub(super) fn render_script_core(
       }} catch (e) {{ dispEl.textContent = e.message; }}
     }}
 
+    let CTRL_BITRATE_DIRTY = false;
+    let LAST_CTRL_SESSION_ID = '';
+
+    function activeControlSession() {{
+      const sid = activeControlSessionId();
+      if (!sid) return null;
+      return ACTIVE_SESSIONS.find(s => s.sessionId === sid) || null;
+    }}
+
+    function syncInStreamControlsFromSession(session, force) {{
+      if (!session) return;
+      const ctrlBr = document.getElementById('ctrl-bitrate-select');
+      if (ctrlBr && session.bitrateKbps && (force || !CTRL_BITRATE_DIRTY)) {{
+        const brVal = String(session.bitrateKbps);
+        if (!Array.from(ctrlBr.options).some(o => o.value === brVal)) {{
+          const opt = document.createElement('option');
+          opt.value = brVal;
+          opt.textContent = (Number(session.bitrateKbps) / 1000).toFixed(session.bitrateKbps % 1000 === 0 ? 0 : 1) + ' Mbps';
+          ctrlBr.appendChild(opt);
+        }}
+        ctrlBr.value = brVal;
+      }}
+      const ctrlPs = document.getElementById('ctrl-privacy-screen');
+      if (ctrlPs && typeof session.privacyScreen === 'boolean') {{
+        ctrlPs.checked = session.privacyScreen;
+      }}
+      const ctrlLd = document.getElementById('ctrl-lock-disconnect');
+      if (ctrlLd && typeof session.lockOnDisconnect === 'boolean') {{
+        ctrlLd.checked = session.lockOnDisconnect;
+      }}
+    }}
+
     async function refreshSessions() {{
       if (!TOKEN) return;
       const list = await api('stream/sessions').catch(() => []);
@@ -646,6 +678,8 @@ pub(super) fn render_script_core(
       if (!ACTIVE_SESSIONS.length) {{
         bar.style.display = 'none';
         if (panel) panel.style.display = 'none';
+        LAST_CTRL_SESSION_ID = '';
+        CTRL_BITRATE_DIRTY = false;
         return;
       }}
       bar.style.display = 'block';
@@ -680,8 +714,15 @@ pub(super) fn render_script_core(
       if (panel) {{
         panel.style.display = hasRunning ? 'block' : 'none';
         if (hasRunning) {{
+          const currentSid = activeControlSessionId();
+          const sessionChanged = currentSid !== LAST_CTRL_SESSION_ID;
+          LAST_CTRL_SESSION_ID = currentSid;
+          if (sessionChanged) CTRL_BITRATE_DIRTY = false;
+          syncInStreamControlsFromSession(activeControlSession(), sessionChanged);
           refreshCustomShortcuts().catch(() => {{}});
-          refreshPrefs().catch(() => {{}});
+        }} else {{
+          LAST_CTRL_SESSION_ID = '';
+          CTRL_BITRATE_DIRTY = false;
         }}
       }}
     }}
@@ -1049,24 +1090,11 @@ pub(super) fn render_script_core(
     }}
 
     function syncInStreamControlsFromPrefs(streamPrefs, uiPrefs) {{
-      if (streamPrefs && streamPrefs.bitrateKbps) {{
-        const ctrlBr = document.getElementById('ctrl-bitrate-select');
-        if (ctrlBr) {{
-          const brVal = String(streamPrefs.bitrateKbps);
-          if (!Array.from(ctrlBr.options).some(o => o.value === brVal)) {{
-            const opt = document.createElement('option');
-            opt.value = brVal;
-            opt.textContent = (Number(streamPrefs.bitrateKbps) / 1000).toFixed(streamPrefs.bitrateKbps % 1000 === 0 ? 0 : 1) + ' Mbps';
-            ctrlBr.appendChild(opt);
-          }}
-          ctrlBr.value = brVal;
-        }}
-      }}
       if (uiPrefs) {{
         const ctrlPs = document.getElementById('ctrl-privacy-screen');
         const ctrlLd = document.getElementById('ctrl-lock-disconnect');
-        if (ctrlPs) ctrlPs.checked = !!uiPrefs.privacyScreen;
-        if (ctrlLd) ctrlLd.checked = !!uiPrefs.lockOnDisconnect;
+        if (ctrlPs && typeof uiPrefs.privacyScreen === 'boolean') ctrlPs.checked = !!uiPrefs.privacyScreen;
+        if (ctrlLd && typeof uiPrefs.lockOnDisconnect === 'boolean') ctrlLd.checked = !!uiPrefs.lockOnDisconnect;
       }}
     }}
 
@@ -1113,7 +1141,6 @@ pub(super) fn render_script_core(
         if (ld) ld.checked = !!ui.lockOnDisconnect;
         if (sk) sk.checked = ui.captureSystemKeys !== false;
       }}
-      syncInStreamControlsFromPrefs(p, ui);
     }}
 
     async function refreshDiagnostics() {{
