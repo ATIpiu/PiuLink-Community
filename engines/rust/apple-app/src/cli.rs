@@ -21,6 +21,7 @@ PiuLink macOS Stateless CLI (Pure Rust)
   piulink-mac --cli probe <host[:port]> [--json]
   piulink-mac --cli logs [--lines <n>] [--level <all|warn|error>] [--json]
   piulink-mac --cli skill <show|status|install> [--agent claude|codex|cursor|gemini|agents|all] [--path <dir>] [--json]
+  piulink-mac --cli mcp
   piulink-mac --cli version [--json]
 ";
 
@@ -545,6 +546,156 @@ fn take_bool_flag(args: &mut Vec<String>, flag: &str) -> bool {
     args.len() != before
 }
 
+pub(crate) fn probe_target_json(raw_target: &str) -> Result<(bool, serde_json::Value), String> {
+    let trimmed = raw_target.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.contains("join#")
+        || lower.contains("invite")
+    {
+        return Err("Pass host[:port] only (raw invite URLs are not accepted by probe).".into());
+    }
+    let (host, port) = parse_probe_host_port(trimmed)?;
+    use std::net::ToSocketAddrs as _;
+    let start = std::time::Instant::now();
+    let resolved = (host.as_str(), port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next());
+    let (reachable, rtt_ms, detail) = match resolved {
+        Some(addr) => match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+            Ok(_) => {
+                let ms = start.elapsed().as_millis().max(1) as u64;
+                (true, Some(ms), format!("Reached {host}:{port} in {ms} ms."))
+            }
+            Err(err) => (false, None, format!("Could not reach {host}:{port}: {err}")),
+        },
+        None => (
+            false,
+            None,
+            format!("Could not resolve target host '{host}'."),
+        ),
+    };
+    Ok((
+        reachable,
+        json!({
+            "target": format!("{host}:{port}"),
+            "isReachable": reachable,
+            "latencyMs": rtt_ms,
+            "detail": detail,
+        }),
+    ))
+}
+
+pub(crate) fn build_port_json() -> serde_json::Value {
+    let (state, _, _) = collect_stateless_state();
+    let ports = derived_ports_for(state.host_settings.port);
+    serde_json::to_value(ports).unwrap_or_else(|_| json!({}))
+}
+
+pub(crate) fn build_status_json() -> serde_json::Value {
+    let (state, http_listening, companion_listening) = collect_stateless_state();
+    let hs = &state.host_settings;
+    json!({
+        "version": VERSION,
+        "platform": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "savedHostCount": state.devices.len(),
+        "hostInstalled": hs.installed,
+        "hostPort": hs.port,
+        "httpListening": http_listening,
+        "companionListening": companion_listening,
+        "screenAccessAllowed": hs.screen_access_allowed,
+        "inputAccessAllowed": hs.input_access_allowed,
+        "appTranslocated": hs.app_translocated,
+    })
+}
+
+pub(crate) fn build_doctor_json() -> (&'static str, serde_json::Value) {
+    let (state, http_listening, companion_listening) = collect_stateless_state();
+    let hs = &state.host_settings;
+    let ports = derived_ports_for(hs.port);
+    let (overall, findings) = evaluate_mac_findings(&state, http_listening, companion_listening);
+    let (_, warn_logs) = read_mac_log_entries(None, 25, "warn");
+    let payload = json!({
+        "name": "piulink-mac",
+        "version": VERSION,
+        "platform": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "overallStatus": overall,
+        "findings": findings,
+        "savedHostCount": state.devices.len(),
+        "customPort": state.custom_port,
+        "ports": ports,
+        "host": {
+            "installed": hs.installed,
+            "httpListening": http_listening,
+            "companionListening": companion_listening,
+            "screenAccessAllowed": hs.screen_access_allowed,
+            "screenAccessStatus": hs.screen_access_status,
+            "inputAccessAllowed": hs.input_access_allowed,
+            "inputAccessStatus": hs.input_access_status,
+            "virtualDisplayStatus": hs.virtual_display_status,
+            "canCreateVirtualDisplay": hs.can_create_virtual_display,
+            "microphoneStatus": hs.microphone_status,
+            "audioSink": hs.audio_sink,
+            "awdlSuppressEnabled": hs.awdl_suppress_enabled,
+            "appTranslocated": hs.app_translocated,
+            "appInstallWarning": hs.app_install_warning,
+        },
+        "recentWarnErrorLogs": warn_logs,
+    });
+    (overall, payload)
+}
+
+pub(crate) fn build_logs_json(
+    log_dir_override: Option<&Path>,
+    lines: usize,
+    level: &str,
+) -> serde_json::Value {
+    let (dir, entries) = read_mac_log_entries(log_dir_override, lines, level);
+    json!({
+        "logDir": dir.as_ref().map(|d| sanitize_cli_log_line(&d.display().to_string())),
+        "count": entries.len(),
+        "entries": entries,
+    })
+}
+
+const SKILL_TARGETS: &[(&str, [&str; 2])] = &[
+    ("agents", [".agents", "skills"]),
+    ("claude", [".claude", "skills"]),
+    ("codex", [".codex", "skills"]),
+    ("cursor", [".cursor", "skills"]),
+    ("gemini", [".gemini", "skills"]),
+];
+
+pub(crate) fn build_skill_status_json() -> Result<serde_json::Value, String> {
+    let home = user_home_dir().ok_or_else(|| "Unable to resolve user HOME directory.".to_string())?;
+    let items: Vec<_> = SKILL_TARGETS
+        .iter()
+        .map(|(name, rel)| {
+            let base = home.join(rel[0]).join(rel[1]).join("piulink-diagnose");
+            let skill_path = base.join("SKILL.md");
+            let installed = skill_path.exists();
+            let up_to_date = installed
+                && EMBEDDED_SKILL_FILES.iter().all(|(rel_file, expected)| {
+                    fs::read_to_string(base.join(rel_file)).is_ok_and(|c| c == *expected)
+                });
+            json!({
+                "agent": name,
+                "path": skill_path.display().to_string(),
+                "installed": installed,
+                "upToDate": up_to_date,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "skill": "piulink-diagnose",
+        "targets": items,
+    }))
+}
+
 fn skill_cmd(mut args: Vec<String>, as_json: bool) -> Result<u8, String> {
     let agent_filter = extract_flag_value(&mut args, "--agent")?.map(|s| s.to_ascii_lowercase());
     let custom_path = extract_flag_value(&mut args, "--path")?.map(PathBuf::from);
@@ -556,14 +707,6 @@ fn skill_cmd(mut args: Vec<String>, as_json: bool) -> Result<u8, String> {
         );
     }
 
-    let targets = [
-        ("agents", [".agents", "skills"]),
-        ("claude", [".claude", "skills"]),
-        ("codex", [".codex", "skills"]),
-        ("cursor", [".cursor", "skills"]),
-        ("gemini", [".gemini", "skills"]),
-    ];
-
     match action {
         "show" => {
             io::stdout()
@@ -572,36 +715,14 @@ fn skill_cmd(mut args: Vec<String>, as_json: bool) -> Result<u8, String> {
             Ok(0)
         }
         "status" => {
-            let home = user_home_dir().ok_or_else(|| "Unable to resolve user HOME directory.".to_string())?;
-            let items: Vec<_> = targets
-                .iter()
-                .map(|(name, rel)| {
-                    let base = home.join(rel[0]).join(rel[1]).join("piulink-diagnose");
-                    let skill_path = base.join("SKILL.md");
-                    let installed = skill_path.exists();
-                    let up_to_date = installed
-                        && EMBEDDED_SKILL_FILES.iter().all(|(rel_file, expected)| {
-                            fs::read_to_string(base.join(rel_file)).is_ok_and(|c| c == *expected)
-                        });
-                    json!({
-                        "agent": name,
-                        "path": skill_path.display().to_string(),
-                        "installed": installed,
-                        "upToDate": up_to_date,
-                    })
-                })
-                .collect();
+            let payload = build_skill_status_json()?;
             if as_json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "skill": "piulink-diagnose",
-                        "targets": items,
-                    }))
-                    .map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
                 );
-            } else {
-                for item in &items {
+            } else if let Some(items) = payload["targets"].as_array() {
+                for item in items {
                     let st = if !item["installed"].as_bool().unwrap_or(false) {
                         "not-installed"
                     } else if item["upToDate"].as_bool().unwrap_or(false) {
@@ -627,7 +748,7 @@ fn skill_cmd(mut args: Vec<String>, as_json: bool) -> Result<u8, String> {
                 let home = user_home_dir()
                     .ok_or_else(|| "Unable to resolve user HOME directory.".to_string())?;
                 let filter = agent_filter.as_deref().unwrap_or("all");
-                for (name, rel) in &targets {
+                for (name, rel) in SKILL_TARGETS {
                     if filter == "all" || filter == *name {
                         dest_roots.push((
                             (*name).to_string(),
@@ -796,40 +917,13 @@ fn run_inner(raw_args: &[String]) -> Result<u8, (u8, String)> {
                     "Usage: piulink-mac --cli probe <host[:port]> [--json]".into(),
                 ));
             }
-            let target = args[1].trim();
-            let (host, port) = parse_probe_host_port(target).map_err(|e| (64, e))?;
-            use std::net::ToSocketAddrs as _;
-            let start = std::time::Instant::now();
-            let resolved = (host.as_str(), port)
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut it| it.next());
-            let (reachable, rtt_ms, detail) = match resolved {
-                Some(addr) => match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
-                    Ok(_) => {
-                        let ms = start.elapsed().as_millis().max(1) as u64;
-                        (true, Some(ms), format!("Reached {host}:{port} in {ms} ms."))
-                    }
-                    Err(err) => (false, None, format!("Could not reach {host}:{port}: {err}")),
-                },
-                None => (
-                    false,
-                    None,
-                    format!("Could not resolve target host '{host}'."),
-                ),
-            };
+            let (reachable, payload) = probe_target_json(&args[1]).map_err(|e| (64, e))?;
             if as_json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "target": format!("{host}:{port}"),
-                        "isReachable": reachable,
-                        "latencyMs": rtt_ms,
-                        "detail": detail,
-                    }))
-                    .map_err(|e| (1, e.to_string()))?
+                    serde_json::to_string_pretty(&payload).map_err(|e| (1, e.to_string()))?
                 );
-            } else {
+            } else if let Some(detail) = payload["detail"].as_str() {
                 println!("{detail}");
             }
             Ok(if reachable { 0 } else { 2 })
@@ -838,35 +932,21 @@ fn run_inner(raw_args: &[String]) -> Result<u8, (u8, String)> {
             if args.len() > 1 {
                 return Err((64, "Usage: piulink-mac --cli status [--json]".into()));
             }
-            let (state, http_listening, companion_listening) = collect_stateless_state();
-            let hs = &state.host_settings;
+            let payload = build_status_json();
             if as_json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "version": VERSION,
-                        "platform": std::env::consts::OS,
-                        "arch": std::env::consts::ARCH,
-                        "savedHostCount": state.devices.len(),
-                        "hostInstalled": hs.installed,
-                        "hostPort": hs.port,
-                        "httpListening": http_listening,
-                        "companionListening": companion_listening,
-                        "screenAccessAllowed": hs.screen_access_allowed,
-                        "inputAccessAllowed": hs.input_access_allowed,
-                        "appTranslocated": hs.app_translocated,
-                    }))
-                    .map_err(|e| (1, e.to_string()))?
+                    serde_json::to_string_pretty(&payload).map_err(|e| (1, e.to_string()))?
                 );
             } else {
                 println!(
                     "piulink-mac {VERSION} | savedHosts={} | hostPort={} (listening={}) | companion48011={} | screenTCC={} | inputTCC={}",
-                    state.devices.len(),
-                    hs.port,
-                    http_listening,
-                    companion_listening,
-                    hs.screen_access_allowed,
-                    hs.input_access_allowed
+                    payload["savedHostCount"],
+                    payload["hostPort"],
+                    payload["httpListening"],
+                    payload["companionListening"],
+                    payload["screenAccessAllowed"],
+                    payload["inputAccessAllowed"]
                 );
             }
             Ok(0)
@@ -878,44 +958,11 @@ fn run_inner(raw_args: &[String]) -> Result<u8, (u8, String)> {
                     format!("Usage: piulink-mac --cli {sub} [--strict-exit] [--json]"),
                 ));
             }
-            let (state, http_listening, companion_listening) = collect_stateless_state();
-            let hs = &state.host_settings;
-            let ports = derived_ports_for(hs.port);
-            let (overall, findings) =
-                evaluate_mac_findings(&state, http_listening, companion_listening);
-            let (_, warn_logs) = read_mac_log_entries(None, 25, "warn");
+            let (overall, payload) = build_doctor_json();
             if as_json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "name": "piulink-mac",
-                        "version": VERSION,
-                        "platform": std::env::consts::OS,
-                        "arch": std::env::consts::ARCH,
-                        "overallStatus": overall,
-                        "findings": findings,
-                        "savedHostCount": state.devices.len(),
-                        "customPort": state.custom_port,
-                        "ports": ports,
-                        "host": {
-                            "installed": hs.installed,
-                            "httpListening": http_listening,
-                            "companionListening": companion_listening,
-                            "screenAccessAllowed": hs.screen_access_allowed,
-                            "screenAccessStatus": hs.screen_access_status,
-                            "inputAccessAllowed": hs.input_access_allowed,
-                            "inputAccessStatus": hs.input_access_status,
-                            "virtualDisplayStatus": hs.virtual_display_status,
-                            "canCreateVirtualDisplay": hs.can_create_virtual_display,
-                            "microphoneStatus": hs.microphone_status,
-                            "audioSink": hs.audio_sink,
-                            "awdlSuppressEnabled": hs.awdl_suppress_enabled,
-                            "appTranslocated": hs.app_translocated,
-                            "appInstallWarning": hs.app_install_warning,
-                        },
-                        "recentWarnErrorLogs": warn_logs,
-                    }))
-                    .map_err(|e| (1, e.to_string()))?
+                    serde_json::to_string_pretty(&payload).map_err(|e| (1, e.to_string()))?
                 );
             } else {
                 println!("=== PiuLink macOS Doctor ({overall}) ===");
@@ -923,23 +970,27 @@ fn run_inner(raw_args: &[String]) -> Result<u8, (u8, String)> {
                     "Version: {VERSION} ({}/{}) | Saved hosts: {} | Base port: {} (HTTP={}, Companion48011={})",
                     std::env::consts::OS,
                     std::env::consts::ARCH,
-                    state.devices.len(),
-                    hs.port,
-                    http_listening,
-                    companion_listening
+                    payload["savedHostCount"],
+                    payload["ports"]["http"],
+                    payload["host"]["httpListening"],
+                    payload["host"]["companionListening"]
                 );
                 println!(
                     "TCC: ScreenCapture={} | Accessibility={} | AppTranslocated={}",
-                    hs.screen_access_allowed, hs.input_access_allowed, hs.app_translocated
+                    payload["host"]["screenAccessAllowed"],
+                    payload["host"]["inputAccessAllowed"],
+                    payload["host"]["appTranslocated"]
                 );
-                for f in &findings {
-                    println!(
-                        "  [{}] {}: {} -> `{}`",
-                        f.severity.to_ascii_uppercase(),
-                        f.code,
-                        f.summary,
-                        f.suggested_command
-                    );
+                if let Some(findings) = payload["findings"].as_array() {
+                    for f in findings {
+                        println!(
+                            "  [{}] {}: {} -> `{}`",
+                            f["severity"].as_str().unwrap_or("").to_ascii_uppercase(),
+                            f["code"].as_str().unwrap_or(""),
+                            f["summary"].as_str().unwrap_or(""),
+                            f["suggestedCommand"].as_str().unwrap_or("")
+                        );
+                    }
                 }
             }
             Ok(strict_exit_code(overall, strict_exit))
@@ -972,21 +1023,19 @@ fn run_inner(raw_args: &[String]) -> Result<u8, (u8, String)> {
                         .into(),
                 ));
             }
-            let (dir, entries) = read_mac_log_entries(log_dir_override.as_deref(), lines, &level);
+            let payload = build_logs_json(log_dir_override.as_deref(), lines, &level);
             if as_json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "logDir": dir.as_ref().map(|d| sanitize_cli_log_line(&d.display().to_string())),
-                        "count": entries.len(),
-                        "entries": entries,
-                    }))
-                    .map_err(|e| (1, e.to_string()))?
+                    serde_json::to_string_pretty(&payload).map_err(|e| (1, e.to_string()))?
                 );
-            } else if entries.is_empty() {
+            } else if payload["entries"]
+                .as_array()
+                .is_none_or(|items| items.is_empty())
+            {
                 println!("No matching macOS log entries found (level={level}).");
-            } else {
-                for item in &entries {
+            } else if let Some(entries) = payload["entries"].as_array() {
+                for item in entries {
                     println!(
                         "[{}][{}] {}",
                         item["source"].as_str().unwrap_or("log"),
@@ -1000,6 +1049,12 @@ fn run_inner(raw_args: &[String]) -> Result<u8, (u8, String)> {
         "skill" => {
             args.remove(0);
             skill_cmd(args, as_json).map_err(|msg| (64, msg))
+        }
+        "mcp" => {
+            if args.len() > 1 {
+                return Err((64, "Usage: piulink-mac --cli mcp".into()));
+            }
+            crate::mcp::run_mcp_stdio().map_err(|e| (1, e))
         }
         other => Err((
             64,

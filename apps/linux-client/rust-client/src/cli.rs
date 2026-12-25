@@ -61,6 +61,7 @@ pub fn print_help(bin_name: &str) {
            clipboard [status|read|write <text>]\n\
                                      Inspect or sync Linux clipboard\n\
            diagnose                  Run Linux client & suite diagnostics\n\
+           mcp                       Run built-in stdio MCP JSON-RPC 2.0 server (read-only diagnostic tools)\n\
            parse-invite <url>        Validate and decode a PiuLink Host invite link\n\
            p2p-stream <invite-url>   Force P2P tunnel via invite link and stream ([--port <47989>] [--password-stdin] [--headless-frames <N>])\n\
            export-ui-bundle <dir>    Export Matte Glass HTML/CSS/i18n/SVG UI bundle ([--lang <tag>] [--theme <light|dark>])"
@@ -707,8 +708,11 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             print_json(&serde_json::json!({ "ok": true }))?;
         }
         ["diagnose"] => {
-            let diag = run_diagnostics(&paths)?;
+            let diag = diagnose_report_json(&paths)?;
             print_json(&diag)?;
+        }
+        ["mcp"] => {
+            crate::mcp::run_stdio_server(&paths)?;
         }
         ["parse-invite", url] => {
             let parsed = parse_invite_link(url)?;
@@ -976,6 +980,116 @@ fn parse_optional_port(rest: &[&str], default: u16) -> Result<u16> {
         i += 1;
     }
     Ok(port)
+}
+
+pub fn diagnose_report_json(paths: &ClientPaths) -> Result<serde_json::Value> {
+    let diag = run_diagnostics(paths)?;
+    Ok(serde_json::to_value(diag)?)
+}
+
+pub fn hosts_report_json(paths: &ClientPaths) -> Result<serde_json::Value> {
+    let reg = load_registry(paths)?;
+    let hosts: Vec<serde_json::Value> = reg
+        .list()
+        .iter()
+        .map(|h| {
+            let action = match host_primary_action(h) {
+                HostPrimaryAction::AuthorizeAndConnect => "authorize-connect",
+                HostPrimaryAction::FetchAppsOrConnect => "ready",
+            };
+            serde_json::json!({
+                "uuid": h.uuid,
+                "name": h.name,
+                "address": h.preferred_address(),
+                "httpPort": h.http_port,
+                "httpsPort": h.https_port,
+                "companionPort": h.companion_port.unwrap_or(DEFAULT_COMPANION_PORT),
+                "macAddress": h.mac_address,
+                "pairState": h.pair_state,
+                "action": action,
+                "hasPinnedCert": h.server_cert_pem.is_some(),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({ "count": hosts.len(), "hosts": hosts }))
+}
+
+pub fn prefs_report_json(paths: &ClientPaths) -> Result<serde_json::Value> {
+    let prefs = load_prefs(paths)?;
+    Ok(serde_json::to_value(prefs)?)
+}
+
+pub fn local_host_status_json() -> serde_json::Value {
+    serde_json::to_value(local_host::inspect_local_host()).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+pub fn clipboard_status_json() -> serde_json::Value {
+    serde_json::to_value(clipboard::detect_clipboard_backend())
+        .unwrap_or_else(|_| serde_json::json!({}))
+}
+
+pub fn probe_report_json(host: &str, port: u16) -> Result<serde_json::Value> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        bail!("Host must be non-empty.");
+    }
+    if trimmed.contains("://") || trimmed.contains('#') {
+        bail!("Do not pass raw invite URLs to probe; provide a hostname or IP address.");
+    }
+    let res = probe_companion_fingerprint(trimmed, port, Duration::from_secs(5))?;
+    Ok(serde_json::to_value(res)?)
+}
+
+pub fn displays_report_json(paths: &ClientPaths, host: &str, port: u16) -> Result<serde_json::Value> {
+    let reg = load_registry(paths)?;
+    let rec = reg
+        .get_by_uuid(host)
+        .or_else(|| reg.get_by_address(host))
+        .ok_or_else(|| anyhow::anyhow!("host '{host}' must be saved and authorized before querying displays"))?;
+    let pinned_fp = crate::require_pinned_host_fp(rec)?;
+    let addr = rec
+        .preferred_address()
+        .ok_or_else(|| anyhow::anyhow!("saved host '{}' has no address", rec.name))?;
+    let id = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
+    let inv = crate::companion::fetch_companion_displays_http_mtls(
+        addr,
+        port,
+        &id,
+        pinned_fp,
+        Duration::from_secs(5),
+    )
+    .or_else(|_| {
+        crate::companion::fetch_companion_displays_mtls(
+            addr,
+            port,
+            &id,
+            pinned_fp,
+            Duration::from_secs(5),
+        )
+    })?;
+    Ok(serde_json::to_value(inv)?)
+}
+
+pub fn apps_report_json(paths: &ClientPaths, uuid: &str) -> Result<serde_json::Value> {
+    let reg = load_registry(paths)?;
+    let rec = reg
+        .get_by_uuid(uuid)
+        .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' not found"))?;
+    guard_app_list_fetch(rec)?;
+    let pinned_fp = crate::require_pinned_host_fp(rec)?;
+    let host = rec
+        .preferred_address()
+        .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no address"))?;
+    let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
+    let apps = gamestream::fetch_app_list(
+        host,
+        rec.http_port,
+        rec.https_port,
+        &identity,
+        Some(pinned_fp),
+        Duration::from_secs(5),
+    )?;
+    Ok(serde_json::json!({ "uuid": uuid, "count": apps.len(), "apps": apps }))
 }
 
 #[cfg(test)]
