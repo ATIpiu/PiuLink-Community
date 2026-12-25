@@ -12,10 +12,12 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"os/signal"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -184,10 +186,13 @@ func (d *directory) pruneExpired(now time.Time) {
 			delete(d.webRooms, k)
 		}
 	}
+	onlineHosts := len(d.rooms)
 	limiter := d.resolveLimiter
 	webHostLimiter := d.webHostLimiter
 	webIceLimiter := d.webIceLimiter
 	d.Unlock()
+	defaultUsageStats.RecordOnlineHosts(onlineHosts, now)
+	defaultUsageStats.MaybeFlush(now)
 	if limiter != nil {
 		limiter.prune(now)
 	}
@@ -302,6 +307,7 @@ func (d *directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		d.rooms[key] = entry{p, now.Add(lease), peer}
+		defaultUsageStats.RecordPublish(key, len(d.rooms), now)
 		w.WriteHeader(204)
 	case prefix + "v1/revoke":
 		var req struct {
@@ -348,6 +354,7 @@ func (d *directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(404)
 			return
 		}
+		defaultUsageStats.RecordResolve(bearer, resolvePeerIP(r), d.now())
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(e.presence); err != nil {
 			log.Printf("encode v1/resolve response failed: %v", err)
@@ -401,5 +408,13 @@ func main() {
 	}()
 	server := &http.Server{Addr: "127.0.0.1:5086", Handler: d, ReadTimeout: 4 * time.Second,
 		ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 4096}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		defaultUsageStats.Flush(time.Now())
+		_ = server.Close()
+		os.Exit(0)
+	}()
 	log.Fatal(server.ListenAndServe())
 }

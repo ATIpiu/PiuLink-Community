@@ -1,3 +1,4 @@
+use serde::Serialize;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -145,17 +146,120 @@ fn format_qos_verdict(baseline: WaveStats, burst: WaveStats) -> String {
     }
 }
 
-/// Runs a lightweight, on-demand UDP QoS probe (~480 bytes total across 24 STUN
-/// Binding Requests in ~1.1s). Only called when the user explicitly clicks
-/// "QoS 探测" in 设备自查; adds zero background network or hardware load.
-pub(crate) fn run_udp_qos_probe() -> String {
-    let socket = match UdpSocket::bind("0.0.0.0:0") {
-        Ok(s) => s,
-        Err(err) => return format!("无法绑定本地 UDP 端口进行探测：{err}"),
-    };
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WaveReport {
+    pub sent: usize,
+    pub received: usize,
+    pub loss_pct: u32,
+    pub avg_rtt_ms: u32,
+    pub min_rtt_ms: u32,
+    pub max_rtt_ms: u32,
+    pub jitter_ms: u32,
+}
 
-    let mut chosen_target: Option<SocketAddr> = None;
-    let mut first_probe: Option<WaveStats> = None;
+impl From<WaveStats> for WaveReport {
+    fn from(w: WaveStats) -> Self {
+        Self {
+            sent: w.sent,
+            received: w.received,
+            loss_pct: w.loss_pct(),
+            avg_rtt_ms: w.avg_rtt_ms,
+            min_rtt_ms: w.min_rtt_ms,
+            max_rtt_ms: w.max_rtt_ms,
+            jitter_ms: w.jitter_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UdpQosReport {
+    pub udp_socket_bind_ok: bool,
+    pub local_udp_port: Option<u16>,
+    pub reachable: bool,
+    pub target: Option<String>,
+    pub total_sent: usize,
+    pub total_received: usize,
+    pub total_loss_pct: u32,
+    pub avg_rtt_ms: Option<u32>,
+    pub jitter_ms: Option<u32>,
+    pub policed_suspected: bool,
+    pub baseline: Option<WaveReport>,
+    pub burst: Option<WaveReport>,
+    pub verdict: String,
+}
+
+fn parse_custom_qos_target(raw: &str) -> Result<(String, u16), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.len() > 253
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Invalid STUN target. Supply host or host:port.".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            if host.is_empty() {
+                return Err("Invalid IPv6 STUN target.".to_string());
+            }
+            let port = if tail.is_empty() {
+                3478
+            } else if let Some(p_str) = tail.strip_prefix(':') {
+                p_str
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| "Invalid STUN port (must be 1..=65535).".to_string())?
+            } else {
+                return Err("Invalid IPv6 STUN target.".to_string());
+            };
+            return Ok((host.to_string(), port));
+        }
+        return Err("Unclosed '[' in IPv6 STUN target.".to_string());
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if !host.contains(':') {
+            if host.is_empty() {
+                return Err("Invalid STUN host.".to_string());
+            }
+            let port = port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| "Invalid STUN port (must be 1..=65535).".to_string())?;
+            return Ok((host.to_string(), port));
+        }
+    }
+    Ok((trimmed.to_string(), 3478))
+}
+
+fn is_policed_or_high_jitter(baseline: WaveStats, burst: WaveStats) -> (u32, u32, u32, bool) {
+    let total_sent = baseline.sent + burst.sent;
+    let total_recv = baseline.received + burst.received;
+    let total_loss = (((total_sent.saturating_sub(total_recv)) * 100) / total_sent.max(1)) as u32;
+    let burst_loss = burst.loss_pct();
+    let avg_rtt = if burst.received > 0 {
+        burst.avg_rtt_ms
+    } else {
+        baseline.avg_rtt_ms
+    };
+    let jitter = burst.jitter_ms().max(baseline.jitter_ms());
+    let burst_rtt_spike =
+        baseline.received > 0 && burst.received > 0 && burst.avg_rtt_ms > baseline.avg_rtt_ms + 35;
+    let policed = burst_loss >= 15 || total_loss >= 10 || burst_rtt_spike || jitter >= 45;
+    (total_loss, avg_rtt, jitter, policed)
+}
+
+/// Sends a single real STUN UDP Binding Request across default probe targets (~400ms max per host)
+/// so `piulink tunnel` can verify actual UDP traversal rather than TCP-only reachability.
+pub(crate) fn quick_stun_udp_ping() -> Option<(String, u64)> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(400)));
+    let mut buf = [0u8; 256];
+    let tx = [0x50, 0x49, 0x55, 0x4C, 0x49, 0x4E, 0x4B, 0x5F, 0x53, 0x54, 0x55, 0x4E];
+    let req = build_stun_binding_request(tx);
 
     for &(host, port) in PROBE_TARGETS {
         let Ok(addrs) = (host, port).to_socket_addrs() else {
@@ -164,20 +268,130 @@ pub(crate) fn run_udp_qos_probe() -> String {
         let Some(addr) = addrs.into_iter().find(SocketAddr::is_ipv4) else {
             continue;
         };
+        let sent_at = Instant::now();
+        if socket.send_to(&req, addr).is_ok() {
+            let deadline = sent_at + Duration::from_millis(400);
+            while Instant::now() < deadline {
+                match socket.recv_from(&mut buf) {
+                    Ok((n, _)) if is_matching_stun_response(&buf[..n], &tx) => {
+                        let ms = sent_at.elapsed().as_millis() as u64;
+                        return Some((format!("{host}:{port}"), ms));
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Structured UDP STUN QoS probe (8 baseline + 16 burst Binding Requests, ~480 bytes total).
+pub(crate) fn run_udp_qos_probe_report(custom_target: Option<&str>) -> Result<UdpQosReport, String> {
+    let candidates: Vec<(String, u16)> = match custom_target {
+        Some(raw) => vec![parse_custom_qos_target(raw)?],
+        None => PROBE_TARGETS
+            .iter()
+            .map(|&(h, p)| (h.to_string(), p))
+            .collect(),
+    };
+
+    let socket = match UdpSocket::bind("0.0.0.0:0") {
+        Ok(s) => s,
+        Err(err) => {
+            return Ok(UdpQosReport {
+                udp_socket_bind_ok: false,
+                local_udp_port: None,
+                reachable: false,
+                target: None,
+                total_sent: 0,
+                total_received: 0,
+                total_loss_pct: 100,
+                avg_rtt_ms: None,
+                jitter_ms: None,
+                policed_suspected: false,
+                baseline: None,
+                burst: None,
+                verdict: format!("无法绑定本地 UDP 端口进行探测：{err}"),
+            });
+        }
+    };
+    let local_udp_port = socket.local_addr().ok().map(|a| a.port());
+
+    let mut chosen_addr: Option<(String, SocketAddr)> = None;
+    let mut first_probe: Option<WaveStats> = None;
+
+    for (host, port) in &candidates {
+        let Ok(addrs) = (host.as_str(), *port).to_socket_addrs() else {
+            continue;
+        };
+        let all_addrs: Vec<SocketAddr> = addrs.collect();
+        let Some(addr) = all_addrs
+            .iter()
+            .copied()
+            .find(SocketAddr::is_ipv4)
+            .or_else(|| all_addrs.first().copied())
+        else {
+            continue;
+        };
         let probe = run_wave(&socket, addr, BASELINE_PACKETS, Duration::from_millis(40), 1);
         if probe.received > 0 {
-            chosen_target = Some(addr);
+            chosen_addr = Some((format!("{host}:{port}"), addr));
             first_probe = Some(probe);
             break;
         }
     }
 
-    let (Some(target), Some(baseline)) = (chosen_target, first_probe) else {
-        return "UDP 探测不可达（所有探测节点均无响应，请检查防火墙或路由器 UDP 限制）".to_string();
+    let (Some((target_label, target)), Some(baseline)) = (chosen_addr, first_probe) else {
+        return Ok(UdpQosReport {
+            udp_socket_bind_ok: true,
+            local_udp_port,
+            reachable: false,
+            target: custom_target.map(str::to_string),
+            total_sent: BASELINE_PACKETS * candidates.len(),
+            total_received: 0,
+            total_loss_pct: 100,
+            avg_rtt_ms: None,
+            jitter_ms: None,
+            policed_suspected: false,
+            baseline: None,
+            burst: None,
+            verdict: "UDP 探测不可达（所有探测节点均无响应，请检查防火墙或路由器 UDP 限制）".to_string(),
+        });
     };
 
     let burst = run_wave(&socket, target, BURST_PACKETS, Duration::from_millis(15), 2);
-    format_qos_verdict(baseline, burst)
+    let total_sent = baseline.sent + burst.sent;
+    let total_received = baseline.received + burst.received;
+    let (total_loss_pct, avg_rtt, jitter, policed_suspected) =
+        is_policed_or_high_jitter(baseline, burst);
+    let verdict = format_qos_verdict(baseline, burst);
+
+    Ok(UdpQosReport {
+        udp_socket_bind_ok: true,
+        local_udp_port,
+        reachable: true,
+        target: Some(target_label),
+        total_sent,
+        total_received,
+        total_loss_pct,
+        avg_rtt_ms: Some(avg_rtt),
+        jitter_ms: Some(jitter),
+        policed_suspected,
+        baseline: Some(WaveReport::from(baseline)),
+        burst: Some(WaveReport::from(burst)),
+        verdict,
+    })
+}
+
+/// Runs a lightweight, on-demand UDP QoS probe (~480 bytes total across 24 STUN
+/// Binding Requests in ~1.1s). Only called when the user explicitly clicks
+/// "QoS 探测" in 设备自查; adds zero background network or hardware load.
+pub(crate) fn run_udp_qos_probe() -> String {
+    match run_udp_qos_probe_report(None) {
+        Ok(report) => report.verdict,
+        Err(err) => err,
+    }
 }
 
 #[cfg(test)]

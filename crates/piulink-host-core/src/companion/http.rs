@@ -1286,25 +1286,34 @@ fn handle_joint_diagnostics_upload_route<S: Read + Write>(
                 .http_status_as_error(false)
                 .build();
             let agent = ureq::Agent::new_with_config(cfg);
-            match agent
-                .post("https://47.93.41.226:8443/piulink/v1/diagnostics")
-                .header("Content-Type", "application/json")
-                .header("User-Agent", "PiuLink-Host-JointDiag")
-                .send(payload.as_str())
-            {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if !status.is_success() {
-                        eprintln!(
-                            "[piulink-host] joint diagnostics upload returned HTTP {status} for correlation={corr_bg}"
-                        );
+            let endpoints = [
+                "https://piulink.atipiu.org:8443/piulink/v1/diagnostics",
+                "https://atipiu.org:8443/piulink/v1/diagnostics",
+            ];
+            let mut last_failure: Option<String> = None;
+            for endpoint in endpoints {
+                match agent
+                    .post(endpoint)
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", "PiuLink-Host-JointDiag")
+                    .send(payload.as_str())
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        last_failure = None;
+                        break;
+                    }
+                    Ok(resp) => {
+                        last_failure = Some(format!("HTTP {} from {endpoint}", resp.status()));
+                    }
+                    Err(err) => {
+                        last_failure = Some(format!("{err} ({endpoint})"));
                     }
                 }
-                Err(err) => {
-                    eprintln!(
-                        "[piulink-host] joint diagnostics upload failed for correlation={corr_bg}: {err}"
-                    );
-                }
+            }
+            if let Some(detail) = last_failure {
+                eprintln!(
+                    "[piulink-host] joint diagnostics upload failed for correlation={corr_bg}: {detail}"
+                );
             }
         })
         .ok();

@@ -508,6 +508,7 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		c := &call{room: key, offer: o, expires: now.Add(65 * time.Second), tickets: [2]string{t0, t1}, openPeer: peerIP, diag: newPunchCallDiag(now)}
 		c.recordPeerIP(0, peerIP, now)
 		s.calls[o.ID] = c
+		defaultUsageStats.RecordPunchOpen(key, peerIP, now)
 		s.wakeHostLocked(key)
 		sendJSON(w, map[string]string{"ticket": c.tickets[0]})
 	case prefix + "v2/exchange":

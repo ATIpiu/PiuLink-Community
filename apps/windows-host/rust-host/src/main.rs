@@ -1463,17 +1463,40 @@ fn enable_per_monitor_v2_dpi_awareness() {
     }
 }
 
+#[cfg(windows)]
+fn attach_parent_console_preserving_stdio() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    let std_ids = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+    let saved: [_; 3] = std_ids.map(|id| {
+        let handle = unsafe { GetStdHandle(id) };
+        let valid = !handle.is_null() && handle != INVALID_HANDLE_VALUE;
+        let redirected = valid && unsafe { GetFileType(handle) } != FILE_TYPE_UNKNOWN;
+        (id, handle, redirected)
+    });
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0 {
+        for (id, handle, redirected) in saved {
+            if redirected {
+                unsafe {
+                    let _ = SetStdHandle(id, handle);
+                }
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     #[cfg(windows)]
     enable_per_monitor_v2_dpi_awareness();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.first().map(String::as_str) == Some("--cli") {
         #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::System::Console::AttachConsole(
-                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
-            );
-        }
+        attach_parent_console_preserving_stdio();
         return ExitCode::from(cli::run_cli(&raw_args[1..]));
     }
     #[cfg(windows)]

@@ -519,6 +519,7 @@ fn infer_event_level(e: &Event) -> &'static str {
         || matches!(
             code,
             "pair.rejected"
+                | "host.crash"
                 | "host.service_stopped"
                 | "host.port_blocked"
                 | "host.credential_missing"
@@ -589,7 +590,7 @@ fn build_query_report(
             "warning" => summary.warning_count += 1,
             _ => {}
         }
-        if e.code.starts_with("crash.") || e.code.starts_with("exit.") {
+        if e.code.starts_with("crash.") || e.code.starts_with("exit.") || e.code == "host.crash" {
             summary.has_crash = true;
         }
         if e.code.starts_with("connect.") || e.code.starts_with("p2p.") || e.code.starts_with("pair.") {
@@ -615,7 +616,7 @@ fn build_query_report(
             }
             summary.top_error = Some(parts.join(" "));
         }
-        if rank >= min_rank || (priority_only && e.code == "diag.snapshot") {
+        if rank >= min_rank || (priority_only && matches!(e.code.as_str(), "diag.snapshot" | "host.health")) {
             filtered.push(e);
         }
     }
@@ -1919,5 +1920,38 @@ mod tests {
         let bad_chunk = b"POST /piulink/v1/diagnostics HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n";
         let err = read_http_request(&bad_chunk[..], IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).err();
         assert!(err.is_some());
+    }
+
+    #[test]
+    fn accepts_host_joint_upload_events_and_preserves_health_in_priority_query() {
+        let raw = r#"{
+            "schema": 1,
+            "platform": "windows-host",
+            "version": "0.7.7",
+            "description": "joint-upload correlation=0123456789abcdef0123 client=windows-client",
+            "events": [
+                {"time": 1766000000, "code": "diag.snapshot", "level": "info", "detail": "joint_upload correlation=0123456789abcdef0123"},
+                {"time": 1766000000, "code": "host.health", "level": "info", "detail": "arch=x86_64 engine=ready display=ready"},
+                {"time": 1766000001, "code": "host.log", "level": "info", "detail": "Video encoder selected: nvenc"},
+                {"time": 1766000002, "code": "host.crash", "detail": "service panic recovered"}
+            ]
+        }"#;
+        let mut report: Report = serde_json::from_str(raw).expect("valid report json");
+        report.normalize_and_validate().expect("host.health/host.log/host.crash should validate");
+
+        let query = build_query_report(
+            "0123456789abcdef0123".to_owned(),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_766_000_000),
+            report,
+            "",
+            true,
+        );
+        assert!(query.summary.has_crash);
+        assert_eq!(query.summary.error_count, 1);
+        let codes: Vec<&str> = query.events.iter().map(|e| e.code.as_str()).collect();
+        assert!(codes.contains(&"diag.snapshot"));
+        assert!(codes.contains(&"host.health"));
+        assert!(codes.contains(&"host.crash"));
+        assert!(!codes.contains(&"host.log"));
     }
 }

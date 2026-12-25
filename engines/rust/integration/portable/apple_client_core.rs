@@ -440,6 +440,7 @@ pub const MAC_WEB_ACTIONS: &[&str] = &[
     "discover",
     "displays",
     "edit-address",
+    "export-diagnostics-report",
     "export-skill",
     "history",
     "host",

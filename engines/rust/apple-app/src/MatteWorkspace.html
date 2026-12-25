@@ -1219,7 +1219,7 @@ function renderHostSettingsBody() {
         '<div class="p-inline-actions" style="flex-wrap:wrap">' +
           '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-inbox">打开接收目录</button>' +
           '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-logs">打开日志目录</button>' +
-          '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="export-skill">导出 AI 诊断报告</button>' +
+          '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="export-diagnostics-report">导出 AI 诊断报告</button>' +
         '</div></div>') +
       secRow('音频、输入与系统服务', '配置 macOS 辅助功能输入、音频路由、开机自启与会话守护。',
         '<div class="p-setting-row"><span>音频路由</span><select class="p-field" id="p-host-audio-route">' +
@@ -1728,7 +1728,7 @@ function selfCheckModal() {
   foot(
     withAction('host-settings-cmd', '重置旧版权限记录', 'Shield', 'p-btn p-secondary', 'data-cmd="reset-tcc-permissions"') +
     withAction('host-settings-cmd', '重新自查', 'RefreshCw', 'p-btn p-secondary', 'data-cmd="recheck-permissions"') +
-    withAction('export-skill', '导出诊断报告', 'ArrowDownToLine', 'p-btn p-secondary') +
+    withAction('export-diagnostics-report', '导出诊断报告', 'ArrowDownToLine', 'p-btn p-secondary') +
     withAction('close-local-modal', '完成', null, 'p-btn p-primary')
   );
 }

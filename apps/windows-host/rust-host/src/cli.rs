@@ -23,10 +23,14 @@ PiuLink Host CLI for Windows (Pure Rust)
   piulink-host stream-log [--lines <n>] [--json]
   piulink-host port
   piulink-host set-port <1024-65514|default>
-  piulink-host end-stream [--pipe-name <name>]
-  piulink-host repair-desktop [--pipe-name <name>]
+  piulink-host end-stream [--json] [--pipe-name <name>]
+  piulink-host repair-desktop [--json] [--pipe-name <name>]
+  piulink-host recover-windows [--json] [--pipe-name <name>]
+  piulink-host vdev [status|create-vdd|disable-vdd|install-vdd|install-mic] [--json] [--pipe-name <name>]
+  piulink-host service [status|start|stop|restart|refresh] [--json] [--pipe-name <name>]
   piulink-host probe <host[:port]> [--json]
-  piulink-host logs [--lines <n>] [--json]
+  piulink-host logs [--source <all|stream|host|prelogin|crash|recovery>] [--level <all|warn|error>] [--lines <n>] [--json]
+  piulink-host version [--json]
   piulink-host terminal-helper --pipe <name> --token <hex> [--shell <name>] [--cols N] [--rows M]
   piulink-host terminal-attach <id> --pipe <name> --token <hex>
 ";
@@ -352,6 +356,27 @@ fn run_inner(raw_args: &[String]) -> Result<u8> {
             println!("{HELP}");
             Ok(0)
         }
+        "version" | "--version" | "-V" => {
+            let ver = env!("CARGO_PKG_VERSION");
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "name": "piulink-host",
+                        "version": ver,
+                        "platform": std::env::consts::OS,
+                        "arch": std::env::consts::ARCH,
+                    }))?
+                );
+            } else {
+                println!(
+                    "piulink-host {ver} ({}/{})",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                );
+            }
+            Ok(0)
+        }
         "doctor" => {
             let snapshot = HostDiagnosticsService::new(make_config()).check();
             if as_json {
@@ -468,7 +493,20 @@ fn run_inner(raw_args: &[String]) -> Result<u8> {
                 if let Some(err) = reply.error {
                     bail!("{err}");
                 }
-                println!("Streaming application closed.");
+                let msg = reply
+                    .action_message
+                    .unwrap_or_else(|| "Streaming application closed.".to_string());
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "message": msg,
+                        }))?
+                    );
+                } else {
+                    println!("{msg}");
+                }
                 Ok(0)
             }
             #[cfg(not(windows))]
@@ -483,24 +521,378 @@ fn run_inner(raw_args: &[String]) -> Result<u8> {
                 req.action_name = Some("repairDesktop".to_string());
                 if let Ok(reply) = LocalAccessClient::send(&pipe_name, &req, 1500) {
                     if let Some(err) = reply.error {
-                        eprintln!("{err}");
+                        if as_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "ok": false,
+                                    "error": err,
+                                }))?
+                            );
+                        } else {
+                            eprintln!("{err}");
+                        }
                         return Ok(1);
                     }
-                    let msg = reply
-                        .action_message
-                        .unwrap_or_else(|| "Desktop recovery complete (via running Host).".to_string());
-                    println!("{msg}");
+                    let msg = reply.action_message.unwrap_or_else(|| {
+                        "Desktop recovery complete (via running Host).".to_string()
+                    });
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "via": "localAccess",
+                                "message": msg,
+                            }))?
+                        );
+                    } else {
+                        println!("{msg}");
+                    }
                     return Ok(0);
                 }
             }
             let config = make_config();
             let report = DisplayRecoveryJournal::new(config.root_dir.join("display-recovery.json"))
                 .repair_desktop()?;
-            println!("{}", report.message);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": report.succeeded,
+                        "via": "journal",
+                        "message": report.message,
+                    }))?
+                );
+            } else {
+                println!("{}", report.message);
+            }
             if !report.succeeded {
                 return Ok(1);
             }
             Ok(0)
+        }
+        "recover-windows" => {
+            #[cfg(windows)]
+            {
+                let mut req = WireRequest::simple("hostAction");
+                req.action_name = Some("recoverWindows".to_string());
+                if let Ok(reply) = LocalAccessClient::send(&pipe_name, &req, 2500) {
+                    if let Some(err) = reply.error {
+                        if as_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "ok": false,
+                                    "error": err,
+                                }))?
+                            );
+                        } else {
+                            eprintln!("{err}");
+                        }
+                        return Ok(1);
+                    }
+                    let msg = reply.action_message.unwrap_or_else(|| {
+                        "Window recovery complete (via running Host).".to_string()
+                    });
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "via": "localAccess",
+                                "message": msg,
+                            }))?
+                        );
+                    } else {
+                        println!("{msg}");
+                    }
+                    return Ok(0);
+                }
+            }
+            let config = make_config();
+            let report = DisplayRecoveryJournal::new(config.root_dir.join("display-recovery.json"))
+                .repair_desktop()?;
+            if !report.succeeded {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": false,
+                            "via": "offline",
+                            "error": report.message,
+                        }))?
+                    );
+                } else {
+                    eprintln!("{}", report.message);
+                }
+                return Ok(1);
+            }
+            let moved = piulink_host_core::display_topology::gather_windows_to_primary();
+            let msg = format!(
+                "{} Recovered {moved} window(s) onto the primary display.",
+                report.message
+            );
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "via": "offline",
+                        "movedWindows": moved,
+                        "message": msg,
+                    }))?
+                );
+            } else {
+                println!("{msg}");
+            }
+            Ok(0)
+        }
+        "vdev" => {
+            let action = args.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "status".to_string());
+            if args.len() > 2 {
+                bail!("Usage: piulink-host vdev [status|create-vdd|disable-vdd|install-vdd|install-mic] [--json]");
+            }
+            let config = make_config();
+            match action.as_str() {
+                "status" => {
+                    #[cfg(windows)]
+                    let pipe_reply = LocalAccessClient::send(
+                        &pipe_name,
+                        &WireRequest::simple("virtualDevices"),
+                        1500,
+                    )
+                    .ok();
+                    #[cfg(not(windows))]
+                    let pipe_reply: Option<piulink_host_core::local_access::WireReply> = None;
+
+                    let local_access_running = pipe_reply.as_ref().and_then(|r| r.state.as_ref()).is_some();
+                    let status = pipe_reply
+                        .and_then(|r| r.virtual_devices)
+                        .unwrap_or_else(|| {
+                            piulink_host_core::virtual_devices::VirtualDeviceManager::default()
+                                .probe()
+                        });
+                    let warnings = load_driver_install_warnings(&config, data_dir.is_some());
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "localAccessRunning": local_access_running,
+                                "virtualDevices": status,
+                                "driverInstallWarnings": warnings,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Virtual Display (MttVDD): installed={} enabled={} ({})",
+                            status.vdd_installed, status.vdd_enabled, status.vdd_status
+                        );
+                        println!(
+                            "Virtual Microphone: ready={} package={} ({})",
+                            status.mic_ready, status.mic_has_package, status.mic_status
+                        );
+                        println!(
+                            "Virtual Speaker: ready={} | ViGEmBus: installed={}",
+                            status.speaker_ready, status.vigembus_installed
+                        );
+                        for w in &warnings {
+                            println!("  [WARN] {w}");
+                        }
+                    }
+                    Ok(0)
+                }
+                "create-vdd" | "disable-vdd" | "install-vdd" | "install-mic" => {
+                    #[cfg(windows)]
+                    {
+                        let action_name = match action.as_str() {
+                            "create-vdd" => "createVdd",
+                            "disable-vdd" => "disableVdd",
+                            "install-vdd" => "wingetVdd",
+                            "install-mic" => "installMic",
+                            _ => unreachable!(),
+                        };
+                        let mut req = WireRequest::simple("hostAction");
+                        req.action_name = Some(action_name.to_string());
+                        let reply = LocalAccessClient::send(&pipe_name, &req, 20_000)?;
+                        if let Some(err) = reply.error {
+                            bail!("{err}");
+                        }
+                        let msg = reply
+                            .action_message
+                            .unwrap_or_else(|| format!("Completed {action}."));
+                        if as_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "ok": true,
+                                    "action": action,
+                                    "message": msg,
+                                }))?
+                            );
+                        } else {
+                            println!("{msg}");
+                        }
+                        Ok(0)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        bail!("vdev actions require Windows.");
+                    }
+                }
+                _ => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "error": format!("Invalid vdev action '{action}'. Expected status|create-vdd|disable-vdd|install-vdd|install-mic.")
+                            }))?
+                        );
+                    } else {
+                        eprintln!("Invalid vdev action '{action}'. Expected status|create-vdd|disable-vdd|install-vdd|install-mic.");
+                    }
+                    Ok(64)
+                }
+            }
+        }
+        "service" => {
+            let action = args.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "status".to_string());
+            if args.len() > 2 {
+                bail!("Usage: piulink-host service [status|start|stop|restart|refresh] [--json]");
+            }
+            let svc_name = piulink_host_core::service_control::RUST_STREAM_SERVICE_NAME;
+            let config = make_config();
+            match action.as_str() {
+                "status" => {
+                    let scm = piulink_host_core::service_control::query_service_status(svc_name);
+                    #[cfg(windows)]
+                    let pipe_state = LocalAccessClient::send(
+                        &pipe_name,
+                        &WireRequest::simple("status"),
+                        1500,
+                    )
+                    .ok()
+                    .and_then(|r| r.state);
+                    #[cfg(not(windows))]
+                    let pipe_state: Option<piulink_host_core::local_access::WireState> = None;
+
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "service": scm,
+                                "localAccessRunning": pipe_state.is_some(),
+                                "hostReady": pipe_state.as_ref().map(|s| s.ready),
+                                "activeStreams": pipe_state.as_ref().map(|s| s.active_stream_count),
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Service {}: installed={} state={:?} pid={:?} | LocalAccess={}",
+                            scm.service_name,
+                            scm.installed,
+                            scm.state,
+                            scm.pid,
+                            if pipe_state.is_some() { "Running" } else { "Not running" }
+                        );
+                    }
+                    Ok(0)
+                }
+                "start" | "stop" | "restart" | "refresh" => {
+                    #[cfg(windows)]
+                    {
+                        let wire_action = match action.as_str() {
+                            "start" => "start",
+                            "stop" => "stop",
+                            "restart" => "restartEngine",
+                            "refresh" => "refreshStatus",
+                            _ => unreachable!(),
+                        };
+                        let mut req = WireRequest::simple("hostAction");
+                        req.action_name = Some(wire_action.to_string());
+                        if let Ok(reply) = LocalAccessClient::send(&pipe_name, &req, 15_000) {
+                            if let Some(err) = reply.error {
+                                bail!("{err}");
+                            }
+                            let msg = reply
+                                .action_message
+                                .unwrap_or_else(|| format!("Service action '{action}' completed."));
+                            let scm =
+                                piulink_host_core::service_control::query_service_status(svc_name);
+                            if as_json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&serde_json::json!({
+                                        "ok": true,
+                                        "via": "localAccess",
+                                        "action": action,
+                                        "message": msg,
+                                        "service": scm,
+                                    }))?
+                                );
+                            } else {
+                                println!("{msg}");
+                            }
+                            return Ok(0);
+                        }
+                        if action == "refresh" {
+                            bail!("Host UI / LocalAccess pipe is not running.");
+                        }
+                        let port = config.get_configured_http_port();
+                        let scm = match action.as_str() {
+                            "start" => piulink_host_core::service_control::start_service_with_fallback(
+                                svc_name,
+                                Some(port),
+                            )?,
+                            "stop" => {
+                                piulink_host_core::service_control::stop_service_with_fallback(
+                                    svc_name,
+                                )?
+                            }
+                            "restart" => {
+                                piulink_host_core::service_control::restart_service_with_fallback(
+                                    svc_name,
+                                    Some(port),
+                                )?
+                            }
+                            _ => unreachable!(),
+                        };
+                        let msg = format!("Service {svc_name} action '{action}' finished ({:?}).", scm.state);
+                        if as_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "ok": true,
+                                    "via": "scm",
+                                    "action": action,
+                                    "message": msg,
+                                    "service": scm,
+                                }))?
+                            );
+                        } else {
+                            println!("{msg}");
+                        }
+                        Ok(0)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        bail!("service control requires Windows.");
+                    }
+                }
+                _ => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "error": format!("Invalid service action '{action}'. Expected status|start|stop|restart|refresh.")
+                            }))?
+                        );
+                    } else {
+                        eprintln!("Invalid service action '{action}'. Expected status|start|stop|restart|refresh.");
+                    }
+                    Ok(64)
+                }
+            }
         }
         "probe" => {
             let Some(target) = args.get(1) else {
@@ -684,34 +1076,92 @@ fn run_inner(raw_args: &[String]) -> Result<u8> {
             Ok(0)
         }
         "logs" => {
+            let source_filter = extract_flag_value(&mut args, "--source")?
+                .unwrap_or_else(|| "all".to_string())
+                .to_ascii_lowercase();
+            if !matches!(
+                source_filter.as_str(),
+                "all" | "stream" | "host" | "prelogin" | "crash" | "recovery"
+            ) {
+                let err = format!(
+                    "Invalid --source '{source_filter}': expected all|stream|host|prelogin|crash|recovery."
+                );
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({ "error": err }))?
+                    );
+                } else {
+                    eprintln!("{err}");
+                }
+                return Ok(64);
+            }
+            let level_filter = extract_flag_value(&mut args, "--level")?
+                .unwrap_or_else(|| "all".to_string())
+                .to_ascii_lowercase();
+            if !matches!(level_filter.as_str(), "all" | "warn" | "warning" | "error") {
+                let err = format!(
+                    "Invalid --level '{level_filter}': expected all|warn|error."
+                );
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({ "error": err }))?
+                    );
+                } else {
+                    eprintln!("{err}");
+                }
+                return Ok(64);
+            }
             let Some(max_lines) = parse_lines_arg(&mut args, 50, 500, as_json)? else {
                 return Ok(64);
             };
+            if args.len() > 1 {
+                let err = format!("Unexpected argument '{}'. Run `piulink-host --help`.", args[1]);
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({ "error": err }))?
+                    );
+                } else {
+                    eprintln!("{err}");
+                }
+                return Ok(64);
+            }
             let config = make_config();
+            let sources = collect_host_log_sources(&config, data_dir.is_some(), &source_filter);
             let mut entries: Vec<serde_json::Value> = Vec::new();
-            for (source, name) in [
-                ("display-recovery.log", "display-recovery.log"),
-                ("last-launch-error.log", "last-launch-error.log"),
-            ] {
-                let path = config.root_dir.join(name);
+            for (source_label, path) in sources {
                 if let Ok(tail_lines) = read_tail_lines(&path, max_lines) {
                     for line in tail_lines {
-                        entries.push(serde_json::json!({
-                            "source": source,
-                            "line": line,
-                        }));
+                        let lvl = classify_host_log_level(&line, &source_label);
+                        let keep = match level_filter.as_str() {
+                            "error" => lvl == "error",
+                            "warn" | "warning" => lvl == "error" || lvl == "warn",
+                            _ => true,
+                        };
+                        if keep {
+                            entries.push(serde_json::json!({
+                                "source": source_label,
+                                "level": lvl,
+                                "line": line,
+                            }));
+                        }
                     }
                 }
             }
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
             } else if entries.is_empty() {
-                println!("No Host log entries found in {}.", config.root_dir.display());
+                println!(
+                    "No matching Host log entries found (source={source_filter}, level={level_filter})."
+                );
             } else {
                 for item in &entries {
                     let src = item.get("source").and_then(|v| v.as_str()).unwrap_or("log");
+                    let lvl = item.get("level").and_then(|v| v.as_str()).unwrap_or("info");
                     let line = item.get("line").and_then(|v| v.as_str()).unwrap_or("");
-                    println!("[{src}] {line}");
+                    println!("[{src}][{lvl}] {line}");
                 }
             }
             Ok(0)
@@ -748,6 +1198,137 @@ pub fn run_cli(raw_args: &[String]) -> u8 {
             1
         }
     }
+}
+
+fn classify_host_log_level(line: &str, source: &str) -> &'static str {
+    if source == "service-crash.log" || source == "last-launch-error.log" {
+        return "error";
+    }
+    let upper = line.to_ascii_uppercase();
+    if upper.contains("ERROR")
+        || upper.contains("PANIC")
+        || upper.contains("CRASH")
+        || upper.contains("EXCEPTION")
+        || upper.contains("FATAL")
+        || upper.contains("FAILED")
+        || upper.contains(" FAIL ")
+        || line.contains("Error:")
+    {
+        "error"
+    } else if upper.contains("WARN") || line.contains("Reopening desktop capture") {
+        "warn"
+    } else {
+        "info"
+    }
+}
+
+fn push_unique_log_candidate(
+    list: &mut Vec<(String, PathBuf)>,
+    label: &str,
+    path: PathBuf,
+) {
+    if path.is_file() && !list.iter().any(|(_, existing)| existing == &path) {
+        list.push((label.to_string(), path));
+    }
+}
+
+fn collect_host_log_sources(
+    config: &HostConfig,
+    explicit_data_dir: bool,
+    source_filter: &str,
+) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let want_all = source_filter == "all";
+
+    if want_all || source_filter == "recovery" {
+        push_unique_log_candidate(
+            &mut out,
+            "display-recovery.log",
+            config.root_dir.join("display-recovery.log"),
+        );
+        push_unique_log_candidate(
+            &mut out,
+            "last-launch-error.log",
+            config.root_dir.join("last-launch-error.log"),
+        );
+    }
+
+    if want_all || source_filter == "stream" {
+        if let Some(p) = locate_stream_log_path(config, explicit_data_dir) {
+            push_unique_log_candidate(&mut out, "stream-host.log", p);
+        }
+    }
+
+    if want_all || source_filter == "host" {
+        let mut candidates = vec![
+            config.root_dir.join("logs").join("host.log"),
+            config.root_dir.join("host.log"),
+        ];
+        if !explicit_data_dir {
+            #[cfg(windows)]
+            {
+                candidates.push(
+                    local_data_dir()
+                        .join("ATIPiu Labs")
+                        .join("PiuLink Host")
+                        .join("logs")
+                        .join("host.log"),
+                );
+                if let Some(pd) = std::env::var_os("ProgramData").map(PathBuf::from) {
+                    candidates.push(pd.join("PiuLink").join("logs").join("host.log"));
+                    candidates.push(pd.join("PiuLink").join("host.log"));
+                }
+            }
+        }
+        for c in candidates {
+            if c.is_file() {
+                push_unique_log_candidate(&mut out, "host.log", c);
+                break;
+            }
+        }
+    }
+
+    if want_all || source_filter == "prelogin" {
+        let mut candidates = vec![
+            config.root_dir.join("logs").join("prelogin-host.log"),
+            config.root_dir.join("prelogin-host.log"),
+        ];
+        if !explicit_data_dir {
+            #[cfg(windows)]
+            if let Some(pd) = std::env::var_os("ProgramData").map(PathBuf::from) {
+                candidates.push(pd.join("PiuLink").join("logs").join("prelogin-host.log"));
+                candidates.push(pd.join("PiuLink").join("prelogin-host.log"));
+            }
+        }
+        for c in candidates {
+            if c.is_file() {
+                push_unique_log_candidate(&mut out, "prelogin-host.log", c);
+                break;
+            }
+        }
+    }
+
+    if want_all || source_filter == "crash" {
+        let mut candidates = vec![
+            config.root_dir.join("service-crash.log"),
+            config.root_dir.join("logs").join("service-crash.log"),
+        ];
+        if !explicit_data_dir {
+            #[cfg(windows)]
+            if let Some(pd) = std::env::var_os("ProgramData").map(PathBuf::from) {
+                candidates.push(pd.join("PiuLink").join("service-crash.log"));
+                candidates.push(pd.join("PiuLink").join("logs").join("service-crash.log"));
+            }
+        }
+        for c in candidates {
+            if c.is_file() {
+                push_unique_log_candidate(&mut out, "service-crash.log", c);
+                break;
+            }
+        }
+    }
+
+    out
 }
 
 fn read_tail_lines(path: &std::path::Path, max_lines: usize) -> Result<Vec<String>> {
@@ -989,6 +1570,62 @@ mod tests {
             warnings,
             vec!["--msi-install-display: pnputil failed (exit Some(5))".to_string()]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logs_source_and_level_filters_cover_prelogin_crash_and_stream_logs() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-cli-logsources-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::write(
+            dir.join("logs").join("prelogin-host.log"),
+            "INFO prelogin desk ready\nWARN session switched\nERROR desktop token failed\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("service-crash.log"),
+            "thread 'main' panicked at capture loop\n",
+        )
+        .unwrap();
+
+        let cfg = HostConfig::new(dir.clone());
+        let all_sources = collect_host_log_sources(&cfg, true, "all");
+        let labels: Vec<&str> = all_sources.iter().map(|(l, _)| l.as_str()).collect();
+        assert!(labels.contains(&"prelogin-host.log"));
+        assert!(labels.contains(&"service-crash.log"));
+        assert_eq!(classify_host_log_level("anything", "service-crash.log"), "error");
+        assert_eq!(classify_host_log_level("WARN session switched", "prelogin-host.log"), "warn");
+        assert_eq!(classify_host_log_level("INFO prelogin desk ready", "prelogin-host.log"), "info");
+
+        assert_eq!(
+            run_cli(&[
+                "logs".to_string(),
+                "--data-dir".to_string(),
+                dir.display().to_string(),
+                "--source".to_string(),
+                "prelogin".to_string(),
+                "--level".to_string(),
+                "warn".to_string(),
+                "--json".to_string(),
+            ]),
+            0
+        );
+        assert_eq!(
+            run_cli(&[
+                "logs".to_string(),
+                "--source".to_string(),
+                "unknown".to_string(),
+            ]),
+            64
+        );
+        assert_eq!(
+            run_cli(&["version".to_string(), "--json".to_string()]),
+            0
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

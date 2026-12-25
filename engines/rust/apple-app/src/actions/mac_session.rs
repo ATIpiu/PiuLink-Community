@@ -1060,7 +1060,8 @@ impl AppleAppController {
             }
 
             // --- Logs / Updates / Community ---
-            "refresh-logs" | "copy-logs" | "open-log-dir" | "export-skill" | "open-updates"
+            "refresh-logs" | "copy-logs" | "open-log-dir" | "export-skill"
+            | "export-diagnostics-report" | "open-updates"
             | "check-updates" | "choose-update-base" | "open-website" => {
                 let mut res = DispatchResult::ok(action, format!("已执行 {action}。"));
                 if (action == "open-updates" || action == "check-updates") && !self.state.app_store {
@@ -1105,6 +1106,24 @@ impl AppleAppController {
                         res.external_url = Some(format!("file://{home}/Library/Logs/PiuLink"));
                     }
                 } else if action == "export-skill" {
+                    #[cfg(target_os = "macos")]
+                    if let Some(rt) = self.mac_rt.as_ref() {
+                        match rt.export_skill_zip() {
+                            Ok(path) => {
+                                let msg = format!("已导出 AI 诊断 Skill 包：{}", path.display());
+                                self.state.toast = Some(msg.clone());
+                                res.message = msg;
+                                if let Some(parent) = path.parent() {
+                                    res.external_url = Some(format!("file://{}", parent.display()));
+                                }
+                            }
+                            Err(err) => {
+                                self.state.toast = Some(err.clone());
+                                return Some(DispatchResult::err(action, err));
+                            }
+                        }
+                    }
+                } else if action == "export-diagnostics-report" {
                     #[cfg(target_os = "macos")]
                     if let Some(rt) = self.mac_rt.as_ref() {
                         match rt.export_diagnostics_report(&self.state) {

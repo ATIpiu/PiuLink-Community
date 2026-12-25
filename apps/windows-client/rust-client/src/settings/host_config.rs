@@ -513,21 +513,73 @@ pub(crate) fn upload_diagnostics(preview: &str) -> Result<String, String> {
 }
 
 /// Best-effort joint diagnostic upload signal (`POST /v1/diagnostics/upload`) when a paired
-/// host is online and reachable via Companion port 48011.
+/// host is online and reachable via Companion mTLS (port 48011 or discovered companion port).
 fn trigger_local_or_paired_joint_upload(receipt_id: &str) {
-    let corr = receipt_id.to_string();
+    let corr = receipt_id.trim().to_string();
+    if corr.is_empty() {
+        return;
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(mut saved) = crate::devices::cli::hosts() {
+        saved.sort_by(|a, b| b.last_connected_at.cmp(&a.last_connected_at));
+        for profile in saved {
+            let addr = profile.address.trim();
+            if !addr.is_empty()
+                && !addr.contains("://")
+                && !candidates.iter().any(|c| c.eq_ignore_ascii_case(addr))
+            {
+                candidates.push(addr.to_string());
+                if candidates.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if super::local_host_installed(&exe) {
+            let local_target = match crate::devices::custom_port() {
+                Some(port) => format!("127.0.0.1:{port}"),
+                None => "127.0.0.1".to_string(),
+            };
+            if !candidates.iter().any(|c| c.starts_with("127.0.0.1")) {
+                candidates.insert(0, local_target);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
     std::thread::Builder::new()
         .name("piulink-win-joint-diag".into())
         .spawn(move || {
-            let _body = serde_json::json!({
+            let body = serde_json::json!({
                 "correlationId": corr,
-                "clientPlatform": "windows",
+                "clientPlatform": "windows-client",
                 "clientReportId": corr,
                 "reason": "user_diagnostic_upload",
             })
             .to_string();
-            // When paired host mTLS companion context is active on this machine,
-            // clients with active session routes invoke POST /v1/diagnostics/upload with `_body`.
+            for addr in candidates {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                let Ok(peer) = crate::native_session::PairedHost::discover_cancellable(&addr, None)
+                else {
+                    continue;
+                };
+                if let Ok(resp) = peer.request_until(
+                    peer.companion_port(),
+                    "POST",
+                    "/v1/diagnostics/upload",
+                    &[("Content-Type", "application/json; charset=utf-8")],
+                    body.as_bytes(),
+                    4096,
+                    deadline,
+                ) {
+                    if (200..300).contains(&resp.status) {
+                        break;
+                    }
+                }
+            }
         })
         .ok();
 }

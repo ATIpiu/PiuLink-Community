@@ -33,7 +33,7 @@ pub(crate) struct PublicProfile {
     pub name: String,
     pub address: String,
     created_at: Option<String>,
-    last_connected_at: Option<String>,
+    pub last_connected_at: Option<String>,
     stream_settings: Option<StreamSettings>,
     display_id: Option<String>,
     recent_applications: Option<Vec<String>>,

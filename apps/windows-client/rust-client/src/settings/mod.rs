@@ -48,7 +48,7 @@ pub(crate) use host_config::{
 };
 pub(crate) use local_direct::ensure_client_autostart_on_launch;
 pub(crate) use profile::edit_profile;
-pub(crate) use qos_probe::run_udp_qos_probe;
+pub(crate) use qos_probe::{quick_stun_udp_ping, run_udp_qos_probe, run_udp_qos_probe_report};
 pub(crate) use routes::edit_routes;
 pub(crate) use skill_export::{export_skill_zip, pick_skill_save_path};
 pub(crate) use ssh::open_device_ssh;

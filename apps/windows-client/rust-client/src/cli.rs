@@ -46,10 +46,15 @@ const HELP: &str = "PiuLink Client CLI for Windows
                                              Preview and upload app-only diagnostics with consent
     piulink status [--json]                  Show client version, saved host count, and port config
     piulink doctor [--json]                  One-shot stateless client diagnostic summary
-    piulink tunnel [--json]                  Check local UDP bind and STUN/ICE reachability
+    piulink bundle [--with-local-host|--no-local-host] [--out FILE] [--json]
+                                             Export one-shot sanitized offline client+host bundle
+    piulink tunnel [--json]                  Check local UDP bind and STUN TCP/UDP reachability
+    piulink qos-probe [host[:port]] [--json] Run 24-packet real STUN UDP loss & jitter probe
     piulink stream-stats [--json]            Show recent stream/decoder diagnostic events
     piulink hud-log [--lines N] [--json]     Show recent stream HUD telemetry and latest summary
-    piulink trace <on|off|status> [--json]   Toggle detailed per-second stream trace logging
+    piulink trace <on|off|status|clear> [--json]
+                                             Toggle or clear per-second stream trace logging
+    piulink trace-log [--lines N] [--json]   Show recent per-second stream trace records
     piulink logs [--lines N] [--json]        Show recent local client diagnostic events
     piulink version [--json]                 Show client CLI version and platform info
     piulink skill <show|status|install>      Inspect or install the AI diagnostic skill
@@ -133,7 +138,7 @@ pub(crate) fn run_with_skip(skip: usize) -> ExitCode {
         .collect::<Result<Vec<_>, _>>();
     let json_output = args
         .as_ref()
-        .is_ok_and(|list| list.last().map(String::as_str) == Some("--json"));
+        .is_ok_and(|list| list.iter().any(|a| a == "--json"));
     let code = match args.and_then(|args| execute(&args, &CANCEL)) {
         _ if CANCEL.load(Ordering::Acquire) => 130,
         Ok(code) => code,
@@ -157,14 +162,14 @@ pub(crate) fn run_with_skip(skip: usize) -> ExitCode {
 
 fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
     let mut command: Vec<_> = args.iter().map(String::as_str).collect();
-    let json_output = command.last() == Some(&"--json");
-    if json_output {
-        command.pop();
-    }
+    let before_len = command.len();
+    command.retain(|&arg| arg != "--json");
+    let json_output = command.len() != before_len;
     match command.as_slice() {
         [] | ["-h" | "--help" | "help"] if !json_output => outln(format_args!("{HELP}"))?,
         ["trace", mode] => handle_trace_command(mode, json_output)?,
         ["trace"] => handle_trace_command("status", json_output)?,
+        ["trace-log", options @ ..] => trace_log_cmd(options, json_output)?,
         ["hosts"] => {
             let items = profiles::hosts()?;
             print_list(&items, json_output, "No saved Hosts.", |host| {
@@ -273,8 +278,14 @@ fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
         ["doctor"] => {
             doctor_cmd(json_output)?;
         }
+        ["bundle", options @ ..] => {
+            bundle_cmd(options, json_output)?;
+        }
         ["tunnel"] => {
             return tunnel_cmd(json_output);
+        }
+        ["qos-probe", options @ ..] => {
+            return qos_probe_cmd(options, json_output);
         }
         ["stream-stats"] => {
             stream_stats_cmd(json_output)?;
@@ -1000,11 +1011,22 @@ fn tunnel_cmd(json_output: bool) -> Result<u8, Error> {
     } else {
         None
     };
+    let stun_udp = if udp_ok {
+        settings::quick_stun_udp_ping()
+    } else {
+        None
+    };
+    let stun_udp_ok = stun_udp.is_some();
+    let stun_udp_target = stun_udp.as_ref().map(|(t, _)| t.as_str());
+    let stun_udp_rtt_ms = stun_udp.as_ref().map(|(_, ms)| *ms);
 
     if json_output {
         print_json(&json!({
             "udpSocketBindOk": udp_ok,
             "ephemeralUdpPort": udp_port,
+            "stunUdpProbeOk": stun_udp_ok,
+            "stunUdpTarget": stun_udp_target,
+            "stunUdpRttMs": stun_udp_rtt_ms,
             "stunTcpProbeOk": stun_ok,
             "stunRttMs": rtt_ms,
         }))?;
@@ -1014,11 +1036,51 @@ fn tunnel_cmd(json_output: bool) -> Result<u8, Error> {
             udp_port.map_or_else(|| "FAILED".to_string(), |p| format!("OK (port {p})"))
         ))?;
         outln(format_args!(
-            "STUN/ICE probe: {}",
+            "STUN UDP Binding probe: {}",
+            stun_udp.as_ref().map_or_else(
+                || "UNREACHABLE (run `piulink qos-probe` for loss/jitter detail)".to_string(),
+                |(t, ms)| format!("OK ({t} in {ms} ms)"),
+            )
+        ))?;
+        outln(format_args!(
+            "STUN TCP fallback probe: {}",
             rtt_ms.map_or_else(|| "UNREACHABLE".to_string(), |ms| format!("OK ({ms} ms)"))
         ))?;
     }
     Ok(if udp_ok { 0 } else { 2 })
+}
+
+fn qos_probe_cmd(options: &[&str], json_output: bool) -> Result<u8, Error> {
+    if options.len() > 1 {
+        return Err(Error::Usage(
+            "Usage: piulink qos-probe [host[:port]] [--json]".into(),
+        ));
+    }
+    let custom_target = options.first().copied();
+    let report = settings::run_udp_qos_probe_report(custom_target).map_err(Error::Usage)?;
+    let ok = report.udp_socket_bind_ok && report.reachable;
+    if json_output {
+        print_json(&report)?;
+    } else {
+        let target_label = report.target.as_deref().unwrap_or("default STUN pool");
+        outln(format_args!("UDP QoS ({target_label}): {}", report.verdict))?;
+        if let (Some(base), Some(burst)) = (&report.baseline, &report.burst) {
+            outln(format_args!(
+                "  Baseline: {}/{} recv (loss {}%, avg {}ms, jitter {}ms) | Burst: {}/{} recv (loss {}%, avg {}ms, jitter {}ms)",
+                base.received,
+                base.sent,
+                base.loss_pct,
+                base.avg_rtt_ms,
+                base.jitter_ms,
+                burst.received,
+                burst.sent,
+                burst.loss_pct,
+                burst.avg_rtt_ms,
+                burst.jitter_ms,
+            ))?;
+        }
+    }
+    Ok(if ok { 0 } else { 2 })
 }
 
 fn stream_stats_cmd(json_output: bool) -> Result<(), Error> {
@@ -1275,6 +1337,61 @@ fn hud_log_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
     }
 }
 
+struct TraceFilesSummary {
+    latest_path: Option<PathBuf>,
+    file_count: usize,
+    total_bytes: u64,
+    files: Vec<PathBuf>,
+}
+
+fn is_stream_trace_filename(name: &str) -> bool {
+    name == "stream-trace.jsonl"
+        || name == "stream-trace.jsonl.1"
+        || (name.starts_with("stream-trace-")
+            && (name.ends_with(".jsonl") || name.ends_with(".jsonl.1")))
+}
+
+fn collect_stream_trace_files(logs_dir: &std::path::Path) -> TraceFilesSummary {
+    let Ok(entries) = std::fs::read_dir(logs_dir) else {
+        return TraceFilesSummary {
+            latest_path: None,
+            file_count: 0,
+            total_bytes: 0,
+            files: Vec::new(),
+        };
+    };
+    let mut matched: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name_str = name.to_str()?;
+            if !is_stream_trace_filename(name_str) {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((mtime, meta.len(), entry.path()))
+        })
+        .collect();
+    matched.sort_by(|a, b| b.0.cmp(&a.0));
+    let total_bytes = matched.iter().map(|(_, len, _)| *len).sum();
+    let latest_path = matched
+        .iter()
+        .find(|(_, _, p)| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .or_else(|| matched.first())
+        .map(|(_, _, p)| p.clone());
+    let files = matched.into_iter().map(|(_, _, p)| p).collect::<Vec<_>>();
+    TraceFilesSummary {
+        latest_path,
+        file_count: files.len(),
+        total_bytes,
+        files,
+    }
+}
+
 fn trace_status_json() -> serde_json::Value {
     let env_enabled = std::env::var("PIULINK_STREAM_TRACE")
         .ok()
@@ -1286,20 +1403,25 @@ fn trace_status_json() -> serde_json::Value {
             "flagExists": false,
             "flagPath": serde_json::Value::Null,
             "logPath": serde_json::Value::Null,
+            "fileCount": 0,
             "logBytes": 0,
         });
     };
     let flag_path = base.join("debug-trace.flag");
-    let log_path = base.join("logs").join("stream-trace.jsonl");
+    let logs_dir = base.join("logs");
+    let scan = collect_stream_trace_files(&logs_dir);
+    let display_log_path = scan
+        .latest_path
+        .unwrap_or_else(|| logs_dir.join("stream-trace-<pid>.jsonl"));
     let flag_exists = flag_path.exists();
-    let bytes = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
     json!({
         "enabled": flag_exists || env_enabled,
         "envOverride": env_enabled,
         "flagExists": flag_exists,
         "flagPath": flag_path.display().to_string(),
-        "logPath": log_path.display().to_string(),
-        "logBytes": bytes,
+        "logPath": display_log_path.display().to_string(),
+        "fileCount": scan.file_count,
+        "logBytes": scan.total_bytes,
     })
 }
 
@@ -1324,28 +1446,7 @@ fn doctor_cmd(json_output: bool) -> Result<(), Error> {
     let trace = trace_status_json();
 
     if json_output {
-        print_json(&json!({
-            "version": version,
-            "platform": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
-            "env": env,
-            "savedHostCount": saved_count,
-            "customPort": custom_port,
-            "hud": {
-                "exists": hud_data.exists,
-                "path": hud_path.as_ref().map(|p| p.display().to_string()),
-                "latest": hud_data.latest,
-            },
-            "streamStats": {
-                "count": stream_events.len(),
-                "events": stream_events,
-            },
-            "errorWarnEvents": {
-                "count": error_warn_events.len(),
-                "events": error_warn_events,
-            },
-            "trace": trace,
-        }))
+        print_json(&build_doctor_json())
     } else {
         outln(format_args!("=== PiuLink Client Doctor ==="))?;
         outln(format_args!(
@@ -1427,6 +1528,7 @@ fn skill_cmd(options: &[&str], json_output: bool) -> Result<u8, Error> {
         ("claude", [".claude", "skills"]),
         ("codex", [".codex", "skills"]),
         ("cursor", [".cursor", "skills"]),
+        ("gemini", [".gemini", "skills"]),
     ];
 
     match sub {
@@ -1521,7 +1623,7 @@ fn skill_cmd(options: &[&str], json_output: bool) -> Result<u8, Error> {
                 }
                 if dests.is_empty() {
                     return Err(Error::Usage(
-                        "Invalid --agent. Use claude, codex, cursor, agents, or all.".into(),
+                        "Invalid --agent. Use claude, codex, cursor, gemini, agents, or all.".into(),
                     ));
                 }
             }
@@ -1551,19 +1653,16 @@ fn skill_cmd(options: &[&str], json_output: bool) -> Result<u8, Error> {
             Ok(0)
         }
         _ => Err(Error::Usage(
-            "Usage: piulink skill <show|status|install> [--agent claude|codex|cursor|agents|all] [--path DIR] [--json]".into(),
+            "Usage: piulink skill <show|status|install> [--agent claude|codex|cursor|gemini|agents|all] [--path DIR] [--json]".into(),
         )),
     }
 }
 
 fn handle_trace_command(mode: &str, json_output: bool) -> Result<(), Error> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or_else(|| Error::Operation("无法定位 LOCALAPPDATA 目录。".into()))?
-        .join("ATIPiu Labs")
-        .join("PiuLink Client");
+    let base = client_local_data_dir()
+        .ok_or_else(|| Error::Operation("无法定位 LOCALAPPDATA 目录。".into()))?;
     let flag_path = base.join("debug-trace.flag");
-    let log_path = base.join("logs").join("stream-trace.jsonl");
+    let logs_dir = base.join("logs");
     match mode {
         "on" | "enable" | "1" => {
             std::fs::create_dir_all(&base)
@@ -1574,31 +1673,338 @@ fn handle_trace_command(mode: &str, json_output: bool) -> Result<(), Error> {
         "off" | "disable" | "0" => {
             let _ = std::fs::remove_file(&flag_path);
         }
+        "clear" => {
+            for file in collect_stream_trace_files(&logs_dir).files {
+                let _ = std::fs::remove_file(file);
+            }
+        }
         "status" => {}
         _ => {
             return Err(Error::Usage(
-                "Usage: piulink trace <on|off|status> [--json]".into(),
+                "Usage: piulink trace <on|off|status|clear> [--json]".into(),
             ));
         }
     }
-    let enabled = flag_path.exists();
-    let bytes = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    let status = trace_status_json();
     if json_output {
-        print_json(&json!({
-            "enabled": enabled,
-            "flagPath": flag_path.display().to_string(),
-            "logPath": log_path.display().to_string(),
-            "logBytes": bytes,
-        }))?;
+        print_json(&status)?;
     } else {
         outln(format_args!(
-            "stream-trace: {}\nlog: {} ({} bytes)",
-            if enabled { "ON" } else { "OFF" },
-            log_path.display(),
-            bytes
+            "stream-trace: {}\nlog: {} ({} files, {} bytes)",
+            if status["enabled"].as_bool().unwrap_or(false) { "ON" } else { "OFF" },
+            status["logPath"].as_str().unwrap_or(""),
+            status["fileCount"].as_u64().unwrap_or(0),
+            status["logBytes"].as_u64().unwrap_or(0),
         ))?;
     }
     Ok(())
+}
+
+fn trace_log_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
+    let mut lines: usize = 30;
+    let mut i = 0;
+    while i < options.len() {
+        if options[i] == "--lines" {
+            let Some(val) = options.get(i + 1) else {
+                return Err(Error::Usage("Option --lines requires a positive integer.".into()));
+            };
+            lines = val
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .map(|n| n.min(200))
+                .ok_or_else(|| Error::Usage("Option --lines requires a positive integer.".into()))?;
+            i += 2;
+        } else {
+            return Err(Error::Usage(USAGE.into()));
+        }
+    }
+    let scan = client_local_data_dir()
+        .map(|b| collect_stream_trace_files(&b.join("logs")))
+        .unwrap_or(TraceFilesSummary {
+            latest_path: None,
+            file_count: 0,
+            total_bytes: 0,
+            files: Vec::new(),
+        });
+    let records = scan
+        .latest_path
+        .as_deref()
+        .map(|p| read_hud_log_file(p, lines).records)
+        .unwrap_or_default();
+    let latest_str = scan.latest_path.as_ref().map(|p| p.display().to_string());
+    if json_output {
+        print_json(&json!({
+            "latestPath": latest_str,
+            "fileCount": scan.file_count,
+            "totalBytes": scan.total_bytes,
+            "count": records.len(),
+            "records": records,
+        }))
+    } else if records.is_empty() {
+        outln(format_args!("No stream trace records found."))
+    } else {
+        for rec in &records {
+            outln(format_args!("{rec}"))?;
+        }
+        Ok(())
+    }
+}
+
+fn build_doctor_json() -> serde_json::Value {
+    let exe = exe_path();
+    let version = settings::installed_version_label(&exe);
+    let env = settings::diagnostic_env_summary();
+    let saved_count = profiles::hosts().map(|list| list.len()).unwrap_or(0);
+    let custom_port = crate::devices::custom_port();
+    let all_events = settings::diagnostic_events_json();
+    let stream_events = filter_stream_events(&all_events, 10);
+    let error_warn_events = filter_error_warn_events(&all_events, 20);
+    let hud_path = hud_log_path();
+    let hud_data = match hud_path.as_deref() {
+        Some(p) => read_hud_log_file(p, 20),
+        None => HudLogData {
+            exists: false,
+            records: Vec::new(),
+            latest: None,
+        },
+    };
+    let trace = trace_status_json();
+    json!({
+        "version": version,
+        "platform": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "env": env,
+        "savedHostCount": saved_count,
+        "customPort": custom_port,
+        "hud": {
+            "exists": hud_data.exists,
+            "path": hud_path.as_ref().map(|p| p.display().to_string()),
+            "latest": hud_data.latest,
+        },
+        "streamStats": {
+            "count": stream_events.len(),
+            "events": stream_events,
+        },
+        "errorWarnEvents": {
+            "count": error_warn_events.len(),
+            "events": error_warn_events,
+        },
+        "trace": trace,
+    })
+}
+
+fn redact_bundle_json(val: serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::String(s) => {
+            serde_json::Value::String(crate::ai_assist::sanitize_and_truncate_output(&s, 2048))
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(redact_bundle_json).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, redact_bundle_json(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn locate_local_host_cli(client_exe: &std::path::Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = client_exe.parent() {
+        candidates.push(dir.join("piulink-host.exe"));
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("PiuLink Host").join("piulink-host.exe"));
+        }
+    }
+    candidates.push(PathBuf::from(
+        r"C:\Program Files\ATIPiu Labs\PiuLink Host\piulink-host.exe",
+    ));
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        candidates.push(
+            local
+                .join("ATIPiu Labs")
+                .join("PiuLink Host")
+                .join("piulink-host.exe"),
+        );
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn capture_local_host_summary_json(host_cli: &std::path::Path) -> serde_json::Value {
+    use std::io::Read as _;
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut child = match Command::new(host_cli)
+        .args(["summary", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return json!({
+                "collected": false,
+                "error": crate::ai_assist::sanitize_and_truncate_output(&err.to_string(), 256),
+            });
+        }
+    };
+
+    let mut stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut out) = stdout_pipe {
+            let _ = out.take(512 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return json!({
+                    "collected": false,
+                    "error": "piulink-host summary --json timed out after 6s",
+                });
+            }
+        }
+    }
+    let out_bytes = reader.join().unwrap_or_default();
+    match serde_json::from_slice::<serde_json::Value>(&out_bytes) {
+        Ok(parsed) => json!({
+            "collected": true,
+            "summary": redact_bundle_json(parsed),
+        }),
+        Err(err) => json!({
+            "collected": false,
+            "error": format!("Failed to parse piulink-host summary JSON: {err}"),
+        }),
+    }
+}
+
+fn bundle_cmd(options: &[&str], json_output: bool) -> Result<(), Error> {
+    let mut with_host_override: Option<bool> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < options.len() {
+        match options[i] {
+            "--with-local-host" => {
+                with_host_override = Some(true);
+                i += 1;
+            }
+            "--no-local-host" => {
+                with_host_override = Some(false);
+                i += 1;
+            }
+            "--out" => {
+                let Some(val) = options.get(i + 1) else {
+                    return Err(Error::Usage("Option --out requires a file path.".into()));
+                };
+                if val.trim().is_empty() || val.starts_with('-') {
+                    return Err(Error::Usage("Option --out requires a valid file path.".into()));
+                }
+                out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            _ => {
+                return Err(Error::Usage(
+                    "Usage: piulink bundle [--with-local-host|--no-local-host] [--out FILE] [--json]"
+                        .into(),
+                ));
+            }
+        }
+    }
+
+    let exe = exe_path();
+    let client_doctor = redact_bundle_json(build_doctor_json());
+    let hud_records = hud_log_path()
+        .as_deref()
+        .map(|p| read_hud_log_file(p, 10).records)
+        .unwrap_or_default();
+    let trace_scan = client_local_data_dir()
+        .map(|b| collect_stream_trace_files(&b.join("logs")))
+        .unwrap_or(TraceFilesSummary {
+            latest_path: None,
+            file_count: 0,
+            total_bytes: 0,
+            files: Vec::new(),
+        });
+    let trace_records = trace_scan
+        .latest_path
+        .as_deref()
+        .map(|p| read_hud_log_file(p, 15).records)
+        .unwrap_or_default();
+
+    let host_cli = locate_local_host_cli(&exe);
+    let include_host = with_host_override.unwrap_or_else(|| host_cli.is_some());
+    let local_host = if !include_host {
+        json!({ "included": false, "reason": "skipped" })
+    } else if let Some(ref cli_path) = host_cli {
+        let mut captured = capture_local_host_summary_json(cli_path);
+        captured["included"] = json!(true);
+        captured
+    } else {
+        json!({ "included": false, "reason": "piulink-host.exe not installed on this machine" })
+    };
+
+    let generated_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let bundle = json!({
+        "schema": 1,
+        "kind": "piulink-offline-diagnostic-bundle",
+        "generatedAtUnix": generated_unix,
+        "privacyNote": "User paths, tokens/secrets, and public IPv4 addresses are automatically redacted. Review before sharing externally.",
+        "client": {
+            "doctor": client_doctor,
+            "recentHudRecords": redact_bundle_json(json!(hud_records)),
+            "recentTraceRecords": redact_bundle_json(json!(trace_records)),
+        },
+        "localHost": local_host,
+    });
+
+    if let Some(dest) = out_path {
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| Error::Operation(format!("Could not create output directory: {e}")))?;
+        }
+        let serialized = serde_json::to_vec_pretty(&bundle)
+            .map_err(|e| Error::Operation(format!("Could not serialize bundle: {e}")))?;
+        std::fs::write(&dest, &serialized)
+            .map_err(|e| Error::Operation(format!("Could not write bundle file: {e}")))?;
+        if json_output {
+            print_json(&json!({
+                "written": dest.display().to_string(),
+                "bytes": serialized.len(),
+                "localHostIncluded": bundle["localHost"]["included"],
+            }))?;
+        } else {
+            outln(format_args!(
+                "Wrote sanitized offline diagnostic bundle ({} bytes) -> {}",
+                serialized.len(),
+                dest.display()
+            ))?;
+        }
+        Ok(())
+    } else {
+        let _ = json_output;
+        print_json(&bundle)
+    }
 }
 
 #[cfg(test)]
@@ -1740,5 +2146,56 @@ mod tests {
         assert_eq!(filtered.len(), 20);
         assert_eq!(filtered.first().unwrap()["time"], 10);
         assert_eq!(filtered.last().unwrap()["time"], 29);
+    }
+
+    #[test]
+    fn collect_stream_trace_files_matches_pid_and_rotated_files() {
+        let dir = std::env::temp_dir().join(format!("piulink-trace-scan-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("stream-trace-1234.jsonl"), b"{\"fps\":60}\n").unwrap();
+        std::fs::write(dir.join("stream-trace-1234.jsonl.1"), b"{\"fps\":59}\n").unwrap();
+        std::fs::write(dir.join("unrelated.log"), b"ignored\n").unwrap();
+
+        let scan = collect_stream_trace_files(&dir);
+        assert_eq!(scan.file_count, 2);
+        assert_eq!(scan.total_bytes, 22);
+        assert!(scan
+            .latest_path
+            .as_ref()
+            .is_some_and(|p| p.file_name().and_then(|n| n.to_str()) == Some("stream-trace-1234.jsonl")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_bundle_json_scrubs_user_paths_and_public_ips() {
+        let raw = json!({
+            "path": r"C:\Users\Alice\AppData\Local\ATIPiu Labs\PiuLink Client\logs\stream-hud.jsonl",
+            "note": "peer 8.8.8.8 token=supersecret12345 lan 192.168.1.10"
+        });
+        let clean = redact_bundle_json(raw);
+        let path_str = clean["path"].as_str().unwrap();
+        let note_str = clean["note"].as_str().unwrap();
+        assert!(!path_str.contains("Alice"));
+        assert!(path_str.contains("<USER>"));
+        assert!(!note_str.contains("8.8.8.8"));
+        assert!(!note_str.contains("supersecret12345"));
+        assert!(note_str.contains("192.168.1.10"));
+    }
+
+    #[test]
+    fn qos_probe_rejects_invalid_target_arguments() {
+        assert!(matches!(
+            qos_probe_cmd(&["a", "b"], true),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            qos_probe_cmd(&["-bad"], true),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            qos_probe_cmd(&["example.com:99999"], true),
+            Err(Error::Usage(_))
+        ));
     }
 }

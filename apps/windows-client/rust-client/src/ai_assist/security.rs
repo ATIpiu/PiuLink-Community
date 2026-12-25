@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::CommandProposal;
+use super::{CommandProposal, CommandRisk};
 
 pub const MAX_COMMAND_BYTES: usize = 512;
 pub const MAX_OUTPUT_BYTES: usize = 4096;
@@ -136,7 +136,91 @@ fn is_safe_host_or_ip(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-'))
 }
 
-fn parse_allowlisted_command(command: &str) -> Result<AllowlistedCommand, &'static str> {
+fn parse_optional_lines_and_json(rest: &[String], max_lines: u16) -> Result<Vec<String>, &'static str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--json" => {
+                out.push("--json".to_string());
+                i += 1;
+            }
+            "--lines" => {
+                let val = rest.get(i + 1).ok_or("missing --lines value")?;
+                let n: u16 = val.parse().map_err(|_| "invalid --lines integer")?;
+                if !(1..=max_lines).contains(&n) {
+                    return Err("--lines out of range");
+                }
+                out.push("--lines".to_string());
+                out.push(n.to_string());
+                i += 2;
+            }
+            _ => return Err("unsupported diagnostic flag"),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_host_logs_flags(rest: &[String], max_lines: u16) -> Result<Vec<String>, &'static str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--json" => {
+                out.push("--json".to_string());
+                i += 1;
+            }
+            "--lines" => {
+                let val = rest.get(i + 1).ok_or("missing --lines value")?;
+                let n: u16 = val.parse().map_err(|_| "invalid --lines integer")?;
+                if !(1..=max_lines).contains(&n) {
+                    return Err("--lines out of range");
+                }
+                out.push("--lines".to_string());
+                out.push(n.to_string());
+                i += 2;
+            }
+            "--source" => {
+                let val = rest.get(i + 1).ok_or("missing --source value")?.to_ascii_lowercase();
+                if !matches!(
+                    val.as_str(),
+                    "all" | "stream" | "host" | "prelogin" | "crash" | "recovery"
+                ) {
+                    return Err("unsupported --source value");
+                }
+                out.push("--source".to_string());
+                out.push(val);
+                i += 2;
+            }
+            "--level" => {
+                let val = rest.get(i + 1).ok_or("missing --level value")?.to_ascii_lowercase();
+                if !matches!(val.as_str(), "all" | "warn" | "warning" | "error") {
+                    return Err("unsupported --level value");
+                }
+                out.push("--level".to_string());
+                out.push(val);
+                i += 2;
+            }
+            _ => return Err("unsupported host logs flag"),
+        }
+    }
+    Ok(out)
+}
+
+fn strip_json_flag(args: &[String]) -> (Vec<String>, bool) {
+    let mut filtered = Vec::with_capacity(args.len());
+    let mut has_json = false;
+    for a in args {
+        if a == "--json" {
+            has_json = true;
+        } else {
+            filtered.push(a.clone());
+        }
+    }
+    (filtered, has_json)
+}
+
+fn parse_allowlisted_command(command: &str) -> Result<(AllowlistedCommand, CommandRisk), &'static str> {
     let tokens = tokenize_single_line(command)?;
     let cmd_token = tokens[0].trim();
     let args = &tokens[1..];
@@ -148,44 +232,176 @@ fn parse_allowlisted_command(command: &str) -> Result<AllowlistedCommand, &'stat
 
     match exe_name.as_str() {
         "piulink-host" | "piulink-host.exe" => {
-            if args.len() != 1 {
-                return Err("piulink-host allows exactly one read-only subcommand");
+            let (clean_args, has_json) = strip_json_flag(args);
+            let Some(raw_sub) = clean_args.first() else {
+                return Err("piulink-host requires a subcommand");
+            };
+            let sub = raw_sub.to_ascii_lowercase();
+            let rest = &clean_args[1..];
+            let (mut tail, min_risk) = match sub.as_str() {
+                "status" | "doctor" | "check" | "summary" | "port" | "version" | "--version" | "help" | "--help" => {
+                    if !rest.is_empty() {
+                        return Err("unsupported piulink-host flag");
+                    }
+                    (Vec::new(), CommandRisk::ReadOnly)
+                }
+                "displays" | "stream-log" => {
+                    (parse_optional_lines_and_json(rest, 300)?, CommandRisk::ReadOnly)
+                }
+                "logs" => (parse_host_logs_flags(rest, 300)?, CommandRisk::ReadOnly),
+                "probe" => {
+                    if rest.len() != 1 {
+                        return Err("probe requires a single target");
+                    }
+                    let target = &rest[0];
+                    if !is_safe_host_or_ip(target) {
+                        return Err("invalid probe target");
+                    }
+                    (vec![target.clone()], CommandRisk::ReadOnly)
+                }
+                "vdev" => {
+                    if rest.len() > 1 {
+                        return Err("too many vdev arguments");
+                    }
+                    let action = rest.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "status".to_string());
+                    let risk = match action.as_str() {
+                        "status" => CommandRisk::ReadOnly,
+                        "create-vdd" | "disable-vdd" => CommandRisk::Service,
+                        "install-vdd" | "install-mic" => CommandRisk::Config,
+                        _ => return Err("unsupported vdev action"),
+                    };
+                    (vec![action], risk)
+                }
+                "service" => {
+                    if rest.len() > 1 {
+                        return Err("too many service arguments");
+                    }
+                    let action = rest.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "status".to_string());
+                    let risk = match action.as_str() {
+                        "status" => CommandRisk::ReadOnly,
+                        "start" | "stop" | "restart" | "refresh" => CommandRisk::Service,
+                        _ => return Err("unsupported service action"),
+                    };
+                    (vec![action], risk)
+                }
+                "end-stream" | "repair-desktop" | "recover-windows" if rest.is_empty() => {
+                    (Vec::new(), CommandRisk::Service)
+                }
+                "set-port" if rest.len() == 1 && !has_json => {
+                    let val = &rest[0];
+                    let valid = val.eq_ignore_ascii_case("default")
+                        || val.parse::<u16>().is_ok_and(|p| (1024..=65514).contains(&p));
+                    if !valid {
+                        return Err("invalid set-port value");
+                    }
+                    (vec![val.clone()], CommandRisk::Config)
+                }
+                _ => return Err("unsupported piulink-host subcommand"),
+            };
+            if has_json {
+                tail.push("--json".to_string());
             }
-            let sub = args[0].to_ascii_lowercase();
-            if !matches!(
-                sub.as_str(),
-                "status" | "doctor" | "port" | "version" | "--version" | "help"
-            ) {
-                return Err("unsupported piulink-host subcommand");
-            }
-            Ok(AllowlistedCommand {
-                program: resolve_piulink_host_exe(),
-                args: vec![sub],
-            })
+            let mut full_args = vec![sub];
+            full_args.extend(tail);
+            return Ok((
+                AllowlistedCommand {
+                    program: resolve_piulink_host_exe(),
+                    args: full_args,
+                },
+                min_risk,
+            ));
         }
         "piulink" | "piulink.exe" => {
-            if args.is_empty() || args.len() > 2 {
-                return Err("piulink allows one read-only subcommand");
-            }
-            let sub = args[0].to_ascii_lowercase();
-            if !matches!(
-                sub.as_str(),
-                "status" | "tunnel" | "stream-stats" | "logs" | "doctor" | "version" | "--version"
-            ) {
-                return Err("unsupported piulink subcommand");
-            }
-            let mut out_args = vec![sub];
-            if let Some(flag) = args.get(1) {
-                if flag == "--json" {
-                    out_args.push("--json".to_string());
-                } else {
-                    return Err("unsupported piulink flag");
+            let (clean_args, has_json) = strip_json_flag(args);
+            let Some(raw_sub) = clean_args.first() else {
+                return Err("piulink requires a subcommand");
+            };
+            let sub = raw_sub.to_ascii_lowercase();
+            let rest = &clean_args[1..];
+            let (mut tail, min_risk) = match sub.as_str() {
+                "status" | "doctor" | "diagnose" | "tunnel" | "stream-stats" | "hosts"
+                | "discover" | "version" | "--version" => {
+                    if !rest.is_empty() {
+                        return Err("unsupported piulink flag");
+                    }
+                    (Vec::new(), CommandRisk::ReadOnly)
                 }
+                "qos-probe" => {
+                    if rest.len() > 1 {
+                        return Err("too many qos-probe arguments");
+                    }
+                    if let Some(target) = rest.first() {
+                        if !is_safe_host_or_ip(target) {
+                            return Err("invalid qos-probe target");
+                        }
+                        (vec![target.clone()], CommandRisk::ReadOnly)
+                    } else {
+                        (Vec::new(), CommandRisk::ReadOnly)
+                    }
+                }
+                "bundle" => {
+                    if rest.len() > 1 {
+                        return Err("unsupported bundle arguments");
+                    }
+                    if let Some(flag) = rest.first() {
+                        if !matches!(flag.as_str(), "--with-local-host" | "--no-local-host") {
+                            return Err("unsupported bundle flag");
+                        }
+                        (vec![flag.clone()], CommandRisk::ReadOnly)
+                    } else {
+                        (Vec::new(), CommandRisk::ReadOnly)
+                    }
+                }
+                "hud-log" | "trace-log" | "logs" => {
+                    (parse_optional_lines_and_json(rest, 200)?, CommandRisk::ReadOnly)
+                }
+                "probe" | "apps" | "displays" => {
+                    if rest.len() != 1 {
+                        return Err("subcommand requires a single host target");
+                    }
+                    let target = &rest[0];
+                    if !is_safe_host_or_ip(target) {
+                        return Err("invalid host target");
+                    }
+                    (vec![target.clone()], CommandRisk::ReadOnly)
+                }
+                "trace" => {
+                    if rest.len() > 1 {
+                        return Err("unsupported trace flag");
+                    }
+                    let mode = rest.first().map(String::as_str).unwrap_or("status");
+                    let risk = match mode {
+                        "status" => CommandRisk::ReadOnly,
+                        "on" | "off" | "clear" => CommandRisk::Config,
+                        _ => return Err("unsupported trace mode"),
+                    };
+                    (rest.to_vec(), risk)
+                }
+                "skill" => {
+                    if rest.len() > 1 {
+                        return Err("unsupported skill arguments");
+                    }
+                    let action = rest.first().map(String::as_str).unwrap_or("status");
+                    match action {
+                        "show" | "status" => (rest.to_vec(), CommandRisk::ReadOnly),
+                        "install" => (rest.to_vec(), CommandRisk::Config),
+                        _ => return Err("unsupported skill arguments"),
+                    }
+                }
+                _ => return Err("unsupported piulink subcommand"),
+            };
+            if has_json {
+                tail.push("--json".to_string());
             }
-            Ok(AllowlistedCommand {
-                program: resolve_piulink_cli_exe(),
-                args: out_args,
-            })
+            let mut full_args = vec![sub];
+            full_args.extend(tail);
+            return Ok((
+                AllowlistedCommand {
+                    program: resolve_piulink_cli_exe(),
+                    args: full_args,
+                },
+                min_risk,
+            ));
         }
         "netstat" | "netstat.exe" => {
             if args.len() > 3 {
@@ -206,10 +422,10 @@ fn parse_allowlisted_command(command: &str) -> Result<AllowlistedCommand, &'stat
                     out_args.push(lower);
                 }
             }
-            Ok(AllowlistedCommand {
+            Ok((AllowlistedCommand {
                 program: system32_exe("netstat.exe"),
                 args: out_args,
-            })
+            }, CommandRisk::ReadOnly))
         }
         "ipconfig" | "ipconfig.exe" => {
             if args.len() > 1 {
@@ -223,10 +439,10 @@ fn parse_allowlisted_command(command: &str) -> Result<AllowlistedCommand, &'stat
                 }
                 out_args.push(lower);
             }
-            Ok(AllowlistedCommand {
+            Ok((AllowlistedCommand {
                 program: system32_exe("ipconfig.exe"),
                 args: out_args,
-            })
+            }, CommandRisk::ReadOnly))
         }
         "sc" | "sc.exe" => {
             if args.len() != 2 {
@@ -239,10 +455,10 @@ fn parse_allowlisted_command(command: &str) -> Result<AllowlistedCommand, &'stat
             if !is_safe_service_name(&args[1]) {
                 return Err("invalid service name");
             }
-            Ok(AllowlistedCommand {
+            Ok((AllowlistedCommand {
                 program: system32_exe("sc.exe"),
                 args: vec![sub, args[1].clone()],
-            })
+            }, CommandRisk::ReadOnly))
         }
         "get-service" => {
             // Translate read-only `Get-Service <name> [-ErrorAction SilentlyContinue]` directly to `sc.exe query <name>` without invoking PowerShell.
@@ -270,10 +486,10 @@ fn parse_allowlisted_command(command: &str) -> Result<AllowlistedCommand, &'stat
                 i += 1;
             }
             let svc = service.ok_or("Get-Service requires a service name")?;
-            Ok(AllowlistedCommand {
+            Ok((AllowlistedCommand {
                 program: system32_exe("sc.exe"),
                 args: vec!["query".to_string(), svc],
-            })
+            }, CommandRisk::ReadOnly))
         }
         "tasklist" | "tasklist.exe" => {
             if args.len() > 2 {
@@ -286,10 +502,10 @@ fn parse_allowlisted_command(command: &str) -> Result<AllowlistedCommand, &'stat
                 }
                 out_args.push(a.clone());
             }
-            Ok(AllowlistedCommand {
+            Ok((AllowlistedCommand {
                 program: system32_exe("tasklist.exe"),
                 args: out_args,
-            })
+            }, CommandRisk::ReadOnly))
         }
         "ping" | "ping.exe" => {
             let mut count: u8 = 4;
@@ -333,52 +549,55 @@ fn parse_allowlisted_command(command: &str) -> Result<AllowlistedCommand, &'stat
             out_args.push("-n".to_string());
             out_args.push(count.to_string());
             out_args.push(target);
-            Ok(AllowlistedCommand {
+            Ok((AllowlistedCommand {
                 program: system32_exe("ping.exe"),
                 args: out_args,
-            })
+            }, CommandRisk::ReadOnly))
         }
         "nslookup" | "nslookup.exe" => {
             if args.len() != 1 || !is_safe_host_or_ip(&args[0]) {
                 return Err("nslookup requires a single valid hostname or IP");
             }
-            Ok(AllowlistedCommand {
+            Ok((AllowlistedCommand {
                 program: system32_exe("nslookup.exe"),
                 args: vec![args[0].clone()],
-            })
+            }, CommandRisk::ReadOnly))
         }
         "arp" | "arp.exe" => {
             if args != ["-a"] {
                 return Err("arp only allows -a");
             }
-            Ok(AllowlistedCommand {
+            Ok((AllowlistedCommand {
                 program: system32_exe("arp.exe"),
                 args: vec!["-a".to_string()],
-            })
+            }, CommandRisk::ReadOnly))
         }
         "route" | "route.exe" => {
             if args.len() != 1 || !args[0].eq_ignore_ascii_case("print") {
                 return Err("route only allows print");
             }
-            Ok(AllowlistedCommand {
+            Ok((AllowlistedCommand {
                 program: system32_exe("route.exe"),
                 args: vec!["print".to_string()],
-            })
+            }, CommandRisk::ReadOnly))
         }
-        _ => Err("command is not in the read-only diagnostic allowlist"),
+        _ => Err("command is not in the diagnostic allowlist"),
     }
 }
 
-/// 严格校验单行排障命令：拒绝所有 shell 元字符与非白名单可执行文件，仅允许只读固定诊断命令与参数白名单。
-pub fn validate_single_line_command(command: &str) -> Result<(), &'static str> {
-    parse_allowlisted_command(command).map(|_| ())
+/// 严格校验单行排障命令：拒绝所有 shell 元字符与非白名单可执行文件。
+pub fn validate_single_line_command(command: &str) -> Result<CommandRisk, &'static str> {
+    parse_allowlisted_command(command).map(|(_, min_risk)| min_risk)
 }
 
-/// 校验完整的命令建议（单行校验 + 必须有中文/非空说明）。
-pub fn validate_command_proposal(proposal: &CommandProposal) -> Result<(), &'static str> {
-    validate_single_line_command(&proposal.cmd)?;
+/// 校验并归一化命令建议（单行白名单校验 + 非空说明 + 强制风险下界抬升）。
+pub fn validate_command_proposal(proposal: &mut CommandProposal) -> Result<(), &'static str> {
+    let min_risk = validate_single_line_command(&proposal.cmd)?;
     if proposal.explanation.trim().is_empty() {
         return Err("command explanation must not be empty");
+    }
+    if proposal.risk < min_risk {
+        proposal.risk = min_risk;
     }
     Ok(())
 }
@@ -439,7 +658,7 @@ fn execute_confirmed_command_with_timeout(
     command: &str,
     timeout: Duration,
 ) -> Result<CommandExecutionResult, String> {
-    let spec = parse_allowlisted_command(command).map_err(|e| format!("命令校验未通过：{e}"))?;
+    let (spec, _) = parse_allowlisted_command(command).map_err(|e| format!("命令校验未通过：{e}"))?;
     execute_allowlisted_spec(&spec, timeout)
 }
 

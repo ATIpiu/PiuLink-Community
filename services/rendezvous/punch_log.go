@@ -233,6 +233,9 @@ func (l *punchAuditLogger) emit(rec punchAuditRecord) {
 	}
 	now := nowFn().UTC()
 	l.recordStatsLocked(rec, now)
+	if l == defaultPunchLogger {
+		defaultUsageStats.RecordPunchOutcome(rec, now)
+	}
 	if l.shouldFlushStatsLocked(now) {
 		l.flushStatsLocked(now)
 	}

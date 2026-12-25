@@ -922,23 +922,36 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                                 .http_status_as_error(false)
                                 .build()
                                 .new_agent();
-                            match agent
-                                .post("https://atipiu.org:8443/piulink/v1/diagnostics")
-                                .header("Content-Type", "application/json")
-                                .send(payload.as_bytes())
-                            {
-                                Ok(resp) if (200..300).contains(&resp.status().as_u16()) => {}
-                                Ok(resp) => {
-                                    eprintln!(
-                                        "[piulink-linux-host] joint diagnostics upload failed for correlation={corr_bg}: HTTP {}",
-                                        resp.status().as_u16()
-                                    );
+                            let endpoints = [
+                                "https://piulink.atipiu.org:8443/piulink/v1/diagnostics",
+                                "https://atipiu.org:8443/piulink/v1/diagnostics",
+                            ];
+                            let mut last_failure: Option<String> = None;
+                            for endpoint in endpoints {
+                                match agent
+                                    .post(endpoint)
+                                    .header("Content-Type", "application/json")
+                                    .send(payload.as_bytes())
+                                {
+                                    Ok(resp) if (200..300).contains(&resp.status().as_u16()) => {
+                                        last_failure = None;
+                                        break;
+                                    }
+                                    Ok(resp) => {
+                                        last_failure = Some(format!(
+                                            "HTTP {} from {endpoint}",
+                                            resp.status().as_u16()
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        last_failure = Some(format!("{err} ({endpoint})"));
+                                    }
                                 }
-                                Err(err) => {
-                                    eprintln!(
-                                        "[piulink-linux-host] joint diagnostics upload failed for correlation={corr_bg}: {err}"
-                                    );
-                                }
+                            }
+                            if let Some(detail) = last_failure {
+                                eprintln!(
+                                    "[piulink-linux-host] joint diagnostics upload failed for correlation={corr_bg}: {detail}"
+                                );
                             }
                         });
                     if spawn_res.is_err() {

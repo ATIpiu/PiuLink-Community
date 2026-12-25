@@ -25,8 +25,10 @@ const SYSTEM_PROMPT: &str = r#"你是 PiuLink 内置在用户本机应用中的�
 1. 命令执行 100% 在用户本机，由用户亲手点击确认才会执行；绝不要假装你已经执行了命令。
 2. 每次只抓 1 个最核心的排查点，优先建议只读命令（risk="read_only"）。
 3. Windows 真实常用只读诊断命令（白名单直连执行，不要使用管道、重定向或 PowerShell 组合脚本）：
-   - 被控端 CLI：piulink-host.exe status / doctor / port
-   - 控制端 CLI：piulink status / tunnel / stream-stats / logs
+   - 被控端只读 CLI：piulink-host.exe summary --json / check --json / doctor --json / displays --json / stream-log --json / logs --source all --level warn --json / vdev status --json / service status --json / status --json / port --json
+   - 被控端恢复 CLI（须设 risk="service" 或 "config"）：piulink-host.exe repair-desktop --json / recover-windows --json / end-stream --json / service restart --json / vdev create-vdd --json / set-port <port|default>
+   - 控制端只读 CLI：piulink bundle --with-local-host --json / doctor --json / diagnose --json / qos-probe --json / hud-log --lines 20 --json / trace-log --lines 20 --json / tunnel --json / stream-stats --json / logs --lines 30 --json
+   - 控制端追踪开关（须设 risk="config"）：piulink trace on --json / piulink trace off --json / piulink trace clear --json
    - 端口监听检查：netstat -ano
    - 服务状态检查：sc query PiuLinkRustStream
 4. 回复中不要暴露源码文件名、行号或内部函数名。
@@ -400,12 +402,12 @@ pub fn parse_assist_response(raw: &str) -> AssistTurnResponse {
             };
             let command = parsed.command.and_then(|c| {
                 let risk = CommandRisk::from_str_loose(&c.risk)?;
-                let proposal = CommandProposal {
+                let mut proposal = CommandProposal {
                     cmd: c.cmd.trim().to_string(),
                     explanation: c.explanation.trim().to_string(),
                     risk,
                 };
-                validate_command_proposal(&proposal).ok()?;
+                validate_command_proposal(&mut proposal).ok()?;
                 Some(proposal)
             });
             let quick_replies = parsed

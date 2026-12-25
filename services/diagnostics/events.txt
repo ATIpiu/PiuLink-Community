@@ -49,13 +49,16 @@ exit.anr
 exit.crash
 exit.memory
 exit.native
+host.crash
 host.credential_missing
 host.display_inventory_failed
 host.gpu_error
+host.health
 host.listener.absent
 host.listener.check_failed
 host.listener.external
 host.listener.loopback
+host.log
 host.pair_failed
 host.port_blocked
 host.service_stopped
