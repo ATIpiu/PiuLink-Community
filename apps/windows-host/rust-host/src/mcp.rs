@@ -90,6 +90,7 @@ fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(FramingMode
             return Ok(Some((FramingMode::Newline, trimmed.to_string())));
         }
 
+        let mut saw_blank_line = false;
         for _ in 0..MAX_MCP_HEADER_LINES {
             let Some(hdr_line) = read_bounded_line(reader, 4096)? else {
                 return Err(io::Error::new(
@@ -99,6 +100,7 @@ fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(FramingMode
             };
             let hdr_trimmed = hdr_line.trim();
             if hdr_trimmed.is_empty() {
+                saw_blank_line = true;
                 break;
             }
             if let Some((k, v)) = hdr_trimmed.split_once(':') {
@@ -106,6 +108,12 @@ fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(FramingMode
                     content_length = v.trim().parse::<usize>().ok();
                 }
             }
+        }
+        if !saw_blank_line {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "MCP header block exceeded maximum header count without blank separator",
+            ));
         }
 
         let Some(len) = content_length else {
@@ -673,5 +681,18 @@ mod tests {
 
         assert!(read_next_frame(&mut reader).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_framing_rejects_excessive_headers_without_blank_separator() {
+        let mut too_many_headers = String::from("Content-Length: 2\r\n");
+        for i in 0..MAX_MCP_HEADER_LINES {
+            too_many_headers.push_str(&format!("X-Extra-{i}: value\r\n"));
+        }
+        too_many_headers.push_str("\r\n{}");
+
+        let mut reader = BufReader::new(Cursor::new(too_many_headers.into_bytes()));
+        let err = read_next_frame(&mut reader).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
 }

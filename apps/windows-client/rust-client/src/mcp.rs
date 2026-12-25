@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
+const MAX_MCP_HEADER_LINE_BYTES: usize = 4096;
+const MAX_MCP_HEADER_LINES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FramingMode {
@@ -17,16 +20,47 @@ fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if byte[0] != b'\r' {
+                    if buf.len() >= max_bytes {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "MCP input line exceeded maximum length",
+                        ));
+                    }
+                    buf.push(byte[0]);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 pub(crate) fn read_mcp_message<R: BufRead>(
     reader: &mut R,
 ) -> io::Result<Option<(Result<Value, String>, FramingMode)>> {
-    let mut first_line = String::new();
     loop {
-        first_line.clear();
-        let read = reader.read_line(&mut first_line)?;
-        if read == 0 {
+        let Some(first_line) = read_bounded_line(reader, MAX_MCP_LINE_BYTES)? else {
             return Ok(None);
-        }
+        };
         let trimmed = first_line.trim();
         if trimmed.is_empty() {
             continue;
@@ -40,10 +74,31 @@ pub(crate) fn read_mcp_message<R: BufRead>(
             || starts_with_ignore_ascii_case(trimmed, "content-type:")
         {
             let mut content_length: Option<usize> = None;
-            let mut header_line = first_line.clone();
-            loop {
+            if starts_with_ignore_ascii_case(trimmed, "content-length:") {
+                let val = trimmed["content-length:".len()..].trim();
+                let len = val.parse::<usize>().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Invalid Content-Length header")
+                })?;
+                if len > MAX_FRAME_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "MCP frame exceeds maximum allowed size",
+                    ));
+                }
+                content_length = Some(len);
+            }
+            let mut saw_blank_line = false;
+            for _ in 0..MAX_MCP_HEADER_LINES {
+                let Some(header_line) = read_bounded_line(reader, MAX_MCP_HEADER_LINE_BYTES)?
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Unexpected EOF in MCP headers",
+                    ));
+                };
                 let h = header_line.trim();
                 if h.is_empty() {
+                    saw_blank_line = true;
                     break;
                 }
                 if starts_with_ignore_ascii_case(h, "content-length:") {
@@ -59,14 +114,12 @@ pub(crate) fn read_mcp_message<R: BufRead>(
                     }
                     content_length = Some(len);
                 }
-                header_line.clear();
-                let n = reader.read_line(&mut header_line)?;
-                if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "Unexpected EOF in MCP headers",
-                    ));
-                }
+            }
+            if !saw_blank_line {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MCP header block exceeded maximum header count without blank separator",
+                ));
             }
             let Some(len) = content_length else {
                 return Err(io::Error::new(
@@ -624,5 +677,29 @@ mod tests {
         );
         assert_eq!(responses[3]["id"], "bad-method");
         assert_eq!(responses[3]["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn framing_rejects_overlong_line_and_excessive_headers_without_blank_separator() {
+        let overlong = vec![b'a'; MAX_MCP_LINE_BYTES + 1];
+        let mut reader = Cursor::new(overlong);
+        let err = read_mcp_message(&mut reader).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let mut too_many_headers = String::from("Content-Length: 2\r\n");
+        for i in 0..MAX_MCP_HEADER_LINES {
+            too_many_headers.push_str(&format!("X-Extra-{i}: value\r\n"));
+        }
+        too_many_headers.push_str("\r\n{}");
+        let mut reader = Cursor::new(too_many_headers.into_bytes());
+        let err = read_mcp_message(&mut reader).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let mut overlong_header = String::from("Content-Length: 2\r\nX-Big: ");
+        overlong_header.push_str(&"x".repeat(MAX_MCP_HEADER_LINE_BYTES + 1));
+        overlong_header.push_str("\r\n\r\n{}");
+        let mut reader = Cursor::new(overlong_header.into_bytes());
+        let err = read_mcp_message(&mut reader).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

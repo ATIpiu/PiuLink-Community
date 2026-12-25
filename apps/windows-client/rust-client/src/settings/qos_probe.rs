@@ -266,25 +266,46 @@ fn is_policed_or_high_jitter(baseline: WaveStats, burst: WaveStats) -> (u32, u32
     (total_loss, avg_rtt, jitter, policed)
 }
 
+fn bind_addr_for_target(addr: SocketAddr) -> &'static str {
+    if addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    }
+}
+
+fn quick_ping_tx_id(target_index: usize) -> [u8; 12] {
+    let mut tx = [0x50, 0x49, 0x55, 0x4C, 0x49, 0x4E, 0x4B, 0x5F, 0, 0, 0, 0];
+    tx[8..12].copy_from_slice(&(target_index as u32).to_be_bytes());
+    tx
+}
+
 /// Sends a single real STUN UDP Binding Request across default probe targets (~400ms max per host)
 /// so `piulink tunnel` can verify actual UDP traversal rather than TCP-only reachability.
 pub(crate) fn quick_stun_udp_ping() -> Option<(String, u64)> {
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(400)));
     let mut buf = [0u8; 256];
-    let tx = [0x50, 0x49, 0x55, 0x4C, 0x49, 0x4E, 0x4B, 0x5F, 0x53, 0x54, 0x55, 0x4E];
-    let req = build_stun_binding_request(tx);
 
-    for &(host, port) in PROBE_TARGETS {
+    for (idx, &(host, port)) in PROBE_TARGETS.iter().enumerate() {
         let Ok(addrs) = (host, port).to_socket_addrs() else {
             continue;
         };
-        let Some(addr) = addrs
-            .into_iter()
+        let all_addrs: Vec<SocketAddr> = addrs.collect();
+        let Some(addr) = all_addrs
+            .iter()
+            .copied()
             .find(|a| a.is_ipv4() && !is_fake_ip(*a))
+            .or_else(|| all_addrs.iter().copied().find(SocketAddr::is_ipv6))
         else {
             continue;
         };
+        // Bind a dedicated socket and unique transaction ID per target so Windows WSAECONNRESET
+        // or late replies from an earlier target cannot poison subsequent targets.
+        let Ok(socket) = UdpSocket::bind(bind_addr_for_target(addr)) else {
+            continue;
+        };
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(400)));
+        let tx = quick_ping_tx_id(idx);
+        let req = build_stun_binding_request(tx);
         let sent_at = Instant::now();
         if socket.send_to(&req, addr).is_ok() {
             let deadline = sent_at + Duration::from_millis(400);
@@ -313,8 +334,10 @@ pub(crate) fn run_udp_qos_probe_report(custom_target: Option<&str>) -> Result<Ud
             .collect(),
     };
 
-    let socket = match UdpSocket::bind("0.0.0.0:0") {
-        Ok(s) => s,
+    let fallback_local_udp_port = match UdpSocket::bind("0.0.0.0:0")
+        .or_else(|_| UdpSocket::bind("[::]:0"))
+    {
+        Ok(s) => s.local_addr().ok().map(|a| a.port()),
         Err(err) => {
             return Ok(UdpQosReport {
                 udp_socket_bind_ok: false,
@@ -333,7 +356,6 @@ pub(crate) fn run_udp_qos_probe_report(custom_target: Option<&str>) -> Result<Ud
             });
         }
     };
-    let local_udp_port = socket.local_addr().ok().map(|a| a.port());
 
     let mut chosen_addr: Option<(String, SocketAddr)> = None;
     let mut chosen_socket: Option<UdpSocket> = None;
@@ -358,9 +380,9 @@ pub(crate) fn run_udp_qos_probe_report(custom_target: Option<&str>) -> Result<Ud
         if custom_target.is_none() && is_fake_ip(addr) {
             continue;
         }
-        // Use a dedicated socket per candidate so Windows WSAECONNRESET or late replies from a
-        // previous target cannot poison the next STUN server probe.
-        let Ok(candidate_sock) = UdpSocket::bind("0.0.0.0:0") else {
+        // Use a dedicated socket per candidate (matching address family) so Windows WSAECONNRESET
+        // or late replies from a previous target cannot poison the next STUN server probe.
+        let Ok(candidate_sock) = UdpSocket::bind(bind_addr_for_target(addr)) else {
             continue;
         };
         let probe = run_wave(&candidate_sock, addr, BASELINE_PACKETS, Duration::from_millis(40), 1);
@@ -377,7 +399,7 @@ pub(crate) fn run_udp_qos_probe_report(custom_target: Option<&str>) -> Result<Ud
     else {
         return Ok(UdpQosReport {
             udp_socket_bind_ok: true,
-            local_udp_port,
+            local_udp_port: fallback_local_udp_port,
             reachable: false,
             target: custom_target.map(str::to_string),
             total_sent: BASELINE_PACKETS * candidates.len(),
@@ -392,6 +414,7 @@ pub(crate) fn run_udp_qos_probe_report(custom_target: Option<&str>) -> Result<Ud
         });
     };
 
+    let winning_local_udp_port = probe_socket.local_addr().ok().map(|a| a.port());
     let burst = run_wave(&probe_socket, target, BURST_PACKETS, Duration::from_millis(15), 2);
     let total_sent = baseline.sent + burst.sent;
     let total_received = baseline.received + burst.received;
@@ -401,7 +424,7 @@ pub(crate) fn run_udp_qos_probe_report(custom_target: Option<&str>) -> Result<Ud
 
     Ok(UdpQosReport {
         udp_socket_bind_ok: true,
-        local_udp_port,
+        local_udp_port: winning_local_udp_port,
         reachable: true,
         target: Some(target_label),
         total_sent,
@@ -473,5 +496,62 @@ mod tests {
             max_rtt_ms: 55,
         };
         assert!(format_qos_verdict(clean_base, policed_burst).contains("疑似存在运营商 UDP 限速"));
+    }
+
+    #[test]
+    fn bind_addr_and_quick_ping_tx_match_family_and_are_unique() {
+        let v4: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let v6: SocketAddr = "[::1]:3478".parse().unwrap();
+        assert_eq!(bind_addr_for_target(v4), "0.0.0.0:0");
+        assert_eq!(bind_addr_for_target(v6), "[::]:0");
+        assert_ne!(quick_ping_tx_id(0), quick_ping_tx_id(1));
+    }
+
+    #[test]
+    fn run_udp_qos_probe_report_reports_winning_socket_port_for_ipv4_and_ipv6() {
+        fn run_mock_stun_test(bind: &str, target_fmt: impl FnOnce(u16) -> String) {
+            let Ok(server) = UdpSocket::bind(bind) else {
+                return;
+            };
+            server
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let server_port = server.local_addr().unwrap().port();
+            let (tx, rx) = std::sync::mpsc::channel::<u16>();
+
+            let handle = std::thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                let mut seen_port = None;
+                for _ in 0..(BASELINE_PACKETS + BURST_PACKETS) {
+                    let Ok((n, peer)) = server.recv_from(&mut buf) else {
+                        break;
+                    };
+                    if n >= 20 && buf[0] == 0x00 && buf[1] == 0x01 && buf[4..8] == STUN_MAGIC_COOKIE {
+                        seen_port = Some(peer.port());
+                        let mut resp = [0u8; 20];
+                        resp[0] = 0x01;
+                        resp[1] = 0x01;
+                        resp[4..8].copy_from_slice(&STUN_MAGIC_COOKIE);
+                        resp[8..20].copy_from_slice(&buf[8..20]);
+                        let _ = server.send_to(&resp, peer);
+                    }
+                }
+                if let Some(p) = seen_port {
+                    let _ = tx.send(p);
+                }
+            });
+
+            let target = target_fmt(server_port);
+            let report = run_udp_qos_probe_report(Some(&target)).unwrap();
+            handle.join().unwrap();
+
+            let seen_port = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(report.reachable);
+            assert_eq!(report.local_udp_port, Some(seen_port));
+            assert_eq!(report.total_received, BASELINE_PACKETS + BURST_PACKETS);
+        }
+
+        run_mock_stun_test("127.0.0.1:0", |p| format!("127.0.0.1:{p}"));
+        run_mock_stun_test("[::1]:0", |p| format!("[::1]:{p}"));
     }
 }
