@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -395,26 +396,84 @@ func main() {
 			log.Printf("optional udp6 STUN port %d disabled: %v", port, err)
 		}
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	d := &directory{rooms: make(map[string]entry), webRooms: make(map[string]*webRoom), now: time.Now}
 	go func() {
-		for now := range time.Tick(lease) {
-			d.pruneExpired(now)
+		ticker := time.NewTicker(lease)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				d.pruneExpired(now)
+			}
 		}
 	}()
 	go func() {
-		for now := range time.Tick(5 * time.Second) {
-			punches.PruneExpired(now)
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				punches.PruneExpired(now)
+			}
 		}
 	}()
-	server := &http.Server{Addr: "127.0.0.1:5086", Handler: d, ReadTimeout: 4 * time.Second,
-		ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 4096}
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	server := &http.Server{
+		Addr:              "127.0.0.1:5086",
+		Handler:           d,
+		ReadTimeout:       4 * time.Second,
+		ReadHeaderTimeout: 3 * time.Second,
+		WriteTimeout:      40 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    4096,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+	if err := serveHTTPWithGracefulShutdown(ctx, server, nil, defaultUsageStats, 10*time.Second); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func serveHTTPWithGracefulShutdown(ctx context.Context, server *http.Server, ln net.Listener, stats *usageStatsTracker, shutdownTimeout time.Duration) error {
+	errCh := make(chan error, 1)
 	go func() {
-		<-sigCh
-		defaultUsageStats.Flush(time.Now())
-		_ = server.Close()
-		os.Exit(0)
+		var err error
+		if ln != nil {
+			err = server.Serve(ln)
+		} else {
+			err = server.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
 	}()
-	log.Fatal(server.ListenAndServe())
+
+	select {
+	case err := <-errCh:
+		stats.Flush(time.Now())
+		return err
+	case <-ctx.Done():
+		if shutdownTimeout <= 0 {
+			shutdownTimeout = 10 * time.Second
+		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		shutdownErr := server.Shutdown(shutdownCtx)
+		if shutdownErr != nil {
+			_ = server.Close()
+		}
+		serveErr := <-errCh
+		stats.Flush(time.Now())
+		if shutdownErr != nil {
+			return shutdownErr
+		}
+		return serveErr
+	}
 }

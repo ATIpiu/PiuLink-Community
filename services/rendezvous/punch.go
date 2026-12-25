@@ -184,7 +184,7 @@ func isEssentialSignalEvent(payload json.RawMessage) bool {
 	}
 	for _, field := range []string{meta.Type, meta.Kind, meta.Action} {
 		switch strings.ToLower(strings.TrimSpace(field)) {
-		case "offer", "answer", "ice-info", "iceinfo", "init", "fingerprint", "ready":
+		case "offer", "answer", "ice-info", "iceinfo", "init", "fingerprint", "ready", "hello", "stage_sync":
 			return true
 		}
 	}

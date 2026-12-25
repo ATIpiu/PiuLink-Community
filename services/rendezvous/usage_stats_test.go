@@ -121,8 +121,96 @@ func TestUsageStatsRestartSeedAndCap(t *testing.T) {
 	if rec.PunchTotal != 2 || rec.PunchOK != 1 || rec.PunchFailed != 1 {
 		t.Fatalf("expected cumulative punch totals across restart, got %+v", rec)
 	}
-	// Check capped flag was recorded on t1
+	// Check capped flag was recorded on t1 and preserved across restart
 	if !t1.capped {
 		t.Fatalf("expected t1 to hit maxSetEntries cap")
+	}
+	if !rec.Capped {
+		t.Fatalf("expected Capped=true to be preserved across restart, got %+v", rec)
+	}
+}
+
+func TestUsageStatsSameDayRestartPreservesUVAndCapped(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "usage-daily.jsonl")
+	today := time.Now().UTC()
+	day := today.Format("2006-01-02")
+
+	// First process builds UV counts and hits maxSetEntries cap.
+	t1 := newUsageStatsTracker(path, "node-a")
+	t1.maxSetEntries = 3
+	t1.RecordPublish("host-1", 3, today)
+	t1.RecordPublish("host-2", 3, today)
+	t1.RecordPublish("host-3", 3, today)
+	t1.RecordPublish("host-4", 4, today) // triggers Capped=true
+	t1.RecordResolve("room-1", "203.0.113.10", today)
+	t1.RecordResolve("room-2", "198.51.100.20", today)
+	t1.RecordPunchOpen("room-1", "192.0.2.30", today)
+	t1.RecordPunchOpen("room-2", "203.0.113.40", today)
+	t1.Flush(today)
+
+	// Same-day restart with zero new traffic must preserve UV counts and Capped.
+	t2 := newUsageStatsTracker(path, "node-a")
+	t2.Flush(today)
+
+	records, err := loadUsageDailyRecords(path)
+	if err != nil {
+		t.Fatalf("load usage records after empty restart: %v", err)
+	}
+	rec := records[day]
+	if rec.Restarts != 1 {
+		t.Fatalf("expected restarts=1, got %+v", rec)
+	}
+	if rec.ActiveHosts != 3 || rec.ActiveResolveRooms != 2 || rec.ActivePunchRooms != 2 || rec.ActiveClientPrefixes != 3 {
+		t.Fatalf("same-day restart overwrote UV counts: %+v", rec)
+	}
+	if !rec.Capped {
+		t.Fatalf("same-day restart dropped Capped flag: %+v", rec)
+	}
+
+	// Second same-day restart with fewer events keeps pre-restart floor,
+	// while exceeding pre-restart count advances the UV count.
+	t3 := newUsageStatsTracker(path, "node-a")
+	t3.RecordPublish("host-a", 2, today)
+	t3.RecordPublish("host-b", 2, today)
+	t3.RecordPublish("host-c", 2, today)
+	t3.RecordPublish("host-d", 2, today) // 4 > previous 3
+	t3.RecordResolve("room-a", "203.0.113.1", today)
+	t3.Flush(today)
+
+	records, err = loadUsageDailyRecords(path)
+	if err != nil {
+		t.Fatalf("load usage records after second restart: %v", err)
+	}
+	rec = records[day]
+	if rec.Restarts != 2 {
+		t.Fatalf("expected restarts=2, got %+v", rec)
+	}
+	if rec.ActiveHosts != 4 {
+		t.Fatalf("expected ActiveHosts to advance to 4, got %+v", rec)
+	}
+	if rec.ActiveResolveRooms != 2 || rec.ActivePunchRooms != 2 || rec.ActiveClientPrefixes != 3 {
+		t.Fatalf("expected other UV floors preserved, got %+v", rec)
+	}
+	if !rec.Capped {
+		t.Fatalf("expected Capped=true preserved after second restart: %+v", rec)
+	}
+
+	// Next-day rollover must reset UV bases and Capped cleanly.
+	tomorrow := today.Add(24 * time.Hour)
+	tomorrowDay := tomorrow.Format("2006-01-02")
+	t3.RecordPublish("host-next-day", 1, tomorrow)
+	t3.Flush(tomorrow)
+
+	records, err = loadUsageDailyRecords(path)
+	if err != nil {
+		t.Fatalf("load usage records after rollover: %v", err)
+	}
+	nextRec := records[tomorrowDay]
+	if nextRec.ActiveHosts != 1 || nextRec.ActiveResolveRooms != 0 || nextRec.ActivePunchRooms != 0 || nextRec.ActiveClientPrefixes != 0 {
+		t.Fatalf("expected next day UV counts reset, got %+v", nextRec)
+	}
+	if nextRec.Capped || nextRec.Restarts != 0 {
+		t.Fatalf("expected next day Capped=false and Restarts=0, got %+v", nextRec)
 	}
 }

@@ -295,10 +295,15 @@ func TestV3SignalWakesPollAndStopsHostRedelivery(t *testing.T) {
 		t.Fatalf("v2/host redelivered after v3Seen[1]: status=%d", hostW.Code)
 	}
 
-	// Queue limit & expiry check
+	// Queue limit & expiry check: seq 1 ("hello") is essential and must survive
+	// rolling eviction when non-essential events push the queue past maxV3Events.
+	candBody, _ := json.Marshal(map[string]any{
+		"id":      id,
+		"payload": map[string]any{"v": 3, "type": "candidates", "seq": 2},
+	})
 	for i := 2; i <= maxV3Events; i++ {
 		w := httptest.NewRecorder()
-		r := httptest.NewRequest("POST", prefix+"v3/signal", bytes.NewReader(sigBody))
+		r := httptest.NewRequest("POST", prefix+"v3/signal", bytes.NewReader(candBody))
 		r.Header.Set("Authorization", "Bearer "+c.tickets[1])
 		d.ServeHTTP(w, r)
 		if w.Code != 200 {
@@ -306,7 +311,7 @@ func TestV3SignalWakesPollAndStopsHostRedelivery(t *testing.T) {
 		}
 	}
 	overW := httptest.NewRecorder()
-	overR := httptest.NewRequest("POST", prefix+"v3/signal", bytes.NewReader(sigBody))
+	overR := httptest.NewRequest("POST", prefix+"v3/signal", bytes.NewReader(candBody))
 	overR.Header.Set("Authorization", "Bearer "+c.tickets[1])
 	d.ServeHTTP(overW, overR)
 	if overW.Code != 200 {
@@ -315,8 +320,8 @@ func TestV3SignalWakesPollAndStopsHostRedelivery(t *testing.T) {
 	if len(c.v3Events[1]) != maxV3Events {
 		t.Fatalf("expected queue bounded to %d, got %d", maxV3Events, len(c.v3Events[1]))
 	}
-	if c.v3Events[1][0].Seq != 2 || c.v3Events[1][len(c.v3Events[1])-1].Seq != uint32(maxV3Events+1) {
-		t.Fatalf("unexpected seq range after eviction: first=%d last=%d", c.v3Events[1][0].Seq, c.v3Events[1][len(c.v3Events[1])-1].Seq)
+	if c.v3Events[1][0].Seq != 1 || c.v3Events[1][1].Seq != 3 || c.v3Events[1][len(c.v3Events[1])-1].Seq != uint32(maxV3Events+1) {
+		t.Fatalf("unexpected seq range after eviction: first=%d second=%d last=%d", c.v3Events[1][0].Seq, c.v3Events[1][1].Seq, c.v3Events[1][len(c.v3Events[1])-1].Seq)
 	}
 
 	now = now.Add(2 * time.Minute)
@@ -581,17 +586,35 @@ func TestV3SignalPreservesEssentialEventsAndRateLimits(t *testing.T) {
 	if code := send(`{"type":"offer","sdp":"v=0..."}`); code != 200 {
 		t.Fatalf("essential offer failed with %d", code)
 	}
+	if code := send(`{"v":3,"type":"hello","seq":2}`); code != 200 {
+		t.Fatalf("essential hello failed with %d", code)
+	}
+	if code := send(`{"v":3,"type":"stage_sync","seq":3}`); code != 200 {
+		t.Fatalf("essential stage_sync failed with %d", code)
+	}
 	for i := 0; i < maxV3Events+4; i++ {
 		if code := send(`{"type":"candidate","cand":"x"}`); code != 200 {
 			t.Fatalf("candidate %d failed with %d", i, code)
 		}
 	}
 	punches.Lock()
-	firstPayload := string(c.v3Events[0][0].Payload)
 	qLen := len(c.v3Events[0])
+	var hasOffer, hasHello, hasStageSync bool
+	for _, ev := range c.v3Events[0] {
+		s := string(ev.Payload)
+		if strings.Contains(s, `"type":"offer"`) {
+			hasOffer = true
+		}
+		if strings.Contains(s, `"type":"hello"`) {
+			hasHello = true
+		}
+		if strings.Contains(s, `"type":"stage_sync"`) {
+			hasStageSync = true
+		}
+	}
 	punches.Unlock()
-	if qLen != maxV3Events || !strings.Contains(firstPayload, `"type":"offer"`) {
-		t.Fatalf("essential offer was evicted: len=%d first=%s", qLen, firstPayload)
+	if qLen != maxV3Events || !hasOffer || !hasHello || !hasStageSync {
+		t.Fatalf("essential v3 events were evicted: len=%d offer=%v hello=%v stage_sync=%v", qLen, hasOffer, hasHello, hasStageSync)
 	}
 
 	// Exceed v3SignalMaxPerWindow -> must get 429
@@ -604,5 +627,30 @@ func TestV3SignalPreservesEssentialEventsAndRateLimits(t *testing.T) {
 	}
 	if !got429 {
 		t.Fatal("expected 429 rate limit on v3/signal flood")
+	}
+}
+
+func TestIsEssentialSignalEventIncludesV3Events(t *testing.T) {
+	for _, payload := range []string{
+		`{"type":"hello"}`,
+		`{"type":"HELLO"}`,
+		`{"type":"stage_sync"}`,
+		`{"kind":"stage_sync"}`,
+		`{"action":"hello"}`,
+		`{"type":"offer"}`,
+	} {
+		if !isEssentialSignalEvent(json.RawMessage(payload)) {
+			t.Fatalf("expected %s to be essential", payload)
+		}
+	}
+	for _, payload := range []string{
+		`{"type":"candidates"}`,
+		`{"type":"candidate"}`,
+		`{"type":"punch_report"}`,
+		`{}`,
+	} {
+		if isEssentialSignalEvent(json.RawMessage(payload)) {
+			t.Fatalf("expected %s to be non-essential", payload)
+		}
 	}
 }

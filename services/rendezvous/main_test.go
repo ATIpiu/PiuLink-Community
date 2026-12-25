@@ -1,7 +1,11 @@
 package main
 
 import (
+	"context"
+	"net"
+	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -202,5 +206,72 @@ func TestResolvePeerIPFailClosed(t *testing.T) {
 	req.Header.Set("X-PiuLink-Peer", "203.0.113.10")
 	if got := resolvePeerIP(req); got != "203.0.113.10" {
 		t.Fatalf("loopback RemoteAddr got %q, want 203.0.113.10", got)
+	}
+}
+
+func TestServeHTTPWithGracefulShutdownFlushesUsageStats(t *testing.T) {
+	dir := t.TempDir()
+	statsPath := filepath.Join(dir, "usage-daily.jsonl")
+	stats := newUsageStatsTracker(statsPath, "test-node")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	inHandler := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/work", func(w http.ResponseWriter, r *http.Request) {
+		close(inHandler)
+		<-releaseHandler
+		stats.RecordPublish("room-shutdown-test", 1, time.Now().UTC())
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	server := &http.Server{Handler: mux}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- serveHTTPWithGracefulShutdown(ctx, server, ln, stats, 5*time.Second)
+	}()
+
+	reqDone := make(chan int, 1)
+	go func() {
+		resp, reqErr := http.Get("http://" + ln.Addr().String() + "/work")
+		if reqErr != nil {
+			reqDone <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		reqDone <- resp.StatusCode
+	}()
+
+	select {
+	case <-inHandler:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not reach handler")
+	}
+
+	// Trigger graceful shutdown while the request is in flight.
+	cancel()
+	time.Sleep(30 * time.Millisecond)
+	close(releaseHandler)
+
+	if code := <-reqDone; code != http.StatusNoContent {
+		t.Fatalf("in-flight request status = %d, want 204", code)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("graceful shutdown returned error: %v", err)
+	}
+
+	records, err := loadUsageDailyRecords(statsPath)
+	if err != nil {
+		t.Fatalf("expected usage stats flushed on shutdown: %v", err)
+	}
+	day := time.Now().UTC().Format("2006-01-02")
+	if rec, ok := records[day]; !ok || rec.ActiveHosts != 1 {
+		t.Fatalf("expected flushed usage record with ActiveHosts=1, got %+v", records)
 	}
 }

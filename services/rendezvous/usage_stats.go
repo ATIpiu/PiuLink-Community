@@ -48,24 +48,28 @@ type usageStatsTracker struct {
 	maxSetEntries int
 	now           func() time.Time
 
-	day           string
-	salt          [32]byte
-	lastFlush     time.Time
-	dirty         bool
-	capped        bool
-	restarts      int
-	hostSet       map[uint64]struct{}
-	resolveRooms  map[uint64]struct{}
-	punchRooms    map[uint64]struct{}
-	clientPrefix  map[uint64]struct{}
-	peakOnline    int
-	punchTotal    int
-	punchOK       int
-	punchFailed   int
-	punchCancel   int
-	punchExpired  int
-	punchOther    int
-	seededToday   bool
+	day                string
+	salt               [32]byte
+	lastFlush          time.Time
+	dirty              bool
+	capped             bool
+	restarts           int
+	baseActiveHosts    int
+	baseResolveRooms   int
+	basePunchRooms     int
+	baseClientPrefixes int
+	hostSet            map[uint64]struct{}
+	resolveRooms       map[uint64]struct{}
+	punchRooms         map[uint64]struct{}
+	clientPrefix       map[uint64]struct{}
+	peakOnline         int
+	punchTotal         int
+	punchOK            int
+	punchFailed        int
+	punchCancel        int
+	punchExpired       int
+	punchOther         int
+	seededToday        bool
 }
 
 var defaultUsageStats = newUsageStatsTrackerFromEnv()
@@ -127,9 +131,24 @@ func (t *usageStatsTracker) seedRestartCountLocked() {
 	}
 	if prev, ok := records[t.day]; ok {
 		t.restarts = prev.Restarts + 1
-		// Keep monotonic peak/totals only if we want, or start fresh after restart?
-		// Keep today's peak and cumulative punch counts so a restart does not drop them;
+		// Keep today's peak, cumulative punch counts, capped flag, and persisted UV
+		// lower bounds so a same-day restart does not overwrite or zero them.
 		// UV hash sets intentionally stay empty because raw IDs are never persisted.
+		if prev.ActiveHosts > t.baseActiveHosts {
+			t.baseActiveHosts = prev.ActiveHosts
+		}
+		if prev.ActiveResolveRooms > t.baseResolveRooms {
+			t.baseResolveRooms = prev.ActiveResolveRooms
+		}
+		if prev.ActivePunchRooms > t.basePunchRooms {
+			t.basePunchRooms = prev.ActivePunchRooms
+		}
+		if prev.ActiveClientPrefixes > t.baseClientPrefixes {
+			t.baseClientPrefixes = prev.ActiveClientPrefixes
+		}
+		if prev.Capped {
+			t.capped = true
+		}
 		if prev.PeakOnlineHosts > t.peakOnline {
 			t.peakOnline = prev.PeakOnlineHosts
 		}
@@ -159,6 +178,10 @@ func (t *usageStatsTracker) rotateLocked(now time.Time, flushPrev bool) {
 	t.resolveRooms = make(map[uint64]struct{})
 	t.punchRooms = make(map[uint64]struct{})
 	t.clientPrefix = make(map[uint64]struct{})
+	t.baseActiveHosts = 0
+	t.baseResolveRooms = 0
+	t.basePunchRooms = 0
+	t.baseClientPrefixes = 0
 	t.peakOnline = 0
 	t.punchTotal = 0
 	t.punchOK = 0
@@ -329,11 +352,11 @@ func (t *usageStatsTracker) snapshotLocked(now time.Time) usageDailyRecord {
 		Day:                  t.day,
 		UpdatedAt:            now.UTC().Format(time.RFC3339),
 		Node:                 t.node,
-		ActiveHosts:          len(t.hostSet),
+		ActiveHosts:          max(t.baseActiveHosts, len(t.hostSet)),
 		PeakOnlineHosts:      t.peakOnline,
-		ActiveResolveRooms:   len(t.resolveRooms),
-		ActivePunchRooms:     len(t.punchRooms),
-		ActiveClientPrefixes: len(t.clientPrefix),
+		ActiveResolveRooms:   max(t.baseResolveRooms, len(t.resolveRooms)),
+		ActivePunchRooms:     max(t.basePunchRooms, len(t.punchRooms)),
+		ActiveClientPrefixes: max(t.baseClientPrefixes, len(t.clientPrefix)),
 		PunchTotal:           t.punchTotal,
 		PunchOK:              t.punchOK,
 		PunchFailed:          t.punchFailed,
@@ -343,6 +366,24 @@ func (t *usageStatsTracker) snapshotLocked(now time.Time) usageDailyRecord {
 		Capped:               t.capped,
 		Restarts:             t.restarts,
 	}
+}
+
+func mergeUsageDailyRecord(prev, cur usageDailyRecord) usageDailyRecord {
+	merged := cur
+	merged.ActiveHosts = max(prev.ActiveHosts, cur.ActiveHosts)
+	merged.PeakOnlineHosts = max(prev.PeakOnlineHosts, cur.PeakOnlineHosts)
+	merged.ActiveResolveRooms = max(prev.ActiveResolveRooms, cur.ActiveResolveRooms)
+	merged.ActivePunchRooms = max(prev.ActivePunchRooms, cur.ActivePunchRooms)
+	merged.ActiveClientPrefixes = max(prev.ActiveClientPrefixes, cur.ActiveClientPrefixes)
+	merged.PunchTotal = max(prev.PunchTotal, cur.PunchTotal)
+	merged.PunchOK = max(prev.PunchOK, cur.PunchOK)
+	merged.PunchFailed = max(prev.PunchFailed, cur.PunchFailed)
+	merged.PunchCancelled = max(prev.PunchCancelled, cur.PunchCancelled)
+	merged.PunchExpired = max(prev.PunchExpired, cur.PunchExpired)
+	merged.PunchOther = max(prev.PunchOther, cur.PunchOther)
+	merged.Capped = prev.Capped || cur.Capped
+	merged.Restarts = max(prev.Restarts, cur.Restarts)
+	return merged
 }
 
 func (t *usageStatsTracker) flushLocked(now time.Time) {
@@ -355,7 +396,11 @@ func (t *usageStatsTracker) flushLocked(now time.Time) {
 	if records == nil {
 		records = make(map[string]usageDailyRecord)
 	}
-	records[t.day] = t.snapshotLocked(now)
+	snap := t.snapshotLocked(now)
+	if prev, ok := records[t.day]; ok {
+		snap = mergeUsageDailyRecord(prev, snap)
+	}
+	records[t.day] = snap
 
 	retention := t.retentionDays
 	if retention <= 0 {
