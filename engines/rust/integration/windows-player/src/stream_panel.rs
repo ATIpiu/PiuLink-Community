@@ -73,6 +73,7 @@ const EMERALD: u32 = rgb(74, 222, 128);
 #[derive(Clone, Debug)]
 pub struct PanelSnapshot {
     pub fullscreen: bool,
+    pub borderless_window: bool,
     pub hud_mode: u8, // 0=Off, 1=Simple, 2=Detailed
     pub muted: bool,
     pub desktop_mouse: bool,
@@ -120,6 +121,7 @@ pub struct PanelPages {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelItem {
     Fullscreen,
+    BorderlessWindow,
     Mute,
     PrivacyScreen,
     Compact,
@@ -155,6 +157,10 @@ impl PanelItem {
     pub fn to_action(self) -> MenuAction {
         match self {
             Self::Fullscreen => MenuAction { kind: 1, value: 0 },
+            Self::BorderlessWindow => MenuAction {
+                kind: stream_bar::TOGGLE_BORDERLESS_WINDOW,
+                value: 0,
+            },
             Self::Mute => MenuAction { kind: 3, value: 0 },
             Self::PrivacyScreen => MenuAction {
                 kind: stream_bar::TOGGLE_HOST_SCREEN_OFF,
@@ -452,6 +458,7 @@ impl PanelLayout {
         let t_w = (inner_w - t_gap) / 2;
         let t_h = s(32);
         let mut tool_items = vec![
+            PanelItem::BorderlessWindow,
             PanelItem::ViewOnly,
             PanelItem::LockOnDisconnect,
             PanelItem::SystemKeys,
@@ -1500,6 +1507,16 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
                 let label = if delta < 0 { "‹ 上一页" } else { "下一页 ›" };
                 paint_action_pill(dc, state, r, label, is_hover);
             }
+            PanelItem::BorderlessWindow => {
+                paint_toggle_pill(
+                    dc,
+                    state,
+                    r,
+                    "无边框窗口",
+                    snap.borderless_window,
+                    is_hover,
+                );
+            }
             PanelItem::ViewOnly => {
                 paint_toggle_pill(dc, state, r, "只看模式", snap.view_only, is_hover);
             }
@@ -1836,6 +1853,7 @@ mod tests {
     fn stream_panel_layout_hits_all_hud_cards_and_quick_tiles() {
         let snap = PanelSnapshot {
             fullscreen: true,
+            borderless_window: false,
             hud_mode: 1,
             muted: false,
             desktop_mouse: true,
@@ -1890,6 +1908,17 @@ mod tests {
             MenuAction {
                 kind: SET_HUD_MODE,
                 value: 2
+            }
+        );
+        assert!(layout
+            .slots
+            .iter()
+            .any(|slot| slot.item == PanelItem::BorderlessWindow));
+        assert_eq!(
+            PanelItem::BorderlessWindow.to_action(),
+            MenuAction {
+                kind: stream_bar::TOGGLE_BORDERLESS_WINDOW,
+                value: 0
             }
         );
         assert!(layout
@@ -1959,6 +1988,7 @@ mod tests {
         }
         let snap = PanelSnapshot {
             fullscreen: false,
+            borderless_window: true,
             hud_mode: 0,
             muted: false,
             desktop_mouse: true,

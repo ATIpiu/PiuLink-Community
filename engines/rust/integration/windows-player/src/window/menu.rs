@@ -23,7 +23,7 @@ impl State {
                 chrome.button(
                     client_area(window),
                     point,
-                    self.windowed.get().is_some(),
+                    self.is_frameless(),
                     !self.playing.get(),
                     self.show_toolbar.get(),
                     self.show_guide.get(),
@@ -71,12 +71,16 @@ impl State {
                 ShowWindow(window, command);
             }
             Button::ExitFullscreen => {
-                self.toggle_fullscreen(window);
-                super::state::save_display_mode_preference(if self.windowed.get().is_some() {
-                    self.fullscreen_mode_name
-                } else {
-                    "windowed"
-                });
+                if self.windowed.get().is_some() {
+                    self.toggle_fullscreen(window);
+                    super::state::save_display_mode_preference(if self.windowed.get().is_some() {
+                        self.fullscreen_mode_name
+                    } else {
+                        "windowed"
+                    });
+                } else if self.is_borderless_window() {
+                    self.toggle_borderless_window(window);
+                }
             }
             Button::DismissGuide => {
                 self.dismiss_guide(window);
@@ -208,7 +212,7 @@ impl State {
             .borrow()
             .as_ref()
             .map_or((area.right / 2, 40), |chrome| {
-                chrome.menu_anchor(area, self.windowed.get().is_some())
+                chrome.menu_anchor(area, self.is_frameless())
             });
         let compact = Some(self.compact.get().is_some());
         let view_only = Some(self.view_only());
@@ -230,12 +234,20 @@ impl State {
             match (pic_dims, fps_val) {
                 (Some((w, h)), fps) if fps > 0 => format!("{w}×{h} · {fps} FPS"),
                 (Some((w, h)), _) => format!("{w}×{h}"),
-                _ => if state.fullscreen { "全屏模式" } else { "窗口模式" }.to_string(),
+                _ => if state.fullscreen {
+                    "全屏模式"
+                } else if self.is_borderless_window() {
+                    "无边框窗口"
+                } else {
+                    "窗口模式"
+                }
+                .to_string(),
             }
         };
         let custom_shortcuts = stream_bar::load_custom_shortcuts();
         let panel_snap = crate::stream_panel::PanelSnapshot {
             fullscreen: state.fullscreen,
+            borderless_window: self.is_borderless_window(),
             hud_mode: match controls.hud_mode_value() {
                 piulink_client_app::HudMode::Off => 0,
                 piulink_client_app::HudMode::Simple => 1,
@@ -369,6 +381,7 @@ impl State {
                 }
             }
             stream_bar::TOGGLE_COMPACT => self.toggle_compact(window),
+            stream_bar::TOGGLE_BORDERLESS_WINDOW => self.toggle_borderless_window(window),
             stream_bar::TOGGLE_VIEW_ONLY => {
                 self.toggle_view_only(window);
                 stream_bar::push_hot_apply_toast(if self.view_only() {

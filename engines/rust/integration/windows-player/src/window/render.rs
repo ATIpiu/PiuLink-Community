@@ -32,6 +32,7 @@ pub(super) struct ChromeLayout {
     target: Option<[i32; 4]>,
     overlays: [Option<[i32; 4]>; 4],
     fullscreen: bool,
+    borderless_window: bool,
     display_revision: u64,
 }
 
@@ -265,12 +266,14 @@ impl State {
         let rect = client_area(window);
         let chrome = self.chrome.borrow().clone();
         let fullscreen = self.windowed.get().is_some();
+        let borderless_window = self.is_borderless_window();
+        let frameless = fullscreen || borderless_window;
         let viewport = chrome
             .as_ref()
-            .map_or(rect, |skin| skin.viewport(rect, fullscreen));
+            .map_or(rect, |skin| skin.viewport(rect, frameless));
         let toolbar = chrome
             .as_ref()
-            .filter(|_| fullscreen && self.show_toolbar.get())
+            .filter(|_| frameless && self.show_toolbar.get())
             .map(|skin| skin.fullscreen_panel(viewport));
         let hud_mode = self.controls.hud_mode_value();
         let stats_panel = hud_mode
@@ -335,6 +338,7 @@ impl State {
             target: Some(rect_key(target)),
             overlays: overlays.map(|o| o.map(rect_key)),
             fullscreen,
+            borderless_window,
             display_revision: crate::stream_bar::display_state_revision(),
         };
         drop(chrome);
@@ -350,9 +354,11 @@ impl State {
         let rect = client_area(window);
         let chrome = self.chrome.borrow().clone();
         let fullscreen = self.windowed.get().is_some();
+        let borderless_window = self.is_borderless_window();
+        let frameless = fullscreen || borderless_window;
         let viewport = chrome
             .as_ref()
-            .map_or(rect, |skin| skin.viewport(rect, fullscreen));
+            .map_or(rect, |skin| skin.viewport(rect, frameless));
         let frame = if self.playing.get() && self.failure.get().is_none() {
             self.picture.lock().ok().and_then(|slot| slot.clone())
         } else {
@@ -360,7 +366,7 @@ impl State {
         };
         let toolbar = chrome
             .as_ref()
-            .filter(|_| fullscreen && self.show_toolbar.get())
+            .filter(|_| frameless && self.show_toolbar.get())
             .map(|skin| skin.fullscreen_panel(viewport));
         let stats = self
             .controls
@@ -473,7 +479,7 @@ impl State {
             return;
         };
         let dc = buffer.acquire(screen_dc, width, height);
-        if let Some(skin) = chrome.as_ref().filter(|_| !fullscreen) {
+        if let Some(skin) = chrome.as_ref().filter(|_| !frameless) {
             skin.paint_title(
                 dc,
                 rect,
@@ -509,7 +515,12 @@ impl State {
             }
             if let Some(skin) = chrome.as_ref() {
                 if toolbar.is_some() {
-                    skin.paint_fullscreen_controls(dc, viewport, self.hovered.get());
+                    skin.paint_floating_controls(
+                        dc,
+                        viewport,
+                        self.hovered.get(),
+                        borderless_window,
+                    );
                 }
                 if !hud_rendered {
                     if let Some((panel, lines)) = stats {
@@ -534,6 +545,7 @@ impl State {
                     target: Some(rect_key(target)),
                     overlays: overlays.map(|o| o.map(rect_key)),
                     fullscreen,
+                    borderless_window,
                     display_revision: crate::stream_bar::display_state_revision(),
                 }));
             }

@@ -1,4 +1,7 @@
-use super::{client_area, state::State};
+use super::{
+    client_area,
+    state::{BorderlessWindowState, State},
+};
 use crate::{
     chrome::{self, Button, Chrome},
     compact::CompactWindow,
@@ -13,19 +16,39 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{GetDpiForSystem, GetDpiForWindow},
         WindowsAndMessaging::{
-            GetWindowPlacement, KillTimer, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
-            SetWindowPos, SystemParametersInfoW, GWL_STYLE, SPI_GETWORKAREA, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOWPLACEMENT, WS_CLIPCHILDREN,
-            WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+            GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, KillTimer, SetTimer,
+            SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SystemParametersInfoW, GWL_STYLE,
+            SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, WINDOWPLACEMENT, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
+            WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
         },
     },
 };
+
+/// Computes the Win32 style for windowed borderless mode by removing native
+/// caption/thick-frame chrome while preserving visibility and child clipping.
+pub(super) fn borderless_window_style(current_style: u32) -> u32 {
+    (current_style & !(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX)) | WS_POPUP | WS_CLIPCHILDREN
+}
+
+/// Computes the restored normal windowed Win32 style when leaving windowed
+/// borderless mode, falling back to `WS_OVERLAPPEDWINDOW` if the saved style
+/// lacked a standard frame.
+pub(super) fn restore_windowed_style(saved_style: u32) -> u32 {
+    let visible = saved_style & WS_VISIBLE;
+    let base = if saved_style & (WS_CAPTION | WS_THICKFRAME) == (WS_CAPTION | WS_THICKFRAME) {
+        saved_style
+    } else {
+        WS_OVERLAPPEDWINDOW | visible
+    };
+    (base & !WS_POPUP) | WS_CLIPCHILDREN
+}
 
 impl State {
     pub(super) unsafe fn viewport(&self, window: HWND) -> RECT {
         let area = client_area(window);
         self.chrome.borrow().as_ref().map_or(area, |chrome| {
-            chrome.viewport(area, self.windowed.get().is_some())
+            chrome.viewport(area, self.is_frameless())
         })
     }
 
@@ -70,6 +93,7 @@ impl State {
         if was_fullscreen {
             self.toggle_fullscreen(window);
         }
+        self.restore_borderless_window(window, false);
         let Some(previous) = CompactWindow::save(window, was_fullscreen) else {
             self.pointer_lock_suspended.set(pointer_was_suspended);
             if was_fullscreen {
@@ -117,8 +141,92 @@ impl State {
         }
     }
 
+    pub(super) unsafe fn toggle_borderless_window(&self, window: HWND) {
+        if self.restore_borderless_window(window, true) {
+            return;
+        }
+        if self.windowed.get().is_some() {
+            self.toggle_fullscreen(window);
+        }
+        self.restore_compact(window);
+        self.release(window);
+        let mut rect = RECT::default();
+        if GetWindowRect(window, &mut rect) == 0 {
+            return;
+        }
+        let previous_style = GetWindowLongPtrW(window, GWL_STYLE) as u32;
+        self.borderless_window
+            .set(Some(BorderlessWindowState { previous_style }));
+        self.show_toolbar.set(false);
+        SetWindowLongPtrW(
+            window,
+            GWL_STYLE,
+            borderless_window_style(previous_style) as isize,
+        );
+        SetWindowPos(
+            window,
+            null_mut(),
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        Chrome::set_fullscreen(window, true);
+        crate::stream_bar::push_hot_apply_toast("无边框窗口 · 已开启（移至顶部居中呼出控制栏）");
+        self.schedule_auto_fit(window, true);
+        InvalidateRect(window, null(), 0);
+    }
+
+    pub(super) unsafe fn restore_borderless_window(
+        &self,
+        window: HWND,
+        notify_toast: bool,
+    ) -> bool {
+        let Some(saved) = self.borderless_window.take() else {
+            return false;
+        };
+        let mut rect = RECT::default();
+        let has_rect = GetWindowRect(window, &mut rect) != 0;
+        self.show_toolbar.set(false);
+        SetWindowLongPtrW(
+            window,
+            GWL_STYLE,
+            restore_windowed_style(saved.previous_style) as isize,
+        );
+        if has_rect {
+            SetWindowPos(
+                window,
+                null_mut(),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        } else {
+            SetWindowPos(
+                window,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        Chrome::set_fullscreen(window, false);
+        if notify_toast {
+            crate::stream_bar::push_hot_apply_toast("无边框窗口 · 已关闭");
+        }
+        self.schedule_auto_fit(window, true);
+        InvalidateRect(window, null(), 0);
+        true
+    }
+
     pub(super) unsafe fn toggle_fullscreen(&self, window: HWND) {
         self.restore_compact(window);
+        self.borderless_window.take();
         self.release(window);
         self.show_toolbar.set(false);
         let entered_fullscreen = if let Some(placement) = self.windowed.take() {
@@ -438,5 +546,29 @@ mod layout_tests {
             (win.left, win.top, win.right, win.bottom),
             (1920, 0, 4480, 1440)
         );
+    }
+
+    #[test]
+    fn borderless_window_style_strips_frame_and_restores_cleanly() {
+        let normal = WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN;
+        let borderless = borderless_window_style(normal);
+        assert_eq!(borderless & WS_CAPTION, 0);
+        assert_eq!(borderless & WS_THICKFRAME, 0);
+        assert_eq!(borderless & WS_MAXIMIZEBOX, 0);
+        assert_ne!(borderless & WS_POPUP, 0);
+        assert_ne!(borderless & WS_VISIBLE, 0);
+        assert_ne!(borderless & WS_CLIPCHILDREN, 0);
+
+        let restored = restore_windowed_style(normal);
+        assert_eq!(restored & WS_POPUP, 0);
+        assert_eq!(restored & WS_CAPTION, WS_CAPTION);
+        assert_eq!(restored & WS_THICKFRAME, WS_THICKFRAME);
+        assert_ne!(restored & WS_VISIBLE, 0);
+        assert_ne!(restored & WS_CLIPCHILDREN, 0);
+
+        // Fallback when saved style already lacked a standard frame
+        let fallback = restore_windowed_style(WS_POPUP | WS_VISIBLE);
+        assert_eq!(fallback & WS_POPUP, 0);
+        assert_eq!(fallback & WS_OVERLAPPEDWINDOW, WS_OVERLAPPEDWINDOW);
     }
 }

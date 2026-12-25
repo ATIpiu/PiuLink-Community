@@ -4,8 +4,8 @@ use super::display::{
 };
 use super::menu::menu_action;
 use super::theme::{
-    BITRATES, BITRATE, BUTTONS, COMPACT_MENU_ITEM, DISPLAY_APPLIED, DISPLAY_FAILED, DISPLAY_MODE,
-    HEIGHT, REFRESH_DISPLAY_MENU, WIDTH,
+    BITRATES, BITRATE, BORDERLESS_WINDOW_MENU_ITEM, BUTTONS, COMPACT_MENU_ITEM, DISPLAY_APPLIED,
+    DISPLAY_FAILED, DISPLAY_MODE, HEIGHT, REFRESH_DISPLAY_MENU, WIDTH,
 };
 use super::*;
 
@@ -111,6 +111,13 @@ fn maps_display_and_quality_commands_without_aliasing() {
         menu_action(COMPACT_MENU_ITEM),
         MenuAction {
             kind: TOGGLE_COMPACT,
+            value: 0
+        }
+    );
+    assert_eq!(
+        menu_action(BORDERLESS_WINDOW_MENU_ITEM),
+        MenuAction {
+            kind: TOGGLE_BORDERLESS_WINDOW,
             value: 0
         }
     );

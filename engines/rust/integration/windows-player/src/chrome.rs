@@ -288,9 +288,25 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         maximized: bool,
         playing: bool,
     ) -> i32 {
+        self.hit_for_mode(area, x, y, fullscreen, false, maximized, playing)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit_for_mode(
+        &self,
+        area: RECT,
+        x: i32,
+        y: i32,
+        fullscreen: bool,
+        borderless: bool,
+        maximized: bool,
+        playing: bool,
+    ) -> i32 {
         let screens = crate::stream_bar::capture_display_items();
         let pending = crate::stream_bar::pending_capture_target();
-        self.hit_with_displays(area, x, y, fullscreen, maximized, playing, &screens, pending)
+        self.hit_with_displays_for_mode(
+            area, x, y, fullscreen, borderless, maximized, playing, &screens, pending,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -300,6 +316,24 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         x: i32,
         y: i32,
         fullscreen: bool,
+        maximized: bool,
+        playing: bool,
+        screens: &[DisplayItem],
+        pending: Option<(Option<usize>, i32)>,
+    ) -> i32 {
+        self.hit_with_displays_for_mode(
+            area, x, y, fullscreen, false, maximized, playing, screens, pending,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hit_with_displays_for_mode(
+        &self,
+        area: RECT,
+        x: i32,
+        y: i32,
+        fullscreen: bool,
+        borderless: bool,
         maximized: bool,
         playing: bool,
         screens: &[DisplayItem],
@@ -324,17 +358,29 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
             } else {
                 0
             };
-            match (side, level) {
-                (-1, -1) => return HTTOPLEFT as i32,
-                (1, -1) => return HTTOPRIGHT as i32,
-                (-1, 1) => return HTBOTTOMLEFT as i32,
-                (1, 1) => return HTBOTTOMRIGHT as i32,
-                (-1, _) => return HTLEFT as i32,
-                (1, _) => return HTRIGHT as i32,
-                (_, -1) => return HTTOP as i32,
-                (_, 1) => return HTBOTTOM as i32,
-                _ => {}
+            let in_borderless_top_trigger = borderless
+                && level == -1
+                && side == 0
+                && {
+                    let panel = self.fullscreen_layout(area, screens, pending).panel;
+                    x >= panel.left && x < panel.right
+                };
+            if !in_borderless_top_trigger {
+                match (side, level) {
+                    (-1, -1) => return HTTOPLEFT as i32,
+                    (1, -1) => return HTTOPRIGHT as i32,
+                    (-1, 1) => return HTBOTTOMLEFT as i32,
+                    (1, 1) => return HTBOTTOMRIGHT as i32,
+                    (-1, _) => return HTLEFT as i32,
+                    (1, _) => return HTRIGHT as i32,
+                    (_, -1) => return HTTOP as i32,
+                    (_, 1) => return HTBOTTOM as i32,
+                    _ => {}
+                }
             }
+        }
+        if borderless {
+            return HTCLIENT as i32;
         }
         match self.button_with_displays(area, (x, y), false, !playing, false, false, screens, pending) {
             Button::Maximize => HTMAXBUTTON as i32,
@@ -900,17 +946,50 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         )
     }
 
+    #[allow(dead_code)]
     pub unsafe fn paint_fullscreen_controls(&self, dc: HDC, area: RECT, hovered: Button) {
-        let screens = crate::stream_bar::capture_display_items();
-        let pending = crate::stream_bar::pending_capture_target();
-        self.paint_fullscreen_controls_with_displays(dc, area, hovered, &screens, pending);
+        self.paint_floating_controls(dc, area, hovered, false);
     }
 
+    pub unsafe fn paint_floating_controls(
+        &self,
+        dc: HDC,
+        area: RECT,
+        hovered: Button,
+        borderless_window: bool,
+    ) {
+        let screens = crate::stream_bar::capture_display_items();
+        let pending = crate::stream_bar::pending_capture_target();
+        self.paint_floating_controls_with_displays(
+            dc,
+            area,
+            hovered,
+            borderless_window,
+            &screens,
+            pending,
+        );
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn paint_fullscreen_controls_with_displays(
         &self,
         dc: HDC,
         area: RECT,
         hovered: Button,
+        screens: &[DisplayItem],
+        pending: Option<(Option<usize>, i32)>,
+    ) {
+        self.paint_floating_controls_with_displays(dc, area, hovered, false, screens, pending);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn paint_floating_controls_with_displays(
+        &self,
+        dc: HDC,
+        area: RECT,
+        hovered: Button,
+        borderless_window: bool,
         screens: &[DisplayItem],
         pending: Option<(Option<usize>, i32)>,
     ) {
@@ -951,7 +1030,11 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         self.action(
             dc,
             layout.exit_fullscreen,
-            "退出全屏",
+            if borderless_window {
+                "退出无边框"
+            } else {
+                "退出全屏"
+            },
             hovered == Button::ExitFullscreen,
             false,
             false,
@@ -2370,5 +2453,95 @@ mod tests {
             DeleteObject(dib);
             DeleteDC(mem_dc);
         }
+    }
+
+    #[test]
+    fn borderless_window_hit_test_preserves_top_center_hover_and_edge_resize() {
+        let chrome = Chrome {
+            dpi: 96,
+            title: null_mut(),
+            body: null_mut(),
+            heading: null_mut(),
+            waiting: loading::Palette::new(true),
+        };
+        let area = rect(0, 0, 1280, 720);
+        let screens: Vec<DisplayItem> = Vec::new();
+        let panel = chrome.fullscreen_layout(area, &screens, None).panel;
+        let top_center_x = (panel.left + panel.right) / 2;
+
+        // Top-center edge yields HTCLIENT in borderless mode so WM_MOUSEMOVE reveals the floating bar.
+        assert_eq!(
+            chrome.hit_with_displays_for_mode(
+                area,
+                top_center_x,
+                2,
+                false,
+                true,
+                false,
+                true,
+                &screens,
+                None,
+            ) as u32,
+            HTCLIENT
+        );
+        // Top edge outside the floating bar still allows vertical resize.
+        assert_eq!(
+            chrome.hit_with_displays_for_mode(
+                area,
+                40,
+                2,
+                false,
+                true,
+                false,
+                true,
+                &screens,
+                None,
+            ) as u32,
+            HTTOP
+        );
+        // Interior of former 44px titlebar is HTCLIENT (not HTCAPTION) when borderless.
+        assert_eq!(
+            chrome.hit_with_displays_for_mode(
+                area,
+                200,
+                22,
+                false,
+                true,
+                false,
+                true,
+                &screens,
+                None,
+            ) as u32,
+            HTCLIENT
+        );
+        // Left/bottom edges remain resizable in borderless windowed mode.
+        assert_eq!(
+            chrome.hit_with_displays_for_mode(
+                area,
+                2,
+                300,
+                false,
+                true,
+                false,
+                true,
+                &screens,
+                None,
+            ) as u32,
+            HTLEFT
+        );
+        assert_eq!(
+            chrome.hit_with_displays_for_mode(
+                area,
+                1278,
+                718,
+                false,
+                true,
+                false,
+                true,
+                &screens,
+                None,
+            ) as u32,
+            HTBOTTOMRIGHT
+        );
     }
 }

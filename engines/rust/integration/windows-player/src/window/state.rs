@@ -568,6 +568,11 @@ impl PictureFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BorderlessWindowState {
+    pub(super) previous_style: u32,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum HotkeyAction {
     Close,
@@ -598,6 +603,7 @@ pub(super) struct State {
     pub(super) pointer_video_size: Cell<Option<(u32, u32)>>,
     pub(super) absolute: Cell<bool>,
     pub(super) windowed: Cell<Option<WINDOWPLACEMENT>>,
+    pub(super) borderless_window: Cell<Option<BorderlessWindowState>>,
     pub(super) compact: Cell<Option<CompactWindow>>,
     pub(super) controls: Arc<Controls>,
     pub(super) chrome: RefCell<Option<std::rc::Rc<Chrome>>>,
@@ -753,6 +759,14 @@ impl Controls {
 }
 
 impl State {
+    pub(super) fn is_borderless_window(&self) -> bool {
+        self.borderless_window.get().is_some()
+    }
+
+    pub(super) fn is_frameless(&self) -> bool {
+        self.windowed.get().is_some() || self.borderless_window.get().is_some()
+    }
+
     pub(super) fn enqueue(&self, event: Input) {
         let _ = self.input.send(event);
     }
@@ -952,6 +966,7 @@ pub(super) fn new_state(
         pointer_video_size: Cell::new(None),
         absolute: Cell::new(config.desktop_mouse_mode),
         windowed: Cell::new(None),
+        borderless_window: Cell::new(None),
         compact: Cell::new(None),
         controls,
         chrome: RefCell::new(None),

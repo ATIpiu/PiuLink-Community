@@ -57,7 +57,7 @@ const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
 const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 
 unsafe fn invalidate_title_bar(state: &State, window: HWND) {
-    if state.windowed.get().is_none() {
+    if !state.is_frameless() {
         let mut area = client_area(window);
         if let Some(chrome) = state.chrome.borrow().as_ref() {
             area.bottom = chrome.viewport(area, false).top;
@@ -97,7 +97,7 @@ unsafe fn wndproc_inner(
             return res;
         }
         WM_DWMCOMPOSITIONCHANGED => {
-            Chrome::set_fullscreen(window, state.windowed.get().is_some());
+            Chrome::set_fullscreen(window, state.is_frameless());
             InvalidateRect(window, null(), 0);
             return 0;
         }
@@ -107,11 +107,12 @@ unsafe fn wndproc_inner(
             ScreenToClient(window, &mut position);
             let area = client_area(window);
             if let Some(chrome) = state.chrome.borrow().as_ref() {
-                return chrome.hit(
+                return chrome.hit_for_mode(
                     area,
                     position.x,
                     position.y,
                     state.windowed.get().is_some(),
+                    state.is_borderless_window(),
                     IsZoomed(window) != 0,
                     state.playing.get(),
                 ) as LRESULT;
@@ -297,7 +298,7 @@ unsafe fn wndproc_inner(
         WM_TIMER if wparam == GUIDE_HIDE => {
             KillTimer(window, GUIDE_HIDE);
             state.show_guide.set(false);
-            if state.windowed.get().is_some() {
+            if state.is_frameless() {
                 let mut pt = POINT::default();
                 let hovering = GetCursorPos(&mut pt) != 0
                     && ScreenToClient(window, &mut pt) != 0
@@ -384,6 +385,7 @@ unsafe fn wndproc_inner(
                 EndMenu();
                 return 0;
             }
+            state.restore_borderless_window(window, false);
             state.update_system_keys(window);
             state.release(window);
             state.clear_gpu_surface();
@@ -512,7 +514,7 @@ unsafe fn wndproc_inner(
             state.mouse.set(None);
             let hover_changed = state.hovered.get() != Button::Maximize
                 && state.hovered.replace(Button::None) != Button::None;
-            let keep_toolbar = state.show_guide.get() && state.windowed.get().is_some();
+            let keep_toolbar = state.show_guide.get() && state.is_frameless();
             let toolbar_changed = !keep_toolbar && state.show_toolbar.replace(false);
             if hover_changed || toolbar_changed {
                 InvalidateRect(window, null(), 0);
@@ -674,7 +676,7 @@ unsafe fn wndproc_inner(
             let point = coordinates(lparam);
             track_mouse_leave(window, 0);
             let toolbar = state.playing.get()
-                && state.windowed.get().is_some()
+                && state.is_frameless()
                 && (state.show_guide.get()
                     || state.chrome.borrow().as_ref().is_some_and(|chrome| {
                         chrome.fullscreen_hover(

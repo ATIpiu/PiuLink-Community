@@ -479,3 +479,68 @@ fn display_switch_hotkeys_and_title_tab_clicks_queue_display_tokens_without_hija
         .all(|ev| !matches!(ev, Input::Button { .. })));
     pl_client_stream_display_finish(true);
 }
+
+#[test]
+fn borderless_window_toggle_strips_and_restores_frame_while_preserving_rect() {
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "endpoint": "127.0.0.1",
+        "rtspUrl": "rtspenc://127.0.0.1:48010",
+        "riKey": ([0u8; 16]),
+        "riKeyId": 0,
+        "width": 1280,
+        "height": 720,
+        "fps": 60,
+        "codec": "H.264",
+        "bitrateKbps": 15000,
+        "audioChannels": 2,
+        "displayMode": "windowed",
+        "desktopMouseMode": true,
+        "hdr": false,
+    }))
+    .unwrap();
+    let (sender, _received) = mpsc::channel();
+    let state = new_state(&config, sender, KeyMap::default(), false);
+    state.playing.set(true);
+    let window = TestWindow::new(&state);
+    state
+        .chrome
+        .replace(Some(std::rc::Rc::new(unsafe { Chrome::new(window.0) })));
+    unsafe {
+        SetWindowPos(
+            window.0,
+            null_mut(),
+            120,
+            90,
+            800,
+            520,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+
+    let before_rect = window_rect(window.0);
+    assert_eq!(before_rect, (120, 90, 920, 610));
+    let before_style = unsafe { GetWindowLongPtrW(window.0, GWL_STYLE) as u32 };
+    assert_eq!(before_style & (WS_CAPTION | WS_THICKFRAME), WS_CAPTION | WS_THICKFRAME);
+    assert!(!state.is_borderless_window());
+    assert!(!state.is_frameless());
+
+    // Toggle borderless ON: removes WS_CAPTION / WS_THICKFRAME while keeping exact window rect.
+    unsafe { state.toggle_borderless_window(window.0) };
+    assert!(state.is_borderless_window());
+    assert!(state.is_frameless());
+    assert!(state.windowed.get().is_none());
+    let borderless_style = unsafe { GetWindowLongPtrW(window.0, GWL_STYLE) as u32 };
+    assert_eq!(borderless_style & WS_CAPTION, 0);
+    assert_eq!(borderless_style & WS_THICKFRAME, 0);
+    assert_ne!(borderless_style & WS_POPUP, 0);
+    assert_eq!(window_rect(window.0), before_rect);
+
+    // Toggle borderless OFF: restores native frame while keeping exact window rect.
+    unsafe { state.toggle_borderless_window(window.0) };
+    assert!(!state.is_borderless_window());
+    assert!(!state.is_frameless());
+    let restored_style = unsafe { GetWindowLongPtrW(window.0, GWL_STYLE) as u32 };
+    assert_eq!(restored_style & (WS_CAPTION | WS_THICKFRAME), WS_CAPTION | WS_THICKFRAME);
+    assert_eq!(restored_style & WS_POPUP, 0);
+    assert_eq!(window_rect(window.0), before_rect);
+}
