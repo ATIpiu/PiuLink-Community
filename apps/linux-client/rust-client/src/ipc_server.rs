@@ -2390,7 +2390,7 @@ struct GlobalBitrateSyncFailure {
 /// per-host bitrate override. Sessions with a host override are skipped; send errors are recorded
 /// rather than discarded.
 fn apply_global_bitrate_to_sessions<F>(
-    sessions: &[player::ActiveStreamSession],
+    sessions: &[crate::player::ActiveStreamSession],
     registry: Option<&piulink_client_app::ComputerRegistry>,
     registry_err: Option<&str>,
     mut send_to_session: F,
@@ -2444,8 +2444,8 @@ where
 /// stream control panel displays the session's own effective settings instead of global defaults.
 fn enrich_sessions_with_effective_prefs(
     paths: &ClientPaths,
-    mut sessions: Vec<player::ActiveStreamSession>,
-) -> Vec<player::ActiveStreamSession> {
+    mut sessions: Vec<crate::player::ActiveStreamSession>,
+) -> Vec<crate::player::ActiveStreamSession> {
     let global_prefs = load_prefs(paths).unwrap_or_default();
     let reg = load_registry(paths).ok();
     for session in &mut sessions {
@@ -2818,7 +2818,7 @@ mod tests {
             .unwrap();
 
         let mk_session = |sid: &str, host_uuid: Option<&str>, running: bool| {
-            player::ActiveStreamSession {
+            crate::player::ActiveStreamSession {
                 session_id: sid.to_string(),
                 host_uuid: host_uuid.map(str::to_string),
                 pid: 100,
@@ -2905,7 +2905,7 @@ mod tests {
         let enriched = enrich_sessions_with_effective_prefs(
             &paths,
             vec![
-                player::ActiveStreamSession {
+                crate::player::ActiveStreamSession {
                     session_id: "s-b".into(),
                     host_uuid: Some("host-b".into()),
                     pid: 1,
@@ -2926,7 +2926,7 @@ mod tests {
                     telemetry: None,
                     should_reconnect: false,
                 },
-                player::ActiveStreamSession {
+                crate::player::ActiveStreamSession {
                     session_id: "s-a".into(),
                     host_uuid: Some("host-a".into()),
                     pid: 2,
@@ -2957,7 +2957,7 @@ mod tests {
 
         // Verify generated UI script uses session bitrate + dirty guard and does not clobber
         // ctrl-bitrate-select from global refreshPrefs().
-        let html = crate::ui_assets::render_index_html("tok", false, false, "zh-CN", "dark");
+        let html = ui_assets::render_app_html("zh-CN", "dark", Some("tok"), false, false);
         assert!(html.contains("function syncInStreamControlsFromSession(session, force)"));
         assert!(html.contains("CTRL_BITRATE_DIRTY"));
         assert!(html.contains("syncInStreamControlsFromSession(activeControlSession(), sessionChanged)"));
