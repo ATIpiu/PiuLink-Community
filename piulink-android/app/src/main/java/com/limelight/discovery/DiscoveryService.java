@@ -2,9 +2,11 @@ package com.limelight.discovery;
 
 import java.util.List;
 
+import com.limelight.nvstream.mdns.CompositeMdnsDiscoveryAgent;
 import com.limelight.nvstream.mdns.MdnsComputer;
 import com.limelight.nvstream.mdns.MdnsDiscoveryAgent;
 import com.limelight.nvstream.mdns.MdnsDiscoveryListener;
+import com.limelight.nvstream.mdns.NsdManagerDiscoveryAgent;
 import com.limelight.nvstream.mdns.RustMdnsDiscoveryAgent;
 
 import android.app.Service;
@@ -51,7 +53,10 @@ public class DiscoveryService extends Service {
             }
         };
 
-        discoveryAgent = new RustMdnsDiscoveryAgent(getApplicationContext(), listener);
+        discoveryAgent = new CompositeMdnsDiscoveryAgent(
+                listener,
+                l -> new RustMdnsDiscoveryAgent(getApplicationContext(), l),
+                l -> new NsdManagerDiscoveryAgent(getApplicationContext(), l));
     }
 
     private final DiscoveryBinder binder = new DiscoveryBinder();

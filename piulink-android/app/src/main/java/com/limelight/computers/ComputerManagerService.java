@@ -208,6 +208,9 @@ public class ComputerManagerService extends Service {
 
                 // Signal a possible waiter that we're all setup
                 discoveryBinder = privateBinder;
+                if (pollingActive) {
+                    privateBinder.startDiscovery(MDNS_QUERY_PERIOD_MS);
+                }
                 discoveryServiceConnection.notifyAll();
             }
         }
@@ -926,8 +929,10 @@ public class ComputerManagerService extends Service {
 
         public void clearDismissedMdnsHosts() {
             clearAllMdnsDismissed();
+            addressProbeBackoff.resetForNetworkChange();
             DiscoveryService.DiscoveryBinder discovery = discoveryBinder;
             if (discovery != null && pollingActive) {
+                discovery.startDiscovery(MDNS_QUERY_PERIOD_MS);
                 for (MdnsComputer computer : discovery.getComputerSet()) {
                     enqueueDiscoveredMdnsComputer(computer);
                 }

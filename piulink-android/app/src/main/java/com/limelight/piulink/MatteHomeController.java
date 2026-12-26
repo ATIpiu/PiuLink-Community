@@ -550,9 +550,37 @@ public final class MatteHomeController {
         }
         noticesInFlight = true;
         lastNoticesFetchMs = now;
+        // Run signed update check independently so slow/blocked announcement feeds
+        // never stall or delay update detection.
         appsExecutor.execute(() -> {
             try {
-                // 1) Official announcements (GitHub Pages primary, VPS fallback)
+                com.limelight.preferences.AndroidUpdateChecker.ReleaseInfo release =
+                        com.limelight.preferences.AndroidUpdateChecker.check(
+                                BuildConfig.UPDATE_CHANNEL, BuildConfig.VERSION_NAME);
+                String updatePayloadJson = "null";
+                if (release != null) {
+                    String latestVer = release.version;
+                    SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
+                    String skipped = prefs.getString(PREF_SKIPPED_UPDATE_VERSION, "").trim();
+                    if (!latestVer.isEmpty() && !latestVer.equalsIgnoreCase(skipped)) {
+                        JSONObject payload = new JSONObject();
+                        payload.put("version", latestVer);
+                        payload.put("currentVersion", BuildConfig.VERSION_NAME);
+                        payload.put("channel", BuildConfig.UPDATE_CHANNEL);
+                        payload.put("url", release.url != null ? release.url : "");
+                        updatePayloadJson = payload.toString();
+                    }
+                }
+                pushUpdateAvailable(updatePayloadJson);
+            } catch (Exception err) {
+                // Allow a subsequent refresh attempt if this update check failed transiently.
+                lastNoticesFetchMs = 0;
+                LimeLog.warning("MatteHome update check failed: " + err.getMessage());
+            }
+        });
+        appsExecutor.execute(() -> {
+            try {
+                // Official announcements (GitHub Pages primary, VPS fallback)
                 for (String feedUrl : ANNOUNCEMENT_URLS) {
                     try {
                         JSONObject rpc = new JSONObject();
@@ -576,29 +604,6 @@ public final class MatteHomeController {
                     } catch (Exception err) {
                         LimeLog.warning("MatteHome announcements fetch failed: " + err.getMessage());
                     }
-                }
-
-                // 2) Signed channel update check with skip-version support
-                try {
-                    String updateRaw = NativeTunnel.checkUpdate(BuildConfig.UPDATE_CHANNEL, BuildConfig.VERSION_NAME);
-                    String updatePayloadJson = "null";
-                    if (updateRaw != null && !"null".equals(updateRaw) && !updateRaw.trim().isEmpty()) {
-                        JSONObject release = new JSONObject(updateRaw);
-                        String latestVer = release.optString("version", "").trim();
-                        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
-                        String skipped = prefs.getString(PREF_SKIPPED_UPDATE_VERSION, "").trim();
-                        if (!latestVer.isEmpty() && !latestVer.equalsIgnoreCase(skipped)) {
-                            JSONObject payload = new JSONObject();
-                            payload.put("version", latestVer);
-                            payload.put("currentVersion", BuildConfig.VERSION_NAME);
-                            payload.put("channel", BuildConfig.UPDATE_CHANNEL);
-                            payload.put("url", release.optString("url", ""));
-                            updatePayloadJson = payload.toString();
-                        }
-                    }
-                    pushUpdateAvailable(updatePayloadJson);
-                } catch (Exception err) {
-                    LimeLog.warning("MatteHome update check failed: " + err.getMessage());
                 }
             } finally {
                 noticesInFlight = false;

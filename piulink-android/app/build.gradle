@@ -38,7 +38,7 @@ android {
 
         versionName "0.7.9"
         versionCode = 709
-        buildConfigField "String", "UPDATE_CHANNEL", project.hasProperty("piulinkAbi") ? '"android-arm64"' : '"android-client"'
+        buildConfigField "String", "UPDATE_CHANNEL", (project.hasProperty("piulinkAbi") && project.property("piulinkAbi").toString() == "arm64-v8a") ? '"android-arm64"' : '"android-client"'
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
         // Generate native debug symbols to allow Google Play to symbolicate our native crashes

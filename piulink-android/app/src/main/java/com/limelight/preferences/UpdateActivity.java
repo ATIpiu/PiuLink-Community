@@ -91,12 +91,12 @@ public class UpdateActivity extends ThemedActivity {
         busy(getString(R.string.update_checking));
         new Thread(() -> {
             try {
-                String json = NativeTunnel.checkUpdate(channel, BuildConfig.VERSION_NAME);
-                if ("null".equals(json)) runOnUiThread(() -> offer(getString(R.string.update_current), getString(android.R.string.ok), this::finish));
-                else {
-                    JSONObject release = new JSONObject(json);
-                    String version = release.getString("version");
-                    String sha256 = release.getString("sha256");
+                AndroidUpdateChecker.ReleaseInfo release = AndroidUpdateChecker.check(channel, BuildConfig.VERSION_NAME);
+                if (release == null) {
+                    runOnUiThread(() -> offer(getString(R.string.update_current), getString(android.R.string.ok), this::finish));
+                } else {
+                    String version = release.version;
+                    String sha256 = release.sha256;
                     runOnUiThread(() -> offer(getString(R.string.update_available, version), getString(R.string.update_download), () -> download(version, sha256)));
                 }
             } catch (Exception e) { failed(e); }

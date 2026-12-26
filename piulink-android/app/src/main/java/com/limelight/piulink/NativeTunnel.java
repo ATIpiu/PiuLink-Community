@@ -137,6 +137,14 @@ public final class NativeTunnel {
         return nativeCheckUpdate(channel, installedVersion);
     }
 
+    public static String verifyUpdateCatalog(
+            byte[] catalogBytes,
+            byte[] sigBytes,
+            String channel,
+            String installedVersion) throws IOException {
+        return nativeVerifyUpdateCatalog(catalogBytes, sigBytes, channel, installedVersion);
+    }
+
     public static String prepareConfirmedUpdate(
             String channel,
             String installedVersion,
@@ -164,6 +172,11 @@ public final class NativeTunnel {
     private static native String nativeStatsJson(long handle);
     private static native void nativeDestroy(long handle);
     private static native String nativeCheckUpdate(String channel, String installedVersion) throws IOException;
+    private static native String nativeVerifyUpdateCatalog(
+            byte[] catalogBytes,
+            byte[] sigBytes,
+            String channel,
+            String installedVersion) throws IOException;
     private static native String nativePrepareConfirmedUpdate(
             String channel,
             String installedVersion,

@@ -50,7 +50,10 @@ public final class RustMdnsDiscoveryAgent extends MdnsDiscoveryAgent {
                                 JSONObject h = hosts.optJSONObject(i);
                                 if (h == null) continue;
                                 String ip = h.optString("ip", "").trim();
-                                int port = h.optInt("port", 47989);
+                                int port = h.optInt("port", com.limelight.nvstream.http.NvHTTP.DEFAULT_HTTP_PORT);
+                                if (port <= 0) {
+                                    port = com.limelight.nvstream.http.NvHTTP.DEFAULT_HTTP_PORT;
+                                }
                                 String name = h.optString("hostname", ip).trim();
                                 if (ip.isEmpty()) continue;
                                 try {
