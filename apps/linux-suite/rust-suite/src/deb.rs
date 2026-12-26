@@ -281,8 +281,7 @@ pub fn stage_deb_tree(opts: &PackageDebOptions, stage_root: &Path) -> Result<Sta
             )
         })?;
     } else {
-        const EMBEDDED_ICON_PNG: &[u8] =
-            include_bytes!("../../../../assets/brand/exports/google-play/piulink-google-play-512.png");
+        const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../assets/piulink.png");
         fs::write(&dst_icon, EMBEDDED_ICON_PNG)
             .map_err(|e| format!("failed to write embedded icon '{}': {e}", dst_icon.display()))?;
     }
