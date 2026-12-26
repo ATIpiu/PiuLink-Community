@@ -712,3 +712,73 @@ fn validates_client_mode_and_session_length() {
     assert!(Request::parse(message, "Other").is_err());
     assert!(Request::parse(&message[..message.len() - 1], "Test").is_err());
 }
+
+#[test]
+fn fallback_display_requeries_main_display_after_virtual_display_churn() {
+    // 1. Pinned display is never overridden even if unavailable.
+    let mut main_calls = 0;
+    let resolved = resolve_fallback_display(
+        81,
+        true,
+        Duration::from_millis(50),
+        Duration::from_millis(5),
+        || {
+            main_calls += 1;
+            89
+        },
+        |_| false,
+        |_| {},
+    );
+    assert_eq!(resolved, 81);
+    assert_eq!(main_calls, 0);
+
+    // 2. Current display still available returns immediately without polling.
+    let mut sleeps = 0;
+    let resolved = resolve_fallback_display(
+        81,
+        false,
+        Duration::from_millis(50),
+        Duration::from_millis(5),
+        || 89,
+        |id| id == 81,
+        |_| sleeps += 1,
+    );
+    assert_eq!(resolved, 81);
+    assert_eq!(sleeps, 0);
+
+    // 3. Stale display ID (81) after headless WindowServer churn polls through
+    // transient 0 / inactive states until the rebuilt display ID (89) is active.
+    let step = std::cell::Cell::new(0u32);
+    let mut sleeps = 0;
+    let resolved = resolve_fallback_display(
+        81,
+        false,
+        Duration::from_millis(500),
+        Duration::from_millis(5),
+        || {
+            let next = step.get() + 1;
+            step.set(next);
+            match next {
+                1 => 0,
+                _ => 89,
+            }
+        },
+        |id| id == 89 && step.get() >= 3,
+        |_| sleeps += 1,
+    );
+    assert_eq!(resolved, 89);
+    assert_eq!(step.get(), 3);
+    assert_eq!(sleeps, 2);
+
+    // 4. On timeout with no available display, returns the latest non-zero main display.
+    let resolved = resolve_fallback_display(
+        81,
+        false,
+        Duration::from_millis(15),
+        Duration::from_millis(5),
+        || 89,
+        |_| false,
+        thread::sleep,
+    );
+    assert_eq!(resolved, 89);
+}

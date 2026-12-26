@@ -267,6 +267,38 @@ static int fail(const char *message) {
     return 1;
 }
 
+static BOOL display_geometry_matches(CGDirectDisplayID display, Geometry target,
+                                     size_t *out_w, size_t *out_h,
+                                     size_t *out_pw, size_t *out_ph) {
+    size_t w = CGDisplayPixelsWide(display);
+    size_t h = CGDisplayPixelsHigh(display);
+    size_t pw = w;
+    size_t ph = h;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+    if (mode != NULL) {
+        size_t mw = CGDisplayModeGetWidth(mode);
+        size_t mh = CGDisplayModeGetHeight(mode);
+        size_t mpw = CGDisplayModeGetPixelWidth(mode);
+        size_t mph = CGDisplayModeGetPixelHeight(mode);
+        if (mw > 0 && mh > 0) {
+            w = mw;
+            h = mh;
+        }
+        if (mpw > 0 && mph > 0) {
+            pw = mpw;
+            ph = mph;
+        }
+        CGDisplayModeRelease(mode);
+    }
+    if (out_w != NULL) *out_w = w;
+    if (out_h != NULL) *out_h = h;
+    if (out_pw != NULL) *out_pw = pw;
+    if (out_ph != NULL) *out_ph = ph;
+    BOOL logical_match = (w == target.width && h == target.height);
+    BOOL backing_match = (pw == target.width && ph == target.height);
+    return logical_match || backing_match;
+}
+
 static BOOL matches_mode(CGDisplayModeRef mode, Geometry geometry, unsigned fps) {
     if (mode == NULL || !CGDisplayModeIsUsableForDesktopGUI(mode)) return NO;
     size_t w = CGDisplayModeGetWidth(mode);
@@ -274,9 +306,13 @@ static BOOL matches_mode(CGDisplayModeRef mode, Geometry geometry, unsigned fps)
     size_t pw = CGDisplayModeGetPixelWidth(mode);
     size_t ph = CGDisplayModeGetPixelHeight(mode);
     double refresh = CGDisplayModeGetRefreshRate(mode);
-    BOOL size_ok = (w == geometry.width && h == geometry.height)
+    BOOL logical_ok = (w == geometry.width && h == geometry.height)
         && ((pw == geometry.width && ph == geometry.height)
             || (pw == (size_t)geometry.width * 2 && ph == (size_t)geometry.height * 2));
+    BOOL backing_ok = (pw == geometry.width && ph == geometry.height)
+        && ((w == geometry.width && h == geometry.height)
+            || (w * 2 == geometry.width && h * 2 == geometry.height));
+    BOOL size_ok = logical_ok || backing_ok;
     // macOS WindowServer often activates the highest registered refresh rate
     // (e.g. 120 Hz) even when the descriptor listed 60 Hz first; treat 0 Hz,
     // requested fps, or any registered refresh rate as valid.
@@ -467,11 +503,10 @@ static void handle_resize_command(id<PreviewDisplay> display, CGDirectDisplayID 
     // Wait briefly for WindowServer to activate the updated mode.
     BOOL matched = NO;
     size_t actual_w = 0, actual_h = 0;
+    Geometry target = {.width = width, .height = height};
     for (unsigned attempt = 0; attempt < 40; ++attempt) {
-        if (CGDisplayIsActive(display_id) == 1) {
-            actual_w = CGDisplayPixelsWide(display_id);
-            actual_h = CGDisplayPixelsHigh(display_id);
-            if ((actual_w == width && actual_h == height) ||
+        if (CGDisplayIsOnline(display_id) == 1 && CGDisplayIsActive(display_id) == 1) {
+            if (display_geometry_matches(display_id, target, &actual_w, &actual_h, NULL, NULL) ||
                 (hidpi && actual_w == (size_t)width * 2 && actual_h == (size_t)height * 2)) {
                 matched = YES;
                 break;
@@ -585,19 +620,26 @@ static int run(int argc, const char **argv) {
     for (uint32_t i = 0; i < count; ++i) {
         if (before[i] == id) return fail("The virtual display ID already existed.");
     }
+    BOOL last_online = NO;
+    BOOL last_active = NO;
+    BOOL last_mirror = NO;
+    size_t last_w = 0, last_h = 0, last_pw = 0, last_ph = 0;
     for (unsigned attempt = 0; attempt < 100; ++attempt) {
         @autoreleasepool {
             if (!host_pipe_open()) return 0;
             if (!desktop_available()) return fail("The interactive desktop is no longer available.");
-            if (CGDisplayIsActive(id) == 1 && CGDisplayPixelsWide(id) == initial.width &&
-                CGDisplayPixelsHigh(id) == initial.height) {
+            last_online = (CGDisplayIsOnline(id) == 1);
+            last_active = (CGDisplayIsActive(id) == 1);
+            last_mirror = (CGDisplayIsInMirrorSet(id) == 1);
+            BOOL geometry_ok = display_geometry_matches(id, initial, &last_w, &last_h, &last_pw, &last_ph);
+            if (last_online && last_active && geometry_ok) {
                 if (multi && !check_from_observer(id, initial, fps)) {
                     return fail("The system could not verify the current and alternate virtual display modes.");
                 }
                 if (!host_pipe_open()) return 0;
-                if (multi && (!desktop_available() || CGDisplayIsActive(id) != 1 ||
-                              CGDisplayIsInMirrorSet(id) || CGDisplayPixelsWide(id) != initial.width ||
-                              CGDisplayPixelsHigh(id) != initial.height)) {
+                if (multi && (!desktop_available() || CGDisplayIsOnline(id) != 1 ||
+                              CGDisplayIsActive(id) != 1 || CGDisplayIsInMirrorSet(id) ||
+                              !display_geometry_matches(id, initial, NULL, NULL, NULL, NULL))) {
                     return fail("The verified virtual display changed before it was ready.");
                 }
                 if (printf("READY %u\n", id) < 0 || fflush(stdout) != 0) {
@@ -609,7 +651,14 @@ static int run(int argc, const char **argv) {
             nanosleep(&delay, NULL);
         }
     }
-    return fail("The virtual display did not become active.");
+    char detail[256];
+    snprintf(detail, sizeof(detail),
+             "The virtual display %u did not become ready for %ux%u@%u "
+             "(online=%d active=%d mirror=%d logical=%zux%zu backing=%zux%zu).",
+             id, initial.width, initial.height, fps,
+             last_online ? 1 : 0, last_active ? 1 : 0, last_mirror ? 1 : 0,
+             last_w, last_h, last_pw, last_ph);
+    return fail(detail);
 }
 
 int main(int argc, const char **argv) {

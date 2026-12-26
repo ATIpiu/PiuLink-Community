@@ -5,7 +5,7 @@ use std::{
     io::{self, ErrorKind, Read, Write},
     os::fd::{AsRawFd, RawFd},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
     sync::{atomic::AtomicBool, Arc},
     thread,
     time::{Duration, Instant},
@@ -18,6 +18,7 @@ const CREATE_TIMEOUT: Duration = Duration::from_secs(6);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(10);
 const RESPONSE_LIMIT: usize = 64;
+const STDERR_LIMIT: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct Display {
@@ -207,7 +208,15 @@ impl VirtualDisplays {
         let response = entry
             .helper
             .read_line(Instant::now() + CREATE_TIMEOUT)
-            .map_err(|_| "virtual_display_failed")?;
+            .map_err(|error| {
+                let stderr = entry.helper.read_stderr();
+                if stderr.is_empty() {
+                    eprintln!("Virtual display resize failed ({id}): {error:#}");
+                } else {
+                    eprintln!("Virtual display resize failed ({id}): {error:#}; stderr: {stderr}");
+                }
+                "virtual_display_failed"
+            })?;
         let text = std::str::from_utf8(&response).map_err(|_| "virtual_display_failed")?;
         let trimmed = text.trim();
         if let Some(error_body) = trimmed.strip_prefix("ERROR ") {
@@ -379,6 +388,7 @@ struct Helper {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
 }
 
 impl Helper {
@@ -387,18 +397,72 @@ impl Helper {
             .args(arguments)
             .stdin(if hold { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         if let Some(ref out) = stdout {
             set_nonblocking(out.as_raw_fd())?;
+        }
+        if let Some(ref err) = stderr {
+            set_nonblocking(err.as_raw_fd())?;
         }
         Ok(Self {
             child,
             stdin,
             stdout,
+            stderr,
         })
+    }
+
+    fn read_stderr(&mut self) -> String {
+        let Some(stderr) = self.stderr.as_mut() else {
+            return String::new();
+        };
+        let mut buf = Vec::with_capacity(512);
+        let mut chunk = [0u8; 256];
+        let deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = STDERR_LIMIT.saturating_sub(buf.len());
+                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                    if buf.len() >= STDERR_LIMIT {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    if !buf.is_empty() || Instant::now() >= deadline {
+                        break;
+                    }
+                    if matches!(self.child.try_wait(), Ok(Some(_))) {
+                        thread::sleep(POLL);
+                        if let Ok(n) = stderr.read(&mut chunk) {
+                            let remaining = STDERR_LIMIT.saturating_sub(buf.len());
+                            buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                        }
+                        break;
+                    }
+                    thread::sleep(POLL);
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).trim().to_string()
+    }
+
+    fn error_with_stderr(&mut self, kind: ErrorKind, context: &str) -> io::Error {
+        let stderr = self.read_stderr();
+        if stderr.is_empty() {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return io::Error::new(kind, format!("{context} (exit status: {status})"));
+            }
+            return io::Error::new(kind, context.to_string());
+        }
+        io::Error::new(kind, format!("{context}; stderr: {stderr}"))
     }
 
     fn read_line(&mut self, deadline: Instant) -> io::Result<Vec<u8>> {
@@ -435,7 +499,17 @@ impl Helper {
         loop {
             match self.child.try_wait()? {
                 Some(status) if status.success() => return Ok(()),
-                Some(_) => return Err(io::Error::other("virtual display helper failed")),
+                Some(status) => {
+                    let stderr = self.read_stderr();
+                    if stderr.is_empty() {
+                        return Err(io::Error::other(format!(
+                            "virtual display helper failed (exit status: {status})"
+                        )));
+                    }
+                    return Err(io::Error::other(format!(
+                        "virtual display helper failed (exit status: {status}); stderr: {stderr}"
+                    )));
+                }
                 None if Instant::now() >= deadline => return Err(ErrorKind::TimedOut.into()),
                 None => thread::sleep(POLL),
             }
@@ -484,28 +558,55 @@ fn create(
         ],
         true,
     )?;
-    let output = helper.read(Instant::now() + CREATE_TIMEOUT, true)?;
-    let id = std::str::from_utf8(&output)
+    let output = match helper.read(Instant::now() + CREATE_TIMEOUT, true) {
+        Ok(output) => output,
+        Err(error) => {
+            let stderr = helper.read_stderr();
+            if stderr.is_empty() {
+                return Err(error);
+            }
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{error}; stderr: {stderr}"),
+            ));
+        }
+    };
+    let id = match std::str::from_utf8(&output)
         .ok()
         .and_then(|line| line.strip_prefix("READY ")?.strip_suffix('\n'))
         .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|id| id.parse::<u32>().ok())
         .filter(|id| *id != 0)
-        .ok_or(ErrorKind::InvalidData)?;
-    if let Some(stdout) = helper.stdout.as_mut() {
+    {
+        Some(id) => id,
+        None => {
+            let context = if output.is_empty() {
+                "helper exited without READY"
+            } else {
+                "invalid helper READY output"
+            };
+            return Err(helper.error_with_stderr(ErrorKind::InvalidData, context));
+        }
+    };
+    let extra_status = if let Some(stdout) = helper.stdout.as_mut() {
         let mut extra = [0u8; 1];
         loop {
             match stdout.read(&mut extra) {
-                Ok(0) => return Err(ErrorKind::BrokenPipe.into()),
-                Ok(_) => return Err(ErrorKind::InvalidData.into()),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Ok(0) => break Err((ErrorKind::BrokenPipe, "helper closed stdout after READY")),
+                Ok(_) => break Err((ErrorKind::InvalidData, "unexpected trailing helper output")),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break Ok(()),
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             }
         }
+    } else {
+        Ok(())
+    };
+    if let Err((kind, context)) = extra_status {
+        return Err(helper.error_with_stderr(kind, context));
     }
     if helper.child.try_wait()?.is_some() {
-        return Err(ErrorKind::BrokenPipe.into());
+        return Err(helper.error_with_stderr(ErrorKind::BrokenPipe, "helper exited after READY"));
     }
     Ok((id, helper))
 }
@@ -695,5 +796,24 @@ pub(crate) mod tests {
             .unwrap();
             assert!(create(&helper, "--create", 1280, 720, 60).is_err());
         }
+    }
+
+    #[test]
+    fn helper_failure_surfaces_stderr_instead_of_masking_as_invalid_data() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("PiuLinkVirtualDisplay");
+        fs::write(
+            &helper,
+            "#!/bin/sh\nprintf 'PiuLink virtual display: test readiness failure\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = create(&helper, "--create", 3840, 2160, 90).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("test readiness failure"),
+            "expected stderr in error message, got: {message}"
+        );
     }
 }

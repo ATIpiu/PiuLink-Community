@@ -506,13 +506,12 @@ impl Sessions {
         application: LaunchApplication,
         preparation: Option<Preparation>,
     ) -> Result<u16> {
-        let mut display = preparation
-            .map(|lease| lease.display)
-            .or(self.display)
-            .unwrap_or_else(Input::main_display);
+        let pinned_display = preparation.map(|lease| lease.display).or(self.display);
+        let mut display = pinned_display.unwrap_or_else(Input::main_display);
         let mode = Mode::parse(query.get("mode").context("missing video mode")?)?;
         let stop = Arc::new(AtomicBool::new(false));
         let mut launch_virtual_guard: Option<VirtualDisplayScope<'_>> = None;
+        let mut vd_churned = false;
         if !self.headless && self.super_screen_isolate.load(Ordering::Acquire) {
             if let Some(manager) = self.virtual_displays.as_deref() {
                 let already_virtual = manager.lock().unwrap().contains(display);
@@ -530,6 +529,7 @@ impl Sessions {
                             ) {
                                 Ok(vid) => Some((vid, true)),
                                 Err(err) => {
+                                    vd_churned = true;
                                     eprintln!("Auto super-screen virtual display creation failed ({err}); falling back to display {display}");
                                     None
                                 }
@@ -555,6 +555,7 @@ impl Sessions {
                         if ready {
                             display = vid;
                         } else if created {
+                            vd_churned = true;
                             eprintln!("Auto super-screen virtual display {vid} did not become ready in time; falling back to display {display}");
                             if let Some(mut guard) = launch_virtual_guard.take() {
                                 guard.disarmed = true;
@@ -565,8 +566,43 @@ impl Sessions {
                 }
             }
         }
+        if !self.headless
+            && pinned_display.is_none()
+            && (vd_churned || !self.display_available(display))
+        {
+            let resolved = resolve_fallback_display(
+                display,
+                false,
+                FALLBACK_DISPLAY_WAIT,
+                FALLBACK_DISPLAY_POLL,
+                Input::main_display,
+                |id| self.display_available(id),
+                thread::sleep,
+            );
+            if resolved != display {
+                eprintln!(
+                    "Re-queried main display after fallback/churn: {display} -> {resolved}"
+                );
+                display = resolved;
+            }
+        }
         if !self.headless {
             let _ = display_power::wake_and_wait_active(display, Duration::from_millis(1500));
+            if pinned_display.is_none() && !self.display_available(display) {
+                let resolved = resolve_fallback_display(
+                    display,
+                    false,
+                    FALLBACK_DISPLAY_WAIT,
+                    FALLBACK_DISPLAY_POLL,
+                    Input::main_display,
+                    |id| self.display_available(id),
+                    thread::sleep,
+                );
+                if resolved != display {
+                    eprintln!("Re-queried main display after wake: {display} -> {resolved}");
+                    display = resolved;
+                }
+            }
         }
         ensure!(
             self.display_available(display),
@@ -875,6 +911,52 @@ impl Sessions {
         if let Some(active) = active {
             active.stop();
         }
+    }
+}
+
+const FALLBACK_DISPLAY_WAIT: Duration = Duration::from_millis(1500);
+const FALLBACK_DISPLAY_POLL: Duration = Duration::from_millis(50);
+
+fn resolve_fallback_display<FMain, FAvailable, FSleep>(
+    current: u32,
+    pinned: bool,
+    timeout: Duration,
+    poll: Duration,
+    mut main_display: FMain,
+    mut is_available: FAvailable,
+    mut sleep: FSleep,
+) -> u32
+where
+    FMain: FnMut() -> u32,
+    FAvailable: FnMut(u32) -> bool,
+    FSleep: FnMut(Duration),
+{
+    if pinned || (current != 0 && is_available(current)) {
+        return current;
+    }
+    let deadline = Instant::now() + timeout;
+    let mut last_nonzero = 0;
+    loop {
+        let candidate = main_display();
+        if candidate != 0 {
+            last_nonzero = candidate;
+            if is_available(candidate) {
+                return candidate;
+            }
+        }
+        if current != 0 && current != candidate && is_available(current) {
+            return current;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        sleep(poll.min(deadline.saturating_duration_since(now)));
+    }
+    if last_nonzero != 0 {
+        last_nonzero
+    } else {
+        current
     }
 }
 
