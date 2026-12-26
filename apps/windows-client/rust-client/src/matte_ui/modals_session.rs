@@ -1602,8 +1602,8 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
                         class: "v6-side-foot-btn",
                         onclick: move |_| {
                             let mut st = state.write();
-                            st.set_settings_scope(SettingsScope::Client);
-                            st.set_settings_tab(SettingsTab::Appearance);
+                            st.set_settings_scope(SettingsScope::Host);
+                            st.set_host_tab(HostSettingsTab::FilesService);
                             st.navigate_to_modal(ModalKind::Settings);
                         },
                         span { "收件目录与服务设置" }

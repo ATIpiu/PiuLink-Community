@@ -9,7 +9,6 @@ use crate::settings::{self};
 use super::actions::*;
 use super::modals_info::*;
 use super::settings_host::{spawn_host_action, spawn_refresh_host_all, spawn_restart_host_engine};
-use super::settings_host_tabs;
 use super::state::*;
 use super::types::*;
 use super::window::*;
@@ -103,34 +102,29 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let diag_banner_cls = if diag_has_issue { "p-banner is-warning" } else { "p-banner is-success" };
     let diag_banner_icon = if diag_has_issue { IconKind::Shield } else { IconKind::CircleCheck };
     let diag_banner_text = if host_installed && svc_not_installed {
-        format!("异常：未检测到 Windows 串流服务 PiuLinkRustStream（可能未注册或更新中断），请重新运行安装包修复（端口 {host_port_display}）。")
+        "异常：未检测到 Windows 串流服务（可能未注册或更新中断），请重新运行安装包修复。".to_string()
     } else if host_installed && host_service_stopped {
-        format!("异常：Windows 串流服务 PiuLinkRustStream 当前为「已停止」状态（常见于系统重启或版本更新后未自动拉起），请点击下方「一键启动服务」。")
+        "异常：Windows 串流服务当前为「已停止」状态（常见于系统重启或版本更新后未自动拉起），请点击下方「一键启动服务」。".to_string()
     } else if host_installed && svc_running_port_down {
         if let Some(ref issue) = host_engine_issue {
-            format!("异常：{issue}（服务 PiuLinkRustStream 运行中），请点击「重启串流服务」或在网络设置中更换端口。")
+            format!("异常：{issue}（串流服务运行中），请点击「重启串流服务」或在网络设置中更换端口。")
         } else {
-            format!("异常：PiuLinkRustStream 服务虽在运行，但串流引擎未监听本机端口 {host_port_display}（可能启动异常或端口被占用），请点击「重启串流服务」或查看被控端日志。")
+            "异常：串流服务虽在运行，但串流引擎未监听本机端口（可能启动异常或端口被占用），请点击「重启串流服务」或查看被控端日志。".to_string()
         }
     } else if vdd_blocking_issue {
-        format!(
-            "异常：未检测到可用物理显示器，且虚拟显示驱动当前未启用（状态：{host_vdd_status}），无法采集桌面画面。请点击下方「启用/重建虚拟显示」，或查看被控端日志。"
-        )
+        "异常：未检测到可用物理显示器，且虚拟显示驱动当前未启用，无法采集桌面画面。请点击下方「启用/重建虚拟显示」，或查看被控端日志。".to_string()
     } else if host_installed && !host_display_ready {
         "异常：未检测到物理显示器且未安装虚拟屏幕驱动（MttVDD），无法采集桌面画面。".to_string()
     } else if host_installed && !host_ready {
-        format!(
-            "异常：本机被控端串流服务未就绪（SCM 状态：{}，端口 {host_port_display}），请重启服务或查看被控端日志。",
-            host_svc_state.as_deref().unwrap_or("Unknown")
-        )
+        "异常：本机被控端串流服务未就绪，请重启服务或查看被控端日志。".to_string()
     } else if host_installed && !host_daemon_connected {
-        "提示：串流服务已运行，但宿主守护进程 PiuLink.Host 未连接（伴随通道/托盘功能受限），可点击下方「启动宿主守护」。".to_string()
+        "提示：串流服务已运行，但宿主守护进程未连接（伴随通道/托盘功能受限），可点击下方「启动宿主守护」。".to_string()
     } else if !host_error.is_empty() {
         format!("被控端状态异常：{host_error}")
     } else if !client_error.is_empty() {
         format!("最近连接异常：{client_error}")
     } else if host_ready {
-        format!("自查正常：PiuLinkRustStream 服务运行中，端口 {host_port_display} 监听正常，宿主守护已连接。")
+        "自查正常：串流服务运行中，引擎端口监听正常，宿主守护已连接。".to_string()
     } else {
         "客户端状态正常；未检测到本机已安装被控端服务。".to_string()
     };
@@ -139,50 +133,161 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
         "不适用"
     } else {
         match host_svc_state.as_deref() {
-            Some("Running") => "运行中 (Running)",
-            Some("Stopped") => "已停止 (Stopped)",
-            Some("StartPending") => "正在启动 (StartPending)",
-            Some("StopPending") => "正在停止 (StopPending)",
-            Some("NotInstalled") => "未注册 (NotInstalled)",
+            Some("Running") => "运行中",
+            Some("Stopped") => "已停止",
+            Some("StartPending") => "启动中",
+            Some("StopPending") => "停止中",
+            Some("NotInstalled") => "未注册",
             _ if host_svc_running => "运行中",
-            _ => "未就绪 / 未知",
+            _ => "状态未知",
         }
     };
-    let diag_port_text = if !host_installed {
-        "不适用".to_string()
+    let diag_scm_tip = if !host_installed {
+        String::new()
+    } else if let Some(state) = host_svc_state.as_deref() {
+        format!("服务名：PiuLinkRustStream · 系统状态：{state}")
+    } else {
+        "服务名：PiuLinkRustStream".to_string()
+    };
+    let (diag_port_text, diag_port_tip) = if !host_installed {
+        ("不适用".to_string(), String::new())
     } else if host_port_listening {
-        format!("127.0.0.1:{host_port_display} 引擎已核验")
+        (
+            "监听正常".to_string(),
+            format!("监听地址：127.0.0.1:{host_port_display} · 引擎已核验"),
+        )
     } else if let Some(ref issue) = host_engine_issue {
-        issue.clone()
+        (
+            "监听异常".to_string(),
+            format!("监听地址：127.0.0.1:{host_port_display} · {issue}"),
+        )
     } else {
-        format!("127.0.0.1:{host_port_display} 未监听")
+        (
+            "未监听".to_string(),
+            format!("监听地址：127.0.0.1:{host_port_display}"),
+        )
     };
-    let diag_daemon_text = if !host_installed {
-        "不适用"
+    let (diag_daemon_text, diag_daemon_tip) = if !host_installed {
+        ("不适用".to_string(), String::new())
     } else if host_daemon_connected && host_companion_listening {
-        "已连接（伴随 48011 正常）"
+        (
+            "已连接".to_string(),
+            "宿主守护：PiuLink.Host · 伴随通道 48011 正常".to_string(),
+        )
     } else if host_daemon_connected {
-        "已连接（伴随通道待机）"
+        (
+            "已连接".to_string(),
+            "宿主守护：PiuLink.Host · 伴随通道待机".to_string(),
+        )
     } else {
-        "未运行（直连回退模式）"
+        (
+            "未运行".to_string(),
+            "宿主守护：PiuLink.Host · 当前为直连回退模式".to_string(),
+        )
     };
-    let diag_display_text = if !host_installed {
-        "不适用"
+    let (diag_display_text, diag_display_tip) = if !host_installed {
+        ("不适用".to_string(), String::new())
     } else if host_display_ready {
-        "就绪"
+        (
+            "就绪".to_string(),
+            if host_has_physical_display {
+                "已检测到物理显示器".to_string()
+            } else {
+                "已检测到可用虚拟显示器".to_string()
+            },
+        )
     } else {
-        "无可用物理屏/虚拟屏"
+        (
+            "无可用屏幕".to_string(),
+            "未检测到物理显示器，虚拟显示驱动也未启用".to_string(),
+        )
     };
-    let diag_vdd_text = if !host_installed {
-        "不适用".to_string()
+    let (diag_vdd_text, diag_vdd_tip) = if !host_installed {
+        ("不适用".to_string(), String::new())
     } else if !host_vdd_installed {
-        "未安装".to_string()
+        ("未安装".to_string(), String::new())
     } else if host_vdd_enabled {
-        format!("已启用（{host_vdd_status}）")
+        ("已启用".to_string(), format!("驱动详情：{host_vdd_status}"))
     } else {
-        format!("已安装但未启用（按需启用 / 若超级屏异常可点击下方重建；{host_vdd_status}）")
+        (
+            "未启用".to_string(),
+            format!("已安装，按需启用；若超级屏异常可点击下方「启用/重建虚拟显示」。驱动详情：{host_vdd_status}"),
+        )
     };
     let diag_enabled_text = if host_enabled { "已开启" } else { "未开启" };
+    let diag_scm_tone = if matches!(
+        host_svc_state.as_deref(),
+        Some("Running") | Some("StartPending") | Some("StopPending")
+    ) || host_svc_running
+    {
+        "is-ok"
+    } else if host_installed {
+        "is-warn"
+    } else {
+        ""
+    };
+    let diag_items = [
+        (
+            "被控端安装",
+            diag_installed_text.to_string(),
+            String::new(),
+            if host_installed { "is-ok" } else { "" },
+        ),
+        (
+            "系统服务",
+            diag_scm_text.to_string(),
+            diag_scm_tip,
+            diag_scm_tone,
+        ),
+        (
+            "引擎端口",
+            diag_port_text,
+            diag_port_tip,
+            if host_port_listening {
+                "is-ok"
+            } else if host_installed {
+                "is-warn"
+            } else {
+                ""
+            },
+        ),
+        (
+            "宿主守护",
+            diag_daemon_text,
+            diag_daemon_tip,
+            if host_daemon_connected {
+                "is-ok"
+            } else if host_installed {
+                "is-warn"
+            } else {
+                ""
+            },
+        ),
+        (
+            "显示采集",
+            diag_display_text,
+            diag_display_tip,
+            if host_display_ready {
+                "is-ok"
+            } else if host_installed {
+                "is-warn"
+            } else {
+                ""
+            },
+        ),
+        (
+            "虚拟显示驱动",
+            diag_vdd_text,
+            diag_vdd_tip,
+            if host_vdd_enabled { "is-ok" } else { "" },
+        ),
+        (
+            "远程邀请",
+            diag_enabled_text.to_string(),
+            String::new(),
+            if host_enabled { "is-ok" } else { "" },
+        ),
+    ];
     drop(s);
 
     let ver_label = settings::installed_version_label(&exe_path);
@@ -275,7 +380,6 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                 }
                             }
                         }
-                        { settings_host_tabs::render_host_files_service_sections(state) }
                         { settings_client_stream::render_client_ports_and_rendezvous(state) }
                     }
                 },
@@ -292,15 +396,22 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                         Icon { kind: diag_banner_icon, size: 16 }
                                         span { "{diag_banner_text}" }
                                     }
-                                    div { class: "p-kv-grid", style: "margin-top: 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px;",
-                                        div { class: "p-note", "被控端安装：{diag_installed_text}" }
-                                        div { class: "p-note", "系统服务 (PiuLinkRustStream)：{diag_scm_text}" }
-                                        div { class: "p-note", "引擎端口监听：{diag_port_text}" }
-                                        div { class: "p-note", "宿主守护 (PiuLink.Host)：{diag_daemon_text}" }
-                                        div { class: "p-note", "显示采集：{diag_display_text}" }
-                                        div { class: "p-note", "虚拟显示驱动：{diag_vdd_text}" }
-                                        div { class: "p-note", "远程邀请开关：{diag_enabled_text}" }
-                                        div { class: "p-note", "运营商 UDP QoS 探测：{qos_probe_text}" }
+                                    div { class: "p-banner",
+                                        Icon { kind: IconKind::Radar, size: 16 }
+                                        span { strong { "运营商 UDP QoS 探测：" } "{qos_probe_text}" }
+                                    }
+                                    div { class: "p-diag-grid",
+                                        for (diag_label, diag_value, diag_tip, diag_tone) in diag_items {
+                                            div { class: "p-diag-item",
+                                                span {
+                                                    class: if diag_tip.is_empty() { "p-diag-label" } else { "p-diag-label is-tip" },
+                                                    "data-tooltip": "{diag_tip}",
+                                                    tabindex: if diag_tip.is_empty() { "-1" } else { "0" },
+                                                    "{diag_label}"
+                                                }
+                                                span { class: "p-diag-value {diag_tone}", "{diag_value}" }
+                                            }
+                                        }
                                     }
                                     div { class: "p-inline-actions", style: "margin-top: 12px; flex-wrap: wrap;",
                                         button {

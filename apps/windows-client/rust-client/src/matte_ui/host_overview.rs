@@ -490,7 +490,7 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                             class: "p-switch",
                                             r#type: "checkbox",
                                             "data-act": "bento-service-toggle",
-                                            "aria-label": "服务开启",
+                                            "aria-label": "远程邀请",
                                             disabled: busy || !host.installed,
                                             checked: service_on,
                                             onchange: move |e| {
@@ -538,7 +538,7 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                     }
                                 }
                             }
-                            span { "服务开启" }
+                            span { "远程邀请" }
                         }
                     }
                 }
@@ -587,8 +587,6 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
             enc.to_string()
         }
     };
-    let host_output_name = s.host_engine_cfg.output_name.clone();
-    let displays = s.displays_for_selected().to_vec();
     let stream_audio_on = s.host_engine_cfg.stream_audio;
     let upd_busy = s.update_busy;
     let upd_status = s.update_status.clone();
@@ -602,18 +600,6 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
     let exe_p2p = exe_path.clone();
     let exe_upd = exe_path;
     let tx_p2p = tx;
-
-    let display_options: Vec<(String, String)> = {
-        let mut opts = vec![(String::new(), "自动选择默认显示器".to_string())];
-        for d in &displays {
-            let res = match (d.width, d.height) {
-                (Some(w), Some(h)) => format!("{} · {w}×{h}", d.name),
-                _ => d.name.clone(),
-            };
-            opts.push((d.device_id.clone(), res));
-        }
-        opts
-    };
 
     rsx! {
         div { class: "p-bento-grid p-bento-span-2",
@@ -663,41 +649,6 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                                     spawn_host_pref(state, "staticLowHz", on, "已更新静态 10Hz 降载策略");
                                 },
                             }
-                        }
-                    }
-                }
-                div { class: "p-bento-control-row",
-                    span { "默认显示器" }
-                    select {
-                        class: "p-bento-select",
-                        "data-act": "bento-default-display",
-                        "aria-label": "默认显示器",
-                        value: "{host_output_name}",
-                        onchange: move |e| {
-                            let val = e.value();
-                            let prev = {
-                                let mut st = state.write();
-                                let prev = st.host_engine_cfg.output_name.clone();
-                                st.host_engine_cfg.output_name = val;
-                                prev
-                            };
-                            let cfg = state.read().host_engine_cfg.clone();
-                            match settings::save_host_engine_config(&cfg) {
-                                Ok(()) => {
-                                    state.write().host_engine_error.clear();
-                                    announce(state, "已保存被控端默认显示器（重启串流引擎后生效）");
-                                }
-                                Err(err) => {
-                                    let mut st = state.write();
-                                    st.host_engine_cfg.output_name = prev;
-                                    st.host_engine_error = err.clone();
-                                    drop(st);
-                                    announce(state, err);
-                                }
-                            }
-                        },
-                        for (id, label) in display_options.iter() {
-                            option { value: "{id}", selected: host_output_name == *id, "{label}" }
                         }
                     }
                 }

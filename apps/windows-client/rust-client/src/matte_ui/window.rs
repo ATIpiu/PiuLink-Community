@@ -230,7 +230,7 @@ pub fn run_matte_window() {
         .with_title("PiuLink")
         .with_decorations(false)
         .with_visible(!silent)
-        .with_inner_size(LogicalSize::new(1120.0, 700.0))
+        .with_inner_size(LogicalSize::new(1120.0, 760.0))
         .with_min_inner_size(LogicalSize::new(880.0, 600.0))
         .with_theme(Some(initial_theme))
         .with_resizable(true);

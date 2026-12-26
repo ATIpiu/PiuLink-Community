@@ -599,14 +599,18 @@ impl VirtualDeviceManager {
 }
 
 
-/// Classifies a Windows PnP / driver description string into virtual display, mic, or speaker.
+/// Classifies a Windows PnP / driver description string into a PiuLink-supported
+/// virtual display (MttVDD / PiuLink Virtual Display), mic, or speaker.
 pub fn classify_device_name(name: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("mttvdd")
-        || lower.contains("iddsampledriver")
-        || lower.contains("virtual display")
-        || lower.contains("parsec virtual display")
-        || lower.contains("indirect display")
+    if !lower.contains("gameviewer")
+        && (lower.contains("mttvdd")
+            || lower.contains("iddsampledriver")
+            || lower.contains("piulink virtual display")
+            || lower.contains("virtual display driver")
+            || lower.contains("vdd by mtt")
+            || lower.contains("mtt1337")
+            || lower.contains("mikethetech"))
     {
         return Some("vdd");
     }

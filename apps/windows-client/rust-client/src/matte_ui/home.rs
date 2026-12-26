@@ -583,9 +583,9 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
     };
 
     rsx! {
-        aside { class: "p-host-home-card", "aria-label": "本机访问",
+        aside { class: "p-host-home-card", "aria-label": "远程邀请",
             div { class: "p-host-home-head",
-                h2 { "本机访问" }
+                h2 { "远程邀请" }
                 for _k in [format!("home-inv-{}-{}-{}", host.enabled, busy, public_rev)] {
                     {
                         let exe_t = exe_toggle.clone();
@@ -967,7 +967,7 @@ pub(super) fn HomeFooterBar(mut state: Signal<MatteUiState>) -> Element {
                 }
                 button {
                     r#type: "button",
-                    class: "p-community-pill is-accent",
+                    class: "p-community-pill",
                     onclick: move |_| {
                         let mut st = state.write();
                         st.menu_open = false;

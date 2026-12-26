@@ -532,6 +532,90 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     border-color: transparent !important;
 }
 
+/* V6.6 Diagnostics Self-check Grid & Hover Tooltips */
+#piulink-demo .p-diag-grid {
+    margin-top: 12px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
+    gap: 10px;
+}
+#piulink-demo .p-diag-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--v6-line);
+    border-radius: 10px;
+    background: var(--v6-soft);
+}
+#piulink-demo .p-diag-label {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    width: fit-content;
+    max-width: 100%;
+    color: var(--v6-sub);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.4;
+}
+#piulink-demo .p-diag-label.is-tip {
+    cursor: help;
+    text-decoration: underline dotted;
+    text-underline-offset: 3px;
+    outline: none;
+}
+#piulink-demo .p-diag-label.is-tip:hover::after,
+#piulink-demo .p-diag-label.is-tip:focus-visible::after {
+    opacity: 1;
+    visibility: visible;
+    transform: translateY(0);
+}
+#piulink-demo .p-diag-label.is-tip::after {
+    content: attr(data-tooltip);
+    position: absolute;
+    left: 0;
+    top: calc(100% + 7px);
+    z-index: 50;
+    width: max-content;
+    max-width: min(300px, 70vw);
+    padding: 7px 10px;
+    border: 1px solid rgba(255, 255, 255, .14);
+    border-radius: 8px;
+    background: #1b263b;
+    color: #f5f8ff;
+    box-shadow: 0 8px 24px rgba(14, 22, 38, .22);
+    font-size: 12px;
+    font-weight: 450;
+    line-height: 1.5;
+    text-align: left;
+    text-decoration: none;
+    white-space: normal;
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(-3px);
+    transition: opacity .14s ease, transform .14s ease, visibility .14s ease;
+}
+#piulink-demo .p-diag-label.is-tip:focus-visible {
+    border-radius: 3px;
+    box-shadow: 0 0 0 2px var(--v6-tint);
+}
+#piulink-demo .p-diag-value {
+    color: var(--v6-text);
+    font-size: 13.5px;
+    font-weight: 600;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+#piulink-demo .p-diag-value.is-ok {
+    color: var(--v6-live);
+}
+#piulink-demo .p-diag-value.is-warn {
+    color: var(--v6-warn);
+}
+
 /* ==========================================================================
    V6.6 Home View (我的设备)
    ========================================================================== */

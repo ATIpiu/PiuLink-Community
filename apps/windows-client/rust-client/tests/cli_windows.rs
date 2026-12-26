@@ -365,4 +365,24 @@ fn client_package_wxs_hardens_custom_actions_and_firewall_scope() {
             && wxs.contains("Profile=\"domain\""),
         "Client file transfer firewall rules must be scoped to private and domain profiles"
     );
+
+    let mut firewall_names = Vec::new();
+    let mut fw_scan = wxs.as_str();
+    while let Some(pos) = fw_scan.find("<firewall:FirewallException ") {
+        let rest = &fw_scan[pos..];
+        let end = rest.find("/>").expect("firewall exception tag must close");
+        let tag = &rest[..end];
+        let name_start = tag.find("Name=\"").expect("firewall exception Name attribute") + 6;
+        let name_end = tag[name_start..]
+            .find('"')
+            .expect("firewall exception Name closing quote")
+            + name_start;
+        firewall_names.push(tag[name_start..name_end].to_string());
+        fw_scan = &rest[end + 2..];
+    }
+    assert_eq!(firewall_names.len(), 2, "expected two client firewall rules");
+    assert_ne!(
+        firewall_names[0], firewall_names[1],
+        "Private and Domain firewall rules must not share a Name (Windows Firewall keeps only one)"
+    );
 }
