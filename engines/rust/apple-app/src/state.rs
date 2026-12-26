@@ -233,7 +233,253 @@ pub struct AppItem {
 pub struct UpdatesState {
     pub has_offered: bool,
     pub offered_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offered_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offered_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub previous_installer: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateReleaseInfo {
+    pub version: String,
+    pub tag: String,
+    pub name: String,
+    pub sha256: String,
+}
+
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()?
+        .trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    match (parse_semver_triple(candidate), parse_semver_triple(current)) {
+        (Some(cand), Some(cur)) => cand > cur,
+        _ => false,
+    }
+}
+
+/// Parses stdout from `piulink-direct update check <channel> <installed>`.
+/// Returns `Ok(Some(release))` only when a newer release is available, `Ok(None)` when up to date.
+pub fn parse_direct_update_check_json(
+    stdout: &str,
+    installed: &str,
+) -> Result<Option<UpdateReleaseInfo>, String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(None);
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("解析更新响应失败：{e}"))?;
+    if val.is_null() {
+        return Ok(None);
+    }
+    let ver = val
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "更新响应缺少 version 字段。".to_owned())?;
+    if !is_newer_semver(ver, installed) {
+        return Ok(None);
+    }
+    let tag = val
+        .get("tag")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("v{ver}"));
+    let name = val
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let sha256 = val
+        .get("sha256")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    Ok(Some(UpdateReleaseInfo {
+        version: ver.to_owned(),
+        tag,
+        name,
+        sha256,
+    }))
+}
+
+/// Unescapes DNS-SD decimal escape sequences (e.g. `\032` -> space) and backslash escapes.
+pub fn unescape_dns_sd_label(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if i + 3 < bytes.len()
+                && bytes[i + 1].is_ascii_digit()
+                && bytes[i + 2].is_ascii_digit()
+                && bytes[i + 3].is_ascii_digit()
+            {
+                let d0 = (bytes[i + 1] - b'0') as u16;
+                let d1 = (bytes[i + 2] - b'0') as u16;
+                let d2 = (bytes[i + 3] - b'0') as u16;
+                let val = d0 * 100 + d1 * 10 + d2;
+                if val <= 255 {
+                    out.push(val as u8);
+                    i += 4;
+                    continue;
+                }
+            }
+            out.push(bytes[i + 1]);
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+/// Parses `dns-sd -B _nvstream._tcp local.` output, tracking Add/Rmv events in order.
+pub fn parse_dns_sd_browse_instances(output: &str) -> Vec<String> {
+    let mut active = std::collections::BTreeSet::new();
+    for line in output.lines() {
+        let mut tokens = line.split_whitespace();
+        let _ts = tokens.next();
+        let Some(action) = tokens.next() else {
+            continue;
+        };
+        if action != "Add" && action != "Rmv" {
+            continue;
+        }
+        let name = if let Some(idx) = line.find("_nvstream._tcp.") {
+            line[idx + "_nvstream._tcp.".len()..].trim()
+        } else if let Some(idx) = line.find("_nvstream._tcp") {
+            line[idx + "_nvstream._tcp".len()..].trim()
+        } else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let unescaped = unescape_dns_sd_label(name);
+        if action == "Add" {
+            active.insert(unescaped);
+        } else {
+            active.remove(&unescaped);
+        }
+    }
+    active.into_iter().collect()
+}
+
+/// Parses `dns-sd -L <instance> _nvstream._tcp local.` output into `(host, port)` targets.
+pub fn parse_dns_sd_lookup_targets(output: &str) -> Vec<(String, u16)> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let Some(pos) = line.find("can be reached at ") else {
+            continue;
+        };
+        let rest = &line[pos + "can be reached at ".len()..];
+        let host_port = rest.split_whitespace().next().unwrap_or("");
+        let Some((host, port_str)) = host_port.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(port) = port_str.parse::<u16>() else {
+            continue;
+        };
+        let host_clean = unescape_dns_sd_label(host.trim_end_matches('.'));
+        if !host_clean.is_empty() {
+            let entry = (host_clean, port);
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
+/// Parses `dns-sd -G v4v6 <host>` output into IP addresses (IPv4 preferred first).
+pub fn parse_dns_sd_addr_ips(output: &str) -> Vec<std::net::IpAddr> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for line in output.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 6 || tokens[1] != "Add" {
+            continue;
+        }
+        for tok in tokens.iter().skip(4) {
+            let clean = tok.split('%').next().unwrap_or(tok);
+            if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+                match ip {
+                    std::net::IpAddr::V4(a) if !v4.contains(&std::net::IpAddr::V4(a)) => {
+                        v4.push(std::net::IpAddr::V4(a));
+                    }
+                    std::net::IpAddr::V6(a) if !v6.contains(&std::net::IpAddr::V6(a)) => {
+                        v6.push(std::net::IpAddr::V6(a));
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
+    }
+    v4.extend(v6);
+    v4
+}
+
+/// Parses `/usr/sbin/arp -an` output into candidate RFC1918/CGNAT LAN IPv4 addresses,
+/// excluding incomplete entries, broadcast/multicast, loopback, and Clash TUN (`198.18.0.0/15`).
+pub fn parse_arp_an_lan_ipv4s(output: &str) -> Vec<std::net::Ipv4Addr> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        if line.contains("(incomplete)") || line.contains("permanent") {
+            continue;
+        }
+        let Some(open) = line.find('(') else {
+            continue;
+        };
+        let Some(close) = line[open + 1..].find(')') else {
+            continue;
+        };
+        let ip_str = &line[open + 1..open + 1 + close];
+        let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        let [a, b, _, d] = ip.octets();
+        let is_private_or_cgnat = a == 10
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 192 && b == 168)
+            || (a == 100 && (64..=127).contains(&b));
+        if !is_private_or_cgnat || d == 0 || d == 255 || ip.is_loopback() || ip.is_multicast() {
+            continue;
+        }
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -789,7 +1035,7 @@ impl AppleAppState {
             is_mac: !is_ios,
             update_channel: update_channel.into(),
             app_store: false,
-            version: "0.2.296-rust".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             machine_name: "PiuLink Mac".into(),
             selected: None,
             busy: false,
@@ -1010,5 +1256,81 @@ mod invite_pin_tests {
         assert_eq!(id2.as_deref(), Some(host_id));
 
         assert_eq!(extract_invite_host_pin_and_id("192.168.1.50:48989"), (None, None));
+    }
+
+    #[test]
+    fn semver_and_direct_update_check_json_parse_correctly() {
+        use super::{is_newer_semver, parse_direct_update_check_json};
+
+        assert!(is_newer_semver("0.7.9", "0.7.8"));
+        assert!(is_newer_semver("v0.7.9", "0.7.3"));
+        assert!(!is_newer_semver("0.7.9", "0.7.9"));
+        assert!(!is_newer_semver("0.7.3", "0.7.9"));
+        assert!(!is_newer_semver("0.7.9", ""));
+
+        assert_eq!(parse_direct_update_check_json("null\n", "0.7.9").unwrap(), None);
+        assert_eq!(parse_direct_update_check_json("", "0.7.9").unwrap(), None);
+
+        let newer_json = r#"{"version":"0.7.9","tag":"v0.7.9","name":"PiuLink-v0.7.9-macos-arm64-unsigned.zip","sha256":"abc123"}"#;
+        let rel = parse_direct_update_check_json(newer_json, "0.7.8")
+            .unwrap()
+            .expect("should detect newer release");
+        assert_eq!(rel.version, "0.7.9");
+        assert_eq!(rel.tag, "v0.7.9");
+        assert_eq!(rel.sha256, "abc123");
+
+        // Same or older version must not be offered as an update.
+        assert_eq!(parse_direct_update_check_json(newer_json, "0.7.9").unwrap(), None);
+        assert_eq!(parse_direct_update_check_json(newer_json, "0.8.0").unwrap(), None);
+    }
+
+    #[test]
+    fn dns_sd_and_arp_parsers_handle_escapes_rmv_and_lan_hosts() {
+        use super::{
+            parse_arp_an_lan_ipv4s, parse_dns_sd_addr_ips, parse_dns_sd_browse_instances,
+            parse_dns_sd_lookup_targets, unescape_dns_sd_label,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+
+        assert_eq!(unescape_dns_sd_label(r"Alice\032MacBook\.Pro"), "Alice MacBook.Pro");
+
+        let browse = "\
+Browsing for _nvstream._tcp.local.
+Timestamp     A/R    Flags  if Domain               Service Type         Instance Name
+12:00:00.001  Add        2   6 local.               _nvstream._tcp.      Win\\032Desktop
+12:00:00.002  Add        2   6 local.               _nvstream._tcp.      StaleBox
+12:00:00.003  Rmv        0   6 local.               _nvstream._tcp.      StaleBox
+";
+        assert_eq!(parse_dns_sd_browse_instances(browse), vec!["Win Desktop"]);
+
+        let lookup = "\
+Lookup Win Desktop._nvstream._tcp.local
+12:00:00.100  Win\\032Desktop._nvstream._tcp.local. can be reached at WIN-PC.local.:48989 (interface 6)
+";
+        assert_eq!(
+            parse_dns_sd_lookup_targets(lookup),
+            vec![("WIN-PC.local".to_owned(), 48989)]
+        );
+
+        let addr_out = "\
+Timestamp     A/R    Flags if Hostname                               Address                                      TTL
+12:00:00.200  Add 40000002  6 WIN-PC.local.                          fe80::1%en0                                  120
+12:00:00.201  Add        2  6 WIN-PC.local.                          192.168.1.42                                 120
+";
+        let ips = parse_dns_sd_addr_ips(addr_out);
+        assert_eq!(ips[0], IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)));
+
+        let arp = "\
+? (192.168.1.1) at aa:bb:cc:dd:ee:01 on en0 ifscope [ethernet]
+? (192.168.1.42) at aa:bb:cc:dd:ee:02 on en0 ifscope [ethernet]
+? (192.168.1.99) at (incomplete) on en0 ifscope [ethernet]
+? (192.168.1.255) at ff:ff:ff:ff:ff:ff on en0 ifscope [ethernet]
+? (224.0.0.251) at 1:0:5e:0:0:fb on en0 ifscope permanent [ethernet]
+? (198.18.0.1) at aa:bb:cc:dd:ee:03 on utun3 [ethernet]
+";
+        assert_eq!(
+            parse_arp_an_lan_ipv4s(arp),
+            vec![Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(192, 168, 1, 42)]
+        );
     }
 }

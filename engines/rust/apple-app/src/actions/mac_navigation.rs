@@ -117,7 +117,7 @@ impl AppleAppController {
                 self.state.host_tab = "display".into();
                 DispatchResult::ok(action, "已打开被控端显示设置。")
             }
-            "diagnostics" | "logs" | "updates" | "link" | "qr" | "key-mappings"
+            "diagnostics" | "logs" | "link" | "qr" | "key-mappings"
             | "native-settings" | "live-stream-mode" => {
                 let mut res = DispatchResult::ok(action, format!("已执行 {action}。"));
                 if action == "diagnostics" || action == "logs" {
@@ -143,10 +143,6 @@ impl AppleAppController {
                             }
                         }
                     }
-                } else if action == "updates" {
-                    self.state.modal = Some("settings".into());
-                    self.state.settings_scope = "client".into();
-                    self.state.settings_tab = "updates".into();
                 } else if action == "link" {
                     const COMMUNITY_LINKS: &[&str] = &[
                         "https://github.com/ATIpiu/PiuLink-Community",

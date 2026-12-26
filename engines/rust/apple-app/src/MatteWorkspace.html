@@ -1553,7 +1553,8 @@ function settings() {
       (!state.appStore
         ? secRow('版本与更新', 'PiuLink 统一整包更新（控制端 macOS 12+ / 被控端 macOS 13+）。',
             '<div class="v6-row-block"><p class="p-note" style="margin:0">当前版本 v' + esc(state.version) + '</p>' +
-            (upd.hasOffered ? '<p class="p-note" style="margin:0">发现可用更新' + (upd.previousInstaller ? ' · 已选旧包：' + esc(upd.previousInstaller) : '') + '</p>' : '') +
+            (upd.hasOffered ? '<p class="p-note" style="margin:0">发现可用更新' + (upd.offeredVersion ? ' v' + esc(upd.offeredVersion) : '') + (upd.previousInstaller ? ' · 已选旧包：' + esc(upd.previousInstaller) : '') + '</p>' : '') +
+            (upd.error ? '<p class="p-note" style="margin:0;color:var(--piu-error)">' + esc(upd.error) + '</p>' : (upd.status && !upd.hasOffered ? '<p class="p-note" style="margin:0">' + esc(upd.status) + '</p>' : '')) +
             '<div class="p-inline-actions">' +
               withAction('updates', upd.hasOffered ? '下载整包更新' : '检查整包更新', 'RefreshCw', 'p-btn p-primary p-compact-pill', disabled(state.busy)) +
               (upd.hasOffered ? withAction('choose-update-base', '选择旧安装包', 'Folder', 'p-btn p-secondary p-compact-pill', disabled(state.busy)) : '') +
@@ -2973,13 +2974,14 @@ document.addEventListener('keydown', event => {
     'https://blog.atipiu.org/piulink/announcements.json'
   ];
   const CHANNELS_URLS = [
-    'https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/channels.json',
-    'https://piulink.atipiu.org:8443/updates/channels.json'
+    'https://piulink.atipiu.org:8443/updates/channels.json',
+    'https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/channels.json'
   ];
   const KEY_DISMISSED = 'piulink_dismissed_announcements';
   const KEY_SKIPPED = 'piulink_skipped_update_version';
   let appleAnnouncements = [];
   let appleUpdate = null;
+  let updatesCheckStarted = false;
 
   const hasNativeBridge = () => Boolean(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.piulink);
 
@@ -3036,6 +3038,10 @@ document.addEventListener('keydown', event => {
     if (changed && typeof seen !== 'undefined' && typeof $ === 'function') {
       seen.delete($('#p-home-content'));
     }
+    if (!updatesCheckStarted && nextState && nextState.version && (nextState.updateChannel || nextState.isIos)) {
+      updatesCheckStarted = true;
+      checkUpdates();
+    }
   };
   function itemId(t, b) {
     let h = 2166136261;
@@ -3044,8 +3050,11 @@ document.addEventListener('keydown', event => {
     return (h >>> 0).toString(16);
   }
   function isNewer(cand, cur) {
-    const a = String(cand || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
-    const b = String(cur || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+    const cRaw = String(cand || '').trim().replace(/^v/i, '').split(/[-+]/)[0];
+    const uRaw = String(cur || '').trim().replace(/^v/i, '').split(/[-+]/)[0];
+    if (!cRaw || !uRaw) return false;
+    const a = cRaw.split('.').map(n => parseInt(n, 10) || 0);
+    const b = uRaw.split('.').map(n => parseInt(n, 10) || 0);
     for (let i = 0; i < 3; i++) {
       if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
     }
@@ -3157,17 +3166,28 @@ document.addEventListener('keydown', event => {
       } catch (_) {}
     }
   }
+  async function fetchJsonWithTimeout(url, timeoutMs) {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      const res = await fetch(url, { cache: 'no-store', ...(ctrl ? { signal: ctrl.signal } : {}) });
+      if (!res.ok) return null;
+      return await res.json();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
   async function checkUpdates() {
     if (state.appStore) return;
+    if (!state.version) return;
     const channel = (typeof state.updateChannel === 'string' && state.updateChannel.trim())
       ? state.updateChannel.trim()
-      : (state.isMac ? 'mac-arm64' : 'ios-client');
+      : (state.isIos ? 'ios-client' : '');
+    if (!channel) return;
     const skipped = loadSkipped();
     for (const url of CHANNELS_URLS) {
       try {
-        const res = await fetch(url, { cache: 'no-store' });
-        if (!res.ok) continue;
-        const catalog = await res.json();
+        const catalog = await fetchJsonWithTimeout(url, 8000);
         const rel = catalog && catalog[channel];
         if (!rel || !rel.version) continue;
         if (isNewer(rel.version, state.version) && rel.version !== skipped) {
@@ -3178,7 +3198,13 @@ document.addEventListener('keydown', event => {
       } catch (_) {}
     }
   }
-  setTimeout(() => { fetchAnnouncements(); checkUpdates(); }, 600);
+  setTimeout(() => {
+    fetchAnnouncements();
+    if (!updatesCheckStarted && state.version && (state.updateChannel || state.isIos)) {
+      updatesCheckStarted = true;
+      checkUpdates();
+    }
+  }, 600);
 })();
 </script>
 </body>

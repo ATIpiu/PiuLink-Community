@@ -196,32 +196,46 @@ impl MacRuntime {
         Ok(String::from_utf8_lossy(&buf).to_string())
     }
 
-    pub fn check_updates(&self, installed: &str) -> Result<String, String> {
-        let (ver, _name) = self.check_updates_json(installed)?;
-        if ver != installed {
-            return Ok(format!("发现新版本 {ver}（当前 {installed}）。"));
-        }
-        Ok(format!("当前已是最新版本（{installed}）。"))
-    }
-
-    pub fn check_updates_json(&self, installed: &str) -> Result<(String, String), String> {
+    pub fn check_updates_release(
+        &self,
+        installed: &str,
+    ) -> Result<Option<crate::state::UpdateReleaseInfo>, String> {
         let Some(ref bin) = self.paths.direct_bin else {
             return Err("未找到更新组件 piulink-direct。".into());
         };
-        let channel = if cfg!(target_arch = "aarch64") { "mac-arm64" } else { "mac-x64" };
+        let channel = if cfg!(target_arch = "aarch64") {
+            "mac-arm64"
+        } else {
+            "mac-x64"
+        };
         let out = Command::new(bin)
             .args(["update", "check", channel, installed])
             .output()
             .map_err(|e| format!("执行更新检查失败：{e}"))?;
         let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success() {
-            return Err(format!("检查更新返回退出码 {}", out.status));
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                return Err(format!("检查更新失败（退出码 {}）。", out.status));
+            }
+            return Err(format!("检查更新失败：{detail}"));
         }
-        let val: Value = serde_json::from_str(stdout.trim())
-            .map_err(|e| format!("解析更新响应失败：{e}"))?;
-        let ver = val.get("version").and_then(Value::as_str).unwrap_or(installed).to_owned();
-        let name = val.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
-        Ok((ver, name))
+        crate::state::parse_direct_update_check_json(&stdout, installed)
+    }
+
+    pub fn check_updates(&self, installed: &str) -> Result<String, String> {
+        if let Some(rel) = self.check_updates_release(installed)? {
+            return Ok(format!("发现新版本 v{}（当前 v{}）。", rel.version, installed));
+        }
+        Ok(format!("当前已是最新版本（v{installed}）。"))
+    }
+
+    pub fn check_updates_json(&self, installed: &str) -> Result<(String, String), String> {
+        match self.check_updates_release(installed)? {
+            Some(rel) => Ok((rel.version, rel.name)),
+            None => Ok((installed.to_owned(), String::new())),
+        }
     }
 
     pub fn prepare_update(&self, installed: &str, version: &str, sha256: &str) -> Result<String, String> {

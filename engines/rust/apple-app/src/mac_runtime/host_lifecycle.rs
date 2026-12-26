@@ -22,11 +22,27 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub fn installed_app_version() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent()?.parent().map(|d| d.join("Info.plist")))
+        .and_then(|plist| fs::read_to_string(plist).ok())
+        .and_then(|text| {
+            let key = "<key>CFBundleShortVersionString</key>";
+            let after = text.split_once(key)?.1;
+            let s = after.split_once("<string>")?.1;
+            Some(s.split_once("</string>")?.0.trim().to_string())
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
 impl MacRuntime {
     pub fn init_state(&mut self, state: &mut AppleAppState) {
         let should_show_first_install_onboarding =
             !state.is_ios && !state.app_store && evaluate_host_onboarding_first_install();
 
+        state.version = installed_app_version();
         let name = local_machine_name();
         state.machine_name = name.clone();
         state.host_summary.machine_name = name;

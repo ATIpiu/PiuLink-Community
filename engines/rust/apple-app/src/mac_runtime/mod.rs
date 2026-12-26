@@ -23,9 +23,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub use discovery::{
-    discover_lan_hosts, extract_host_from_target, format_host_port, is_self_host_address,
-    local_host_uniqueid, parse_serverinfo_xml, ServerInfo,
+    discover_lan_hosts, discover_lan_hosts_with_port, extract_host_from_target, format_host_port,
+    is_self_host_address, local_host_uniqueid, parse_serverinfo_xml, ServerInfo,
 };
+pub use host_lifecycle::installed_app_version;
 pub use paths::{
     app_support_dir, file_inbox_dir, host_profile_dir, hosts_json_path, local_machine_name,
     local_rfc1918_ipv4s, rendezvous_servers_json_path, HelperPaths,

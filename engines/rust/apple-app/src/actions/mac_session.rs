@@ -364,11 +364,16 @@ impl AppleAppController {
             "discover" => {
                 #[cfg(target_os = "macos")]
                 if self.mac_rt.is_some() {
-                    self.state.discovered = crate::mac_runtime::discover_lan_hosts();
+                    self.state.discovered =
+                        crate::mac_runtime::discover_lan_hosts_with_port(self.state.custom_port);
                 }
                 self.state.modal = Some("discovered".into());
-                self.state.status = "已完成局域网扫描。".into();
-                DispatchResult::ok(action, "已完成局域网扫描。")
+                self.state.status = if self.state.discovered.is_empty() {
+                    "已完成局域网扫描，未发现附近主机。".into()
+                } else {
+                    format!("已完成局域网扫描，发现 {} 台主机。", self.state.discovered.len())
+                };
+                DispatchResult::ok(action, self.state.status.clone())
             }
             "refresh-apps" => {
                 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
@@ -1061,35 +1066,90 @@ impl AppleAppController {
 
             // --- Logs / Updates / Community ---
             "refresh-logs" | "copy-logs" | "open-log-dir" | "export-skill"
-            | "export-diagnostics-report" | "open-updates"
+            | "export-diagnostics-report" | "updates" | "open-updates"
             | "check-updates" | "choose-update-base" | "open-website" => {
                 let mut res = DispatchResult::ok(action, format!("已执行 {action}。"));
-                if (action == "open-updates" || action == "check-updates") && !self.state.app_store {
+                if (action == "updates" || action == "open-updates" || action == "check-updates")
+                    && !self.state.app_store
+                {
                     self.state.modal = Some("settings".into());
                     self.state.settings_scope = "client".into();
                     self.state.settings_tab = "updates".into();
                     #[cfg(target_os = "macos")]
                     if let Some(rt) = self.mac_rt.as_ref() {
-                        let installed_ver = std::env::current_exe()
-                            .ok()
-                            .and_then(|p| p.parent()?.parent().map(|d| d.join("Info.plist")))
-                            .and_then(|plist| std::fs::read_to_string(plist).ok())
-                            .and_then(|text| {
-                                let key = "<key>CFBundleShortVersionString</key>";
-                                let after = text.split_once(key)?.1;
-                                let s = after.split_once("<string>")?.1;
-                                Some(s.split_once("</string>")?.0.trim().to_string())
-                            })
-                            .filter(|v| !v.is_empty())
-                            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-                        match rt.check_updates(&installed_ver) {
-                            Ok(msg) => {
-                                self.state.status = msg.clone();
-                                res.message = msg;
+                        let installed_ver = crate::mac_runtime::installed_app_version();
+                        self.state.version = installed_ver.clone();
+                        if action == "updates" && self.state.updates.has_offered {
+                            if let (Some(ver), Some(sha)) = (
+                                self.state.updates.offered_version.clone(),
+                                self.state.updates.offered_sha256.clone().filter(|s| !s.is_empty()),
+                            ) {
+                                match rt.prepare_update(&installed_ver, &ver, &sha) {
+                                    Ok(path) => {
+                                        let msg = format!("已下载更新包 v{ver}：{path}");
+                                        self.state.updates.status = Some(msg.clone());
+                                        self.state.updates.error = None;
+                                        self.state.status = msg.clone();
+                                        self.state.toast = Some(msg.clone());
+                                        res.message = msg;
+                                        res.external_url = Some(format!("file://{path}"));
+                                    }
+                                    Err(err) => {
+                                        self.state.updates.error = Some(err.clone());
+                                        self.state.updates.status = Some(err.clone());
+                                        self.state.status = err.clone();
+                                        self.state.toast = Some(err.clone());
+                                        res.message = err;
+                                    }
+                                }
+                            } else {
+                                let url = self
+                                    .state
+                                    .updates
+                                    .offered_tag
+                                    .as_deref()
+                                    .map(|tag| format!("https://github.com/ATIpiu/PiuLink-Community/releases/tag/{tag}"))
+                                    .unwrap_or_else(|| "https://blog.atipiu.org/piulink/".into());
+                                self.state.last_external_url = Some(url.clone());
+                                res.external_url = Some(url);
                             }
-                            Err(err) => {
-                                self.state.status = err.clone();
-                                res.message = err;
+                        } else {
+                            match rt.check_updates_release(&installed_ver) {
+                                Ok(Some(rel)) => {
+                                    let msg = format!(
+                                        "发现新版本 v{}（当前 v{}）。",
+                                        rel.version, installed_ver
+                                    );
+                                    self.state.updates.has_offered = true;
+                                    self.state.updates.offered_version = Some(rel.version);
+                                    self.state.updates.offered_tag = Some(rel.tag);
+                                    self.state.updates.offered_sha256 =
+                                        (!rel.sha256.is_empty()).then_some(rel.sha256);
+                                    self.state.updates.status = Some(msg.clone());
+                                    self.state.updates.error = None;
+                                    self.state.status = msg.clone();
+                                    self.state.toast = Some(msg.clone());
+                                    res.message = msg;
+                                }
+                                Ok(None) => {
+                                    let msg = format!("当前已是最新版本（v{installed_ver}）。");
+                                    self.state.updates.has_offered = false;
+                                    self.state.updates.offered_version = None;
+                                    self.state.updates.offered_tag = None;
+                                    self.state.updates.offered_sha256 = None;
+                                    self.state.updates.status = Some(msg.clone());
+                                    self.state.updates.error = None;
+                                    self.state.status = msg.clone();
+                                    self.state.toast = Some(msg.clone());
+                                    res.message = msg;
+                                }
+                                Err(err) => {
+                                    self.state.updates.error = Some(err.clone());
+                                    self.state.updates.status = Some(err.clone());
+                                    self.state.status = err.clone();
+                                    self.state.toast = Some(err.clone());
+                                    res.message = err;
+                                }
                             }
                         }
                     }
