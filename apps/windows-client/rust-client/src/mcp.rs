@@ -620,6 +620,44 @@ mod tests {
     }
 
     #[test]
+    fn mcp_client_bundle_with_local_host_never_leaks_invite_token_or_ssh_username() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"piulink_client_bundle","arguments":{"withLocalHost":true}}}"#,
+            "\n"
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        let cancel = AtomicBool::new(false);
+        serve_stream(&mut reader, &mut out, &cancel).unwrap();
+
+        let text = String::from_utf8(out).unwrap();
+        let resp: Value = serde_json::from_str(text.trim()).expect("valid JSON response");
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["result"]["isError"], false);
+        let bundle_text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("bundle text");
+        let bundle: Value = serde_json::from_str(bundle_text).expect("valid bundle JSON");
+        assert_eq!(bundle["kind"], "piulink-offline-diagnostic-bundle");
+        if bundle["localHost"]["collected"] == json!(true) {
+            if let Some(state) = bundle["localHost"]["summary"]["state"].as_object() {
+                if let Some(link) = state.get("link").and_then(|v| v.as_str()) {
+                    assert!(
+                        link.ends_with("#<redacted>") || !link.contains('#'),
+                        "MCP bundle leaked unredacted invite link: {link}"
+                    );
+                }
+                if let Some(ssh_user) = state.get("sshUsername").and_then(|v| v.as_str()) {
+                    assert!(
+                        ssh_user.is_empty() || ssh_user == "<USER>",
+                        "MCP bundle leaked unredacted sshUsername: {ssh_user}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn content_length_framed_jsonrpc_round_trips_and_validates_errors() {
         fn frame(v: &Value) -> Vec<u8> {
             let body = serde_json::to_vec(v).unwrap();

@@ -1273,6 +1273,58 @@ pub(crate) fn validate_name(name: &str) -> Result<&str, String> {
     }
 }
 
+pub(crate) fn canonical_video_codec(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some("auto"),
+        "h264" | "h.264" | "avc" => Some("H.264"),
+        "hevc" | "h265" | "h.265" => Some("HEVC"),
+        "av1" => Some("AV1"),
+        _ => None,
+    }
+}
+
+pub(crate) fn canonical_display_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fullscreen" => Some("fullscreen"),
+        "windowed" => Some("windowed"),
+        "borderless" => Some("borderless"),
+        _ => None,
+    }
+}
+
+pub(crate) fn canonical_audio_configuration(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stereo" => Some("stereo"),
+        "5.1" | "5.1-surround" => Some("5.1-surround"),
+        "7.1" | "7.1-surround" => Some("7.1-surround"),
+        _ => None,
+    }
+}
+
+pub(crate) fn canonical_auto_bitrate_preference(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "balanced" => Some("balanced"),
+        "stable" => Some("stable"),
+        "quality" => Some("quality"),
+        _ => None,
+    }
+}
+
+pub(crate) fn normalize_stream_settings(settings: &mut StreamSettings) {
+    if let Some(c) = canonical_video_codec(&settings.video_codec) {
+        settings.video_codec = c.into();
+    }
+    if let Some(m) = canonical_display_mode(&settings.display_mode) {
+        settings.display_mode = m.into();
+    }
+    if let Some(a) = canonical_audio_configuration(&settings.audio_configuration) {
+        settings.audio_configuration = a.into();
+    }
+    if let Some(p) = canonical_auto_bitrate_preference(&settings.auto_bitrate_preference) {
+        settings.auto_bitrate_preference = p.into();
+    }
+}
+
 pub(crate) fn validate_settings(settings: &StreamSettings) -> Result<(), String> {
     let valid_dimension = |value: &str, min: u32, max: u32| {
         value.bytes().all(|b| b.is_ascii_digit())
@@ -1298,20 +1350,11 @@ pub(crate) fn validate_settings(settings: &StreamSettings) -> Result<(), String>
     {
         return Err("帧率须为 15–480，码率须为 500–500000 Kbps。".into());
     }
-    let codec_lower = settings.video_codec.to_ascii_lowercase();
-    if !matches!(
-        settings.auto_bitrate_preference.as_str(),
-        "balanced" | "stable" | "quality"
-    ) || !matches!(
-        codec_lower.as_str(),
-        "auto" | "h.264" | "h264" | "hevc" | "av1"
-    ) || !matches!(
-        settings.display_mode.as_str(),
-        "fullscreen" | "windowed" | "borderless"
-    ) || !matches!(
-        settings.audio_configuration.as_str(),
-        "stereo" | "5.1-surround" | "7.1-surround"
-    ) {
+    if canonical_auto_bitrate_preference(&settings.auto_bitrate_preference).is_none()
+        || canonical_video_codec(&settings.video_codec).is_none()
+        || canonical_display_mode(&settings.display_mode).is_none()
+        || canonical_audio_configuration(&settings.audio_configuration).is_none()
+    {
         return Err("请检查串流编码、显示、声音和自动码率设置。".into());
     }
     Ok(())

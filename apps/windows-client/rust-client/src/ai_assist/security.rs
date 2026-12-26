@@ -1060,7 +1060,7 @@ fn redact_secrets(input: &str) -> String {
     ];
     let mut result_lines = Vec::new();
     for line in input.lines() {
-        let mut s = line.to_string();
+        let mut s = redact_invite_urls(line);
         for prefix in ["sk-", "ghp_", "gho_", "AKIA", "Bearer ", "Basic "] {
             s = redact_prefixed_token(&s, prefix);
         }
@@ -1154,6 +1154,72 @@ fn redact_secrets(input: &str) -> String {
         result_lines.push(s);
     }
     result_lines.join("\n")
+}
+
+fn redact_invite_urls(input: &str) -> String {
+    let mut s = input.to_string();
+    let mut search_from = 0;
+    while search_from < s.len() {
+        if !s.is_char_boundary(search_from) {
+            break;
+        }
+        let lower = s[search_from..].to_ascii_lowercase();
+        let next_match = [
+            ("/join#", 6usize),
+            ("/invite#", 8usize),
+            ("/pair#", 6usize),
+            ("piulink://", 10usize),
+        ]
+        .into_iter()
+        .filter_map(|(pat, pat_len)| {
+            lower.find(pat).and_then(|rel| {
+                let start = search_from + rel;
+                if pat == "piulink://" {
+                    // Find '#' within the same URL token (before whitespace or delimiters)
+                    let tail = &s[start + pat_len..];
+                    let url_end = tail
+                        .find(|c: char| {
+                            c.is_ascii_whitespace()
+                                || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>')
+                        })
+                        .unwrap_or(tail.len());
+                    tail[..url_end]
+                        .find('#')
+                        .map(|hash_rel| start + pat_len + hash_rel + 1)
+                } else {
+                    Some(start + pat_len)
+                }
+            })
+        })
+        .min();
+
+        let Some(frag_start) = next_match else {
+            break;
+        };
+        let tail = &s[frag_start..];
+        if tail.starts_with("<redacted>") {
+            search_from = frag_start + "<redacted>".len();
+            continue;
+        }
+        let frag_len = tail
+            .find(|c: char| {
+                c.is_ascii_whitespace()
+                    || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>')
+            })
+            .unwrap_or(tail.len());
+        if frag_len == 0 {
+            search_from = frag_start;
+            continue;
+        }
+        let frag_end = frag_start + frag_len;
+        if s.is_char_boundary(frag_start) && s.is_char_boundary(frag_end) {
+            s.replace_range(frag_start..frag_end, "<redacted>");
+            search_from = frag_start + "<redacted>".len();
+        } else {
+            break;
+        }
+    }
+    s
 }
 
 fn redact_json_key(input: &str, key: &str) -> String {
@@ -1415,6 +1481,22 @@ LAN 192.168.1.30 and loopback 127.0.0.1 and WAN 47.93.41.226"#;
         let res = sanitize_and_truncate_output(&big, 512);
         assert!(res.len() <= 560);
         assert!(res.contains("ERROR: port 48989 bind failed"));
+    }
+
+    #[test]
+    fn redact_secrets_redacts_invite_link_fragments_and_masks_public_ip() {
+        let token = "A".repeat(243);
+        let raw = format!(
+            "invite https://47.93.41.226:8443/piulink/join#{token} and piulink://pair#SUPERSECRET999"
+        );
+        let clean = sanitize_and_truncate_output(&raw, 4096);
+        assert!(!clean.contains(&token));
+        assert!(!clean.contains("SUPERSECRET999"));
+        assert!(!clean.contains("47.93.41.226"));
+        assert!(clean.contains("https://47.93.x.x:8443/piulink/join#<redacted>"));
+        assert!(clean.contains("piulink://pair#<redacted>"));
+        // Idempotent when already redacted
+        assert_eq!(sanitize_and_truncate_output(&clean, 4096), clean);
     }
 
     #[test]

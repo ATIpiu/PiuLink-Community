@@ -357,6 +357,82 @@ pub(super) fn build_doctor_json() -> serde_json::Value {
     })
 }
 
+fn normalize_redaction_key(key: &str) -> String {
+    key.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_username_bundle_key(norm_key: &str) -> bool {
+    matches!(
+        norm_key,
+        "sshusername" | "osusername" | "username" | "loginuser"
+    )
+}
+
+fn is_secret_bundle_key(norm_key: &str) -> bool {
+    matches!(
+        norm_key,
+        "currentpassword"
+            | "password"
+            | "passwd"
+            | "passcode"
+            | "secret"
+            | "clientsecret"
+            | "privatekey"
+            | "apikey"
+            | "accesstoken"
+            | "refreshtoken"
+            | "sessiontoken"
+            | "authtoken"
+            | "idtoken"
+            | "token"
+            | "pairingpin"
+            | "invitecode"
+            | "authorization"
+            | "cookie"
+            | "setcookie"
+            | "credential"
+            | "signature"
+    )
+}
+
+fn redact_bundle_field_value(key: &str, val: serde_json::Value) -> serde_json::Value {
+    let norm = normalize_redaction_key(key);
+    match val {
+        serde_json::Value::String(s) => {
+            if is_username_bundle_key(&norm) {
+                let redacted = if s.trim().is_empty() {
+                    String::new()
+                } else {
+                    "<USER>".to_string()
+                };
+                serde_json::Value::String(redacted)
+            } else if is_secret_bundle_key(&norm) {
+                let redacted = if s.trim().is_empty() {
+                    String::new()
+                } else {
+                    "<REDACTED>".to_string()
+                };
+                serde_json::Value::String(redacted)
+            } else if matches!(norm.as_str(), "link" | "invitelink") {
+                let frag_redacted = match s.split_once('#') {
+                    Some((prefix, _)) => format!("{prefix}#<redacted>"),
+                    None => s,
+                };
+                serde_json::Value::String(crate::ai_assist::sanitize_and_truncate_output(
+                    &frag_redacted,
+                    2048,
+                ))
+            } else {
+                serde_json::Value::String(crate::ai_assist::sanitize_and_truncate_output(&s, 2048))
+            }
+        }
+        other => redact_bundle_json(other),
+    }
+}
+
 pub(super) fn redact_bundle_json(val: serde_json::Value) -> serde_json::Value {
     match val {
         serde_json::Value::String(s) => {
@@ -367,7 +443,10 @@ pub(super) fn redact_bundle_json(val: serde_json::Value) -> serde_json::Value {
         }
         serde_json::Value::Object(map) => serde_json::Value::Object(
             map.into_iter()
-                .map(|(k, v)| (k, redact_bundle_json(v)))
+                .map(|(k, v)| {
+                    let clean_v = redact_bundle_field_value(&k, v);
+                    (k, clean_v)
+                })
                 .collect(),
         ),
         other => other,

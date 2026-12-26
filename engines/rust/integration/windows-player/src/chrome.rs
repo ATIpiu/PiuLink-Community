@@ -202,9 +202,23 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         show_toolbar: bool,
         show_guide: bool,
     ) -> Button {
+        self.button_with_hud(area, point, fullscreen, loading, show_toolbar, show_guide, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn button_with_hud(
+        &self,
+        area: RECT,
+        point: (i32, i32),
+        fullscreen: bool,
+        loading: bool,
+        show_toolbar: bool,
+        show_guide: bool,
+        hud: Option<RECT>,
+    ) -> Button {
         let screens = crate::stream_bar::capture_display_items();
         let pending = crate::stream_bar::pending_capture_target();
-        self.button_with_displays(
+        self.button_with_displays_and_hud(
             area,
             point,
             fullscreen,
@@ -213,11 +227,37 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
             show_guide,
             &screens,
             pending,
+            hud,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn button_with_displays(
+        &self,
+        area: RECT,
+        point: (i32, i32),
+        fullscreen: bool,
+        loading: bool,
+        show_toolbar: bool,
+        show_guide: bool,
+        screens: &[DisplayItem],
+        pending: Option<(Option<usize>, i32)>,
+    ) -> Button {
+        self.button_with_displays_and_hud(
+            area,
+            point,
+            fullscreen,
+            loading,
+            show_toolbar,
+            show_guide,
+            screens,
+            pending,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn button_with_displays_and_hud(
         &self,
         area: RECT,
         (x, y): (i32, i32),
@@ -227,6 +267,7 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         show_guide: bool,
         screens: &[DisplayItem],
         pending: Option<(Option<usize>, i32)>,
+        hud: Option<RECT>,
     ) -> Button {
         if !fullscreen && (0..self.s(TITLE_HEIGHT)).contains(&y) {
             for button in [Button::Close, Button::Maximize, Button::Minimize] {
@@ -257,7 +298,7 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
             }
         }
         if !loading && show_guide {
-            if let Some(panel) = self.guide_panel(viewport, fullscreen, toolbar) {
+            if let Some(panel) = self.guide_panel_avoiding_hud(viewport, fullscreen, toolbar, hud) {
                 if inside(self.guide_dismiss_button(panel), x, y) {
                     return Button::DismissGuide;
                 }
@@ -1143,17 +1184,41 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         fullscreen: bool,
         toolbar: Option<RECT>,
     ) -> Option<RECT> {
+        self.guide_panel_avoiding_hud(viewport, fullscreen, toolbar, None)
+    }
+
+    pub fn guide_panel_avoiding_hud(
+        &self,
+        viewport: RECT,
+        fullscreen: bool,
+        toolbar: Option<RECT>,
+        hud: Option<RECT>,
+    ) -> Option<RECT> {
         let margin = self.s(12);
         let avail_w = viewport.right - viewport.left - margin * 2;
-        let preferred_w = if fullscreen { self.s(504) } else { self.s(446) };
+        let preferred_w = if fullscreen { self.s(620) } else { self.s(540) };
         let width = preferred_w.min(avail_w);
         let height = self.s(36);
-        let top = match toolbar {
+        let mut left = (viewport.left + viewport.right - width) / 2;
+        let mut top = match toolbar {
             Some(bar) => bar.bottom + self.s(8),
             None => viewport.top + self.s(10),
         };
+        if let Some(hud_rect) = hud {
+            let gap = self.s(8);
+            let horiz_overlap = left < hud_rect.right + gap && left + width > hud_rect.left - gap;
+            let vert_overlap = top < hud_rect.bottom + gap && top + height > hud_rect.top - gap;
+            if horiz_overlap && vert_overlap {
+                let shifted_left = hud_rect.right + self.s(10);
+                if shifted_left + width + margin <= viewport.right {
+                    left = shifted_left;
+                } else {
+                    top = hud_rect.bottom + gap;
+                }
+            }
+        }
         (width >= self.s(240) && top + height + margin <= viewport.bottom)
-            .then(|| rect((viewport.left + viewport.right - width) / 2, top, width, height))
+            .then(|| rect(left, top, width, height))
     }
 
     pub fn guide_dismiss_button(&self, panel: RECT) -> RECT {
@@ -1203,7 +1268,7 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         toolbar: Option<RECT>,
     ) -> Option<RECT> {
         let margin = self.s(12);
-        let max_width = if simple { self.s(272) } else { self.s(356) };
+        let max_width = if simple { self.s(272) } else { self.s(384) };
         let avail_w = (area.right - area.left - 2 * margin).max(0);
         let width = max_width.min(avail_w);
         let height = if simple { self.s(54) } else { self.s(94) };
@@ -1220,6 +1285,14 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
             .then(|| rect(left, top, width, height))
     }
 
+    pub(crate) fn compact_hud_line(line: &str, narrow: bool) -> std::borrow::Cow<'_, str> {
+        if narrow && line.contains("  ·  ") {
+            std::borrow::Cow::Owned(line.replace("  ·  ", " · "))
+        } else {
+            std::borrow::Cow::Borrowed(line)
+        }
+    }
+
     pub(crate) fn title_font(&self) -> HFONT {
         self.title
     }
@@ -1234,15 +1307,17 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
 
     pub unsafe fn paint_performance(&self, dc: HDC, panel: RECT, lines: &[String; 4]) {
         rounded(dc, panel, self.s(14), CARD, Some(BORDER));
+        let narrow = (panel.right - panel.left) < self.s(356);
         for (index, row_text) in lines.iter().enumerate() {
             if row_text.is_empty() {
                 continue;
             }
-            let left = panel.left + self.s(14);
+            let display_text = Self::compact_hud_line(row_text, narrow);
+            let left = panel.left + self.s(12);
             let row = rect(
                 left,
                 panel.top + self.s(7 + 20 * index as i32),
-                panel.right - left - self.s(12),
+                panel.right - left - self.s(10),
                 self.s(20),
             );
             let (font, color) = if index == 0 {
@@ -1250,7 +1325,7 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
             } else {
                 (self.body, FG)
             };
-            text(dc, row, font, row_text, color, DT_LEFT);
+            text(dc, row, font, &display_text, color, DT_LEFT);
         }
     }
 
@@ -2069,6 +2144,55 @@ mod tests {
         assert_eq!(
             chrome.button(area, center(win_dismiss), false, false, false, true),
             Button::DismissGuide
+        );
+    }
+
+    #[test]
+    fn guide_panel_avoids_detailed_hud_at_150_dpi_and_expands_width() {
+        let chrome = Chrome {
+            dpi: 144, // 150% DPI
+            title: null_mut(),
+            body: null_mut(),
+            heading: null_mut(),
+            waiting: loading::Palette::new(true),
+        };
+        // Windowed 1280x780 at 150% DPI
+        let area = rect(0, 0, 1280, 780);
+        let viewport = chrome.viewport(area, false);
+        let hud = chrome.performance_panel(viewport, false, None).unwrap();
+        let guide = chrome
+            .guide_panel_avoiding_hud(viewport, false, None, Some(hud))
+            .unwrap();
+        assert!(
+            guide.right - guide.left >= chrome.scale_px(540),
+            "guide banner should be wide enough at 1280px to avoid truncating Chinese hint"
+        );
+        let overlaps = guide.left < hud.right
+            && guide.right > hud.left
+            && guide.top < hud.bottom
+            && guide.bottom > hud.top;
+        assert!(!overlaps, "guide banner must not overlap detailed HUD");
+        let dismiss = chrome.guide_dismiss_button(guide);
+        let center = |r: RECT| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        assert_eq!(
+            chrome.button_with_hud(area, center(dismiss), false, false, false, true, Some(hud)),
+            Button::DismissGuide
+        );
+
+        // Narrow borderless 520x420 at 150% DPI
+        let narrow_vp = rect(0, 0, 520, 420);
+        let bar = Some(chrome.fullscreen_panel(narrow_vp));
+        let narrow_hud = chrome.performance_panel(narrow_vp, false, bar).unwrap();
+        let narrow_guide = chrome
+            .guide_panel_avoiding_hud(narrow_vp, true, bar, Some(narrow_hud))
+            .unwrap();
+        assert!(
+            narrow_guide.top >= narrow_hud.bottom,
+            "narrow borderless guide banner must drop below detailed HUD"
+        );
+        assert_eq!(
+            Chrome::compact_hud_line("主机 —  ·  解码 0.2 ms  ·  绘制 0.0 ms  ·  日志记录中", true),
+            "主机 — · 解码 0.2 ms · 绘制 0.0 ms · 日志记录中"
         );
     }
 

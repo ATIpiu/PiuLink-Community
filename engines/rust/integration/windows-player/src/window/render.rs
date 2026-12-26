@@ -336,7 +336,7 @@ impl State {
         let guide_panel = chrome
             .as_ref()
             .filter(|_| drop_hover_panel.is_none() && self.show_guide.get())
-            .and_then(|skin| skin.guide_panel(viewport, fullscreen, toolbar));
+            .and_then(|skin| skin.guide_panel_avoiding_hud(viewport, fullscreen, toolbar, stats_panel));
         let toast_panel = (drop_hover_panel.is_none() && guide_panel.is_none()).then(|| {
             crate::stream_bar::current_hot_apply_toast()
                 .and_then(|_| chrome.as_ref()?.toast_panel(viewport))
@@ -441,7 +441,14 @@ impl State {
         let guide_panel = chrome
             .as_ref()
             .filter(|_| drop_hover.is_none() && self.show_guide.get())
-            .and_then(|skin| skin.guide_panel(viewport, fullscreen, toolbar));
+            .and_then(|skin| {
+                skin.guide_panel_avoiding_hud(
+                    viewport,
+                    fullscreen,
+                    toolbar,
+                    stats.as_ref().map(|(panel, _)| *panel),
+                )
+            });
         let toast = if drop_hover.is_none() && guide_panel.is_none() {
             crate::stream_bar::current_hot_apply_toast()
                 .and_then(|msg| Some((msg, chrome.as_ref()?.toast_panel(viewport)?)))

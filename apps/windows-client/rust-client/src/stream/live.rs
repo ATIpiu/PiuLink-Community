@@ -124,6 +124,44 @@ impl<'a> Coordinator<'a> {
         Ok(())
     }
 
+    pub fn handle_display_scale(
+        &mut self,
+        pipe: &mut EnginePipe,
+        scale_percent: u16,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        cancelled(cancel)?;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let payload = json!({
+            "action": "display-scale",
+            "scalePercent": scale_percent,
+        });
+        match self.request(payload, deadline, cancel) {
+            Ok(_) => {
+                let _ = pipe.send(
+                    &json!({
+                        "protocolVersion": 1,
+                        "command": "toast",
+                        "message": format!("Mac 显示缩放已切换为 {scale_percent}%"),
+                    }),
+                    cancel,
+                );
+            }
+            Err(err) => {
+                eprintln!("[piulink-client] WARN: display-scale ({scale_percent}%) declined: {err}");
+                let _ = pipe.send(
+                    &json!({
+                        "protocolVersion": 1,
+                        "command": "toast",
+                        "message": "当前主机或显示器暂不支持实时调整显示缩放",
+                    }),
+                    cancel,
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn refresh(&mut self, pipe: &mut EnginePipe, cancel: &AtomicBool) -> Result<bool, String> {
         cancelled(cancel)?;
         let deadline = Instant::now() + Duration::from_secs(8);

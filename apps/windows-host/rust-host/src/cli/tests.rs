@@ -4,6 +4,7 @@ use super::{
         parse_bool_toggle, redact_invite_link,
     },
     displays::load_driver_install_warnings,
+    health::sanitize_wire_state_for_diagnostics,
     logs::{classify_host_log_level, collect_host_log_sources, locate_stream_log_path, read_tail_lines, summarize_stream_log_lines},
     *,
 };
@@ -629,6 +630,65 @@ fn invite_enable_and_rotate_redact_link_unless_reveal_is_set() {
             "https://piulink.example/join#supersecret.token.material"
         );
     }
+}
+
+#[test]
+fn summary_wire_state_redaction_strips_invite_token_and_password() {
+    let raw_token = "T".repeat(243);
+    let mut state: WireState = serde_json::from_value(serde_json::json!({
+        "ready": true,
+        "enabled": true,
+        "link": format!("https://47.93.41.226:8443/piulink/join#{raw_token}"),
+        "invitationPresentations": 3,
+        "hasPassword": true,
+        "currentPassword": "plaintext-host-password",
+        "publicEnabled": true,
+        "hostPort": 48989,
+        "addresses": ["192.168.1.8"],
+        "autoStart": true,
+        "silentStart": false,
+        "recoverWindows": true,
+        "exclusiveDisplay": false,
+        "smartDisplay": true,
+        "staticLowHz": false,
+        "sessionGuardian": true,
+        "autoUnlockEnabled": true,
+        "vddInstalled": true,
+        "vddEnabled": false,
+        "vddStatus": "installed",
+        "hasPhysicalDisplay": true,
+        "displayReady": true,
+        "micReady": true,
+        "micHasPackage": true,
+        "micStatus": "ready",
+        "vigembusInstalled": true,
+        "tailscaleReady": false,
+        "sshRunning": true,
+        "sshStatus": "running",
+        "sshUsername": "15227",
+        "sshPort": 22,
+        "streamServiceRunning": true,
+        "streamPortListening": true,
+        "serviceStopped": false,
+        "activeStreamCount": 0,
+        "activeStreamFingerprints": [],
+        "companionListening": true,
+        "fileTransferListening": true,
+        "fileInbox": "C:\\Users\\15227\\Downloads\\PiuLink",
+        "rendezvousServers": []
+    }))
+    .expect("valid WireState fixture");
+
+    sanitize_wire_state_for_diagnostics(&mut state);
+
+    assert_eq!(
+        state.link.as_deref(),
+        Some("https://47.93.41.226:8443/piulink/join#<redacted>")
+    );
+    assert_eq!(state.current_password.as_deref(), Some("<redacted>"));
+    let serialized = serde_json::to_string(&state).unwrap();
+    assert!(!serialized.contains(&raw_token));
+    assert!(!serialized.contains("plaintext-host-password"));
 }
 
 #[test]

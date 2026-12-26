@@ -308,6 +308,31 @@ pub(crate) fn run(
     }
 }
 
+pub(crate) fn validate_stream_settings_for_run(
+    raw: &StreamSettings,
+) -> Result<StreamSettings, String> {
+    let mut normalized = raw.clone();
+    crate::devices::normalize_stream_settings(&mut normalized);
+    let _ = Mode::parse(&normalized)?;
+    normalized.extras.validate()?;
+    if !matches!(
+        normalized.video_codec.as_str(),
+        "auto" | "H.264" | "HEVC" | "AV1"
+    ) || !matches!(
+        normalized.display_mode.as_str(),
+        "fullscreen" | "windowed" | "borderless"
+    ) || !matches!(
+        normalized.audio_configuration.as_str(),
+        "stereo" | "5.1-surround" | "7.1-surround"
+    ) || !matches!(
+        normalized.auto_bitrate_preference.as_str(),
+        "balanced" | "stable" | "quality"
+    ) {
+        return Err("画面模式、编码或声道设置无效。".into());
+    }
+    Ok(normalized)
+}
+
 fn run_stream(
     request: StreamRequest<'_>,
     cancel: &AtomicBool,
@@ -322,23 +347,12 @@ fn run_stream(
     {
         return Err("请选择有效的远端应用。".into());
     }
+    let normalized_settings = validate_stream_settings_for_run(request.settings)?;
+    let request = StreamRequest {
+        settings: &normalized_settings,
+        ..request
+    };
     let mode = Mode::parse(request.settings)?;
-    request.settings.extras.validate()?;
-    if !matches!(
-        request.settings.video_codec.as_str(),
-        "auto" | "H.264" | "HEVC" | "AV1"
-    ) || !matches!(
-        request.settings.display_mode.as_str(),
-        "fullscreen" | "windowed" | "borderless"
-    ) || !matches!(
-        request.settings.audio_configuration.as_str(),
-        "stereo" | "5.1-surround" | "7.1-surround"
-    ) || !matches!(
-        request.settings.auto_bitrate_preference.as_str(),
-        "balanced" | "stable" | "quality"
-    ) {
-        return Err("画面模式、编码或声道设置无效。".into());
-    }
     let session_id = next_session_id();
     let started = Instant::now();
     let address = crate::devices::Endpoint::parse_persisted(request.address)?.moonlight_target();
@@ -1131,6 +1145,9 @@ fn control(
                                 cancel,
                             )?;
                         }
+                        if let Some(scale_percent) = message.remote_display_scale {
+                            coordinator.handle_display_scale(&mut pipe, scale_percent, cancel)?;
+                        }
                         coordinator.handle(
                             &mut pipe,
                             message.display_mode_request,
@@ -1211,6 +1228,8 @@ struct Telemetry {
     switch_video_codec: Option<String>,
     #[serde(default)]
     auto_fit_stream: Option<AutoFitStreamRequest>,
+    #[serde(default)]
+    remote_display_scale: Option<u16>,
     #[serde(default)]
     send_dropped_files: Option<DroppedFilesTelemetry>,
     #[serde(default)]

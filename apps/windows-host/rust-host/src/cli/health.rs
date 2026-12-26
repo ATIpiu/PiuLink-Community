@@ -355,6 +355,19 @@ pub(crate) struct SummaryReport {
     pub payload: serde_json::Value,
 }
 
+pub(super) fn sanitize_wire_state_for_diagnostics(state: &mut WireState) {
+    if let Some(link) = state.link.as_deref() {
+        state.link = Some(super::config_cmds::redact_invite_link(link));
+    }
+    if state
+        .current_password
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty())
+    {
+        state.current_password = Some("<redacted>".to_string());
+    }
+}
+
 pub(crate) fn build_summary_report(
     config: &HostConfig,
     pipe_name: &str,
@@ -367,7 +380,10 @@ pub(crate) fn build_summary_report(
         LocalAccessClient::send(pipe_name, &WireRequest::simple("status"), 1500).ok();
     #[cfg(not(windows))]
     let pipe_status: Option<piulink_host_core::local_access::WireReply> = None;
-    let state = pipe_status.and_then(|r| r.state);
+    let mut state = pipe_status.and_then(|r| r.state);
+    if let Some(st) = state.as_mut() {
+        sanitize_wire_state_for_diagnostics(st);
+    }
     let local_access_running = state.is_some();
 
     let displays = collect_displays();
@@ -480,9 +496,10 @@ pub(super) fn cmd_status(as_json: bool, pipe_name: &str, config: &HostConfig) ->
         if let Some(err) = reply.error {
             bail!("{err}");
         }
-        let Some(state) = reply.state else {
+        let Some(mut state) = reply.state else {
             bail!("Host returned empty state.");
         };
+        sanitize_wire_state_for_diagnostics(&mut state);
         if as_json {
             println!("{}", serde_json::to_string_pretty(&state)?);
         } else {

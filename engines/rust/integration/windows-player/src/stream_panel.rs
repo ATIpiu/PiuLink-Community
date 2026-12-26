@@ -75,6 +75,7 @@ pub struct PanelSnapshot {
     pub fullscreen: bool,
     pub borderless_window: bool,
     pub zoom_percent: u16,
+    pub remote_scale_percent: u16,
     pub hud_mode: u8, // 0=Off, 1=Simple, 2=Detailed
     pub muted: bool,
     pub desktop_mouse: bool,
@@ -150,6 +151,7 @@ pub enum PanelItem {
     BitrateChoice(i32),
     VideoCodec(u8),
     ViewportZoom(u16),
+    RemoteScale(u16),
     RefreshDisplays,
     Minimize,
     Disconnect,
@@ -248,6 +250,10 @@ impl PanelItem {
             },
             Self::ViewportZoom(percent) => MenuAction {
                 kind: stream_bar::SET_VIEWPORT_ZOOM,
+                value: i32::from(percent),
+            },
+            Self::RemoteScale(percent) => MenuAction {
+                kind: stream_bar::SET_REMOTE_SCALE,
                 value: i32::from(percent),
             },
             Self::RefreshDisplays => MenuAction {
@@ -359,7 +365,7 @@ impl PanelLayout {
         y += s(18);
         let h_gap = s(8);
         let h_w = (inner_w - h_gap * 2) / 3;
-        let h_h = s(64);
+        let h_h = s(74);
         for (idx, item) in [PanelItem::HudOff, PanelItem::HudSimple, PanelItem::HudDetailed]
             .into_iter()
             .enumerate()
@@ -492,14 +498,36 @@ impl PanelLayout {
         }
         y += rows * (t_h + s(5)) + s(6);
 
-        // Row 5b: Viewport Zoom (`画面缩放`: 100% / 125% / 150% / 200%)
+        // Row 5a: macOS Remote Display Scale (`显示更多空间` ↔ `较大文字` HiDPI logical scaling)
+        if snap.is_macos_host && snap.live_display {
+            let s_gap = s(6);
+            let s_row_h = s(24);
+            let scale_title = if snap.remote_scale_percent == 0 {
+                "Mac 显示缩放（跟随系统 · 更多空间 ↔ 较大文字）".to_string()
+            } else {
+                format!("Mac 显示缩放（当前 {}% · 更多空间 ↔ 较大文字）", snap.remote_scale_percent)
+            };
+            section_labels.push((rect(pad, y, inner_w, s(16)), scale_title));
+            y += s(18);
+            let levels = stream_bar::REMOTE_SCALE_LEVELS;
+            let s_w = (inner_w - s_gap * (levels.len() as i32 - 1)) / levels.len() as i32;
+            for (idx, &pct) in levels.iter().enumerate() {
+                slots.push(HitSlot {
+                    item: PanelItem::RemoteScale(pct),
+                    bounds: rect(pad + idx as i32 * (s_w + s_gap), y, s_w, s_row_h),
+                });
+            }
+            y += s_row_h + s(7);
+        }
+
+        // Row 5b: Local Viewport Zoom (`本地视口放大`: 100% / 125% / 150% / 200%)
         {
             let z_gap = s(6);
             let z_row_h = s(24);
             let zoom_title = if snap.zoom_percent == 100 {
-                "画面缩放（100% 原始比例）".to_string()
+                "本地视口放大（100% 原始比例）".to_string()
             } else {
-                format!("画面缩放（当前 {}% · 点 100% 重置）", snap.zoom_percent)
+                format!("本地视口放大（当前 {}% · 点 100% 重置）", snap.zoom_percent)
             };
             section_labels.push((rect(pad, y, inner_w, s(16)), zoom_title));
             y += s(18);
@@ -1697,6 +1725,32 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
             PanelItem::QualityMenu => {
                 paint_action_pill(dc, state, r, "更多画质/切屏 ▾", is_hover);
             }
+            PanelItem::RemoteScale(pct) => {
+                let active = snap.remote_scale_percent == pct;
+                let bg = if active {
+                    rgb(24, 44, 54)
+                } else if is_hover {
+                    BG_CARD_HOVER
+                } else {
+                    BG_CARD
+                };
+                let rim = if active || is_hover { ACCENT } else { BORDER };
+                rounded(dc, r, s(8), bg, Some(rim));
+                let fg = if active { ACCENT } else { FG };
+                let text_label = match pct {
+                    100 => "更多空间",
+                    125 => "125%",
+                    150 => "150%",
+                    200 => "较大文字",
+                    _ => "自定义",
+                };
+                let label = if active {
+                    format!("● {text_label}")
+                } else {
+                    text_label.to_string()
+                };
+                text(dc, r, state.small_font, &label, fg, DT_CENTER);
+            }
             PanelItem::ViewportZoom(pct) => {
                 let active = snap.zoom_percent == pct;
                 let bg = if active {
@@ -1925,9 +1979,9 @@ unsafe fn paint_hud_card(
     // Miniature screen preview inside top half of card
     let screen = rect(
         r.left + s(8),
-        r.top + s(7),
+        r.top + s(6),
         (r.right - r.left) - s(16),
-        s(30),
+        s(28),
     );
     rounded(dc, screen, s(6), BG_MINI_SCREEN, Some(rgb(36, 48, 56)));
 
@@ -1960,8 +2014,8 @@ unsafe fn paint_hud_card(
         }
     }
 
-    let title_r = rect(r.left + s(4), screen.bottom + s(3), r.right - r.left - s(8), s(16));
-    let sub_r = rect(r.left + s(4), title_r.bottom, r.right - r.left - s(8), s(14));
+    let title_r = rect(r.left + s(4), screen.bottom + s(4), r.right - r.left - s(8), s(16));
+    let sub_r = rect(r.left + s(4), title_r.bottom + s(1), r.right - r.left - s(8), s(14));
     text(dc, title_r, state.body_font, title, if active { ACCENT } else { FG }, DT_CENTER);
     text(dc, sub_r, state.small_font, subtitle, MUTED, DT_CENTER);
 }
@@ -2038,6 +2092,7 @@ mod tests {
             fullscreen: true,
             borderless_window: false,
             zoom_percent: 150,
+            remote_scale_percent: 0,
             hud_mode: 1,
             muted: false,
             desktop_mouse: true,
@@ -2174,6 +2229,7 @@ mod tests {
             fullscreen: false,
             borderless_window: true,
             zoom_percent: 100,
+            remote_scale_percent: 0,
             hud_mode: 0,
             muted: false,
             desktop_mouse: true,
@@ -2257,6 +2313,7 @@ mod tests {
             fullscreen: false,
             borderless_window: false,
             zoom_percent: 125,
+            remote_scale_percent: 0,
             hud_mode: 1,
             muted: false,
             desktop_mouse: true,

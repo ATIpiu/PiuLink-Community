@@ -333,15 +333,26 @@ if ($rust) {
     }
     $fwView = $database.OpenView(('SELECT `Name`, `Program` FROM `{0}`' -f $fwTable))
     $fwView.Execute()
-    $hasDirectFirewall = $false
+    $seenNames = @{}
+    $hasDirectFirewallPrivate = $false
+    $hasDirectFirewallDomain = $false
     while ($row = $fwView.Fetch()) {
-        if ($row.StringData(1) -eq 'PiuLink direct P2P tunnel' -and $row.StringData(2) -like '*piulink-direct.exe*') {
-            $hasDirectFirewall = $true
+        $ruleName = $row.StringData(1)
+        $ruleProg = $row.StringData(2)
+        if ($seenNames.ContainsKey($ruleName)) {
+            throw "Host MSI has duplicate WixFirewallException rule Name '$ruleName' (Windows Firewall overwrites earlier profile rules with the same Name)."
+        }
+        $seenNames[$ruleName] = $true
+        if ($ruleName -eq 'PiuLink direct P2P tunnel (Private)' -and $ruleProg -like '*piulink-direct.exe*') {
+            $hasDirectFirewallPrivate = $true
+        }
+        if ($ruleName -eq 'PiuLink direct P2P tunnel (Domain)' -and $ruleProg -like '*piulink-direct.exe*') {
+            $hasDirectFirewallDomain = $true
         }
     }
     $fwView.Close()
-    if (!$hasDirectFirewall) {
-        throw "Host MSI is missing required inbound UDP firewall rule 'PiuLink direct P2P tunnel' for piulink-direct.exe."
+    if (!$hasDirectFirewallPrivate -or !$hasDirectFirewallDomain) {
+        throw "Host MSI is missing required Private/Domain inbound UDP firewall rules 'PiuLink direct P2P tunnel (Private)/(Domain)' for piulink-direct.exe."
     }
 }
 Write-Output 'PASS embedded engine, share target, service registration, migration guard, persistent identity, no nested installer or runtime config'

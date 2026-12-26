@@ -342,6 +342,7 @@ pub(super) fn stream_options(
             }
         }
     }
+    devices::normalize_stream_settings(&mut settings);
     devices::validate_settings(&settings)?;
     settings.extras.validate()?;
     Ok((settings, display, privacy, password, password_stdin))

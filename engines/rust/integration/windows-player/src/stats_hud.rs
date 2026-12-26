@@ -243,6 +243,7 @@ unsafe fn render_layered(
         let text_pixels =
             std::slice::from_raw_parts_mut(text_bits.cast::<u32>(), (width * height) as usize);
 
+        let narrow = width < chrome.scale_px(356);
         for (index, row_text) in lines.iter().enumerate() {
             if row_text.is_empty() {
                 continue;
@@ -254,14 +255,15 @@ unsafe fn render_layered(
                 chrome.body_font()
             };
             let old_font = SelectObject(text_dc, font);
-            let left = chrome.scale_px(14);
+            let left = chrome.scale_px(12);
             let mut row = RECT {
                 left,
                 top: chrome.scale_px(7 + 20 * index as i32),
-                right: (width - chrome.scale_px(12)).max(left),
+                right: (width - chrome.scale_px(10)).max(left),
                 bottom: chrome.scale_px(7 + 20 * index as i32 + 20),
             };
-            let wide: Vec<u16> = row_text.encode_utf16().collect();
+            let display_text = Chrome::compact_hud_line(row_text, narrow);
+            let wide: Vec<u16> = display_text.encode_utf16().collect();
             DrawTextW(
                 text_dc,
                 wide.as_ptr(),

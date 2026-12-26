@@ -240,6 +240,10 @@ impl PlaybackHooks for Hooks {
                 .lock()
                 .ok()
                 .and_then(|mut slot| slot.take());
+            let remote_scale = self
+                .controls
+                .remote_scale_intent
+                .swap(0, Ordering::AcqRel);
             let pending_drops: Vec<_> = self
                 .controls
                 .pending_drops
@@ -284,6 +288,13 @@ impl PlaybackHooks for Hooks {
                     target.fullscreen,
                 ) {
                     eprintln!("WARN: auto-fit IPC request failed: {err}");
+                    pipe_failed = true;
+                }
+            }
+            if remote_scale >= 100 {
+                if let Err(err) = pipe.request_remote_display_scale(remote_scale) {
+                    eprintln!("WARN: remote display scale IPC request failed: {err}");
+                    stream_bar::push_hot_apply_toast("远端显示缩放请求发送失败");
                     pipe_failed = true;
                 }
             }

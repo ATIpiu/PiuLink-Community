@@ -194,6 +194,48 @@ fn redact_bundle_json_scrubs_user_paths_and_public_ips() {
 }
 
 #[test]
+fn redact_bundle_json_scrubs_local_host_invite_link_ssh_username_and_secrets() {
+    let live_token = "eyJhbGciOiJFZERTQSJ9.".to_string() + &"X".repeat(222);
+    let raw = json!({
+        "localHost": {
+            "included": true,
+            "collected": true,
+            "summary": {
+                "overallStatus": "healthy",
+                "recoveryLogPath": r"C:\Users\15227\AppData\Local\ATIPiu Labs\PiuLink Host\recovery.log",
+                "state": {
+                    "ready": true,
+                    "enabled": true,
+                    "link": format!("https://47.93.41.226:8443/piulink/join#{live_token}"),
+                    "currentPassword": "host-pin-secret-value",
+                    "sshUsername": "15227",
+                    "fileInbox": r"C:\Users\15227\Downloads\PiuLink",
+                    "addresses": ["192.168.1.8", "47.93.41.226"]
+                }
+            }
+        }
+    });
+    let clean = redact_bundle_json(raw);
+    let state = &clean["localHost"]["summary"]["state"];
+    assert_eq!(
+        state["link"].as_str(),
+        Some("https://47.93.x.x:8443/piulink/join#<redacted>")
+    );
+    assert_eq!(state["sshUsername"].as_str(), Some("<USER>"));
+    assert_eq!(state["currentPassword"].as_str(), Some("<REDACTED>"));
+    assert_eq!(
+        state["fileInbox"].as_str(),
+        Some(r"C:\Users\<USER>\Downloads\PiuLink")
+    );
+    let serialized = serde_json::to_string(&clean).unwrap();
+    assert!(!serialized.contains(&live_token));
+    assert!(!serialized.contains("15227"));
+    assert!(!serialized.contains("host-pin-secret-value"));
+    assert!(!serialized.contains("47.93.41.226"));
+    assert!(serialized.contains("192.168.1.8"));
+}
+
+#[test]
 fn qos_probe_rejects_invalid_target_arguments() {
     assert!(matches!(
         qos_probe_cmd(&["a", "b"], true),
@@ -362,12 +404,43 @@ fn persisted_prefs_options_apply_stream_flags_and_reject_ephemeral_flags() {
         ],
     )
     .unwrap();
-    assert_eq!(updated.video_codec, "hevc");
+    assert_eq!(updated.video_codec, "HEVC");
     assert!(updated.enable_hdr);
     assert!(updated.auto_bitrate);
     assert_eq!(updated.auto_bitrate_preference, "quality");
     assert_eq!(updated.frames_per_second, 120);
     assert_eq!(disp.as_deref(), Some("virtual-1"));
+    assert!(crate::stream::validate_stream_settings_for_run(&updated).is_ok());
+
+    for (raw_codec, expected_codec) in [
+        ("auto", "auto"),
+        ("AUTO", "auto"),
+        ("h264", "H.264"),
+        ("H.264", "H.264"),
+        ("avc", "H.264"),
+        ("hevc", "HEVC"),
+        ("h265", "HEVC"),
+        ("av1", "AV1"),
+    ] {
+        let (s, _) = validate_persisted_prefs_options(
+            StreamSettings::default(),
+            None,
+            &["--codec", raw_codec, "--display-mode", "WINDOWED", "--audio", "5.1"],
+        )
+        .unwrap_or_else(|e| panic!("codec {raw_codec} should be accepted: {e}"));
+        assert_eq!(s.video_codec, expected_codec);
+        assert_eq!(s.display_mode, "windowed");
+        assert_eq!(s.audio_configuration, "5.1-surround");
+        assert!(crate::stream::validate_stream_settings_for_run(&s).is_ok());
+    }
+
+    // Legacy lowercase persisted videoCodec must also pass run_stream validation gracefully.
+    let legacy = StreamSettings {
+        video_codec: "hevc".into(),
+        ..StreamSettings::default()
+    };
+    let normalized = crate::stream::validate_stream_settings_for_run(&legacy).unwrap();
+    assert_eq!(normalized.video_codec, "HEVC");
 
     assert!(validate_persisted_prefs_options(StreamSettings::default(), None, &[]).is_err());
     assert!(validate_persisted_prefs_options(

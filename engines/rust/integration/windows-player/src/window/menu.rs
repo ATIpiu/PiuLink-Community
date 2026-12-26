@@ -21,13 +21,31 @@ impl State {
             .borrow()
             .as_ref()
             .map_or(Button::None, |chrome| {
-                chrome.button(
-                    client_area(window),
+                let area = client_area(window);
+                let frameless = self.is_frameless();
+                let loading = !self.playing.get();
+                let show_toolbar = self.show_toolbar.get();
+                let viewport = chrome.viewport(area, frameless);
+                let toolbar = (frameless && !loading && show_toolbar)
+                    .then(|| chrome.fullscreen_panel(viewport));
+                let hud_mode = self.controls.hud_mode_value();
+                let hud_panel = (!loading && hud_mode.is_visible())
+                    .then(|| {
+                        chrome.performance_panel(
+                            viewport,
+                            !hud_mode.should_log_detailed(),
+                            toolbar,
+                        )
+                    })
+                    .flatten();
+                chrome.button_with_hud(
+                    area,
                     point,
-                    self.is_frameless(),
-                    !self.playing.get(),
-                    self.show_toolbar.get(),
+                    frameless,
+                    loading,
+                    show_toolbar,
                     self.show_guide.get(),
+                    hud_panel,
                 )
             })
     }
@@ -250,6 +268,7 @@ impl State {
             fullscreen: state.fullscreen,
             borderless_window: self.is_borderless_window(),
             zoom_percent: self.zoom_percent.get(),
+            remote_scale_percent: self.remote_scale_percent.get(),
             hud_mode: match controls.hud_mode_value() {
                 piulink_client_app::HudMode::Off => 0,
                 piulink_client_app::HudMode::Simple => 1,
@@ -397,10 +416,23 @@ impl State {
                     }
                 }
                 stream_bar::push_hot_apply_toast(if next == 100 {
-                    "画面缩放 · 已重置为 100%".to_string()
+                    "本地视口放大 · 已重置为 100%".to_string()
                 } else {
-                    format!("画面缩放 · {next}%")
+                    format!("本地视口放大 · {next}%")
                 });
+            }
+            stream_bar::SET_REMOTE_SCALE => {
+                let next = (action.value.clamp(100, 250)) as u16;
+                self.remote_scale_percent.set(next);
+                controls.remote_scale_intent.store(next, Ordering::Release);
+                let label = match next {
+                    100 => "更多空间 (100%)",
+                    125 => "稍多空间 (125%)",
+                    150 => "默认 (150%)",
+                    200 => "较大文字 (200%)",
+                    _ => "自定义",
+                };
+                stream_bar::push_hot_apply_toast(format!("Mac 显示缩放 · 正在切换至 {label}…"));
             }
             stream_bar::TOGGLE_VIEW_ONLY => {
                 self.toggle_view_only(window);

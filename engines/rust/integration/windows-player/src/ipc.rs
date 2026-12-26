@@ -139,6 +139,13 @@ impl Bridge {
         }))
     }
 
+    pub fn request_remote_display_scale(&mut self, scale_percent: u16) -> io::Result<()> {
+        self.send(serde_json::json!({
+            "protocolVersion": 1,
+            "remoteDisplayScale": scale_percent,
+        }))
+    }
+
     pub fn send_dropped_files(
         &mut self,
         paths: &[String],
