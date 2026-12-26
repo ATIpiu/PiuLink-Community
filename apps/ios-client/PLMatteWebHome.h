@@ -2,6 +2,7 @@
 #define PL_MATTE_WEB_HOME_H
 
 #import <WebKit/WebKit.h>
+#import <objc/runtime.h>
 #import "PLAndroidTheme.h"
 #import "PLStreamGesturesGuide.h"
 #include <stdio.h>
