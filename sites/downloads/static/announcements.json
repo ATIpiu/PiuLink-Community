@@ -2,17 +2,17 @@
   "version": 1,
   "items": [
     {
-      "id": "release-0.7.10",
-      "title": "PiuLink v0.7.10 已发布（Intel QSV 零拷贝硬件编码、事件驱动 Windows Host、macOS HiDPI 远程缩放与 Caps Lock 输入法切换、Windows 虚拟屏检测与设置界面精简）",
-      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.10：Windows Host 新增原生 Intel QSV（oneVPL）D3D11 零拷贝硬件编码与事件驱动串流主循环，并合并社区 PR #77 修正虚拟显示驱动误判、精简本机被控与设备自查界面及去重 WiX 防火墙规则；Windows 播放器新增 macOS HiDPI 远程缩放控制并优化 HUD 与引导栏防遮挡；macOS Host 升级 ~218 PPI 虚拟屏 HiDPI 远程缩放并新增主线程安全 Caps Lock 输入法切换与左右修饰键事件；Linux 播放器优化 HUD 与引导栏自适应排版；Android 端新增输入法与底部快捷栏防遮挡边缘钳位；全端同步加固诊断与 MCP 敏感信息脱敏。iOS、HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
+      "id": "release-0.7.11",
+      "title": "PiuLink v0.7.11 已发布（跨网 QUIC BBR 抗限速、Linux Wayland 原生采图与输入、Android 16x 自由保留黑边缩放、全端新手体验与默认值收口）",
+      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.11：新增 QUIC BBR 可靠视频通道与公网 UDP QoS 自动缓解策略，修复跨网限速/丢包导致首帧卡死与 IDR 死锁；Linux 原生接入 xdg-desktop-portal（ScreenCast + RemoteDesktop）与 PipeWire，根治 GNOME Wayland 黑屏与无响应并提供锁屏中文引导、毫秒级服务重启与桌面图标；Android 端双指缩放放宽至 16x 并保留黑边留白（任务栏不再被按死底边），修复本机被控深色模式、过滤本机设备、抽屉单列防截断与单击展开；Windows 与 macOS 统一 silentStart 默认值与单一事实源，补齐邀请校验、中文错误提示、文件传输修正、设备切换器、macOS 局域网发现首页直显与密钥日志脱敏。iOS、HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.7.10 Released (Intel QSV Zero-Copy Encoding, Event-Driven Windows Host, macOS HiDPI Scaling & Caps Lock IME, Windows VDD & UI Cleanup)",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.10: Windows Host adds native Intel QSV (oneVPL) zero-copy D3D11 hardware encoding and an event-driven stream loop, and merges community PR #77 fixing virtual display detection, streamlining Host & Self-Check UI, and deduplicating WiX firewall rules; Windows Player adds macOS HiDPI remote display scaling and HUD/guide overlap fixes; macOS Host upgrades ~218 PPI HiDPI virtual display scaling and adds main-thread-safe Caps Lock input source switching with left/right modifier events; Linux Player improves adaptive HUD and guide banner wrapping; Android adds IME/shortcut-bar edge control clamping; and diagnostics/MCP redaction is hardened across platforms. iOS, HarmonyOS, and macOS x64 are not rebuilt in this minor release."
+          "title": "PiuLink v0.7.11 Released (QUIC BBR WAN QoS Resilience, Native Linux Wayland Capture & Input, Android 16x Free-Margin Zoom, Cross-Platform UX Polish)",
+          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.11: adds QUIC BBR reliable video transport and WAN UDP QoS relief to prevent first-frame stalls and IDR deadlocks; Linux adds native xdg-desktop-portal (ScreenCast + RemoteDesktop) + PipeWire capture and input with persistent restore tokens, Chinese lock-screen guidance, sub-second service restarts, and packaged desktop icons; Android expands pinch-to-zoom to 16x while preserving black letterbox margins around the taskbar, fixes dark mode on Phone Host, filters self-device entries, and refines drawer/settings layouts; Windows and macOS unify silentStart defaults as a single source of truth and polish invite validation, Chinese errors, file transfer, LAN discovery inline cards, and log secret redaction. iOS, HarmonyOS, and macOS x64 are not rebuilt in this minor release."
         },
         "zh-TW": {
-          "title": "PiuLink v0.7.10 已發布（Intel QSV 零拷貝硬體編碼、事件驅動 Windows Host、macOS HiDPI 遠端縮放與 Caps Lock 輸入法切換、Windows 虛擬螢幕偵測與設定介面精簡）",
-          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.10：Windows Host 新增原生 Intel QSV（oneVPL）D3D11 零拷貝硬體編碼與事件驅動串流主迴圈，並合併社群 PR #77 修正虛擬顯示驅動誤判、精簡本機被控與裝置自查介面及去重 WiX 防火牆規則；Windows 播放器新增 macOS HiDPI 遠端縮放控制並最佳化 HUD 與引導列防遮擋；macOS Host 升級 ~218 PPI 虛擬螢幕 HiDPI 遠端縮放並新增主執行緒安全 Caps Lock 輸入法切換與左右修飾鍵事件；Linux 播放器最佳化 HUD 與引導列自適應排版；Android 端新增輸入法與底部快捷列防遮擋邊緣鉗位；全端同步加固診斷與 MCP 敏感資訊脫敏。iOS、HarmonyOS 與 macOS x64 本次小版本暫未重新建置。"
+          "title": "PiuLink v0.7.11 已發布（跨網 QUIC BBR 抗限速、Linux Wayland 原生擷取與輸入、Android 16x 自由保留黑邊縮放、全端新手體驗與預設值收口）",
+          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.11：新增 QUIC BBR 可靠視訊通道與公網 UDP QoS 自動緩解策略，修正跨網限速/丟包導致首幀卡死與 IDR 死鎖；Linux 原生接入 xdg-desktop-portal（ScreenCast + RemoteDesktop）與 PipeWire，根治 GNOME Wayland 黑屏與無回應並提供鎖屏中文引導、毫秒級服務重啟與桌面圖示；Android 端雙指縮放放寬至 16x 並保留黑邊留白（工作列不再被按死底邊），修正本機被控深色模式、過濾本機裝置、抽屜單列防截斷與單擊展開；Windows 與 macOS 統一 silentStart 預設值與單一事實源，補齊邀請校驗、中文錯誤提示、檔案傳輸修正、裝置切換器、macOS 區域網路發現首頁直顯與金鑰日誌脫敏。iOS、HarmonyOS 與 macOS x64 本次小版本暫未重新建置。"
         }
       }
     }
