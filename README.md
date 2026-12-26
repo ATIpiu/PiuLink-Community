@@ -31,10 +31,10 @@
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.7.10](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.10) |
-| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.7.10](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.10) |
-| Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.7.10](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.10) |
-| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.7.10](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.10) |
+| Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.7.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.11) |
+| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.7.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.11) |
+| Linux | [一体化整合版 DEB](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [0.7.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.11) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.7.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.11) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.7.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.1) |
 | HarmonyOS（鸿蒙原生） | [未签名 HAP（ARM64 / x86_64）](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.7.2](https://github.com/ATIpiu/PiuLink-Community/releases/tag/v0.7.2) |
 | 远程诊断助手 | [Windows / macOS / Linux（官网各平台页）](https://blog.atipiu.org/piulink/#downloads) | [assist-0.1.0](https://github.com/ATIpiu/PiuLink-Community/releases/tag/assist-0.1.0) |
