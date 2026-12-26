@@ -16,7 +16,14 @@ fn temp_dir(tag: &str) -> PathBuf {
 #[test]
 fn classifies_virtual_display_mic_and_speaker_names() {
     assert_eq!(classify_device_name("MttVDD Virtual Display"), Some("vdd"));
+    assert_eq!(classify_device_name("PiuLink Virtual Display"), Some("vdd"));
+    assert_eq!(classify_device_name("Virtual Display Driver"), Some("vdd"));
     assert_eq!(classify_device_name("IddSampleDriver"), Some("vdd"));
+    assert_eq!(
+        classify_device_name("GameViewer Virtual Display Adapter"),
+        None
+    );
+    assert_eq!(classify_device_name("Parsec Virtual Display"), None);
     assert_eq!(classify_device_name("PiuLinkMic Virtual Audio"), Some("mic"));
     assert_eq!(classify_device_name("CABLE Output (VB-Audio)"), Some("mic"));
     assert_eq!(
