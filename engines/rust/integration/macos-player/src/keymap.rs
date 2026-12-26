@@ -54,6 +54,58 @@ pub fn detect_hotkey(keycode: u16, modifiers: i32) -> Option<PlayerHotkey> {
     }
 }
 
+/// Decision for a macOS key event after checking local player hotkeys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HotkeyKeyDecision {
+    /// Local hotkey triggered on key-down (or repeatable zoom step).
+    Trigger(PlayerHotkey),
+    /// Repeat of a non-repeatable local hotkey or paired key-up of a locally consumed key.
+    Swallow,
+    /// Regular key event to forward to the remote host.
+    Forward,
+}
+
+/// Tracks keycodes whose `keyDown` was consumed by a local player hotkey so that
+/// their paired `keyUp` (and any lingering repeats if modifiers are released first)
+/// is swallowed locally instead of leaking an unpaired key-up to the remote host.
+#[derive(Default, Debug)]
+pub struct LocalHotkeyTracker {
+    consumed_keycodes: std::collections::HashSet<u16>,
+}
+
+impl LocalHotkeyTracker {
+    pub fn on_key_event(
+        &mut self,
+        keycode: u16,
+        is_down: bool,
+        modifiers: i32,
+        is_repeat: bool,
+    ) -> HotkeyKeyDecision {
+        if is_down {
+            if let Some(hk) = detect_hotkey(keycode, modifiers) {
+                self.consumed_keycodes.insert(keycode);
+                if is_repeat && !matches!(hk, PlayerHotkey::ZoomIn | PlayerHotkey::ZoomOut) {
+                    return HotkeyKeyDecision::Swallow;
+                }
+                return HotkeyKeyDecision::Trigger(hk);
+            }
+            if is_repeat && self.consumed_keycodes.contains(&keycode) {
+                return HotkeyKeyDecision::Swallow;
+            }
+            self.consumed_keycodes.remove(&keycode);
+            HotkeyKeyDecision::Forward
+        } else if self.consumed_keycodes.remove(&keycode) {
+            HotkeyKeyDecision::Swallow
+        } else {
+            HotkeyKeyDecision::Forward
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.consumed_keycodes.clear();
+    }
+}
+
 /// Returns true when a macOS `flagsChanged` event for Caps Lock (`kVK_CapsLock = 0x39`)
 /// represents a genuine Caps Lock state flip rather than a macOS ABC/CJK input-source
 /// switch tap (where `NSEventModifierFlagCapsLock` does not change).
@@ -301,5 +353,79 @@ mod tests {
         assert!(caps_lock_toggle_should_emit(false, true));
         assert!(caps_lock_toggle_should_emit(true, false));
         assert!(!caps_lock_toggle_should_emit(true, true));
+    }
+
+    #[test]
+    fn local_hotkey_tracker_swallows_repeats_and_paired_key_ups() {
+        let mut tracker = LocalHotkeyTracker::default();
+        let zoom_mods = MOD_CTRL | MOD_ALT | MOD_SHIFT;
+
+        // Ctrl+Cmd+F triggers once on initial DOWN, ignores key repeats, and swallows paired UP
+        // even after the user releases Ctrl+Cmd first.
+        assert_eq!(
+            tracker.on_key_event(0x03, true, MOD_CTRL | MOD_META, false),
+            HotkeyKeyDecision::Trigger(PlayerHotkey::ToggleFullscreen)
+        );
+        assert_eq!(
+            tracker.on_key_event(0x03, true, MOD_CTRL | MOD_META, true),
+            HotkeyKeyDecision::Swallow
+        );
+        assert_eq!(
+            tracker.on_key_event(0x03, true, 0, true),
+            HotkeyKeyDecision::Swallow
+        );
+        assert_eq!(
+            tracker.on_key_event(0x03, false, 0, false),
+            HotkeyKeyDecision::Swallow
+        );
+        // Subsequent normal 'F' press/release forwards cleanly.
+        assert_eq!(
+            tracker.on_key_event(0x03, true, 0, false),
+            HotkeyKeyDecision::Forward
+        );
+        assert_eq!(
+            tracker.on_key_event(0x03, false, 0, false),
+            HotkeyKeyDecision::Forward
+        );
+
+        // Local zoom hotkeys (Ctrl+Alt+Shift+=/-/0) swallow their paired keyUp.
+        for (kc, expected, repeatable) in [
+            (0x18u16, PlayerHotkey::ZoomIn, true),
+            (0x1Bu16, PlayerHotkey::ZoomOut, true),
+            (0x1Du16, PlayerHotkey::ZoomReset, false),
+        ] {
+            assert_eq!(
+                tracker.on_key_event(kc, true, zoom_mods, false),
+                HotkeyKeyDecision::Trigger(expected)
+            );
+            assert_eq!(
+                tracker.on_key_event(kc, true, zoom_mods, true),
+                if repeatable {
+                    HotkeyKeyDecision::Trigger(expected)
+                } else {
+                    HotkeyKeyDecision::Swallow
+                }
+            );
+            assert_eq!(
+                tracker.on_key_event(kc, false, zoom_mods, false),
+                HotkeyKeyDecision::Swallow
+            );
+            // A stray second UP is not swallowed once consumed.
+            assert_eq!(
+                tracker.on_key_event(kc, false, 0, false),
+                HotkeyKeyDecision::Forward
+            );
+        }
+
+        // Focus loss clears tracked consumed keycodes.
+        assert_eq!(
+            tracker.on_key_event(0x03, true, MOD_CTRL | MOD_META, false),
+            HotkeyKeyDecision::Trigger(PlayerHotkey::ToggleFullscreen)
+        );
+        tracker.clear();
+        assert_eq!(
+            tracker.on_key_event(0x03, false, 0, false),
+            HotkeyKeyDecision::Forward
+        );
     }
 }

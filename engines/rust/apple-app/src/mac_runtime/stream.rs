@@ -17,11 +17,19 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use uuid::Uuid;
+
+// High-bit namespace for out-of-band macOS app display switches so they never
+// collide with macos-player's sequential 1..N requestId counter.
+static NEXT_EXTERNAL_DISPLAY_SWITCH_REQ_ID: AtomicU64 = AtomicU64::new((1u64 << 48) + 1);
+
+fn next_external_display_switch_req_id() -> u64 {
+    NEXT_EXTERNAL_DISPLAY_SWITCH_REQ_ID.fetch_add(1, Ordering::AcqRel)
+}
 
 pub struct AccessAuthOutcome {
     pub status: String,
@@ -638,28 +646,26 @@ impl MacRuntime {
                                     return;
                                 }
                             }
+                            let effective_req_id =
+                                req_id.unwrap_or_else(next_external_display_switch_req_id);
                             match result {
                                 Ok(tabs) => {
-                                    let mut payload = json!({
+                                    let payload = json!({
                                         "protocolVersion": 1,
                                         "command": "setDisplays",
                                         "displays": tabs,
                                         "switched": true,
+                                        "requestId": effective_req_id,
                                     });
-                                    if let Some(rid) = req_id {
-                                        payload["requestId"] = json!(rid);
-                                    }
                                     let _ = sender.send_command(&payload);
                                 }
                                 Err(err) => {
-                                    let mut payload = json!({
+                                    let payload = json!({
                                         "protocolVersion": 1,
                                         "command": "setDisplayFailed",
                                         "error": err,
+                                        "requestId": effective_req_id,
                                     });
-                                    if let Some(rid) = req_id {
-                                        payload["requestId"] = json!(rid);
-                                    }
                                     let _ = sender.send_command(&payload);
                                 }
                             }
@@ -931,6 +937,12 @@ impl MacRuntime {
             .get("action")
             .and_then(Value::as_str)
             .is_some_and(|a| a == "capture");
+        let switch_req_id = is_switch.then(|| {
+            action_payload
+                .get("requestId")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(next_external_display_switch_req_id)
+        });
         let resp = call_companion_session_display(&host, 48011, &session_id, action_payload)?;
         if let Some(ref live) = self.live_ipc {
             if resp.get("outputs").is_some() {
@@ -941,12 +953,16 @@ impl MacRuntime {
                     let tabs =
                         sync_companion_display_tabs_with_session(&host_sync, 48011, &resp_clone);
                     if !tabs.is_empty() {
-                        let _ = sender.send_command(&json!({
+                        let mut payload = json!({
                             "protocolVersion": 1,
                             "command": "setDisplays",
                             "displays": tabs,
                             "switched": is_switch,
-                        }));
+                        });
+                        if let Some(rid) = switch_req_id {
+                            payload["requestId"] = json!(rid);
+                        }
+                        let _ = sender.send_command(&payload);
                     }
                 });
             }

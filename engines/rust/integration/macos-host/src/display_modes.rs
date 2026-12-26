@@ -263,13 +263,21 @@ pub(crate) struct DesktopChange {
 }
 
 impl DesktopChange {
-    #[allow(dead_code)]
     pub(crate) fn target_fps(self) -> u32 {
         self.target.wire_mode().fps
     }
 
     pub(crate) fn matches_dimensions(self, width: u32, height: u32) -> bool {
         self.target.width == width && self.target.height == height
+    }
+
+    /// Returns true only when the selected Quartz mode matches the requested
+    /// dimensions AND (when explicitly requested) the rounded refresh rate.
+    /// Unlisted refresh rates (e.g. 90Hz when only 60/120Hz exist) return false
+    /// so the caller falls through to an in-place `CGVirtualDisplay` resize.
+    pub(crate) fn matches_mode(self, width: u32, height: u32, fps: Option<u32>) -> bool {
+        self.matches_dimensions(width, height)
+            && fps.is_none_or(|requested| self.target_fps() == requested)
     }
 
     pub(crate) fn changes_display(self) -> bool {
@@ -598,11 +606,17 @@ mod tests {
             .unwrap();
         assert_eq!(exact.target, target_120);
         assert_eq!(exact.target_fps(), 120);
+        assert!(exact.matches_mode(2560, 1440, Some(120)));
+        assert!(exact.matches_mode(2560, 1440, None));
+        assert!(!exact.matches_mode(2560, 1440, Some(90)));
 
         let closest = inventory
             .select_with_fps(2560, 1440, Some(90), DisplayKind::Virtual)
             .unwrap();
         assert!(closest.target == target_60 || closest.target == target_120);
+        // Unlisted 90Hz must NOT satisfy matches_mode so VirtualMode triggers in-place resize.
+        assert!(closest.matches_dimensions(2560, 1440));
+        assert!(!closest.matches_mode(2560, 1440, Some(90)));
 
         let virtual_desc = inventory
             .describe_for_kind("virt".into(), DisplayKind::Virtual)

@@ -122,7 +122,7 @@ pub fn classify_display_switch_response(
     pending_req_id: Option<u64>,
     last_completed_req_id: u64,
     response_req_id: Option<u64>,
-    is_switch_completion: bool,
+    _is_switch_completion: bool,
 ) -> DisplayResponseDisposition {
     match (pending_req_id, response_req_id) {
         (Some(pending), Some(resp)) => {
@@ -132,13 +132,9 @@ pub fn classify_display_switch_response(
                 DisplayResponseDisposition::IgnoreStale
             }
         }
-        (Some(_), None) => {
-            if is_switch_completion {
-                DisplayResponseDisposition::ApplyClearPending
-            } else {
-                DisplayResponseDisposition::ApplyKeepPending
-            }
-        }
+        // An ID-less response (even with switched=true or an error) must never clear
+        // a newer in-flight display switch that carries an explicit requestId.
+        (Some(_), None) => DisplayResponseDisposition::ApplyKeepPending,
         (None, Some(resp)) => {
             if resp <= last_completed_req_id {
                 DisplayResponseDisposition::IgnoreStale
@@ -529,6 +525,11 @@ mod tests {
             classify_display_switch_response(Some(3), 1, None, false),
             DisplayResponseDisposition::ApplyKeepPending
         );
+        // ID-less switched=true (request_id=None, is_switch_completion=true) must ALSO NOT clear pending #3.
+        assert_eq!(
+            classify_display_switch_response(Some(3), 1, None, true),
+            DisplayResponseDisposition::ApplyKeepPending
+        );
         // Matching response #3 clears pending.
         assert_eq!(
             classify_display_switch_response(Some(3), 1, Some(3), true),
@@ -538,6 +539,15 @@ mod tests {
         assert_eq!(
             classify_display_switch_response(None, 3, Some(2), true),
             DisplayResponseDisposition::IgnoreStale
+        );
+        // Out-of-band switch with a newer request_id (or ID-less when nothing is pending) applies.
+        assert_eq!(
+            classify_display_switch_response(None, 3, Some((1u64 << 48) + 1), true),
+            DisplayResponseDisposition::ApplyClearPending
+        );
+        assert_eq!(
+            classify_display_switch_response(None, 3, None, true),
+            DisplayResponseDisposition::ApplyClearPending
         );
     }
 

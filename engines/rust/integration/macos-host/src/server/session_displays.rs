@@ -1,5 +1,45 @@
 use super::*;
 
+struct VirtualResizeRollback<'a> {
+    virtuals: &'a Mutex<VirtualDisplays>,
+    pending: Option<(u32, u32, u32, u32, bool)>,
+}
+
+impl<'a> VirtualResizeRollback<'a> {
+    fn new(virtuals: &'a Mutex<VirtualDisplays>) -> Self {
+        Self {
+            virtuals,
+            pending: None,
+        }
+    }
+
+    fn arm(&mut self, display_id: u32, width: u32, height: u32, fps: u32, hidpi: bool) {
+        self.pending = Some((display_id, width, height, fps, hidpi));
+    }
+
+    fn disarm(&mut self) {
+        self.pending = None;
+    }
+}
+
+impl Drop for VirtualResizeRollback<'_> {
+    fn drop(&mut self) {
+        if let Some((disp_id, prev_w, prev_h, prev_fps, prev_hidpi)) = self.pending.take() {
+            if let Err(err) = self.virtuals.lock().unwrap().resize_in_place(
+                disp_id,
+                prev_w,
+                prev_h,
+                prev_fps,
+                prev_hidpi,
+            ) {
+                eprintln!(
+                    "Failed to roll back virtual display {disp_id} to {prev_w}x{prev_h}@{prev_fps}: {err}"
+                );
+            }
+        }
+    }
+}
+
 impl Host {
     pub(super) fn session_displays(
         &self,
@@ -107,7 +147,8 @@ impl Host {
                     .is_some_and(|current| Arc::ptr_eq(&session, &current)))
         };
         let mut used_desktop_mode = false;
-        let mut auto_fit_kind: Option<&'static str> = None;
+        let mut resize_kind: Option<&'static str> = None;
+        let mut virtual_resize_rollback = VirtualResizeRollback::new(&self.virtual_displays);
         let (target, changing_mode, update) = match action {
             SessionAction::List => {
                 let desktop = describe(&inventory, current);
@@ -379,12 +420,13 @@ impl Host {
                     read_desktop(current.display).and_then(|modes| {
                         modes
                             .select_with_fps(width, height, fps, DisplayKind::Virtual)
-                            .filter(|change| change.matches_dimensions(width, height))
+                            .filter(|change| change.matches_mode(width, height, fps))
                     })
                 })
                 .flatten();
                 if let Some(change) = virtual_change {
                     used_desktop_mode = true;
+                    resize_kind = Some("virtual-desktop-mode");
                     (
                         target,
                         true,
@@ -403,13 +445,39 @@ impl Host {
                     // Quartz catalog, attempt an in-place CGVirtualDisplay::applySettings:
                     // resize first, then update SCStreamConfiguration cleanly.
                     if is_virtual {
-                        let _ = self.virtual_displays.lock().unwrap().resize_in_place(
+                        let mut virtuals = self.virtual_displays.lock().unwrap();
+                        let prev_state = virtuals.display_state(current.display);
+                        match virtuals.resize_in_place(
                             current.display,
                             width,
                             height,
                             target.fps,
                             false,
-                        );
+                        ) {
+                            Ok(()) => {
+                                resize_kind = Some("virtual-exact");
+                                if let Some((prev, prev_hidpi)) = prev_state {
+                                    if (prev.width, prev.height, prev.fps, prev_hidpi)
+                                        != (width, height, target.fps, false)
+                                    {
+                                        virtual_resize_rollback.arm(
+                                            current.display,
+                                            prev.width,
+                                            prev.height,
+                                            prev.fps,
+                                            prev_hidpi,
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "Virtual display in-place resize failed for display {} ({width}x{}@{}): {err}; degrading to stream scaling",
+                                    current.display, height, target.fps
+                                );
+                                resize_kind = Some("stream-in-place");
+                            }
+                        }
                     }
                     (
                         target,
@@ -439,20 +507,42 @@ impl Host {
                     fps: target_fps,
                 };
                 if desktop_kind(&inventory, current.display) == Some(DisplayKind::Virtual) {
-                    let resized_virtual = self
-                        .virtual_displays
-                        .lock()
-                        .unwrap()
-                        .resize_in_place(current.display, aligned_w, aligned_h, target_fps, hidpi)
-                        .is_ok();
-                    auto_fit_kind = Some(if resized_virtual {
-                        "virtual-exact"
-                    } else {
-                        "stream-in-place"
-                    });
+                    let mut virtuals = self.virtual_displays.lock().unwrap();
+                    let prev_state = virtuals.display_state(current.display);
+                    match virtuals.resize_in_place(
+                        current.display,
+                        aligned_w,
+                        aligned_h,
+                        target_fps,
+                        hidpi,
+                    ) {
+                        Ok(()) => {
+                            resize_kind = Some("virtual-exact");
+                            if let Some((prev, prev_hidpi)) = prev_state {
+                                if (prev.width, prev.height, prev.fps, prev_hidpi)
+                                    != (aligned_w, aligned_h, target_fps, hidpi)
+                                {
+                                    virtual_resize_rollback.arm(
+                                        current.display,
+                                        prev.width,
+                                        prev.height,
+                                        prev.fps,
+                                        prev_hidpi,
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "Virtual display auto-fit resize failed for display {} ({aligned_w}x{aligned_h}@{target_fps}): {err}; degrading to stream scaling",
+                                current.display
+                            );
+                            resize_kind = Some("stream-in-place");
+                        }
+                    }
                 } else {
                     // Never mutate the user's physical Mac monitor; reconfigure SCStream in-place.
-                    auto_fit_kind = Some("physical-stream-in-place");
+                    resize_kind = Some("physical-stream-in-place");
                 }
                 (
                     target,
@@ -483,6 +573,7 @@ impl Host {
             // Quartz rejected the virtual desktop mode change; fall back to stream-mode
             // so the client still receives the requested resolution & FPS cleanly.
             used_desktop_mode = false;
+            resize_kind = Some("stream-in-place");
             match self.sessions.stream_mode(certificate, channel, id, target) {
                 Some(Ok(fallback_update)) => result = fallback_update.wait(),
                 Some(Err(failure)) => result = Err(failure),
@@ -526,8 +617,9 @@ impl Host {
                         Some(target.fps),
                     );
                 }
+                virtual_resize_rollback.disarm();
                 let (status, mut response) = render(&inventory, current, desktop);
-                if let Some(kind) = auto_fit_kind {
+                if let Some(kind) = resize_kind {
                     response["resizeKind"] = json!(kind);
                 }
                 Ok((status, response))

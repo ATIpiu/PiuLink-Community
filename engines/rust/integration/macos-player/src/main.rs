@@ -14,7 +14,7 @@ use piulink_macos_player::{
         classify_display_switch_response, AutoFitStreamRequest, DisplayResponseDisposition,
         DisplayTabItem, IpcBridge, IpcCommand, TelemetryMessage,
     },
-    keymap::{detect_hotkey, mac_keycode_to_moonlight_vk, PlayerHotkey},
+    keymap::{mac_keycode_to_moonlight_vk, HotkeyKeyDecision, LocalHotkeyTracker, PlayerHotkey},
     native::{
         poll_gamepads, probe_native_capabilities, NativeWindow, EV_CLOSE, EV_FOCUS_LOST, EV_KEY,
         EV_MOUSE_ABS, EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_RESIZED, EV_SCROLL, EV_SELECT_DISPLAY,
@@ -353,6 +353,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
     let mut view_only = false;
     let mut viewport_zoom = ViewportZoom::default();
     let mut held_keys: std::collections::HashSet<i16> = std::collections::HashSet::new();
+    let mut local_hotkeys = LocalHotkeyTracker::default();
     let mut held_mouse_buttons: std::collections::HashSet<i8> = std::collections::HashSet::new();
     let mut last_fps_tick = Instant::now();
     let mut last_fps_frames = 0u64;
@@ -514,7 +515,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                             request_id,
                             true,
                         );
-                        if disposition == DisplayResponseDisposition::IgnoreStale {
+                        if disposition != DisplayResponseDisposition::ApplyClearPending {
                             continue;
                         }
                         if let Some(rid) = request_id {
@@ -673,6 +674,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                 match ev.kind {
                     EV_CLOSE => quit = true,
                     EV_FOCUS_LOST => {
+                        local_hotkeys.clear();
                         for vk in held_keys.drain() {
                             session::send_keyboard_input(vk, 0x04i8, 0, 0);
                         }
@@ -684,8 +686,9 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                         let keycode = ev.a as u16;
                         let is_down = ev.b != 0;
                         let mods = ev.c;
-                        if is_down {
-                            if let Some(hk) = detect_hotkey(keycode, mods) {
+                        let is_repeat = ev.d != 0;
+                        match local_hotkeys.on_key_event(keycode, is_down, mods, is_repeat) {
+                            HotkeyKeyDecision::Trigger(hk) => {
                                 match hk {
                                     PlayerHotkey::Quit => quit = true,
                                     PlayerHotkey::ToggleStats => {
@@ -741,6 +744,8 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                                 }
                                 continue;
                             }
+                            HotkeyKeyDecision::Swallow => continue,
+                            HotkeyKeyDecision::Forward => {}
                         }
                         if let Some(vk) = mac_keycode_to_moonlight_vk(keycode) {
                             if is_down {

@@ -186,8 +186,7 @@ struct PLWindowHandle {
     int32_t ev_tail;
     int32_t width;
     int32_t height;
-    _Atomic int32_t video_width;
-    _Atomic int32_t video_height;
+    _Atomic uint64_t video_dims;
     _Atomic int32_t zoom_percent;
     int32_t cursor_shape;
     bool desktop_mouse_mode;
@@ -206,6 +205,16 @@ struct PLWindowHandle {
     _Atomic(CVPixelBufferRef) pending_pb;
     uint64_t resize_debounce_gen;
 };
+
+static inline uint64_t pl_pack_video_dims(int32_t w, int32_t h) {
+    return ((uint64_t)(uint32_t)w << 32) | (uint64_t)(uint32_t)h;
+}
+
+static inline void pl_load_video_dims(PLWindowHandle *h, int32_t *out_w, int32_t *out_h) {
+    uint64_t packed = h ? atomic_load_explicit(&h->video_dims, memory_order_acquire) : 0;
+    *out_w = (int32_t)(uint32_t)(packed >> 32);
+    *out_h = (int32_t)(uint32_t)(packed & 0xFFFFFFFFu);
+}
 
 static double pl_window_zoom_scale(PLWindowHandle *h) {
     int32_t pct = h ? atomic_load_explicit(&h->zoom_percent, memory_order_acquire) : 100;
@@ -1621,7 +1630,9 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     BOOL hasShift = (flags & NSEventModifierFlagShift) != 0;
     // Handle macOS-native Ctrl+Cmd+F fullscreen toggle cleanly without an AppKit beep.
     if (event.keyCode == 0x03 && hasCtrl && hasCmd && !hasOpt && !hasShift) {
-        [self keyDown:event];
+        if (!event.isARepeat) {
+            [self keyDown:event];
+        }
         return YES;
     }
     return [super performKeyEquivalent:event];
@@ -1631,12 +1642,23 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     if (self.owner) {
         self.owner->ungrab_chord_tainted = true;
     }
+    NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    BOOL hasCtrl = (flags & NSEventModifierFlagControl) != 0;
+    BOOL hasCmd = (flags & NSEventModifierFlagCommand) != 0;
+    BOOL hasOpt = (flags & NSEventModifierFlagOption) != 0;
+    BOOL hasShift = (flags & NSEventModifierFlagShift) != 0;
+    BOOL isFullscreenChord = event.keyCode == 0x03 &&
+        ((hasCtrl && hasCmd && !hasOpt && !hasShift) ||
+         (hasCtrl && hasOpt && hasShift && !hasCmd));
+    if (isFullscreenChord && event.isARepeat) {
+        return;
+    }
     PLWindowEvent ev = {
         PL_EV_KEY,
         (int32_t)event.keyCode,
         1,
         pl_modifiers_from_flags(event.modifierFlags),
-        0
+        event.isARepeat ? 1 : 0
     };
     pl_push_event(self.owner, ev);
 }
@@ -1745,12 +1767,10 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
     }
 }
 
-- (NSRect)videoContentRect {
+- (NSRect)videoContentRectForWidth:(int32_t)raw_vw height:(int32_t)raw_vh {
     NSRect b = self.bounds;
     double bw = b.size.width > 1.0 ? b.size.width : 1.0;
     double bh = b.size.height > 1.0 ? b.size.height : 1.0;
-    int32_t raw_vw = self.owner ? atomic_load_explicit(&self.owner->video_width, memory_order_acquire) : 0;
-    int32_t raw_vh = self.owner ? atomic_load_explicit(&self.owner->video_height, memory_order_acquire) : 0;
     double vw = raw_vw > 0 ? (double)raw_vw : bw;
     double vh = raw_vh > 0 ? (double)raw_vh : bh;
     double zoom = pl_window_zoom_scale(self.owner);
@@ -1762,6 +1782,13 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
     double rx = (bw - rw) * 0.5;
     double ry = (bh - rh) * 0.5;
     return NSMakeRect(rx, ry, rw, rh);
+}
+
+- (NSRect)videoContentRect {
+    int32_t raw_vw = 0;
+    int32_t raw_vh = 0;
+    pl_load_video_dims(self.owner, &raw_vw, &raw_vh);
+    return [self videoContentRectForWidth:raw_vw height:raw_vh];
 }
 
 - (void)emitMouseMove:(NSEvent *)event {
@@ -1790,15 +1817,16 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
             }
         }
         [pl_cursor_for_shape(self.owner->cursor_shape) set];
-        NSRect vr = [self videoContentRect];
+        int32_t loaded_vw = 0;
+        int32_t loaded_vh = 0;
+        pl_load_video_dims(self.owner, &loaded_vw, &loaded_vh);
+        NSRect vr = [self videoContentRectForWidth:loaded_vw height:loaded_vh];
         double nx = (loc.x - vr.origin.x) / vr.size.width;
         double ny = 1.0 - ((loc.y - vr.origin.y) / vr.size.height);
         if (nx < 0.0) nx = 0.0;
         if (nx > 1.0) nx = 1.0;
         if (ny < 0.0) ny = 0.0;
         if (ny > 1.0) ny = 1.0;
-        int32_t loaded_vw = atomic_load_explicit(&self.owner->video_width, memory_order_acquire);
-        int32_t loaded_vh = atomic_load_explicit(&self.owner->video_height, memory_order_acquire);
         int32_t ref_w = loaded_vw > 0 ? loaded_vw : (int32_t)vr.size.width;
         int32_t ref_h = loaded_vh > 0 ? loaded_vh : (int32_t)vr.size.height;
         int32_t x = (int32_t)llround(nx * (double)(ref_w - 1));
@@ -1919,8 +1947,7 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         pthread_mutex_init(&h->lock, NULL);
         h->width = width > 0 ? width : 1280;
         h->height = height > 0 ? height : 720;
-        atomic_init(&h->video_width, h->width);
-        atomic_init(&h->video_height, h->height);
+        atomic_init(&h->video_dims, pl_pack_video_dims(h->width, h->height));
         atomic_init(&h->zoom_percent, 100);
         h->last_flags = (uint32_t)([NSEvent modifierFlags] & NSEventModifierFlagCapsLock);
         h->cursor_shape = 0;
@@ -2066,12 +2093,6 @@ static void pl_vt_detach_window_locked(PLWindowHandle *h);
 
 void pl_window_present_pixelbuffer(PLWindowHandle *h, CVPixelBufferRef pb) {
     if (!h || !h->view || !pb) return;
-    int32_t pw = (int32_t)CVPixelBufferGetWidth(pb);
-    int32_t ph = (int32_t)CVPixelBufferGetHeight(pb);
-    if (pw > 0 && ph > 0) {
-        atomic_store_explicit(&h->video_width, pw, memory_order_release);
-        atomic_store_explicit(&h->video_height, ph, memory_order_release);
-    }
     // CVID-5: Coalesce pending main-queue presentations so main-thread stalls
     // keep only the newest frame instead of exhausting the CVPixelBuffer pool.
     CVPixelBufferRetain(pb);
@@ -2089,15 +2110,25 @@ void pl_window_present_pixelbuffer(PLWindowHandle *h, CVPixelBufferRef pb) {
         @autoreleasepool {
             // Drain the coalesced slot safely via local pointers captured before destroy
             pthread_mutex_lock(&g_vt_window_mu);
-            if (!view.owner) {
+            PLWindowHandle *owner = view.owner;
+            if (!owner) {
                 pthread_mutex_unlock(&g_vt_window_mu);
                 return;
             }
             CVPixelBufferRef latest = atomic_exchange_explicit(pending_slot, NULL, memory_order_acq_rel);
             atomic_store_explicit(pending_flag, false, memory_order_release);
+            IOSurfaceRef surface = latest ? CVPixelBufferGetIOSurface(latest) : NULL;
+            int32_t pw = 0;
+            int32_t ph = 0;
+            if (surface) {
+                pw = (int32_t)CVPixelBufferGetWidth(latest);
+                ph = (int32_t)CVPixelBufferGetHeight(latest);
+                if (pw > 0 && ph > 0) {
+                    atomic_store_explicit(&owner->video_dims, pl_pack_video_dims(pw, ph), memory_order_release);
+                }
+            }
             pthread_mutex_unlock(&g_vt_window_mu);
             if (latest) {
-                IOSurfaceRef surface = CVPixelBufferGetIOSurface(latest);
                 if (surface) {
                     OSType pixFmt = CVPixelBufferGetPixelFormatType(latest);
                     BOOL wantsEdr = (pixFmt != kCVPixelFormatType_32BGRA);
@@ -2105,7 +2136,9 @@ void pl_window_present_pixelbuffer(PLWindowHandle *h, CVPixelBufferRef pb) {
                     [CATransaction setDisableActions:YES];
                     CALayer *targetLayer = view.videoLayer ?: view.layer;
                     if (view.videoLayer) {
-                        view.videoLayer.frame = [view videoContentRect];
+                        view.videoLayer.frame = (pw > 0 && ph > 0)
+                            ? [view videoContentRectForWidth:pw height:ph]
+                            : [view videoContentRect];
                     }
                     if ([targetLayer respondsToSelector:@selector(setWantsExtendedDynamicRangeContent:)]) {
                         [(id)targetLayer setValue:@(wantsEdr) forKey:@"wantsExtendedDynamicRangeContent"];
