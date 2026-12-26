@@ -2,17 +2,17 @@
   "version": 1,
   "items": [
     {
-      "id": "release-0.7.9",
-      "title": "PiuLink v0.7.9 已发布（三端播放器画布缩放与指针映射、Windows 全屏/HUD 修复、macOS 原生全屏与修饰键修复、多屏热切与全仓审计加固）",
-      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.9：Windows、macOS 与 Linux 桌面播放器新增 100%–200% 画布缩放及缩放态精准指针映射；修复 Windows 全屏误触提示与 HUD 左侧边缘裁切问题；macOS 播放器支持原生 Ctrl+Cmd+F 全屏并修复 Caps Lock 与修饰键状态同步；加固三端多屏热切 requestId 绑定与状态收敛（B361），并完成 CLI/MCP/QoS/CNG/日志脱敏/Trace/Android Host 全仓审计修复（B360）。iOS、HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
+      "id": "release-0.7.10",
+      "title": "PiuLink v0.7.10 已发布（Intel QSV 零拷贝硬件编码、事件驱动 Windows Host、macOS HiDPI 远程缩放与 Caps Lock 输入法切换、Windows 虚拟屏检测与设置界面精简）",
+      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.10：Windows Host 新增原生 Intel QSV（oneVPL）D3D11 零拷贝硬件编码与事件驱动串流主循环，并合并社区 PR #77 修正虚拟显示驱动误判、精简本机被控与设备自查界面及去重 WiX 防火墙规则；Windows 播放器新增 macOS HiDPI 远程缩放控制并优化 HUD 与引导栏防遮挡；macOS Host 升级 ~218 PPI 虚拟屏 HiDPI 远程缩放并新增主线程安全 Caps Lock 输入法切换与左右修饰键事件；Linux 播放器优化 HUD 与引导栏自适应排版；Android 端新增输入法与底部快捷栏防遮挡边缘钳位；全端同步加固诊断与 MCP 敏感信息脱敏。iOS、HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.7.9 Released (Desktop Viewport Zoom & Pointer Mapping, Windows Fullscreen/HUD Fixes, macOS Native Fullscreen & Modifier Fixes, Multi-Display & Audit Hardening)",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.9: adds 100%–200% viewport zoom with accurate pointer mapping across Windows, macOS, and Linux desktop players; fixes Windows fullscreen spurious toast and HUD left-edge clipping; adds native Ctrl+Cmd+F fullscreen and Caps Lock/modifier state fixes on macOS; hardens three-platform multi-display hot-switch requestId binding and state convergence (B361); and lands comprehensive audit fixes across CLI, MCP, QoS probing, Windows CNG keys, UTF-8 log redaction, tracing, and Android Host (B360). iOS, HarmonyOS, and macOS x64 are not rebuilt in this minor release."
+          "title": "PiuLink v0.7.10 Released (Intel QSV Zero-Copy Encoding, Event-Driven Windows Host, macOS HiDPI Scaling & Caps Lock IME, Windows VDD & UI Cleanup)",
+          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.10: Windows Host adds native Intel QSV (oneVPL) zero-copy D3D11 hardware encoding and an event-driven stream loop, and merges community PR #77 fixing virtual display detection, streamlining Host & Self-Check UI, and deduplicating WiX firewall rules; Windows Player adds macOS HiDPI remote display scaling and HUD/guide overlap fixes; macOS Host upgrades ~218 PPI HiDPI virtual display scaling and adds main-thread-safe Caps Lock input source switching with left/right modifier events; Linux Player improves adaptive HUD and guide banner wrapping; Android adds IME/shortcut-bar edge control clamping; and diagnostics/MCP redaction is hardened across platforms. iOS, HarmonyOS, and macOS x64 are not rebuilt in this minor release."
         },
         "zh-TW": {
-          "title": "PiuLink v0.7.9 已發布（三端播放器畫布縮放與指標映射、Windows 全螢幕/HUD 修復、macOS 原生全螢幕與修飾鍵修復、多螢幕熱切與全倉審計加固）",
-          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.9：Windows、macOS 與 Linux 桌面播放器新增 100%–200% 畫布縮放及縮放態精準指標映射；修復 Windows 全螢幕誤觸提示與 HUD 左側邊緣裁切問題；macOS 播放器支援原生 Ctrl+Cmd+F 全螢幕並修復 Caps Lock 與修飾鍵狀態同步；加固三端多螢幕熱切 requestId 綁定與狀態收斂（B361），並完成 CLI/MCP/QoS/CNG/日誌脫敏/Trace/Android Host 全倉審計修復（B360）。iOS、HarmonyOS 與 macOS x64 本次小版本暫未重新建置。"
+          "title": "PiuLink v0.7.10 已發布（Intel QSV 零拷貝硬體編碼、事件驅動 Windows Host、macOS HiDPI 遠端縮放與 Caps Lock 輸入法切換、Windows 虛擬螢幕偵測與設定介面精簡）",
+          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.10：Windows Host 新增原生 Intel QSV（oneVPL）D3D11 零拷貝硬體編碼與事件驅動串流主迴圈，並合併社群 PR #77 修正虛擬顯示驅動誤判、精簡本機被控與裝置自查介面及去重 WiX 防火牆規則；Windows 播放器新增 macOS HiDPI 遠端縮放控制並最佳化 HUD 與引導列防遮擋；macOS Host 升級 ~218 PPI 虛擬螢幕 HiDPI 遠端縮放並新增主執行緒安全 Caps Lock 輸入法切換與左右修飾鍵事件；Linux 播放器最佳化 HUD 與引導列自適應排版；Android 端新增輸入法與底部快捷列防遮擋邊緣鉗位；全端同步加固診斷與 MCP 敏感資訊脫敏。iOS、HarmonyOS 與 macOS x64 本次小版本暫未重新建置。"
         }
       }
     }
