@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -234,7 +235,7 @@ func TestServeHTTPWithGracefulShutdownFlushesUsageStats(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- serveHTTPWithGracefulShutdown(ctx, server, ln, stats, 5*time.Second)
+		done <- serveHTTPWithGracefulShutdown(ctx, server, ln, stats, 5*time.Second, nil, nil)
 	}()
 
 	reqDone := make(chan int, 1)
@@ -273,5 +274,62 @@ func TestServeHTTPWithGracefulShutdownFlushesUsageStats(t *testing.T) {
 	day := time.Now().UTC().Format("2006-01-02")
 	if rec, ok := records[day]; !ok || rec.ActiveHosts != 1 {
 		t.Fatalf("expected flushed usage record with ActiveHosts=1, got %+v", records)
+	}
+}
+
+func TestServeHTTPWithGracefulShutdownWaitsForBackgroundGoroutinesBeforeFlush(t *testing.T) {
+	dir := t.TempDir()
+	statsPath := filepath.Join(dir, "usage-daily.jsonl")
+	stats := newUsageStatsTracker(statsPath, "test-node-bg")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	bgCtx, cancelBg := context.WithCancel(ctx)
+	server := &http.Server{Handler: http.NewServeMux()}
+
+	bgStarted := make(chan struct{})
+	releaseBg := make(chan struct{})
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		close(bgStarted)
+		<-bgCtx.Done()
+		<-releaseBg
+		stats.RecordPunchOutcome(punchAuditRecord{Outcome: "host_never_joined"}, time.Now().UTC())
+	}()
+
+	<-bgStarted
+	done := make(chan error, 1)
+	go func() {
+		done <- serveHTTPWithGracefulShutdown(ctx, server, ln, stats, 5*time.Second, cancelBg, &bgWG)
+	}()
+
+	// Trigger graceful shutdown; HTTP server drains immediately, but shutdown
+	// must wait for the tracked background goroutine before calling Flush.
+	cancel()
+	select {
+	case err := <-done:
+		t.Fatalf("shutdown returned before background goroutine finished (err=%v)", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	close(releaseBg)
+	if err := <-done; err != nil {
+		t.Fatalf("graceful shutdown returned error: %v", err)
+	}
+
+	records, err := loadUsageDailyRecords(statsPath)
+	if err != nil {
+		t.Fatalf("expected usage stats flushed after background goroutine exit: %v", err)
+	}
+	day := time.Now().UTC().Format("2006-01-02")
+	rec, ok := records[day]
+	if !ok || rec.PunchTotal != 1 || rec.PunchExpired != 1 {
+		t.Fatalf("expected background goroutine stats included in final flush, got %+v", records)
 	}
 }

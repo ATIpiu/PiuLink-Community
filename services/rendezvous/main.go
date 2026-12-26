@@ -398,14 +398,19 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	bgCtx, cancelBg := context.WithCancel(ctx)
+	defer cancelBg()
 
 	d := &directory{rooms: make(map[string]entry), webRooms: make(map[string]*webRoom), now: time.Now}
+	var bgWG sync.WaitGroup
+	bgWG.Add(2)
 	go func() {
+		defer bgWG.Done()
 		ticker := time.NewTicker(lease)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-bgCtx.Done():
 				return
 			case now := <-ticker.C:
 				d.pruneExpired(now)
@@ -413,11 +418,12 @@ func main() {
 		}
 	}()
 	go func() {
+		defer bgWG.Done()
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-bgCtx.Done():
 				return
 			case now := <-ticker.C:
 				punches.PruneExpired(now)
@@ -434,12 +440,20 @@ func main() {
 		MaxHeaderBytes:    4096,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
-	if err := serveHTTPWithGracefulShutdown(ctx, server, nil, defaultUsageStats, 10*time.Second); err != nil {
+	if err := serveHTTPWithGracefulShutdown(ctx, server, nil, defaultUsageStats, 10*time.Second, cancelBg, &bgWG); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func serveHTTPWithGracefulShutdown(ctx context.Context, server *http.Server, ln net.Listener, stats *usageStatsTracker, shutdownTimeout time.Duration) error {
+func serveHTTPWithGracefulShutdown(ctx context.Context, server *http.Server, ln net.Listener, stats *usageStatsTracker, shutdownTimeout time.Duration, cancelBg context.CancelFunc, bgWG *sync.WaitGroup) error {
+	waitBg := func() {
+		if cancelBg != nil {
+			cancelBg()
+		}
+		if bgWG != nil {
+			bgWG.Wait()
+		}
+	}
 	errCh := make(chan error, 1)
 	go func() {
 		var err error
@@ -457,6 +471,7 @@ func serveHTTPWithGracefulShutdown(ctx context.Context, server *http.Server, ln 
 
 	select {
 	case err := <-errCh:
+		waitBg()
 		stats.Flush(time.Now())
 		return err
 	case <-ctx.Done():
@@ -470,6 +485,7 @@ func serveHTTPWithGracefulShutdown(ctx context.Context, server *http.Server, ln 
 			_ = server.Close()
 		}
 		serveErr := <-errCh
+		waitBg()
 		stats.Flush(time.Now())
 		if shutdownErr != nil {
 			return shutdownErr

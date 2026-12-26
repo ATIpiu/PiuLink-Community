@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -212,5 +213,195 @@ func TestUsageStatsSameDayRestartPreservesUVAndCapped(t *testing.T) {
 	}
 	if nextRec.Capped || nextRec.Restarts != 0 {
 		t.Fatalf("expected next day Capped=false and Restarts=0, got %+v", nextRec)
+	}
+}
+
+func TestUsageStatsCappedTransitionMarksDirtyAndFlushes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "usage-daily.jsonl")
+	base := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	tracker := newUsageStatsTracker(path, "node-cap")
+	tracker.maxSetEntries = 1
+	tracker.RecordPublish("host-1", 2, base)
+	tracker.Flush(base)
+
+	records, err := loadUsageDailyRecords(path)
+	if err != nil {
+		t.Fatalf("load usage records after first flush: %v", err)
+	}
+	if records["2026-12-25"].Capped {
+		t.Fatalf("expected Capped=false before cap hit, got %+v", records["2026-12-25"])
+	}
+
+	// Hit cap with the same onlineHosts so only capped transitions false -> true.
+	tracker.RecordPublish("host-2", 2, base.Add(time.Minute))
+	if !tracker.capped || !tracker.dirty {
+		t.Fatalf("expected capped=true and dirty=true on cap transition, got capped=%v dirty=%v", tracker.capped, tracker.dirty)
+	}
+	tracker.MaybeFlush(base.Add(defaultUsageFlushInterval + time.Minute))
+	if tracker.dirty {
+		t.Fatalf("expected dirty=false after MaybeFlush")
+	}
+
+	records, err = loadUsageDailyRecords(path)
+	if err != nil {
+		t.Fatalf("load usage records after cap flush: %v", err)
+	}
+	if !records["2026-12-25"].Capped {
+		t.Fatalf("expected Capped=true flushed to disk, got %+v", records["2026-12-25"])
+	}
+
+	// Subsequent cap hits after capped is already true should not re-dirty.
+	tracker.RecordPublish("host-3", 2, base.Add(defaultUsageFlushInterval+2*time.Minute))
+	if tracker.dirty {
+		t.Fatalf("expected repeated cap hit while already capped not to re-dirty")
+	}
+}
+
+func TestUsageStatsOutOfOrderAcrossUTCMidnight(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "usage-daily.jsonl")
+	tracker := newUsageStatsTracker(path, "node-ooo")
+
+	day1Late := time.Date(2026, 12, 24, 23, 59, 59, 0, time.UTC)
+	day2Early := time.Date(2026, 12, 25, 0, 0, 1, 0, time.UTC)
+	day2Later := time.Date(2026, 12, 25, 0, 0, 5, 0, time.UTC)
+
+	tracker.RecordPublish("host-d1-a", 4, day1Late)
+	tracker.RecordPublish("host-d1-b", 4, day1Late)
+	tracker.RecordPunchOutcome(punchAuditRecord{Outcome: "ok"}, day1Late)
+	tracker.RecordPunchOutcome(punchAuditRecord{Outcome: "ok"}, day1Late)
+
+	// Cross UTC midnight to day 2; day 1 is flushed and day 2 becomes active.
+	tracker.RecordPublish("host-d2-a", 2, day2Early)
+	tracker.RecordPunchOutcome(punchAuditRecord{Outcome: "ok"}, day2Early)
+
+	// Out-of-order events carrying day 1 timestamps arrive after day 2 started.
+	tracker.RecordPunchOutcome(punchAuditRecord{Outcome: "failed"}, day1Late)
+	tracker.RecordOnlineHosts(3, day1Late)
+	tracker.MaybeFlush(day1Late)
+	tracker.Flush(day1Late)
+
+	// Further day 2 activity and final flush.
+	tracker.RecordPunchOutcome(punchAuditRecord{Outcome: "cancelled"}, day2Later)
+	tracker.Flush(day2Later)
+
+	records, err := loadUsageDailyRecords(path)
+	if err != nil {
+		t.Fatalf("load usage records: %v", err)
+	}
+	r1 := records["2026-12-24"]
+	if r1.ActiveHosts != 2 || r1.PeakOnlineHosts != 4 || r1.PunchTotal != 2 || r1.PunchOK != 2 || r1.PunchFailed != 0 {
+		t.Fatalf("day 1 record corrupted by out-of-order event: %+v", r1)
+	}
+	r2 := records["2026-12-25"]
+	if r2.ActiveHosts != 1 || r2.PeakOnlineHosts != 3 || r2.PunchTotal != 3 || r2.PunchOK != 1 || r2.PunchFailed != 1 || r2.PunchCancelled != 1 {
+		t.Fatalf("day 2 record lost baseline or miscounted: %+v", r2)
+	}
+	if sum := r2.PunchOK + r2.PunchFailed + r2.PunchCancelled + r2.PunchExpired + r2.PunchOther; sum > r2.PunchTotal {
+		t.Fatalf("sub-buckets (%d) exceed PunchTotal (%d): %+v", sum, r2.PunchTotal, r2)
+	}
+
+	// Also verify mergeUsageDailyRecord never lets sub-buckets exceed PunchTotal.
+	merged := mergeUsageDailyRecord(
+		usageDailyRecord{Day: "2026-12-24", PunchTotal: 10, PunchOK: 10},
+		usageDailyRecord{Day: "2026-12-24", PunchTotal: 1, PunchFailed: 1},
+	)
+	if merged.PunchTotal != 11 || merged.PunchOK != 10 || merged.PunchFailed != 1 {
+		t.Fatalf("expected merged PunchTotal >= sub-bucket sum (11), got %+v", merged)
+	}
+}
+
+func TestUsageStatsTransientReadErrorPreservesHistory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "usage-daily.jsonl")
+	today := time.Now().UTC()
+	todayDay := today.Format("2006-01-02")
+	yesterday := today.AddDate(0, 0, -1)
+	yesterdayDay := yesterday.Format("2006-01-02")
+
+	// Seed persisted history with yesterday + today.
+	seed := newUsageStatsTracker(path, "node-io")
+	seed.RecordPublish("hist-host-1", 5, yesterday)
+	seed.RecordPunchOutcome(punchAuditRecord{Outcome: "ok"}, yesterday)
+	seed.RecordPublish("today-host-1", 3, today)
+	seed.RecordPunchOutcome(punchAuditRecord{Outcome: "ok"}, today)
+	seed.Flush(today)
+
+	// Simulate a restarted tracker whose flush hits a transient read I/O error.
+	t1 := newUsageStatsTracker(path, "node-io")
+	transientErr := errors.New("simulated transient EIO")
+	t1.loadRecords = func(string) (map[string]usageDailyRecord, error) {
+		return nil, transientErr
+	}
+	t1.RecordPublish("today-host-2", 4, today)
+	t1.RecordPunchOutcome(punchAuditRecord{Outcome: "failed"}, today)
+	t1.Flush(today)
+
+	// Flush must have aborted without clearing dirty or wiping yesterday's history.
+	if !t1.dirty {
+		t.Fatalf("expected dirty=true to remain set after transient read error")
+	}
+	onDisk, err := loadUsageDailyRecords(path)
+	if err != nil {
+		t.Fatalf("read persisted history after failed flush: %v", err)
+	}
+	if onDisk[yesterdayDay].ActiveHosts != 1 || onDisk[yesterdayDay].PunchTotal != 1 {
+		t.Fatalf("yesterday history was overwritten on transient read error: %+v", onDisk)
+	}
+	if onDisk[todayDay].PunchTotal != 1 {
+		t.Fatalf("expected today record unchanged on disk during transient error, got %+v", onDisk[todayDay])
+	}
+
+	// Once the transient read error clears, the next flush preserves history and persists new counts.
+	t1.loadRecords = nil
+	t1.Flush(today)
+	if t1.dirty {
+		t.Fatalf("expected dirty=false after successful recovery flush")
+	}
+	onDisk, err = loadUsageDailyRecords(path)
+	if err != nil {
+		t.Fatalf("read persisted history after recovery flush: %v", err)
+	}
+	if onDisk[yesterdayDay].ActiveHosts != 1 || onDisk[yesterdayDay].PunchTotal != 1 {
+		t.Fatalf("yesterday history missing after recovery flush: %+v", onDisk)
+	}
+	if onDisk[todayDay].PunchTotal != 2 || onDisk[todayDay].PunchOK != 1 || onDisk[todayDay].PunchFailed != 1 || onDisk[todayDay].Restarts != 1 {
+		t.Fatalf("unexpected today record after recovery flush: %+v", onDisk[todayDay])
+	}
+
+	// Also verify a transient read error during startup seed recovers on first readable flush.
+	t2 := &usageStatsTracker{
+		path:          path,
+		node:          "node-io",
+		retentionDays: defaultUsageRetentionDays,
+		flushInterval: defaultUsageFlushInterval,
+		maxSetEntries: defaultUsageMaxSetEntries,
+		now:           func() time.Time { return today },
+		loadRecords: func(string) (map[string]usageDailyRecord, error) {
+			return nil, transientErr
+		},
+		hostSet:      make(map[uint64]struct{}),
+		resolveRooms: make(map[uint64]struct{}),
+		punchRooms:   make(map[uint64]struct{}),
+		clientPrefix: make(map[uint64]struct{}),
+	}
+	t2.rotateLocked(today, false)
+	t2.seedDay = t2.day
+	t2.seedRestartCountLocked()
+	if t2.seededToday {
+		t.Fatalf("expected seededToday=false when startup seed hits transient read error")
+	}
+	t2.RecordPunchOutcome(punchAuditRecord{Outcome: "cancelled"}, today)
+	t2.loadRecords = nil
+	t2.Flush(today)
+
+	onDisk, err = loadUsageDailyRecords(path)
+	if err != nil {
+		t.Fatalf("read persisted history after startup-seed recovery: %v", err)
+	}
+	if onDisk[todayDay].Restarts != 2 || onDisk[todayDay].PunchTotal != 3 || onDisk[todayDay].PunchOK != 1 || onDisk[todayDay].PunchFailed != 1 || onDisk[todayDay].PunchCancelled != 1 {
+		t.Fatalf("expected startup seed to recover on first readable flush, got %+v", onDisk[todayDay])
 	}
 }

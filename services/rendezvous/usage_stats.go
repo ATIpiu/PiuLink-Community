@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -47,11 +48,14 @@ type usageStatsTracker struct {
 	flushInterval time.Duration
 	maxSetEntries int
 	now           func() time.Time
+	loadRecords   func(string) (map[string]usageDailyRecord, error)
 
 	day                string
+	seedDay            string
 	salt               [32]byte
 	lastFlush          time.Time
 	dirty              bool
+	hasActivity        bool
 	capped             bool
 	restarts           int
 	baseActiveHosts    int
@@ -116,48 +120,66 @@ func newUsageStatsTracker(path, node string) *usageStatsTracker {
 		clientPrefix:  make(map[uint64]struct{}),
 	}
 	t.rotateLocked(t.now().UTC(), false)
+	t.seedDay = t.day
 	t.seedRestartCountLocked()
 	return t
+}
+
+func (t *usageStatsTracker) loadRecordsLocked() (map[string]usageDailyRecord, error) {
+	if t.loadRecords != nil {
+		return t.loadRecords(t.path)
+	}
+	return loadUsageDailyRecords(t.path)
+}
+
+func (t *usageStatsTracker) applyRestartSeedLocked(prev usageDailyRecord) {
+	t.restarts = prev.Restarts + 1
+	// Keep today's peak, cumulative punch counts, capped flag, and persisted UV
+	// lower bounds so a same-day restart does not overwrite or zero them.
+	// UV hash sets intentionally stay empty because raw IDs are never persisted.
+	if prev.ActiveHosts > t.baseActiveHosts {
+		t.baseActiveHosts = prev.ActiveHosts
+	}
+	if prev.ActiveResolveRooms > t.baseResolveRooms {
+		t.baseResolveRooms = prev.ActiveResolveRooms
+	}
+	if prev.ActivePunchRooms > t.basePunchRooms {
+		t.basePunchRooms = prev.ActivePunchRooms
+	}
+	if prev.ActiveClientPrefixes > t.baseClientPrefixes {
+		t.baseClientPrefixes = prev.ActiveClientPrefixes
+	}
+	if prev.Capped {
+		t.capped = true
+	}
+	if prev.PeakOnlineHosts > t.peakOnline {
+		t.peakOnline = prev.PeakOnlineHosts
+	}
+	t.punchTotal += prev.PunchTotal
+	t.punchOK += prev.PunchOK
+	t.punchFailed += prev.PunchFailed
+	t.punchCancel += prev.PunchCancelled
+	t.punchExpired += prev.PunchExpired
+	t.punchOther += prev.PunchOther
+	t.hasActivity = true
 }
 
 func (t *usageStatsTracker) seedRestartCountLocked() {
 	if t.path == "" || t.seededToday {
 		return
 	}
-	t.seededToday = true
-	records, err := loadUsageDailyRecords(t.path)
+	records, err := t.loadRecordsLocked()
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			t.seededToday = true
+		} else {
+			log.Printf("usage_stats seed read error (%s): %v", t.path, err)
+		}
 		return
 	}
+	t.seededToday = true
 	if prev, ok := records[t.day]; ok {
-		t.restarts = prev.Restarts + 1
-		// Keep today's peak, cumulative punch counts, capped flag, and persisted UV
-		// lower bounds so a same-day restart does not overwrite or zero them.
-		// UV hash sets intentionally stay empty because raw IDs are never persisted.
-		if prev.ActiveHosts > t.baseActiveHosts {
-			t.baseActiveHosts = prev.ActiveHosts
-		}
-		if prev.ActiveResolveRooms > t.baseResolveRooms {
-			t.baseResolveRooms = prev.ActiveResolveRooms
-		}
-		if prev.ActivePunchRooms > t.basePunchRooms {
-			t.basePunchRooms = prev.ActivePunchRooms
-		}
-		if prev.ActiveClientPrefixes > t.baseClientPrefixes {
-			t.baseClientPrefixes = prev.ActiveClientPrefixes
-		}
-		if prev.Capped {
-			t.capped = true
-		}
-		if prev.PeakOnlineHosts > t.peakOnline {
-			t.peakOnline = prev.PeakOnlineHosts
-		}
-		t.punchTotal = prev.PunchTotal
-		t.punchOK = prev.PunchOK
-		t.punchFailed = prev.PunchFailed
-		t.punchCancel = prev.PunchCancelled
-		t.punchExpired = prev.PunchExpired
-		t.punchOther = prev.PunchOther
+		t.applyRestartSeedLocked(prev)
 		t.dirty = true
 	}
 }
@@ -165,6 +187,12 @@ func (t *usageStatsTracker) seedRestartCountLocked() {
 func (t *usageStatsTracker) rotateLocked(now time.Time, flushPrev bool) {
 	day := now.UTC().Format("2006-01-02")
 	if t.day == day {
+		return
+	}
+	// Once the current day has recorded activity (or rolled forward), ignore
+	// out-of-order timestamps from an earlier UTC day so we never flush/reset
+	// the newer day or overwrite the older day without its baseline.
+	if t.day != "" && day < t.day && t.hasActivity {
 		return
 	}
 	if flushPrev && t.day != "" && t.dirty {
@@ -193,6 +221,9 @@ func (t *usageStatsTracker) rotateLocked(now time.Time, flushPrev bool) {
 	t.restarts = 0
 	t.dirty = false
 	t.lastFlush = now.UTC()
+	if flushPrev {
+		t.hasActivity = true
+	}
 }
 
 func (t *usageStatsTracker) hashKeyLocked(kind, value string) uint64 {
@@ -218,7 +249,10 @@ func (t *usageStatsTracker) addUniqueLocked(set map[uint64]struct{}, kind, value
 		limit = defaultUsageMaxSetEntries
 	}
 	if len(set) >= limit {
-		t.capped = true
+		if !t.capped {
+			t.capped = true
+			t.dirty = true
+		}
 		return
 	}
 	set[k] = struct{}{}
@@ -241,6 +275,7 @@ func (t *usageStatsTracker) RecordPublish(roomKey string, onlineHosts int, now t
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.rotateLocked(now, true)
+	t.hasActivity = true
 	t.addUniqueLocked(t.hostSet, "host", roomKey)
 	if onlineHosts > t.peakOnline {
 		t.peakOnline = onlineHosts
@@ -256,6 +291,7 @@ func (t *usageStatsTracker) RecordOnlineHosts(onlineHosts int, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.rotateLocked(now, true)
+	t.hasActivity = true
 	if onlineHosts > t.peakOnline {
 		t.peakOnline = onlineHosts
 		t.dirty = true
@@ -270,6 +306,7 @@ func (t *usageStatsTracker) RecordResolve(room, peerIP string, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.rotateLocked(now, true)
+	t.hasActivity = true
 	t.addUniqueLocked(t.resolveRooms, "resolve", room)
 	if pfx := maskUsagePrefix(peerIP); pfx != "" {
 		t.addUniqueLocked(t.clientPrefix, "client", pfx)
@@ -284,6 +321,7 @@ func (t *usageStatsTracker) RecordPunchOpen(room, peerIP string, now time.Time) 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.rotateLocked(now, true)
+	t.hasActivity = true
 	t.addUniqueLocked(t.punchRooms, "punch", room)
 	if pfx := maskUsagePrefix(peerIP); pfx != "" {
 		t.addUniqueLocked(t.clientPrefix, "client", pfx)
@@ -298,6 +336,7 @@ func (t *usageStatsTracker) RecordPunchOutcome(rec punchAuditRecord, now time.Ti
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.rotateLocked(now, true)
+	t.hasActivity = true
 	t.punchTotal++
 	switch {
 	case isSuccessOutcome(rec.Outcome):
@@ -381,22 +420,43 @@ func mergeUsageDailyRecord(prev, cur usageDailyRecord) usageDailyRecord {
 	merged.PunchCancelled = max(prev.PunchCancelled, cur.PunchCancelled)
 	merged.PunchExpired = max(prev.PunchExpired, cur.PunchExpired)
 	merged.PunchOther = max(prev.PunchOther, cur.PunchOther)
+	if sum := merged.PunchOK + merged.PunchFailed + merged.PunchCancelled + merged.PunchExpired + merged.PunchOther; sum > merged.PunchTotal {
+		merged.PunchTotal = sum
+	}
 	merged.Capped = prev.Capped || cur.Capped
 	merged.Restarts = max(prev.Restarts, cur.Restarts)
 	return merged
 }
 
 func (t *usageStatsTracker) flushLocked(now time.Time) {
+	effectiveNow := now.UTC()
+	if t.day != "" && effectiveNow.Format("2006-01-02") < t.day {
+		if !t.lastFlush.IsZero() && t.lastFlush.UTC().Format("2006-01-02") >= t.day {
+			effectiveNow = t.lastFlush.UTC()
+		} else if dayStart, err := time.Parse("2006-01-02", t.day); err == nil {
+			effectiveNow = dayStart
+		}
+	}
 	if t.path == "" || t.day == "" {
-		t.lastFlush = now.UTC()
+		t.lastFlush = effectiveNow
 		t.dirty = false
 		return
 	}
-	records, _ := loadUsageDailyRecords(t.path)
-	if records == nil {
+	records, err := t.loadRecordsLocked()
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("usage_stats read error (%s): %v", t.path, err)
+			return
+		}
 		records = make(map[string]usageDailyRecord)
 	}
-	snap := t.snapshotLocked(now)
+	if !t.seededToday && t.day == t.seedDay {
+		t.seededToday = true
+		if prev, ok := records[t.day]; ok {
+			t.applyRestartSeedLocked(prev)
+		}
+	}
+	snap := t.snapshotLocked(effectiveNow)
 	if prev, ok := records[t.day]; ok {
 		snap = mergeUsageDailyRecord(prev, snap)
 	}
@@ -406,7 +466,7 @@ func (t *usageStatsTracker) flushLocked(now time.Time) {
 	if retention <= 0 {
 		retention = defaultUsageRetentionDays
 	}
-	cutoff := time.Date(now.UTC().Year(), now.UTC().Month(), now.UTC().Day(), 0, 0, 0, 0, time.UTC).
+	cutoff := time.Date(effectiveNow.Year(), effectiveNow.Month(), effectiveNow.Day(), 0, 0, 0, 0, time.UTC).
 		AddDate(0, 0, -(retention - 1))
 
 	days := make([]string, 0, len(records))
@@ -433,7 +493,7 @@ func (t *usageStatsTracker) flushLocked(now time.Time) {
 		log.Printf("usage_stats write error (%s): %v", t.path, err)
 		return
 	}
-	t.lastFlush = now.UTC()
+	t.lastFlush = effectiveNow
 	t.dirty = false
 }
 
