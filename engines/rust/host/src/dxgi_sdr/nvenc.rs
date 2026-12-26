@@ -533,6 +533,10 @@ impl Encoder {
         config.rcParams.maxBitRate = bps;
         config.rcParams.vbvBufferSize = vbv;
         config.rcParams.vbvInitialDelay = vbv;
+        // At low WAN bitrates (< 6 Mbps), relax maxQP so 2K/4K recovery IDRs
+        // actually shrink to fit the bitrate budget instead of blasting 150+ KB
+        // frames that cannot complete within the client's partial-frame window.
+        config.rcParams.set_enableMaxQP(u32::from(bps >= 6_000_000));
     }
 
     #[allow(dead_code)]

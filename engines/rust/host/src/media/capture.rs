@@ -709,7 +709,11 @@ impl Capture {
     }
 }
 
-const NATIVE_IDR_COOLDOWN: Duration = Duration::from_millis(300);
+const NATIVE_IDR_COOLDOWN: Duration = Duration::from_millis(450);
+const NATIVE_IDR_STORM_COOLDOWN: Duration = Duration::from_millis(850);
+const IDR_STORM_WINDOW: Duration = Duration::from_secs(4);
+const IDR_RELIEF_RESTORE_IDLE: Duration = Duration::from_secs(12);
+const IDR_RELIEF_FLOOR_KBPS: u32 = 800;
 const RFI_COOLDOWN: Duration = Duration::from_millis(100);
 const MAX_PROCESS_RESTART_ATTEMPTS: u32 = 5;
 
@@ -725,6 +729,10 @@ pub(super) struct Refresh {
     pub(super) pending: Option<Capture>,
     pub(super) spawning: Option<mpsc::Receiver<Result<Capture>>>,
     pub(super) last_native_idr: Option<Instant>,
+    pub(super) idr_storm_count: u32,
+    pub(super) pending_relief: bool,
+    pub(super) relief_original_kbps: Option<u32>,
+    pub(super) last_relief_step: Option<Instant>,
     pub(super) last_process_restart: Option<Instant>,
     pub(super) pending_started: Option<Instant>,
     #[cfg(test)]
@@ -783,10 +791,71 @@ impl Refresh {
                 self.request(mode, active);
             }
         } else if self.can_request() {
+            if self
+                .last_native_idr
+                .is_some_and(|t| t.elapsed() <= IDR_STORM_WINDOW)
+            {
+                self.idr_storm_count = self.idr_storm_count.saturating_add(1);
+                if self.idr_storm_count >= 2 && mode.bitrate_kbps > IDR_RELIEF_FLOOR_KBPS {
+                    self.pending_relief = true;
+                }
+            } else {
+                self.idr_storm_count = 1;
+            }
             if let Some(pipe) = active.child.stdin_mut() {
                 self.request_native_idr(pipe);
             }
         }
+    }
+    pub(super) fn take_idr_storm_relief(&mut self, current_kbps: u32, wan_link: bool) -> Option<u32> {
+        // If a client repeatedly requests IDRs within IDR_STORM_WINDOW on a WAN/P2P
+        // link, the current bitrate is saturating the uplink/ISP UDP policer so
+        // keyframes never complete. Temporarily step down bitrate until recovery
+        // succeeds, then smoothly probe back up after IDR_RELIEF_RESTORE_IDLE.
+        if !wan_link {
+            self.pending_relief = false;
+            return None;
+        }
+        if self.pending_relief {
+            self.pending_relief = false;
+            if current_kbps > IDR_RELIEF_FLOOR_KBPS
+                && self
+                    .last_relief_step
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200))
+            {
+                self.relief_original_kbps.get_or_insert(current_kbps);
+                self.last_relief_step = Some(Instant::now());
+                let next = ((u64::from(current_kbps) * 50) / 100)
+                    .max(u64::from(IDR_RELIEF_FLOOR_KBPS)) as u32;
+                if next < current_kbps {
+                    return Some(next);
+                }
+            }
+        } else if let Some(original) = self.relief_original_kbps {
+            let idle = self
+                .last_native_idr
+                .is_none_or(|t| t.elapsed() >= IDR_RELIEF_RESTORE_IDLE);
+            let step_ready = self
+                .last_relief_step
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(8));
+            if idle && step_ready {
+                self.idr_storm_count = 0;
+                if current_kbps >= original {
+                    self.relief_original_kbps = None;
+                } else {
+                    self.last_relief_step = Some(Instant::now());
+                    let next = ((u64::from(current_kbps) * 115) / 100)
+                        .min(u64::from(original)) as u32;
+                    if next >= original {
+                        self.relief_original_kbps = None;
+                    }
+                    if next > current_kbps {
+                        return Some(next);
+                    }
+                }
+            }
+        }
+        None
     }
     pub(super) fn request_native_idr(&mut self, pipe: &mut (impl Write + ?Sized)) {
         self.last_native_idr = Some(Instant::now());
@@ -804,11 +873,14 @@ impl Refresh {
         }
     }
     pub(super) fn can_request(&self) -> bool {
+        let cooldown = if self.idr_storm_count >= 2 {
+            NATIVE_IDR_STORM_COOLDOWN
+        } else {
+            NATIVE_IDR_COOLDOWN
+        };
         self.pending.is_none()
             && self.spawning.is_none()
-            && self
-                .last_native_idr
-                .is_none_or(|t| t.elapsed() >= NATIVE_IDR_COOLDOWN)
+            && self.last_native_idr.is_none_or(|t| t.elapsed() >= cooldown)
     }
     pub(super) fn process_restart_cooldown(&self) -> Duration {
         match self.restart_attempts {

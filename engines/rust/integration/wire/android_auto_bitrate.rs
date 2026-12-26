@@ -200,7 +200,17 @@ fn feedback_step(
         s.clear_windows = 0;
     }
     s.last_sample_ms = now_ms;
-    if s.hold_quality_on_loss && lost > 0 && lost <= frames {
+    let sparse_loss = s.startup_budget < s.bandwidth_budget
+        && frames < 8
+        && lost >= 2
+        && lost.wrapping_mul(4) >= frames;
+    // When severe downlink congestion/rate-limiting prevents any complete frame
+    // from being reassembled (0 received kbps, high frame loss), still step down
+    // bitrate instead of stalling permanently at the startup ceiling — even when
+    // hold_quality_on_loss is enabled.
+    let severe_stall =
+        frames >= 2 && received == 0 && lost >= 2 && lost.wrapping_mul(10) >= frames;
+    if s.hold_quality_on_loss && !severe_stall && lost > 0 && lost <= frames {
         s.clean_samples_needed = 3;
         s.clean_windows = 0;
         s.lossy_windows = 0;
@@ -209,15 +219,6 @@ fn feedback_step(
         s.probing_startup = false;
         return 0;
     }
-    let sparse_loss = s.startup_budget < s.bandwidth_budget
-        && frames < 8
-        && lost >= 2
-        && lost.wrapping_mul(4) >= frames;
-    // When severe downlink congestion/rate-limiting prevents any complete frame
-    // from being reassembled (0 received kbps, high frame loss), still step down
-    // bitrate instead of stalling permanently at the startup ceiling.
-    let severe_stall =
-        frames >= 2 && received == 0 && lost >= 2 && lost.wrapping_mul(10) >= frames;
     if (frames < 8 && !sparse_loss && !severe_stall)
         || lost < 0
         || lost > frames

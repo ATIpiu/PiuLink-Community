@@ -12,6 +12,7 @@ const ENCRYPTION: usize = 32;
 const MAX_DATAGRAM: usize = 4096;
 const MAX_BLOCKS: usize = 4;
 const MAX_REASSEMBLY_FRAMES: usize = 4;
+const MAX_REASSEMBLY_FRAMES_RECOVERY: usize = 24;
 const END: u8 = 2;
 const START: u8 = 4;
 
@@ -156,6 +157,11 @@ impl VideoReceiver {
             return ReceiveEvent::Discarded;
         }
 
+        let frame_limit = if self.needs_keyframe {
+            MAX_REASSEMBLY_FRAMES_RECOVERY
+        } else {
+            MAX_REASSEMBLY_FRAMES
+        };
         let mut loss = false;
         let inserted = if let Some(existing) = self
             .frames
@@ -164,7 +170,7 @@ impl VideoReceiver {
         {
             existing.insert(packet, clear)
         } else {
-            if self.frames.len() == MAX_REASSEMBLY_FRAMES
+            if self.frames.len() >= frame_limit
                 && ahead(self.frames[0].number, packet.number)
             {
                 return ReceiveEvent::Discarded;
@@ -182,7 +188,7 @@ impl VideoReceiver {
                             loss = true;
                         }
                     }
-                } else if self.frames.len() == MAX_REASSEMBLY_FRAMES {
+                } else if self.frames.len() >= frame_limit {
                     let _ = self.frames.pop_front();
                     self.needs_keyframe = true;
                     loss = true;
@@ -206,6 +212,33 @@ impl VideoReceiver {
             .is_some_and(|f| f.ready(self.shard_size))
         {
             return self.emit_head_frame();
+        }
+        if self.needs_keyframe {
+            // While waiting for a recovery IDR, a completed IDR may sit behind
+            // an older incomplete P-frame, or completed P-frames may accumulate
+            // and evict an in-progress IDR. Promote any completed IDR immediately
+            // and discard completed P-frames so they never evict an in-flight IDR.
+            if let Some(ready_idx) = self
+                .frames
+                .iter_mut()
+                .enumerate()
+                .skip(1)
+                .find_map(|(i, f)| f.ready(self.shard_size).then_some(i))
+            {
+                let frame = self.frames.remove(ready_idx).expect("ready frame");
+                if let Some(unit) = frame.finish(&self.version, self.legacy_codec) {
+                    if unit.keyframe {
+                        for _ in 0..ready_idx {
+                            let _ = self.frames.pop_front();
+                        }
+                        self.completed = Some(unit.number);
+                        self.assembled = Some(unit.number);
+                        self.needs_keyframe = false;
+                        return ReceiveEvent::Frame(unit);
+                    }
+                }
+                return ReceiveEvent::NeedKeyframe;
+            }
         }
         if loss {
             ReceiveEvent::NeedKeyframe
@@ -711,8 +744,10 @@ mod tests {
         }
         assert_eq!(rx.pending_frame_number(), None);
 
-        // Next: Frame 4 and Frame 5 are both incomplete; expiring Frame 4 promotes Frame 5,
-        // and arriving Frame 6 (IDR) must stay in `next_frame` (ordered: 5 < 6, never inverted).
+        // Next: Frame 4 and Frame 5 are both incomplete; expiring Frame 4 promotes Frame 5
+        // and enters recovery (`needs_keyframe = true`). When Frame 6 (IDR) completes behind
+        // incomplete Frame 5, it is promoted and emitted immediately without waiting behind
+        // dead Frame 5, unlocking Frame 7 cleanly.
         let mut f4_s0 = make_modern_shard(4, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41, 4]);
         let mut f5_s0 = make_modern_shard(5, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41, 5]);
         let mut f6_idr = make_modern_shard(6, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65, 6]);
@@ -721,12 +756,8 @@ mod tests {
         assert!(matches!(rx.push(&mut f5_s0), ReceiveEvent::Pending));
         assert!(rx.expire_pending());
         assert_eq!(rx.pending_frame_number(), Some(5));
-        assert!(matches!(rx.push(&mut f6_idr), ReceiveEvent::Pending));
-        assert_eq!(rx.pending_frame_number(), Some(5));
-
-        // Expiring Frame 5 promotes Frame 6 (IDR), which emits cleanly and unlocks Frame 7.
-        assert!(rx.expire_pending());
-        assert!(matches!(rx.pop_ready(), Some(ReceiveEvent::Frame(u)) if u.number == 6 && u.keyframe));
+        assert!(matches!(rx.push(&mut f6_idr), ReceiveEvent::Frame(u) if u.number == 6 && u.keyframe));
+        assert_eq!(rx.pending_frame_number(), None);
         assert!(matches!(rx.push(&mut f7_p), ReceiveEvent::Frame(u) if u.number == 7 && !u.keyframe));
     }
 

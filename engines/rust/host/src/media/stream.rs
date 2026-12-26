@@ -765,6 +765,22 @@ pub fn stream(
             capture.sync_cursor();
             refresh.apply_range(mode, capture);
             if capture.native_rate() {
+                if capture.rate_request.is_none() {
+                    let wan_link = mode.packet <= 1024 || mode.link_kbps < 30_000;
+                    if let Some(relief_kbps) =
+                        refresh.take_idr_storm_relief(mode.bitrate_kbps, wan_link)
+                    {
+                        eprintln!(
+                            "WAN IDR recovery relief: stepping encoder bitrate {} -> {} kbps (storm_count={})",
+                            mode.bitrate_kbps, relief_kbps, refresh.idr_storm_count
+                        );
+                        let (noop_tx, _noop_rx) = mpsc::channel();
+                        capture.request_rate(
+                            crate::video_control::RateRequest::Manual(relief_kbps),
+                            noop_tx,
+                        );
+                    }
+                }
                 if let Some(pipe) = capture.child.stdin_mut() {
                     refresh.recover_native_queue(&capture.frames, pipe);
                 }

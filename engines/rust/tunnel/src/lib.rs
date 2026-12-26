@@ -826,18 +826,28 @@ async fn establish(
         }
     }
 
+    let webrtc_wire = Arc::new(AtomicBool::new(
+        cfg.role == Role::Source
+            && std::env::var("PIULINK_WEBRTC_WIRE").ok().as_deref() != Some("0"),
+    ));
+    let peer_dtls_seen = Arc::new(AtomicBool::new(false));
     let from_ice = AbortOnDrop(Some(tokio::spawn(read_ice(
         path.connection().clone(),
         path.peer(),
         quic_in,
         raw_in,
         ice_overflow.clone(),
+        webrtc_wire.clone(),
+        peer_dtls_seen.clone(),
     ))));
     let to_ice = AbortOnDrop(Some(tokio::spawn(write_ice(
         path.connection().clone(),
         quic_out,
         priority_out,
         video_out,
+        cfg.role,
+        webrtc_wire.clone(),
+        peer_dtls_seen.clone(),
     ))));
     let socket = quic::Socket::new_roaming(path.local(), peer_handle, quic_send, quic_recv);
 
@@ -878,12 +888,13 @@ async fn establish(
         };
 
         let counters = Arc::new(raw::Counters::default());
-        let (sender, receiver) = raw::pair(
+        let (sender, receiver) = raw::pair_with_wire(
             secret,
             &cfg.lease.lease_id,
             cfg.role,
             &cfg.udp_ports,
             counters.clone(),
+            webrtc_wire.clone(),
         );
         let fwd = forward::start_forwarders(
             cfg,
@@ -935,12 +946,41 @@ async fn establish(
     ))
 }
 
+const DTLS_WRAP_HEADER_LEN: usize = 13;
+
+pub(crate) fn is_dtls_wrapped_quic(buf: &[u8]) -> bool {
+    if buf.len() <= DTLS_WRAP_HEADER_LEN {
+        return false;
+    }
+    if buf[0] != 0x17 || buf[1] != 0xfe || buf[2] != 0xfd {
+        return false;
+    }
+    let declared = u16::from_be_bytes([buf[11], buf[12]]) as usize;
+    declared == buf.len() - DTLS_WRAP_HEADER_LEN
+}
+
+fn wrap_dtls_quic(packet: &[u8], seq: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DTLS_WRAP_HEADER_LEN + packet.len());
+    out.push(0x17); // DTLS Application Data
+    out.push(0xfe); // DTLS 1.2 major
+    out.push(0xfd); // DTLS 1.2 minor
+    out.push(0x00); // epoch hi
+    out.push(0x01); // epoch lo
+    let seq_bytes = seq.to_be_bytes();
+    out.extend_from_slice(&seq_bytes[2..8]); // 48-bit sequence number
+    out.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+    out.extend_from_slice(packet);
+    out
+}
+
 async fn read_ice(
     connection: Arc<dyn Conn + Send + Sync>,
     default_peer: SocketAddr,
     quic_in: asynchronous::Sender<(Vec<u8>, SocketAddr)>,
     raw_in: asynchronous::Sender<(Vec<u8>, SocketAddr)>,
     overflow: Arc<AtomicU64>,
+    webrtc_wire: Arc<AtomicBool>,
+    peer_dtls_seen: Arc<AtomicBool>,
 ) -> Option<String> {
     let mut packet = vec![0u8; 65535];
     let is_punched = connection
@@ -966,7 +1006,13 @@ async fn read_ice(
         if payload.len() == punch::PUNCH_FRAME_LEN && payload.starts_with(&punch::PUNCH_MAGIC) {
             continue;
         }
-        if payload.len() >= raw::MIN_WIRE_LEN && payload[..2] == [raw::MAGIC, 1] {
+        if is_dtls_wrapped_quic(&payload) {
+            peer_dtls_seen.store(true, Ordering::Relaxed);
+            webrtc_wire.store(true, Ordering::Relaxed);
+            if quic_in.try_send((payload[DTLS_WRAP_HEADER_LEN..].to_vec(), src)).is_err() {
+                overflow.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if raw::is_raw_wire(&payload) {
             if raw_in.try_send((payload, src)).is_err() {
                 overflow.fetch_add(1, Ordering::Relaxed);
             }
@@ -983,11 +1029,16 @@ async fn write_ice(
     mut quic_out: asynchronous::Receiver<(Vec<u8>, SocketAddr)>,
     mut priority_out: asynchronous::Receiver<Vec<u8>>,
     mut video_out: asynchronous::Receiver<Vec<u8>>,
+    role: Role,
+    webrtc_wire: Arc<AtomicBool>,
+    peer_dtls_seen: Arc<AtomicBool>,
 ) -> Option<String> {
     let is_punched = connection
         .as_any()
         .downcast_ref::<punch::PunchedConn>()
         .is_some();
+    let started_at = Instant::now();
+    let mut dtls_seq: u64 = 0;
     let mut unreachable_since: Option<Instant> = None;
     let mut priority_open = true;
     let mut video_open = true;
@@ -1103,9 +1154,29 @@ async fn write_ice(
                 },
             }
         };
+        let wire_packet;
+        let out_bytes: &[u8] = if explicit_dst.is_some() {
+            if role == Role::Source
+                && !peer_dtls_seen.load(Ordering::Relaxed)
+                && started_at.elapsed() >= Duration::from_millis(800)
+            {
+                // Older Host did not respond to DTLS-wrapped QUIC Initial;
+                // fall back seamlessly to legacy raw QUIC + 0x21 RawUDP.
+                webrtc_wire.store(false, Ordering::Relaxed);
+            }
+            if webrtc_wire.load(Ordering::Relaxed) && packet.len() <= u16::MAX as usize {
+                dtls_seq = dtls_seq.wrapping_add(1);
+                wire_packet = wrap_dtls_quic(&packet, dtls_seq);
+                &wire_packet
+            } else {
+                &packet
+            }
+        } else {
+            &packet
+        };
         let send_res = match explicit_dst {
-            Some(dst) if is_punched => connection.send_to(&packet, dst).await,
-            _ => connection.send(&packet).await,
+            Some(dst) if is_punched => connection.send_to(out_bytes, dst).await,
+            _ => connection.send(out_bytes).await,
         };
         match send_res {
             Ok(_) => {
@@ -1464,7 +1535,15 @@ mod tests {
             drop(video_tx);
             drop(priority_tx);
             // Closing quic_tx terminates write_ice after draining pending packets.
-            let handle = tokio::spawn(write_ice(conn, quic_rx, priority_rx, video_rx));
+            let handle = tokio::spawn(write_ice(
+                conn,
+                quic_rx,
+                priority_rx,
+                video_rx,
+                Role::Source,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            ));
             tokio::task::yield_now().await;
             drop(quic_tx);
             assert_eq!(handle.await.unwrap(), None);

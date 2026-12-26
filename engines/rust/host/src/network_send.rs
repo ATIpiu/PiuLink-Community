@@ -14,30 +14,34 @@ pub struct LinkPacing {
 
 impl LinkPacing {
     pub fn new(wire_bytes: usize, shards: u32, kbps: u32, fps: u32) -> Self {
-        // The negotiated rate is an average. Allow 4x pacing headroom so
-        // bursts do not stretch excessively while keeping WAN/NAT queues from
-        // overflowing on large keyframes.
-        let wire_ns = wire_bytes as u64 * 8_000_000 / (4 * u64::from(kbps.max(1)));
-        // On WAN / lower bitrates, never compress large IDR bursts into <=8 ms
-        // (which blasts 700+ Mbps into residential uplinks); bound pathological
-        // stalls to max(3 frame periods, 50 ms). On high-rate LAN links
-        // (>= 30 Mbps), tighten max_spread_ns to one frame period so 120fps
-        // IDRs do not stall the transmit queue for 50 ms.
         let frame_period_ns = 1_000_000_000 / u64::from(fps.max(1));
-        let max_spread_ns = if kbps >= 30_000 {
-            frame_period_ns
-        } else if kbps >= 12_000 {
-            (frame_period_ns * 2).min(24_000_000)
+        if kbps >= 30_000 {
+            // High-rate LAN: keep 4x pacing headroom and bound IDRs to one frame
+            // period so 120fps LAN streams never stall the transmit queue.
+            let wire_ns = wire_bytes as u64 * 8_000_000 / (4 * u64::from(kbps.max(1)));
+            let interval_ns = wire_ns.min(frame_period_ns / u64::from(shards.max(1))).max(1);
+            let max_batch = if interval_ns < 50_000 { 32 } else { 8 };
+            return Self {
+                batch_size: (500_000 / interval_ns).clamp(1, max_batch) as usize,
+                interval: Duration::from_nanos(interval_ns),
+            };
+        }
+
+        // WAN / P2P (< 30 Mbps): pace smoothly at 2x negotiated rate with
+        // small micro-batches (<= 4 packets) and cap IDR spread at 35-45 ms so
+        // keyframes never trigger residential ISP micro-burst policers AND
+        // always finish arriving well inside the client's 120 ms partial-frame
+        // expiry window (even after Windows timer jitter and WAN RTT variance).
+        let paced_kbps = (u64::from(kbps.max(1)) * 2).max(1);
+        let wire_ns = wire_bytes as u64 * 8_000_000 / paced_kbps;
+        let max_spread_ns = if kbps >= 12_000 {
+            (frame_period_ns * 2).min(35_000_000)
         } else {
-            (frame_period_ns * 3).min(40_000_000)
+            (frame_period_ns * 3).min(45_000_000)
         };
         let interval_ns = wire_ns.min(max_spread_ns / u64::from(shards.max(1))).max(1);
-        // Keep WAN micro-bursts <= 8 packets (~11 KB) for shallow Wi-Fi/NAT
-        // queues, while allowing up to 32 packets on high-rate LAN pacing
-        // (interval < 50 us) so timer waits stay near >= 0.5 ms.
-        let max_batch = if interval_ns < 50_000 { 32 } else { 8 };
         Self {
-            batch_size: (500_000 / interval_ns).clamp(1, max_batch) as usize,
+            batch_size: (500_000 / interval_ns).clamp(1, 4) as usize,
             interval: Duration::from_nanos(interval_ns),
         }
     }
@@ -64,11 +68,16 @@ mod pacing_tests {
         assert!(lan_idr_120.interval * 800 <= Duration::from_nanos(1_000_000_000 / 120));
         assert_eq!(lan_idr_120.batch_size, 32);
 
-        // 500-shard IDR at 15 Mbps WAN must stay bounded (no 50 ms stall).
-        let wan_idr = LinkPacing::new(1072, 500, 15_000, 60);
-        assert!(wan_idr.interval * 500 <= Duration::from_millis(24));
-        assert!(wan_idr.interval * 500 >= Duration::from_millis(20));
-        assert!(wan_idr.batch_size <= 16);
+        // WAN 15 Mbps 150-shard IDR stays smoothly bounded (<= 35 ms) with small <=4 packet batches.
+        let wan_idr = LinkPacing::new(1072, 150, 15_000, 60);
+        assert!(wan_idr.interval * 150 >= Duration::from_millis(20));
+        assert!(wan_idr.interval * 150 <= Duration::from_millis(35));
+        assert!(wan_idr.batch_size <= 4);
+
+        // WAN 500-shard pathological IDR stays bounded within 35 ms (well below 120 ms client expiry).
+        let wan_huge_idr = LinkPacing::new(1072, 500, 15_000, 60);
+        assert!(wan_huge_idr.interval * 500 <= Duration::from_millis(35));
+        assert!(wan_huge_idr.batch_size <= 4);
         assert_eq!(LinkPacing::new(1400, 1, 1000, 30).batch_size, 1);
     }
 

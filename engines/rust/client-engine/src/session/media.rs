@@ -83,6 +83,7 @@ impl VideoRxStats {
         self.expired_frames > 0
             || self.decode_q_drops > 0
             || consumer_drops > 0
+            || self.idr_req_queued > 0
             || self.idr_req_dropped > 0
             || idr_failed > 0
             || self.udp_recv_errs > 0
@@ -599,7 +600,9 @@ pub(super) fn run_video_loop(
                     partial_frame_since = receiver
                         .pending_frame_number()
                         .map(|num| (num, Instant::now()));
-                } else if since.elapsed() >= Duration::from_millis(120) {
+                } else if since.elapsed()
+                    >= Duration::from_millis(if needs_idr { 350 } else { 120 })
+                {
                     if receiver.expire_pending() {
                         stats.expired_frames += 1;
                         needs_idr = true;

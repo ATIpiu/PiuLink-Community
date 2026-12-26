@@ -571,22 +571,46 @@ async fn punch_v3_quic_and_raw_end_to_end_over_sym_hard() {
     let (_h_vsend, h_vout) = asynchronous::channel(64);
 
     let ov = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let s_wire = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let s_dtls = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h_wire = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h_dtls = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let s_r = tokio::spawn(crate::read_ice(
         sp.connection.clone(),
         sp.peer,
         s_qin,
         s_rin,
         ov.clone(),
+        s_wire.clone(),
+        s_dtls.clone(),
     ));
-    let s_w = tokio::spawn(crate::write_ice(sp.connection.clone(), s_qout, s_rout, s_vout));
+    let s_w = tokio::spawn(crate::write_ice(
+        sp.connection.clone(),
+        s_qout,
+        s_rout,
+        s_vout,
+        crate::Role::Source,
+        s_wire,
+        s_dtls,
+    ));
     let h_r = tokio::spawn(crate::read_ice(
         hp.connection.clone(),
         hp.peer,
         h_qin,
         h_rin,
         ov,
+        h_wire.clone(),
+        h_dtls.clone(),
     ));
-    let h_w = tokio::spawn(crate::write_ice(hp.connection.clone(), h_qout, h_rout, h_vout));
+    let h_w = tokio::spawn(crate::write_ice(
+        hp.connection.clone(),
+        h_qout,
+        h_rout,
+        h_vout,
+        crate::Role::Host,
+        h_wire,
+        h_dtls,
+    ));
 
     let s_sock = quic::Socket::new_roaming(
         sp.local,

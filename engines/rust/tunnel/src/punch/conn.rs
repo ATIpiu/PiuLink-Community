@@ -60,15 +60,17 @@ impl PunchedConn {
 }
 
 pub(super) fn is_likely_quic_or_raw(buf: &[u8]) -> bool {
-    if buf.len() < 20 {
+    if buf.len() < 16 {
         return false;
     }
-    if buf[0] <= 0x03 && buf[4..8] == STUN_MAGIC_COOKIE {
+    if buf.len() >= 20 && buf[0] <= 0x03 && buf[4..8] == STUN_MAGIC_COOKIE {
         return false;
     }
-    // QUIC fixed bit (0x40) is always set (grease_quic_bit is disabled) or Raw media frame magic.
+    // Accept QUIC (0x40 fixed bit), RawUDP (legacy 0x21 or WebRTC SRTP 0x80 0x60),
+    // and DTLS-framed QUIC (0x17 0xfe 0xfd).
     (buf[0] & 0x40) != 0
-        || (buf.len() >= crate::raw::MIN_WIRE_LEN && buf[0] == crate::raw::MAGIC && buf[1] == 1)
+        || crate::raw::is_raw_wire(buf)
+        || crate::is_dtls_wrapped_quic(buf)
 }
 
 #[async_trait::async_trait]
