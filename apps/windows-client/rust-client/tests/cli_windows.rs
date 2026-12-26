@@ -231,7 +231,7 @@ fn diagnose_returns_app_only_json_and_upload_requires_confirmation() {
 fn invalid_usage_writes_only_to_stderr() {
     let local = UserData::new();
     let cases: &[(&[&str], Option<&[u8]>)] = &[
-        (&["--json", "hosts"], None),
+        (&["--unknown-flag", "hosts"], None),
         (&["probe", "localhost:0", "--json"], None),
         (&["pair", "localhost"], None),
         (&["wake", "localhost", "invalid"], None),
