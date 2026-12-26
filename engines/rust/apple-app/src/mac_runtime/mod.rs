@@ -16,7 +16,7 @@ use crate::state::AppleAppState;
 use host_ipc::HostShared;
 use std::io::Write;
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;

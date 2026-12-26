@@ -315,9 +315,16 @@ pub fn discover_lan_hosts_with_port(custom_port: Option<u16>) -> Vec<DiscoveredH
     let mut seen_uids = BTreeSet::new();
     let mut discovered = Vec::new();
 
-    let mut push_candidate = |fallback_name: String, ep: String, info: ServerInfo| {
+    fn push_candidate(
+        self_uid: Option<&str>,
+        seen_addrs: &mut BTreeSet<String>,
+        seen_uids: &mut BTreeSet<String>,
+        discovered: &mut Vec<DiscoveredHost>,
+        fallback_name: String,
+        ep: String,
+        info: ServerInfo,
+    ) {
         if self_uid
-            .as_deref()
             .is_some_and(|uid| !uid.is_empty() && uid.eq_ignore_ascii_case(&info.uniqueid))
         {
             return;
@@ -334,12 +341,20 @@ pub fn discover_lan_hosts_with_port(custom_port: Option<u16>) -> Vec<DiscoveredH
             info.hostname
         };
         discovered.push(DiscoveredHost { name, address: ep });
-    };
+    }
 
     for handle in lookup_handles {
         if let Ok(items) = handle.join() {
             for (instance, ep, info) in items {
-                push_candidate(instance, ep, info);
+                push_candidate(
+                    self_uid.as_deref(),
+                    &mut seen_addrs,
+                    &mut seen_uids,
+                    &mut discovered,
+                    instance,
+                    ep,
+                    info,
+                );
             }
         }
     }
@@ -377,7 +392,15 @@ pub fn discover_lan_hosts_with_port(custom_port: Option<u16>) -> Vec<DiscoveredH
         for handle in probe_handles {
             if let Ok(Some((v4, info))) = handle.join() {
                 let ep = format!("{v4}:{fallback_port}");
-                push_candidate(v4.to_string(), ep, info);
+                push_candidate(
+                    self_uid.as_deref(),
+                    &mut seen_addrs,
+                    &mut seen_uids,
+                    &mut discovered,
+                    v4.to_string(),
+                    ep,
+                    info,
+                );
             }
         }
     }
