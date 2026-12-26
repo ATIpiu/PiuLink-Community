@@ -1,7 +1,7 @@
 export const repository = "https://github.com/ATIpiu/PiuLink-Community";
 export const edition = {
-  date: "2026-12-26",
-  displayDate: "2026.12.26",
+  date: "2026-12-27",
+  displayDate: "2026.12.27",
   channel: "全端纯 Rust 串流主线",
 };
 
@@ -114,17 +114,17 @@ export const platforms = [
         role: "mobile",
         description:
           "适用于 iOS / iPadOS 15 及以上。下载后须自行签名才能安装。",
-        version: "0.7.1",
+        version: "0.7.11",
         arch: "ARM64",
         format: "IPA",
-        bytes: 6857880,
-        sha256: "3daf1b3e303690ca752be5e7879d520ff084c36f941cf1722f88b9ce83e290c7",
-        url: published("v0.7.1", "PiuLink-v0.7.1-ios-arm64-unsigned.ipa"),
+        bytes: 7021033,
+        sha256: "2942683a808e5453071be8cca7187c0ca6928354d5547037480b2b45ca52fa19",
+        url: published("v0.7.11", "PiuLink-v0.7.11-ios-arm64-unsigned.ipa"),
       },
     ],
     testNote: "iPhone 模拟器已验证桌面画面、声音和键鼠输入。实体 iPhone 和 iPad 尚未实测。",
     note: "支持 IP 直连和主机授权。VoiceOver 可读出带封面的应用名称。",
-    source: repository + "/tree/v0.7.1/apps/ios-client",
+    source: repository + "/tree/v0.7.11/apps/ios-client",
   },
   {
     id: "harmony",
