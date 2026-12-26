@@ -1087,12 +1087,130 @@ pub fn scale_bgrx_bilinear_with_top_bar_and_zoom(
     }
 }
 
+const SINGLE_GUIDE_FULLSCREEN: &str =
+    "TOP-CENTER: BAR | F11: EXIT FULLSCREEN | CTRL+ALT+SHIFT+Q: QUIT";
+const SINGLE_GUIDE_WINDOWED: &str = "FULLSCREEN: TOP-CENTER BAR OR F11 TO EXIT";
+const MULTI_GUIDE_FULLSCREEN: &str =
+    "TOP-CENTER: TABS | CTRL+ALT+SHIFT+1..9: SCREEN | F11: EXIT";
+const MULTI_GUIDE_WINDOWED: &str =
+    "CLICK TABS OR CTRL+ALT+SHIFT+1..9 TO SWITCH REMOTE SCREEN";
+
+fn guide_pill_width(hint: &str, max_width: usize) -> usize {
+    // 5x7 ASCII glyph at scale 1 advances 6px per char; reserve 68px for left/right padding + 38px [OK] button.
+    let desired = hint.len() * 6 + 68;
+    desired.min(max_width)
+}
+
+pub fn wrap_stats_lines(text: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(1);
+    if text.chars().count() <= limit {
+        return vec![text.to_string()];
+    }
+    let push_long_word =
+        |word: &str, lines: &mut Vec<String>, current: &mut String, current_chars: &mut usize| {
+            let mut rest = word;
+            loop {
+                match rest.char_indices().nth(limit) {
+                    Some((split_at, _)) => {
+                        lines.push(rest[..split_at].to_string());
+                        rest = &rest[split_at..];
+                    }
+                    None => {
+                        if !rest.is_empty() {
+                            current.push_str(rest);
+                            *current_chars = rest.chars().count();
+                        }
+                        break;
+                    }
+                }
+            }
+        };
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_chars = 0usize;
+    for word in text.split_whitespace() {
+        let word_chars = word.chars().count();
+        if current.is_empty() {
+            if word_chars <= limit {
+                current.push_str(word);
+                current_chars = word_chars;
+            } else {
+                push_long_word(word, &mut lines, &mut current, &mut current_chars);
+            }
+        } else if current_chars + 1 + word_chars <= limit {
+            current.push(' ');
+            current.push_str(word);
+            current_chars += 1 + word_chars;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current_chars = 0;
+            if word_chars <= limit {
+                current.push_str(word);
+                current_chars = word_chars;
+            } else {
+                push_long_word(word, &mut lines, &mut current, &mut current_chars);
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// Computes the top Y offset below any visible top bar / guide banner so the stats HUD never overlaps them.
+pub fn stats_banner_top_offset(
+    width: usize,
+    height: usize,
+    fullscreen: bool,
+    show_bar: bool,
+    show_guide: bool,
+    displays: &[crate::ipc::DisplayTabInfo],
+    pending_display: Option<i32>,
+) -> usize {
+    if let Some(layout) =
+        compute_multi_display_bar_layout(width, height, fullscreen, show_guide, displays, pending_display)
+    {
+        let mut bottom = if layout.docked || show_bar {
+            layout.bar.y + layout.bar.h
+        } else {
+            0
+        };
+        if show_guide {
+            if let Some(g) = layout.guide {
+                bottom = bottom.max(g.y + g.h);
+            }
+        }
+        return bottom;
+    }
+    if show_bar || show_guide {
+        if let Some(layout) = compute_floating_bar_layout(width, height, fullscreen, show_guide) {
+            let mut bottom = if show_bar {
+                layout.bar.y + layout.bar.h
+            } else {
+                0
+            };
+            if show_guide {
+                if let Some(g) = layout.guide {
+                    bottom = bottom.max(g.y + g.h);
+                }
+            }
+            return bottom;
+        }
+    }
+    0
+}
+
 /// Draws a dark translucent banner in the top-left corner of a BGRX32 buffer for the stats HUD.
 pub fn draw_stats_banner(buf: &mut [u8], width: usize, height: usize, text: &str) {
     draw_stats_banner_with_top_offset(buf, width, height, text, 0);
 }
 
-/// Draws the stats HUD banner shifted below `top_offset` so docked multi-display tabs never overlap.
+/// Draws the stats HUD banner shifted below `top_offset` so docked tabs / guide banners never overlap.
+/// Automatically scales down and wraps onto multiple lines in narrow windows so text never clips off the right edge.
 pub fn draw_stats_banner_with_top_offset(
     buf: &mut [u8],
     width: usize,
@@ -1103,14 +1221,25 @@ pub fn draw_stats_banner_with_top_offset(
     if width < 64 || height <= top_offset + 24 {
         return;
     }
-    let scale = 2usize;
-    let char_w = 6 * scale;
-    let char_h = 8 * scale;
-    let pad = 8usize;
-    let box_w = (text.len() * char_w + pad * 2).min(width.saturating_sub(16));
-    let box_h = (char_h + pad * 2).min(height.saturating_sub(top_offset + 16));
     let ox = 12usize;
     let oy = top_offset + 12;
+    let max_box_w = width.saturating_sub(ox * 2);
+    if max_box_w < 32 {
+        return;
+    }
+
+    let fits_scale2 = text.len() * 12 + 16 <= max_box_w;
+    let scale = if fits_scale2 { 2usize } else { 1usize };
+    let pad = if scale == 2 { 8usize } else { 6usize };
+    let char_w = 6 * scale;
+    let char_h = 8 * scale;
+    let line_gap = if scale == 2 { 4usize } else { 3usize };
+    let max_chars = max_box_w.saturating_sub(pad * 2) / char_w;
+    let lines = wrap_stats_lines(text, max_chars.max(1));
+    let longest_chars = lines.iter().map(|l| l.len()).max().unwrap_or(0);
+    let box_w = (longest_chars * char_w + pad * 2).min(max_box_w);
+    let total_text_h = lines.len() * char_h + lines.len().saturating_sub(1) * line_gap;
+    let box_h = (total_text_h + pad * 2).min(height.saturating_sub(oy + 8));
 
     // Darken background box (alpha blend 75% dark slate)
     for y in oy..(oy + box_h).min(height) {
@@ -1122,34 +1251,39 @@ pub fn draw_stats_banner_with_top_offset(
         }
     }
 
-    // Draw crisp 5x7 ASCII glyphs
-    let mut cx = ox + pad;
-    let cy = oy + pad;
-    for ch in text.chars() {
-        if cx + 5 * scale >= ox + box_w {
+    // Draw crisp 5x7 ASCII glyphs line by line
+    for (line_idx, line) in lines.iter().enumerate() {
+        let cy = oy + pad + line_idx * (char_h + line_gap);
+        if cy + 7 * scale > oy + box_h {
             break;
         }
-        let glyph = glyph_5x7(ch.to_ascii_uppercase());
-        for (row_idx, &bits) in glyph.iter().enumerate() {
-            for col_idx in 0..5 {
-                if (bits & (1 << (4 - col_idx))) != 0 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            let px = cx + col_idx * scale + sx;
-                            let py = cy + row_idx * scale + sy;
-                            if px < width && py < height {
-                                let idx = (py * width + px) * 4;
-                                buf[idx] = 0xE8;
-                                buf[idx + 1] = 0xF5;
-                                buf[idx + 2] = 0xFF;
-                                buf[idx + 3] = 0xFF;
+        let mut cx = ox + pad;
+        for ch in line.chars() {
+            if cx + 5 * scale > ox + box_w {
+                break;
+            }
+            let glyph = glyph_5x7(ch.to_ascii_uppercase());
+            for (row_idx, &bits) in glyph.iter().enumerate() {
+                for col_idx in 0..5 {
+                    if (bits & (1 << (4 - col_idx))) != 0 {
+                        for sy in 0..scale {
+                            for sx in 0..scale {
+                                let px = cx + col_idx * scale + sx;
+                                let py = cy + row_idx * scale + sy;
+                                if px < width && py < height {
+                                    let idx = (py * width + px) * 4;
+                                    buf[idx] = 0xE8;
+                                    buf[idx + 1] = 0xF5;
+                                    buf[idx + 2] = 0xFF;
+                                    buf[idx + 3] = 0xFF;
+                                }
                             }
                         }
                     }
                 }
             }
+            cx += char_w;
         }
-        cx += char_w;
     }
 }
 
@@ -1304,8 +1438,12 @@ pub fn compute_floating_bar_layout(
     };
 
     let (guide, dismiss_btn) = if show_guide {
-        let preferred_w = if fullscreen { 486usize } else { 384usize };
-        let guide_w = preferred_w.min(width.saturating_sub(16));
+        let hint = if fullscreen {
+            SINGLE_GUIDE_FULLSCREEN
+        } else {
+            SINGLE_GUIDE_WINDOWED
+        };
+        let guide_w = guide_pill_width(hint, width.saturating_sub(16));
         let guide_h = 28usize;
         let guide_x = (width - guide_w) / 2;
         let guide_y = bar_y + bar_h + 6;
@@ -1635,9 +1773,9 @@ pub fn draw_floating_bar_overlay(
                 h: guide.h,
             };
             let hint = if fullscreen {
-                "TOP-CENTER: BAR | F11: EXIT FULLSCREEN | CTRL+ALT+SHIFT+Q: QUIT"
+                SINGLE_GUIDE_FULLSCREEN
             } else {
-                "FULLSCREEN: TOP-CENTER BAR OR F11 TO EXIT"
+                SINGLE_GUIDE_WINDOWED
             };
             draw_ascii_text_centered(buf, width, height, text_rect, hint, 1, [0xE8, 0xF2, 0xF8]);
 
@@ -1822,7 +1960,7 @@ pub fn compute_multi_display_bar_layout(
             });
         }
         let (guide, dismiss_btn) = if show_guide && height >= DOCKED_TOP_BAR_HEIGHT + 44 {
-            let gw = 384usize.min(width.saturating_sub(16));
+            let gw = guide_pill_width(MULTI_GUIDE_WINDOWED, width.saturating_sub(16));
             let gh = 28usize;
             let gx = (width - gw) / 2;
             let gy = DOCKED_TOP_BAR_HEIGHT + 8;
@@ -1944,7 +2082,7 @@ pub fn compute_multi_display_bar_layout(
         h: btn_h,
     };
     let (guide, dismiss_btn) = if show_guide && bar_y + bar_h + 42 <= height {
-        let gw = 486usize.min(width.saturating_sub(16));
+        let gw = guide_pill_width(MULTI_GUIDE_FULLSCREEN, width.saturating_sub(16));
         let gh = 28usize;
         let gx = (width - gw) / 2;
         let gy = bar_y + bar_h + 6;
@@ -2475,9 +2613,9 @@ pub fn draw_multi_display_bar_overlay(
                 h: guide.h,
             };
             let hint = if fullscreen {
-                "TOP-CENTER: TABS | CTRL+ALT+SHIFT+1..9: SCREEN | F11: EXIT"
+                MULTI_GUIDE_FULLSCREEN
             } else {
-                "CLICK TABS OR CTRL+ALT+SHIFT+1..9 TO SWITCH REMOTE SCREEN"
+                MULTI_GUIDE_WINDOWED
             };
             draw_ascii_text_centered(buf, width, height, text_rect, hint, 1, [0xE8, 0xF2, 0xF8]);
             let ok_hovered = hovered == Some(FloatingBarAction::DismissGuide);
@@ -2878,6 +3016,87 @@ mod tests {
             is_in_multi_display_bar_hot_zone(360, 400, zx, zy, true, false, false, &displays),
             is_in_floating_bar_hot_zone(360, 400, zx, zy, true, false, false)
         );
+    }
+
+    #[test]
+    fn multi_display_guide_fits_full_text_and_narrow_hud_avoids_guide_and_wraps() {
+        let displays = vec![
+            crate::ipc::DisplayTabInfo {
+                index: 0,
+                title: "Display 1".into(),
+                primary: true,
+                current: true,
+                is_virtual: false,
+                width: Some(2560),
+                height: Some(1600),
+            },
+            crate::ipc::DisplayTabInfo {
+                index: 1,
+                title: "Display 2".into(),
+                primary: false,
+                current: false,
+                is_virtual: false,
+                width: Some(1920),
+                height: Some(1080),
+            },
+        ];
+
+        // N3: Multi-display docked & fullscreen guide banners must fit the full ASCII hint without clipping.
+        let docked = compute_multi_display_bar_layout(1920, 1080, false, true, &displays, None)
+            .expect("docked layout");
+        let g = docked.guide.unwrap();
+        let d = docked.dismiss_btn.unwrap();
+        let text_w = d.x.saturating_sub(g.x + 12);
+        assert!(
+            text_w >= MULTI_GUIDE_WINDOWED.len() * 6,
+            "docked guide text_w={text_w} too narrow for {}px",
+            MULTI_GUIDE_WINDOWED.len() * 6
+        );
+
+        let fs = compute_multi_display_bar_layout(1920, 1080, true, true, &displays, None)
+            .expect("fullscreen layout");
+        let g_fs = fs.guide.unwrap();
+        let d_fs = fs.dismiss_btn.unwrap();
+        let text_w_fs = d_fs.x.saturating_sub(g_fs.x + 12);
+        assert!(
+            text_w_fs >= MULTI_GUIDE_FULLSCREEN.len() * 6,
+            "fullscreen guide text_w={text_w_fs} too narrow for {}px",
+            MULTI_GUIDE_FULLSCREEN.len() * 6
+        );
+
+        // L-N1: In a 360x400 narrow window with guide visible, HUD top offset must clear the guide bottom,
+        // and long DETAIL HUD strings must wrap cleanly inside 360px width without clipping.
+        let top_off = stats_banner_top_offset(360, 400, false, true, true, &[], None);
+        let fb = compute_floating_bar_layout(360, 400, false, true).unwrap();
+        let fb_guide = fb.guide.unwrap();
+        assert!(
+            top_off >= fb_guide.y + fb_guide.h,
+            "HUD top_offset={top_off} must clear guide bottom={}",
+            fb_guide.y + fb_guide.h
+        );
+        let detail = "DETAIL FPS:45.6 RTT:8MS 1920X1080 20000KBPS ZOOM:200% LOG:ON";
+        let wrapped = wrap_stats_lines(detail, (360usize - 24 - 12) / 6);
+        assert!(wrapped.len() >= 2, "expected wrapped lines in 360px window");
+        assert!(wrapped.iter().all(|l| l.len() * 6 <= 360 - 24 - 12));
+        assert_eq!(wrapped.join(" "), detail);
+    }
+
+    #[test]
+    fn wrap_stats_lines_handles_utf8_multibyte_characters() {
+        // Long non-ASCII token must split on char boundaries without panicking.
+        let cjk = "超宽屏显示器缩放测试123";
+        let wrapped = wrap_stats_lines(cjk, 4);
+        assert_eq!(wrapped, vec!["超宽屏显", "示器缩放", "测试12", "3"]);
+        assert!(wrapped.iter().all(|l| l.chars().count() <= 4));
+
+        // Mixed ASCII, CJK, and 4-byte emoji words.
+        let mixed = "FPS:60 缩放:150% 🚀✨🔥🎉🌍";
+        let wrapped_mixed = wrap_stats_lines(mixed, 5);
+        assert_eq!(
+            wrapped_mixed,
+            vec!["FPS:6", "0", "缩放:15", "0%", "🚀✨🔥🎉🌍"]
+        );
+        assert!(wrapped_mixed.iter().all(|l| l.chars().count() <= 5));
     }
 
     #[test]

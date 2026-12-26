@@ -35,6 +35,7 @@ pub(super) fn fixture_host(identity: Identity, profile: &Path) -> Host {
         peers: PeerLimiter::new(MAX_CLIENTS_PER_PEER),
         access_connections: AtomicUsize::new(0),
         local_display_switch: AtomicBool::new(false),
+        remote_scale_percent: AtomicU16::new(0),
         revocation_pending: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
     }

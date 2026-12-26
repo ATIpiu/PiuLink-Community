@@ -18,7 +18,7 @@ use piulink_linux_player::{
         docked_top_bar_height, draw_multi_display_bar_overlay, draw_stats_banner_with_top_offset,
         draw_toast_pill, hit_test_multi_display_bar, is_in_multi_display_bar_hot_zone,
         normalize_pointer_to_zoomed_viewport, scale_bgrx_bilinear_with_top_bar_and_zoom,
-        FloatingBarAction, ViewportZoom,
+        stats_banner_top_offset, FloatingBarAction, ViewportZoom,
     },
 };
 use serde::Serialize;
@@ -1137,6 +1137,8 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             &mut scaled_buf,
                         );
                     }
+                    let show_guide = guide_until.is_some_and(|until| Instant::now() < until);
+                    let show_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
                     if hud_mode.is_visible() {
                         let rtt = current_rtt_ms();
                         let zoom_suffix = if viewport_zoom.is_zoomed() {
@@ -1180,16 +1182,24 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                 measured_fps, rtt, frame.width, frame.height, zoom_suffix
                             )
                         };
+                        let hud_top_offset = stats_banner_top_offset(
+                            win_w,
+                            win_h,
+                            win.is_fullscreen(),
+                            show_bar,
+                            show_guide,
+                            &remote_displays,
+                            cur_pending,
+                        )
+                        .max(top_bar_h);
                         draw_stats_banner_with_top_offset(
                             &mut scaled_buf,
                             win_w,
                             win_h,
                             &hud,
-                            top_bar_h,
+                            hud_top_offset,
                         );
                     }
-                    let show_guide = guide_until.is_some_and(|until| Instant::now() < until);
-                    let show_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
                     draw_multi_display_bar_overlay(
                         &mut scaled_buf,
                         win_w,

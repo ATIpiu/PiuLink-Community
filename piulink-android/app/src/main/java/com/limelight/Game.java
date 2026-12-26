@@ -3124,6 +3124,7 @@ PerformanceOverlayView performanceOverlayView;
                             if (raw instanceof ViewGroup.MarginLayoutParams) {
                                 ((ViewGroup.MarginLayoutParams) raw).bottomMargin = dpToPixels(nextDp);
                                 bottomShortcutBar.setLayoutParams(raw);
+                                repositionEdgeControlsForObstruction();
                             }
                         }
                         return true;
@@ -3216,6 +3217,7 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     private boolean bottomShortcutsEnabled;
+    private int currentKeyboardBarLift;
 
     private void updateBottomShortcuts() {
         if (bottomShortcutBar != null) {
@@ -3259,6 +3261,7 @@ PerformanceOverlayView performanceOverlayView;
                     micBadge.setLayoutParams(badge);
                 }
             }
+            repositionEdgeControlsForObstruction();
         }
     }
 
@@ -3378,12 +3381,18 @@ PerformanceOverlayView performanceOverlayView;
             barLift = Math.max(barLift, pcKeyboard.getHeight());
             bottom = Math.min(bottom, parent.getHeight() + top - keyboardHeight);
         }
+        boolean liftChanged = barLift != currentKeyboardBarLift;
+        currentKeyboardBarLift = barLift;
         if (bottomShortcutBar != null) {
             bottomShortcutBar.setTranslationY(-barLift);
             if (changed) {
                 applyTouchLayout(rootColumn.getWidth(), rootColumn.getHeight());
+            } else if (liftChanged) {
+                repositionEdgeControlsForObstruction(rootColumn.getHeight());
             }
             updateBottomShortcuts();
+        } else if (changed || liftChanged) {
+            repositionEdgeControlsForObstruction(rootColumn.getHeight());
         }
         viewport.layout(streamView.getWidth(), streamView.getHeight(), left, top,
                 parent.getWidth() + left, bottom, nowVisible || pcKeyboardVisible());
@@ -3412,12 +3421,85 @@ PerformanceOverlayView performanceOverlayView;
         }
     }
 
-    private void sizeEdgeControl(View view, int width, int height, int y, int inset, boolean right, int windowHeight) {
+    private int edgeControlContainerHeight() {
+        if (streamMenuHandle != null && streamMenuHandle.getParent() instanceof View) {
+            int h = ((View) streamMenuHandle.getParent()).getHeight();
+            if (h > 0) return h;
+        }
+        View decor = getWindow().getDecorView();
+        return decor != null ? decor.getHeight() : 0;
+    }
+
+    private int computeEdgeControlBottomObstruction() {
+        int obstruction = Math.max(0, currentKeyboardBarLift);
+        boolean barVisible = bottomShortcutBar != null && bottomShortcutBar.getVisibility() == View.VISIBLE;
+        if (barVisible) {
+            int barHeight = bottomShortcutBar.getHeight();
+            if (barHeight <= 0) {
+                barHeight = bottomShortcutBar.getMeasuredHeight();
+            }
+            if (barHeight <= 0) {
+                boolean twoRows = layoutPrefs != null && layoutPrefs.getBoolean(StreamLayout.TWO_ROWS, false);
+                barHeight = dpToPixels(twoRows ? 76 : 42);
+            }
+            int barBottomMargin = 0;
+            ViewGroup.LayoutParams rawBarParams = bottomShortcutBar.getLayoutParams();
+            if (rawBarParams instanceof ViewGroup.MarginLayoutParams) {
+                barBottomMargin = Math.max(0, ((ViewGroup.MarginLayoutParams) rawBarParams).bottomMargin);
+            }
+            obstruction += barHeight + barBottomMargin;
+        }
+        if (obstruction > 0) {
+            obstruction += dpToPixels(12);
+        }
+        return obstruction;
+    }
+
+    private void repositionEdgeControlsForObstruction() {
+        repositionEdgeControlsForObstruction(edgeControlContainerHeight());
+    }
+
+    private void repositionEdgeControlsForObstruction(int windowHeight) {
+        if (windowHeight <= 0 || layoutPrefs == null) return;
+        int bottomObstruction = computeEdgeControlBottomObstruction();
+        if (streamMenuHandle != null && streamMenuHandle.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) streamMenuHandle.getLayoutParams();
+            int handleHeight = dpToPixels(StreamLayout.LEFT_HEIGHT.read(layoutPrefs));
+            int nextTop = StreamLayout.computeEdgeControlTopMargin(
+                    windowHeight, handleHeight, StreamLayout.LEFT_Y.read(layoutPrefs), bottomObstruction);
+            if (lp.topMargin != nextTop || lp.height != handleHeight) {
+                lp.height = handleHeight;
+                lp.topMargin = nextTop;
+                streamMenuHandle.setLayoutParams(lp);
+            }
+        }
+        View dockContainer = rightDockContainer();
+        LinearLayout dock = findViewById(R.id.streamQuickDock);
+        if (dockContainer != null && dock != null && dockContainer.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) dockContainer.getLayoutParams();
+            int buttonHeightPx = dpToPixels(StreamLayout.RIGHT_HEIGHT.read(layoutPrefs));
+            int itemCount = Math.max(1, dock.getChildCount());
+            int desiredHeightPx = buttonHeightPx * itemCount;
+            int maxHeightPx = StreamLayout.computeEdgeControlMaxHeight(
+                    windowHeight, buttonHeightPx, bottomObstruction);
+            int nextHeight = Math.min(desiredHeightPx, maxHeightPx);
+            int nextTop = StreamLayout.computeEdgeControlTopMargin(
+                    windowHeight, nextHeight, StreamLayout.RIGHT_Y.read(layoutPrefs), bottomObstruction);
+            if (lp.topMargin != nextTop || lp.height != nextHeight) {
+                lp.height = nextHeight;
+                lp.topMargin = nextTop;
+                dockContainer.setLayoutParams(lp);
+            }
+        }
+    }
+
+    private void sizeEdgeControl(View view, int widthPx, int heightPx, int y, int inset, boolean right, int windowHeight, int bottomObstruction) {
+        if (view == null) return;
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) view.getLayoutParams();
-        params.width = dpToPixels(width);
-        params.height = dpToPixels(height);
+        params.width = widthPx;
+        params.height = heightPx;
         params.gravity = android.view.Gravity.TOP | (right ? android.view.Gravity.END : android.view.Gravity.LEFT);
-        params.topMargin = Math.max(0, windowHeight - params.height) * y / 100;
+        params.topMargin = StreamLayout.computeEdgeControlTopMargin(windowHeight, params.height, y, bottomObstruction);
         if (right) params.setMarginEnd(dpToPixels(inset));
         else params.leftMargin = dpToPixels(inset);
         view.setLayoutParams(params);
@@ -3435,12 +3517,15 @@ PerformanceOverlayView performanceOverlayView;
             bar.bottomMargin = dpToPixels(StreamLayout.BAR_BOTTOM.read(layoutPrefs));
             bottomShortcutBar.setLayoutParams(bar);
         }
-        int barPadX = dpToPixels(softwareKeyboardVisible ? 36 : 6) + Math.max(0, (width - dpToPixels(12)) * (100 - StreamLayout.BAR_WIDTH.read(layoutPrefs)) / 200);
+        int barPadX = dpToPixels(6) + Math.max(0, (width - dpToPixels(12)) * (100 - StreamLayout.BAR_WIDTH.read(layoutPrefs)) / 200);
         int barPadTop = dpToPixels(3);
         int barPadBottom = dpToPixels(2);
         bottomShortcutBar.setPadding(barPadX, barPadTop, barPadX, barPadBottom);
-        sizeEdgeControl(streamMenuHandle, StreamLayout.LEFT_WIDTH.read(layoutPrefs), StreamLayout.LEFT_HEIGHT.read(layoutPrefs),
-                StreamLayout.LEFT_Y.read(layoutPrefs), StreamLayout.LEFT_INSET.read(layoutPrefs), false, height);
+        int bottomObstruction = computeEdgeControlBottomObstruction();
+        sizeEdgeControl(streamMenuHandle, dpToPixels(StreamLayout.LEFT_WIDTH.read(layoutPrefs)),
+                dpToPixels(StreamLayout.LEFT_HEIGHT.read(layoutPrefs)),
+                StreamLayout.LEFT_Y.read(layoutPrefs), StreamLayout.LEFT_INSET.read(layoutPrefs),
+                false, height, bottomObstruction);
         installEdgeHandleDrag(streamMenuHandle, false, () -> setStreamMenuOpen(!streamMenuOpen, true));
         if (!streamMenuOpen && !isHidingOverlays) {
             streamMenuHandle.setVisibility(StreamLayout.leftHandleHidden(layoutPrefs) ? View.GONE : View.VISIBLE);
@@ -3450,15 +3535,17 @@ PerformanceOverlayView performanceOverlayView;
         if (dock == null || dockContainer == null) return;
         int buttonHeight = StreamLayout.RIGHT_HEIGHT.read(layoutPrefs);
         int buttonWidth = StreamLayout.RIGHT_WIDTH.read(layoutPrefs);
+        int buttonHeightPx = dpToPixels(buttonHeight);
         int itemCount = Math.max(1, dock.getChildCount());
-        int totalHeight = buttonHeight * itemCount;
-        int maxHeightDp = Math.max(buttonHeight, Math.round(height / getResources().getDisplayMetrics().density));
-        sizeEdgeControl(dockContainer, buttonWidth, Math.min(totalHeight, maxHeightDp), StreamLayout.RIGHT_Y.read(layoutPrefs),
-                StreamLayout.RIGHT_INSET.read(layoutPrefs), true, height);
+        int totalHeightPx = buttonHeightPx * itemCount;
+        int maxHeightPx = StreamLayout.computeEdgeControlMaxHeight(height, buttonHeightPx, bottomObstruction);
+        sizeEdgeControl(dockContainer, dpToPixels(buttonWidth), Math.min(totalHeightPx, maxHeightPx),
+                StreamLayout.RIGHT_Y.read(layoutPrefs),
+                StreamLayout.RIGHT_INSET.read(layoutPrefs), true, height, bottomObstruction);
         int padding = dpToPixels(Math.max(6, Math.min(buttonHeight, buttonWidth) / 4));
         for (int i = 0; i < dock.getChildCount(); i++) {
             View child = dock.getChildAt(i);
-            child.setLayoutParams(new LinearLayout.LayoutParams(-1, dpToPixels(buttonHeight)));
+            child.setLayoutParams(new LinearLayout.LayoutParams(-1, buttonHeightPx));
             child.setPadding(padding, padding, padding, padding);
             installRightDockChildDrag(child, dockContainer);
         }
@@ -3514,11 +3601,12 @@ PerformanceOverlayView performanceOverlayView;
                         float dy = event.getRawY() - downRawY;
                         if (!dragging && Math.abs(dy) > slop) dragging = true;
                         if (dragging) {
-                            int maxTop = Math.max(1, windowHeight - v.getHeight());
-                            int nextTop = Math.max(0, Math.min(maxTop, Math.round(startTopMargin + dy)));
+                            int fullMaxTop = Math.max(1, windowHeight - v.getHeight());
+                            int allowedMaxTop = Math.max(0, windowHeight - computeEdgeControlBottomObstruction() - v.getHeight());
+                            int nextTop = Math.max(0, Math.min(allowedMaxTop, Math.round(startTopMargin + dy)));
                             lp.topMargin = nextTop;
                             v.setLayoutParams(lp);
-                            int percent = Math.round(nextTop * 100f / maxTop);
+                            int percent = Math.round(nextTop * 100f / fullMaxTop);
                             (isRight ? StreamLayout.RIGHT_Y : StreamLayout.LEFT_Y).write(layoutPrefs, percent);
                         }
                         return true;
@@ -3558,11 +3646,12 @@ PerformanceOverlayView performanceOverlayView;
                         float dy = event.getRawY() - downRawY;
                         if (!dragging && Math.abs(dy) > slop) dragging = true;
                         if (dragging) {
-                            int maxTop = Math.max(1, windowHeight - dockContainer.getHeight());
-                            int nextTop = Math.max(0, Math.min(maxTop, Math.round(startTopMargin + dy)));
+                            int fullMaxTop = Math.max(1, windowHeight - dockContainer.getHeight());
+                            int allowedMaxTop = Math.max(0, windowHeight - computeEdgeControlBottomObstruction() - dockContainer.getHeight());
+                            int nextTop = Math.max(0, Math.min(allowedMaxTop, Math.round(startTopMargin + dy)));
                             lp.topMargin = nextTop;
                             dockContainer.setLayoutParams(lp);
-                            StreamLayout.RIGHT_Y.write(layoutPrefs, Math.round(nextTop * 100f / maxTop));
+                            StreamLayout.RIGHT_Y.write(layoutPrefs, Math.round(nextTop * 100f / fullMaxTop));
                             return true;
                         }
                         return false;

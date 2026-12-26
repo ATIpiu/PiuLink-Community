@@ -66,6 +66,9 @@ pub(crate) enum SessionAction {
         client_dpi_percent: Option<u16>,
         fullscreen: bool,
     },
+    DisplayScale {
+        scale_percent: u16,
+    },
     EnterSuperScreen {
         width: Option<u32>,
         height: Option<u32>,
@@ -95,6 +98,7 @@ struct SessionCommand {
     fps: Option<i32>,
     exclusive: Option<bool>,
     client_dpi_percent: Option<u16>,
+    scale_percent: Option<u16>,
     fullscreen: Option<bool>,
 }
 
@@ -231,6 +235,13 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
                 client_dpi_percent: command.client_dpi_percent,
                 fullscreen: command.fullscreen.unwrap_or(false),
             }
+        }
+        "display-scale" => {
+            let scale_percent = command
+                .scale_percent
+                .filter(|pct| (100..=250).contains(pct))
+                .ok_or(INVALID)?;
+            SessionAction::DisplayScale { scale_percent }
         }
         "stream-mode" => {
             let (width, height) = dimensions

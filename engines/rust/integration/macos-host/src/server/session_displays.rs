@@ -148,6 +148,7 @@ impl Host {
         };
         let mut used_desktop_mode = false;
         let mut resize_kind: Option<&'static str> = None;
+        let mut pending_remote_scale: Option<u16> = None;
         let mut virtual_resize_rollback = VirtualResizeRollback::new(&self.virtual_displays);
         let (target, changing_mode, update) = match action {
             SessionAction::List => {
@@ -499,7 +500,14 @@ impl Host {
                 let aligned_w = (width & !1).clamp(320, 8192);
                 let aligned_h = (height & !1).clamp(240, 8192);
                 let target_fps = fps.unwrap_or(current.fps).clamp(15, 240);
-                let hidpi = client_dpi_percent.is_some_and(|pct| pct >= 150);
+                let override_scale = self.remote_scale_percent.load(Ordering::Acquire);
+                let effective_scale = if override_scale >= 100 {
+                    override_scale
+                } else {
+                    client_dpi_percent.unwrap_or(100)
+                };
+                let (logical_w, logical_h, hidpi) =
+                    scaled_virtual_geometry(aligned_w, aligned_h, effective_scale);
                 let target = SessionDisplay {
                     display: current.display,
                     width: aligned_w,
@@ -511,8 +519,8 @@ impl Host {
                     let prev_state = virtuals.display_state(current.display);
                     match virtuals.resize_in_place(
                         current.display,
-                        aligned_w,
-                        aligned_h,
+                        logical_w,
+                        logical_h,
                         target_fps,
                         hidpi,
                     ) {
@@ -520,7 +528,7 @@ impl Host {
                             resize_kind = Some("virtual-exact");
                             if let Some((prev, prev_hidpi)) = prev_state {
                                 if (prev.width, prev.height, prev.fps, prev_hidpi)
-                                    != (aligned_w, aligned_h, target_fps, hidpi)
+                                    != (logical_w, logical_h, target_fps, hidpi)
                                 {
                                     virtual_resize_rollback.arm(
                                         current.display,
@@ -534,7 +542,7 @@ impl Host {
                         }
                         Err(err) => {
                             eprintln!(
-                                "Virtual display auto-fit resize failed for display {} ({aligned_w}x{aligned_h}@{target_fps}): {err}; degrading to stream scaling",
+                                "Virtual display auto-fit resize failed for display {} ({logical_w}x{logical_h}@{target_fps} hidpi={hidpi}): {err}; degrading to stream scaling",
                                 current.display
                             );
                             resize_kind = Some("stream-in-place");
@@ -549,6 +557,58 @@ impl Host {
                     true,
                     self.sessions
                         .reconfigure_in_place(certificate, channel, id, target),
+                )
+            }
+            SessionAction::DisplayScale { scale_percent } => {
+                if !inventory.contains(current.display) {
+                    return Ok(error(409, "outputs_changed"));
+                }
+                if desktop_kind(&inventory, current.display) != Some(DisplayKind::Virtual) {
+                    return Ok(error(409, "display_mode_unavailable"));
+                }
+                let (logical_w, logical_h, hidpi) =
+                    scaled_virtual_geometry(current.width, current.height, scale_percent);
+                {
+                    let mut virtuals = self.virtual_displays.lock().unwrap();
+                    let prev_state = virtuals.display_state(current.display);
+                    match virtuals.resize_in_place(
+                        current.display,
+                        logical_w,
+                        logical_h,
+                        current.fps,
+                        hidpi,
+                    ) {
+                        Ok(()) => {
+                            pending_remote_scale = Some(scale_percent);
+                            resize_kind = Some("virtual-scale");
+                            if let Some((prev, prev_hidpi)) = prev_state {
+                                if (prev.width, prev.height, prev.fps, prev_hidpi)
+                                    != (logical_w, logical_h, current.fps, hidpi)
+                                {
+                                    virtual_resize_rollback.arm(
+                                        current.display,
+                                        prev.width,
+                                        prev.height,
+                                        prev.fps,
+                                        prev_hidpi,
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "Virtual display scale failed for display {} ({logical_w}x{logical_h}@{} scale={scale_percent}% hidpi={hidpi}): {err}",
+                                current.display, current.fps
+                            );
+                            return Ok(error(409, "display_mode_unavailable"));
+                        }
+                    }
+                }
+                (
+                    current,
+                    true,
+                    self.sessions
+                        .reconfigure_in_place(certificate, channel, id, current),
                 )
             }
             SessionAction::Unsupported(code) => return Ok(error(409, code)),
@@ -616,6 +676,9 @@ impl Host {
                         target.height,
                         Some(target.fps),
                     );
+                }
+                if let Some(scale) = pending_remote_scale {
+                    self.remote_scale_percent.store(scale, Ordering::Release);
                 }
                 virtual_resize_rollback.disarm();
                 let (status, mut response) = render(&inventory, current, desktop);
@@ -795,5 +858,47 @@ impl Host {
         } else {
             (409, "creation_unconfirmed")
         })
+    }
+}
+
+/// Computes the macOS CGVirtualDisplay logical geometry and HiDPI flag for a
+/// requested encoded stream size and UI scale percentage (`100` = More Space / 1:1
+/// logical points, `125` / `150` = intermediate scaled HiDPI, `200` = Retina 2x).
+pub(crate) fn scaled_virtual_geometry(
+    stream_w: u32,
+    stream_h: u32,
+    scale_percent: u16,
+) -> (u32, u32, bool) {
+    let scale = u64::from(scale_percent.clamp(100, 250));
+    let raw_w = ((u64::from(stream_w) * 100 + scale / 2) / scale) as u32;
+    let raw_h = ((u64::from(stream_h) * 100 + scale / 2) / scale) as u32;
+    let logical_w = (raw_w & !1).clamp(320, 7680);
+    let logical_h = (raw_h & !1).clamp(240, 7680);
+    let hidpi = logical_w <= 3840 && logical_h <= 3840;
+    (logical_w, logical_h, hidpi)
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::scaled_virtual_geometry;
+
+    #[test]
+    fn maps_stream_resolution_and_scale_to_macos_logical_hidpi_modes() {
+        // 2576x1364 windowed stream: 100% More Space -> 2576x1364 @ 2x HiDPI (5152x2728 backing)
+        assert_eq!(scaled_virtual_geometry(2576, 1364, 100), (2576, 1364, true));
+        // 125% -> 2060x1090 @ 2x HiDPI
+        assert_eq!(scaled_virtual_geometry(2576, 1364, 125), (2060, 1090, true));
+        // 150% -> 1716x908 @ 2x HiDPI (even-aligned)
+        assert_eq!(scaled_virtual_geometry(2576, 1364, 150), (1716, 908, true));
+        // 200% -> 1288x682 @ 2x HiDPI (2576x1364 backing)
+        assert_eq!(scaled_virtual_geometry(2576, 1364, 200), (1288, 682, true));
+
+        // 4K stream: 100% -> 3840x2160 @ 2x (7680x4320), 150% -> 2560x1440 @ 2x, 200% -> 1920x1080 @ 2x
+        assert_eq!(scaled_virtual_geometry(3840, 2160, 100), (3840, 2160, true));
+        assert_eq!(scaled_virtual_geometry(3840, 2160, 150), (2560, 1440, true));
+        assert_eq!(scaled_virtual_geometry(3840, 2160, 200), (1920, 1080, true));
+
+        // 5K stream at 100% exceeds 3840 logical ceiling -> 1x LoDPI
+        assert_eq!(scaled_virtual_geometry(5120, 2880, 100), (5120, 2880, false));
     }
 }

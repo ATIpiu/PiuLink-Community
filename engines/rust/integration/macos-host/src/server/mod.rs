@@ -38,7 +38,7 @@ use std::{
     process::{Command, Stdio},
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
         mpsc, Arc, Mutex, MutexGuard,
     },
     thread,
@@ -297,6 +297,7 @@ pub(crate) fn run() -> Result<()> {
         peers: PeerLimiter::new(MAX_CLIENTS_PER_PEER),
         access_connections: AtomicUsize::new(0),
         local_display_switch: AtomicBool::new(false),
+        remote_scale_percent: AtomicU16::new(0),
         revocation_pending: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
     });
@@ -335,6 +336,7 @@ pub(crate) fn run() -> Result<()> {
     println!("Host ready: {}", options.bind.with_port(options.port));
     install_termination_signals();
     let _shutdown_guard = ShutdownGuard(&host);
+    let _main_runloop_guard = crate::input::MainRunLoopGuard::activate();
     let command_host = host.clone();
     thread::spawn(move || command_host.commands(diagnostics));
     let mut next_guardian_poll = Instant::now();
@@ -375,10 +377,12 @@ pub(crate) fn run() -> Result<()> {
         if now >= next_guardian_poll {
             let active_now = host.sessions.current_application().is_some();
             if had_active_session && !active_now {
+                host.remote_scale_percent.store(0, Ordering::Release);
                 println!("Client session ended");
             }
             had_active_session = active_now;
             if let Some(id) = host.sessions.poll_guardian(now) {
+                host.remote_scale_percent.store(0, Ordering::Release);
                 println!("Session guardian released {id}");
             }
             next_guardian_poll = now + GUARDIAN_POLL;
@@ -390,7 +394,9 @@ pub(crate) fn run() -> Result<()> {
             }
             next_bonjour_check = now + Duration::from_secs(5);
         }
-        thread::sleep(Duration::from_millis(10));
+        if !crate::input::pump_main_runloop(Duration::from_millis(10)) {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
     Ok(())
 }
@@ -416,6 +422,7 @@ pub(super) struct Host {
     pub(super) peers: PeerLimiter,
     pub(super) access_connections: AtomicUsize,
     pub(super) local_display_switch: AtomicBool,
+    pub(super) remote_scale_percent: AtomicU16,
     pub(super) revocation_pending: AtomicBool,
     pub(super) stopped: AtomicBool,
 }

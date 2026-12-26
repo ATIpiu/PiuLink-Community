@@ -20,6 +20,18 @@ const OPTION: u8 = 4;
 const COMMAND: u8 = 8;
 const CG_ALPHA_SHIFT: u64 = 0x10000;
 const CG_NUMERIC_PAD: u64 = 0x200000;
+const CG_NON_COALESCED: u64 = 0x100;
+const NX_DEVICE_LCTL: u64 = 0x0000_0001;
+const NX_DEVICE_LSHIFT: u64 = 0x0000_0002;
+const NX_DEVICE_RSHIFT: u64 = 0x0000_0004;
+const NX_DEVICE_LCMD: u64 = 0x0000_0008;
+const NX_DEVICE_RCMD: u64 = 0x0000_0010;
+const NX_DEVICE_LALT: u64 = 0x0000_0020;
+const NX_DEVICE_RALT: u64 = 0x0000_0040;
+const NX_DEVICE_RCTL: u64 = 0x0000_2000;
+const CG_FLAGS_CHANGED: u32 = 12;
+const CAPS_LOCK_KEY: u16 = 0x39;
+const CAPS_LOCK_LONG_PRESS: Duration = Duration::from_millis(500);
 const CG_EVENT_SOURCE_PRIVATE: i32 = -1;
 const CG_EVENT_SOURCE_HID_SYSTEM_STATE: i32 = 1;
 const CG_LEFT_DOWN: u32 = 1;
@@ -91,12 +103,41 @@ extern "C" {
     ) -> EventRef;
     fn CGEventGetLocation(event: EventRef) -> Point;
     fn CGEventSetLocation(event: EventRef, point: Point);
+    fn CGEventSetType(event: EventRef, kind: u32);
     fn CGEventSetFlags(event: EventRef, flags: u64);
     fn CGEventSourceFlagsState(state_id: i32) -> u64;
     fn CGEventSetIntegerValueField(event: EventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: EventRef);
     fn CGEventPostToPid(pid: i32, event: EventRef);
     fn pl_macos_visible_loginwindow() -> i32;
+    fn pl_macos_caps_lock_roman_switch_enabled() -> bool;
+    fn pl_macos_toggle_input_source() -> bool;
+    fn pl_macos_set_main_runloop_active(active: bool);
+    fn pl_macos_pump_main_runloop_ms(millis: u32) -> bool;
+}
+
+/// Marks the main thread's CFRunLoop as active so HIToolbox `TIS*` calls can safely
+/// dispatch onto `dispatch_get_main_queue()` without risking a deadlock when no loop runs.
+pub(crate) struct MainRunLoopGuard;
+
+impl MainRunLoopGuard {
+    pub(crate) fn activate() -> Self {
+        unsafe { pl_macos_set_main_runloop_active(true) };
+        Self
+    }
+}
+
+impl Drop for MainRunLoopGuard {
+    fn drop(&mut self) {
+        unsafe { pl_macos_set_main_runloop_active(false) };
+    }
+}
+
+/// Pumps the main thread's CFRunLoop for up to `duration`, waking early for dispatched blocks.
+/// Returns `false` if called off the main thread so callers can fall back to `thread::sleep`.
+pub(crate) fn pump_main_runloop(duration: Duration) -> bool {
+    let millis = duration.as_millis().min(u128::from(u32::MAX)) as u32;
+    unsafe { pl_macos_pump_main_runloop_ms(millis) }
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -438,6 +479,42 @@ fn modifier(key: u16) -> u8 {
     }
 }
 
+fn device_modifier_flag(key: u16) -> u64 {
+    match key {
+        0x3b => NX_DEVICE_LCTL,
+        0x3e => NX_DEVICE_RCTL,
+        0x38 => NX_DEVICE_LSHIFT,
+        0x3c => NX_DEVICE_RSHIFT,
+        0x37 => NX_DEVICE_LCMD,
+        0x36 => NX_DEVICE_RCMD,
+        0x3a => NX_DEVICE_LALT,
+        0x3d => NX_DEVICE_RALT,
+        _ => 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapsLockAction {
+    ToggleInputSource,
+    SetCapsLock(bool),
+}
+
+fn decide_caps_lock_release(
+    caps_lock_on: bool,
+    roman_switch_enabled: bool,
+    elapsed: Duration,
+    used_with_other_key: bool,
+) -> CapsLockAction {
+    if caps_lock_on {
+        return CapsLockAction::SetCapsLock(false);
+    }
+    if roman_switch_enabled && !used_with_other_key && elapsed < CAPS_LOCK_LONG_PRESS {
+        CapsLockAction::ToggleInputSource
+    } else {
+        CapsLockAction::SetCapsLock(true)
+    }
+}
+
 fn cg_flags(modifiers: u8) -> u64 {
     // The four masks in CGEventTypes.h share the same bit order as the wire flags.
     u64::from(modifiers & (SHIFT | CONTROL | OPTION | COMMAND)) << 17
@@ -551,6 +628,8 @@ pub struct Input {
     wheel_remainder: [i32; 2],
     prev_cr: bool,
     caps_lock: bool,
+    caps_lock_press: Option<Instant>,
+    caps_lock_dirty: bool,
 }
 
 impl Input {
@@ -620,6 +699,8 @@ impl Input {
             caps_lock: unsafe {
                 (CGEventSourceFlagsState(CG_EVENT_SOURCE_HID_SYSTEM_STATE) & CG_ALPHA_SHIFT) != 0
             },
+            caps_lock_press: None,
+            caps_lock_dirty: false,
         })
     }
 
@@ -738,13 +819,88 @@ impl Input {
             .fold(0, |mask, key| mask | modifier(key))
     }
 
+    fn device_modifier_flags(&self, except: Option<u16>, include: Option<u16>) -> u64 {
+        let mut mask = self
+            .keys
+            .iter()
+            .copied()
+            .filter(|key| Some(*key) != except)
+            .fold(0u64, |acc, key| acc | device_modifier_flag(key));
+        if let Some(key) = include {
+            mask |= device_modifier_flag(key);
+        }
+        mask
+    }
+
+    fn post_flags_changed(&self, code: u16, flags: u64) -> io::Result<()> {
+        let event =
+            Event::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, true) })?;
+        unsafe { CGEventSetType(event.0.as_ptr(), CG_FLAGS_CHANGED) };
+        event.post(flags | CG_NON_COALESCED);
+        Ok(())
+    }
+
+    fn handle_caps_lock(&mut self, pressed: bool, held: bool) -> io::Result<()> {
+        let base_flags = cg_flags(self.modifiers(None)) | self.device_modifier_flags(None, None);
+        if pressed {
+            if held {
+                return Ok(());
+            }
+            self.keys.insert(CAPS_LOCK_KEY);
+            let roman_switch = unsafe { pl_macos_caps_lock_roman_switch_enabled() };
+            if self.caps_lock {
+                // Turning off active Caps Lock takes effect immediately on press,
+                // matching native macOS behavior.
+                self.caps_lock = false;
+                self.caps_lock_press = None;
+                self.caps_lock_dirty = false;
+                return self.post_flags_changed(CAPS_LOCK_KEY, base_flags);
+            }
+            if roman_switch {
+                // Defer until release so a short tap switches input source without
+                // toggling AlphaShift, while a long hold engages Caps Lock.
+                self.caps_lock_press = Some(Instant::now());
+                self.caps_lock_dirty = false;
+                return Ok(());
+            }
+            self.caps_lock = true;
+            return self.post_flags_changed(CAPS_LOCK_KEY, base_flags | CG_ALPHA_SHIFT);
+        }
+
+        self.keys.remove(&CAPS_LOCK_KEY);
+        let Some(started) = self.caps_lock_press.take() else {
+            return Ok(());
+        };
+        let dirty = std::mem::take(&mut self.caps_lock_dirty);
+        let roman_switch = unsafe { pl_macos_caps_lock_roman_switch_enabled() };
+        match decide_caps_lock_release(self.caps_lock, roman_switch, started.elapsed(), dirty) {
+            CapsLockAction::ToggleInputSource => {
+                if !unsafe { pl_macos_toggle_input_source() } {
+                    // Fallback to toggling AlphaShift if TIS switch fails.
+                    self.caps_lock = !self.caps_lock;
+                    let flags = base_flags | if self.caps_lock { CG_ALPHA_SHIFT } else { 0 };
+                    self.post_flags_changed(CAPS_LOCK_KEY, flags)?;
+                }
+                Ok(())
+            }
+            CapsLockAction::SetCapsLock(enabled) => {
+                self.caps_lock = enabled;
+                let flags = base_flags | if enabled { CG_ALPHA_SHIFT } else { 0 };
+                self.post_flags_changed(CAPS_LOCK_KEY, flags)
+            }
+        }
+    }
+
     fn key(&mut self, code: u16, pressed: bool, wire_modifiers: u8) -> io::Result<()> {
         let held = self.keys.contains(&code);
         if !pressed && !held {
             return Ok(());
         }
-        if code == 0x39 && pressed && !held {
-            self.caps_lock = !self.caps_lock;
+        if code == CAPS_LOCK_KEY {
+            return self.handle_caps_lock(pressed, held);
+        }
+        if pressed && self.caps_lock_press.is_some() {
+            self.caps_lock_dirty = true;
         }
         let current_modifier = modifier(code);
         let modifiers = if current_modifier != 0 {
@@ -758,19 +914,38 @@ impl Input {
         } else {
             self.modifiers(Some(code)) | wire_modifiers
         };
-        let mut flags = cg_flags(modifiers);
+        let device_flags = if current_modifier != 0 {
+            if pressed {
+                self.device_modifier_flags(None, Some(code))
+            } else {
+                self.device_modifier_flags(Some(code), None)
+            }
+        } else {
+            self.device_modifier_flags(None, None)
+        };
+        let mut flags = cg_flags(modifiers) | device_flags;
         if self.caps_lock {
             flags |= CG_ALPHA_SHIFT;
         }
         if matches!(code, 0x41 | 0x43 | 0x45 | 0x47 | 0x4b..=0x4e | 0x51..=0x59 | 0x5b | 0x5c) {
             flags |= CG_NUMERIC_PAD;
         }
-        let event =
-            Event::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, pressed) })?;
-        if pressed && held && current_modifier == 0 {
-            unsafe { CGEventSetIntegerValueField(event.0.as_ptr(), 8, 1) }; // kCGKeyboardEventAutorepeat
+        if current_modifier != 0 {
+            // Modifier keys on macOS must post kCGEventFlagsChanged (not KeyDown/KeyUp)
+            // so input methods (e.g. Shift toggle in third-party IMEs) and apps observe them.
+            if pressed && held {
+                return Ok(());
+            }
+            self.post_flags_changed(code, flags)?;
+        } else {
+            let event = Event::new(unsafe {
+                CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, pressed)
+            })?;
+            if pressed && held {
+                unsafe { CGEventSetIntegerValueField(event.0.as_ptr(), 8, 1) }; // kCGKeyboardEventAutorepeat
+            }
+            event.post(flags);
         }
-        event.post(flags);
         if pressed {
             self.keys.insert(code);
         } else {
@@ -911,6 +1086,8 @@ impl Input {
         }
         self.clicks.previous = None;
         self.prev_cr = false;
+        self.caps_lock_press = None;
+        self.caps_lock_dirty = false;
         for key in self.keys.iter().copied().collect::<Vec<_>>() {
             if let Err(error) = self.key(key, false, 0) {
                 first_error.get_or_insert(error);
@@ -1259,5 +1436,42 @@ mod tests {
             let event = unicode_event(&[0x41], true).unwrap();
             assert!(event.post_to_loginwindow(0).is_err());
         }
+    }
+
+    #[test]
+    fn caps_lock_release_distinguishes_input_source_tap_from_long_press() {
+        assert_eq!(
+            decide_caps_lock_release(false, true, Duration::from_millis(80), false),
+            CapsLockAction::ToggleInputSource
+        );
+        assert_eq!(
+            decide_caps_lock_release(false, true, Duration::from_millis(600), false),
+            CapsLockAction::SetCapsLock(true)
+        );
+        assert_eq!(
+            decide_caps_lock_release(false, true, Duration::from_millis(80), true),
+            CapsLockAction::SetCapsLock(true)
+        );
+        assert_eq!(
+            decide_caps_lock_release(true, true, Duration::from_millis(80), false),
+            CapsLockAction::SetCapsLock(false)
+        );
+        assert_eq!(
+            decide_caps_lock_release(false, false, Duration::from_millis(80), false),
+            CapsLockAction::SetCapsLock(true)
+        );
+    }
+
+    #[test]
+    fn device_modifier_flags_distinguish_left_and_right_modifiers() {
+        assert_eq!(device_modifier_flag(0x38), NX_DEVICE_LSHIFT);
+        assert_eq!(device_modifier_flag(0x3c), NX_DEVICE_RSHIFT);
+        assert_eq!(device_modifier_flag(0x3b), NX_DEVICE_LCTL);
+        assert_eq!(device_modifier_flag(0x3e), NX_DEVICE_RCTL);
+        assert_eq!(device_modifier_flag(0x3a), NX_DEVICE_LALT);
+        assert_eq!(device_modifier_flag(0x3d), NX_DEVICE_RALT);
+        assert_eq!(device_modifier_flag(0x37), NX_DEVICE_LCMD);
+        assert_eq!(device_modifier_flag(0x36), NX_DEVICE_RCMD);
+        assert_eq!(device_modifier_flag(0x00), 0);
     }
 }

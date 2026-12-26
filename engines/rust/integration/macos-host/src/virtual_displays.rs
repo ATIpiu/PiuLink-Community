@@ -14,7 +14,7 @@ use std::{
 const CAPACITY: usize = 4;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TTL: Duration = Duration::from_secs(2);
-const CREATE_TIMEOUT: Duration = Duration::from_secs(6);
+const CREATE_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(10);
 const RESPONSE_LIMIT: usize = 64;
@@ -220,6 +220,7 @@ impl VirtualDisplays {
         let text = std::str::from_utf8(&response).map_err(|_| "virtual_display_failed")?;
         let trimmed = text.trim();
         if let Some(error_body) = trimmed.strip_prefix("ERROR ") {
+            eprintln!("Virtual display resize rejected ({id} -> {width}x{height}@{fps} hidpi={hidpi_flag}): {error_body}");
             if error_body.starts_with("resize_timeout") {
                 return Err("resize_timeout");
             }
@@ -232,7 +233,8 @@ impl VirtualDisplays {
         let actual_w: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or("virtual_display_failed")?;
         let actual_h: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or("virtual_display_failed")?;
         let actual_fps: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or("virtual_display_failed")?;
-        if actual_w != width || actual_h != height || actual_fps != fps {
+        let actual_hidpi: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        if actual_w != width || actual_h != height || actual_fps != fps || actual_hidpi != hidpi_flag {
             return Err("display_mode_unavailable");
         }
         entry.display.width = actual_w;
@@ -384,6 +386,7 @@ fn supported_dimensions(width: u32, height: u32) -> bool {
             || ((240..=4320).contains(&width) && (320..=7680).contains(&height)))
 }
 
+#[derive(Debug)]
 struct Helper {
     child: Child,
     stdin: Option<ChildStdin>,

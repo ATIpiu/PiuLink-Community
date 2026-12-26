@@ -578,12 +578,14 @@ impl Host {
                 .context("Invalid session ID")
                 .and_then(|id| {
                     ensure!(self.sessions.disconnect(id), "Session is no longer active");
+                    self.remote_scale_percent.store(0, Ordering::Release);
                     Ok(())
                 }),
             ("release-session", Some(id), None) if valid_command_id(id) => Uuid::parse_str(id)
                 .context("Invalid session ID")
                 .and_then(|id| {
                     ensure!(self.sessions.release_retained(id), "retained_session_changed");
+                    self.remote_scale_percent.store(0, Ordering::Release);
                     Ok(())
                 }),
             _ => Err(anyhow::anyhow!("Invalid session command")),

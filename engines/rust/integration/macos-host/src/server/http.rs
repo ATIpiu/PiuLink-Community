@@ -367,6 +367,9 @@ impl Host {
                 let (launch_code, launch_body, launch_message) =
                     self.launch(cert, local, remote, args, path == "/resume")?;
                 if launch_code == 200 {
+                    if path == "/launch" {
+                        self.remote_scale_percent.store(0, Ordering::Release);
+                    }
                     if let Ok(state) = self.identity.state() {
                         if let Ok(Some(name)) = paired_clients::name_for_cert(&state, cert) {
                             println!("Client session active: {name}");
@@ -392,6 +395,7 @@ impl Host {
                     stopping.join();
                 }
                 if cancelled {
+                    self.remote_scale_percent.store(0, Ordering::Release);
                     println!("Client session ended");
                 }
                 (

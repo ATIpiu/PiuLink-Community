@@ -117,4 +117,35 @@ public enum StreamLayout {
                 Math.min(DRAWER_OFFSET_MAX_DP, valueDp));
         prefs.edit().putInt(DRAWER_OFFSET, clamped).apply();
     }
+
+    /**
+     * Computes the vertical top margin (in pixels) for a floating edge control while
+     * keeping it strictly above any bottom obstruction (IME / PC keyboard + shortcut bar).
+     */
+    public static int computeEdgeControlTopMargin(
+            int windowHeight, int controlHeight, int yPercent, int bottomObstructionPx) {
+        int safeWindowHeight = Math.max(0, windowHeight);
+        int safeControlHeight = Math.max(0, controlHeight);
+        int clampedPercent = Math.max(0, Math.min(100, yPercent));
+        int desiredTop = Math.max(0, safeWindowHeight - safeControlHeight) * clampedPercent / 100;
+        if (bottomObstructionPx <= 0) {
+            return desiredTop;
+        }
+        int maxAllowedTop = Math.max(0, safeWindowHeight - bottomObstructionPx - safeControlHeight);
+        return Math.min(desiredTop, maxAllowedTop);
+    }
+
+    /**
+     * Computes the maximum allowed height (in pixels) for a scrollable floating edge dock
+     * so it fits above any bottom obstruction (IME / PC keyboard + shortcut bar).
+     */
+    public static int computeEdgeControlMaxHeight(
+            int windowHeight, int minControlHeight, int bottomObstructionPx) {
+        int safeWindowHeight = Math.max(0, windowHeight);
+        int available = Math.max(0, safeWindowHeight - Math.max(0, bottomObstructionPx));
+        if (available <= 0) {
+            return Math.min(safeWindowHeight, Math.max(0, minControlHeight));
+        }
+        return available;
+    }
 }
