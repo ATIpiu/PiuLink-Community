@@ -852,19 +852,7 @@ pub(super) fn new_state(
         config.gfe_version.as_deref(),
         config.app_version.as_deref(),
     );
-    let hevc_hw = piulink_windows_player::Decoder::supports_hardware(
-        piulink_windows_player::Codec::Hevc,
-        config.width,
-        config.height,
-        config.fps,
-    );
-    let active_codec = match super::config::resolve_video_codec(
-        &config.codec,
-        config.server_codec_modes,
-        config.hdr,
-        config.enable_yuv444,
-        hevc_hw,
-    ) {
+    let active_codec = match config.resolve_codec() {
         Ok(piulink_windows_player::Codec::Hevc) => crate::stream_panel::CODEC_HEVC,
         Ok(piulink_windows_player::Codec::Av1) => crate::stream_panel::CODEC_AV1,
         _ => crate::stream_panel::CODEC_H264,
@@ -977,7 +965,7 @@ pub(super) fn new_state(
         last_chrome_layout: Cell::new(None),
         paint_buffer: RefCell::new(PaintBuffer::default()),
         full_color_range: config.color_range == "full",
-        enable_vsync: config.enable_vsync.unwrap_or(true),
+        enable_vsync: resolve_enable_vsync(config.enable_vsync),
         key_policy: Cell::new(SystemKeyPolicy::from_setting(&config.capture_system_keys)),
         prev_active_key_policy: Cell::new({
             let parsed = SystemKeyPolicy::from_setting(&config.capture_system_keys);
@@ -1001,16 +989,27 @@ pub(super) fn new_state(
     })
 }
 
+pub(super) fn resolve_enable_vsync(configured: Option<bool>) -> bool {
+    configured.unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        detect_macos_host, load_bool_setting_at, save_bool_setting_at,
+        detect_macos_host, load_bool_setting_at, resolve_enable_vsync, save_bool_setting_at,
         save_default_hud_mode_to_path, save_display_mode_preference_to_path,
         save_profile_display_mode_to_path, save_profile_hud_mode_to_path, HOST_SCREEN_OFF_VALUE,
         LOCK_ON_DISCONNECT_VALUE,
     };
     use piulink_client_app::HudMode;
     use windows_sys::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
+
+    #[test]
+    fn enable_vsync_defaults_to_false_for_low_latency_streaming() {
+        assert!(!resolve_enable_vsync(None));
+        assert!(!resolve_enable_vsync(Some(false)));
+        assert!(resolve_enable_vsync(Some(true)));
+    }
 
     #[test]
     fn save_display_mode_preference_creates_missing_file_and_preserves_existing_keys() {

@@ -4,6 +4,7 @@ use piulink_windows_player::{BitrateSample, Codec, VideoProfile};
 pub struct Performance {
     pub profile: Option<VideoProfile>,
     pub sample: Option<BitrateSample>,
+    pub decoder_backend: Option<&'static str>,
 }
 
 impl Performance {
@@ -89,11 +90,12 @@ impl Performance {
             None => "Auto",
         };
         let s = self.sample.unwrap_or_default();
+        let backend = self.decoder_backend.unwrap_or("unknown");
         let snap = piulink_client_app::HudSnapshot {
             width,
             height,
             codec: codec.to_string(),
-            decoder_backend: "Windows D3D11/MF".to_string(),
+            decoder_backend: backend.to_string(),
             audio_backend: "WASAPI".to_string(),
             received_fps: s.received_fps,
             decoded_fps: s.rendered_fps.unwrap_or(s.received_fps),
@@ -149,5 +151,34 @@ mod tests {
         assert_eq!(lines[1], "接收 59.8 / 显示 57.2 FPS");
         assert_eq!(lines[2], "14.92 Mb/s  ·  帧丢失 2.0%  ·  RTT 21 ms");
         assert_eq!(lines[3], "主机 —  ·  解码 2.5 ms  ·  绘制 0.8 ms  ·  日志记录中");
+    }
+
+    #[test]
+    fn detailed_log_jsonl_propagates_real_decoder_backend_name() {
+        let mut info = Performance {
+            profile: Some(VideoProfile::HevcMain),
+            decoder_backend: Some("d3d11va"),
+            sample: Some(BitrateSample {
+                received_kbps: 20_000,
+                received_fps: 60.0,
+                rendered_fps: Some(60.0),
+                decode_ms: Some(0.35),
+                render_ms: Some(0.05),
+                ..Default::default()
+            }),
+        };
+        let hw_json: serde_json::Value =
+            serde_json::from_str(&info.detailed_log_jsonl(1920, 1080)).unwrap();
+        assert_eq!(hw_json["decoder"], "d3d11va");
+
+        info.decoder_backend = Some("software");
+        let sw_json: serde_json::Value =
+            serde_json::from_str(&info.detailed_log_jsonl(1920, 1080)).unwrap();
+        assert_eq!(sw_json["decoder"], "software");
+
+        info.decoder_backend = None;
+        let unknown_json: serde_json::Value =
+            serde_json::from_str(&info.detailed_log_jsonl(1920, 1080)).unwrap();
+        assert_eq!(unknown_json["decoder"], "unknown");
     }
 }

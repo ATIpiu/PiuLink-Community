@@ -382,6 +382,7 @@ pub trait PlaybackHooks {
 
     fn startup(&mut self, _phase: StartupPhase) {}
     fn negotiated_video(&mut self, _profile: VideoProfile) {}
+    fn decoder_backend(&mut self, _backend: &'static str) {}
     fn wants_foundation_microphone(&self) -> bool { false }
     fn negotiated_microphone(&mut self, _port: Option<u16>) {}
     fn service_presentation(&mut self) -> io::Result<()> {
@@ -624,6 +625,7 @@ pub fn play(
                     }
                 })?;
                 trace_stream_open(profile, request, decoder.backend_name(), "initial");
+                let _ = dec_video_tx.send(VideoEvent::DecoderBackend(decoder.backend_name()));
                 let mut consecutive_decode_errors = 0u32;
                 let mut dxgi_recovery = DxgiRecoveryState::default();
                 let mut last_dec_idr: Option<Instant> = None;
@@ -649,6 +651,8 @@ pub fn play(
                             replacement.backend_name(),
                             "shared_device_epoch_rebuild",
                         );
+                        let _ = dec_video_tx
+                            .send(VideoEvent::DecoderBackend(replacement.backend_name()));
                         decoder = replacement;
                         consecutive_decode_errors = 0;
                         wait_idr = !unit.keyframe;
@@ -672,12 +676,12 @@ pub fn play(
                     let decoded = match decoder.push(&unit.bytes, unit.timestamp) {
                         Ok(decoded) => {
                             consecutive_decode_errors = 0;
-                            let elapsed_us = decode_started
-                                .elapsed()
-                                .as_micros()
-                                .min(u64::MAX as u128) as u64;
-                            dec_us_total.fetch_add(elapsed_us, Ordering::Relaxed);
-                            dec_frame_count.fetch_add(1, Ordering::Relaxed);
+                            record_decode_timing(
+                                decode_started.elapsed(),
+                                decoded.frame_count(),
+                                &dec_us_total,
+                                &dec_frame_count,
+                            );
                             decoded
                         }
                         Err(error)
@@ -718,6 +722,8 @@ pub fn play(
                                     replacement.backend_name(),
                                     "dxgi_device_lost_native",
                                 );
+                                let _ = dec_video_tx
+                                    .send(VideoEvent::DecoderBackend(replacement.backend_name()));
                                 decoder = replacement;
                                 consecutive_decode_errors = 0;
                                 wait_idr = true;
@@ -748,6 +754,8 @@ pub fn play(
                                 replacement.backend_name(),
                                 "dxgi_device_lost",
                             );
+                            let _ = dec_video_tx
+                                .send(VideoEvent::DecoderBackend(replacement.backend_name()));
                             decoder = replacement;
                             consecutive_decode_errors = 0;
                             wait_idr = true;
@@ -789,6 +797,8 @@ pub fn play(
                                     replacement.backend_name(),
                                     "decode_errors",
                                 );
+                                let _ = dec_video_tx
+                                    .send(VideoEvent::DecoderBackend(replacement.backend_name()));
                                 decoder = replacement;
                                 consecutive_decode_errors = 0;
                                 wait_idr = true;
@@ -1076,6 +1086,10 @@ pub fn play(
                         sample.rtt_ms = control.round_trip_time_ms();
                         hooks.bitrate_sample(sample);
                     }
+                    Ok(VideoEvent::DecoderBackend(backend)) => {
+                        handled_video_event = true;
+                        hooks.decoder_backend(backend);
+                    }
                     Ok(VideoEvent::Notice(msg)) => {
                         handled_video_event = true;
                         hooks.notice(&msg);
@@ -1168,6 +1182,7 @@ enum VideoEvent {
     Sample {
         sample: BitrateSample,
     },
+    DecoderBackend(&'static str),
     Notice(String),
     Fatal(io::Error),
 }
@@ -1409,7 +1424,7 @@ impl SessionDecoder {
 
     fn backend_name(&self) -> &'static str {
         if self.uses_d3d11() {
-            "d3d11"
+            "d3d11va"
         } else {
             "software"
         }
@@ -1560,6 +1575,20 @@ fn log_pending_hdr_timeout(gate: &PendingHdrGate) {
     );
     eprintln!("[piulink-player] WARNING: host did not send HDR_STATUS before timeout; releasing pending HDR frames ({detail})");
     trace_playback_event("hdr.status_timeout", &detail);
+}
+
+fn record_decode_timing(
+    elapsed: Duration,
+    decoded_frames: usize,
+    us_total: &AtomicU64,
+    frame_count: &AtomicU32,
+) {
+    let elapsed_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+    us_total.fetch_add(elapsed_us, Ordering::Relaxed);
+    if decoded_frames > 0 {
+        let count = decoded_frames.min(u32::MAX as usize) as u32;
+        frame_count.fetch_add(count, Ordering::Relaxed);
+    }
 }
 
 fn record_decoded_frame(
@@ -2648,5 +2677,24 @@ mod tests {
         assert!(!timed_out);
         assert!(!confirmed_gate.is_fallback_released());
         assert!(confirmed_gate.is_released(Some(true)));
+    }
+
+    #[test]
+    fn record_decode_timing_counts_decoded_frames_rather_than_raw_pushes() {
+        let us_total = AtomicU64::new(0);
+        let frame_count = AtomicU32::new(0);
+
+        // Buffering push with 0 output frames accumulates time without incrementing decoded frame count.
+        record_decode_timing(Duration::from_micros(300), 0, &us_total, &frame_count);
+        assert_eq!(us_total.load(Ordering::Relaxed), 300);
+        assert_eq!(frame_count.load(Ordering::Relaxed), 0);
+
+        // Next push emits 2 decoded frames -> total 1000us across 2 frames = 0.5ms/frame.
+        record_decode_timing(Duration::from_micros(700), 2, &us_total, &frame_count);
+        assert_eq!(us_total.load(Ordering::Relaxed), 1000);
+        assert_eq!(frame_count.load(Ordering::Relaxed), 2);
+        let avg_ms = us_total.load(Ordering::Relaxed) as f32
+            / (frame_count.load(Ordering::Relaxed) as f32 * 1000.0);
+        assert!((avg_ms - 0.5).abs() < 1e-6);
     }
 }

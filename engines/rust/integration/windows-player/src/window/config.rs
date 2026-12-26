@@ -1,5 +1,7 @@
 use piulink_windows_player::{
-    canonical_socket_addr, Codec, Decoder, SetupRequest, VideoProfile,
+    canonical_socket_addr,
+    decode_probe::{self, DecodeProbeReport},
+    Codec, SetupRequest, VideoProfile,
 };
 use serde::Deserialize;
 use std::{
@@ -150,16 +152,36 @@ impl Config {
         })
     }
 
-    pub(super) fn setup(&self) -> io::Result<SetupRequest<'_>> {
-        let hevc_hw =
-            Decoder::supports_hardware(Codec::Hevc, self.width, self.height, self.fps);
-        let codec = resolve_video_codec(
+    pub(super) fn resolve_codec(&self) -> io::Result<Codec> {
+        let normalized = self.codec.trim().to_ascii_lowercase();
+        let needs_probe = !self.enable_yuv444
+            && (normalized == "auto"
+                || (normalized == "av1"
+                    && self
+                        .server_codec_modes
+                        .is_some_and(|modes| modes & av1_mode_mask(self.hdr, false) == 0)));
+        let probe_report = needs_probe.then(|| {
+            decode_probe::load_or_run_decode_probe(
+                env!("CARGO_PKG_VERSION"),
+                self.width,
+                self.height,
+                self.fps,
+            )
+        });
+        resolve_video_codec(
             &self.codec,
             self.server_codec_modes,
             self.hdr,
             self.enable_yuv444,
-            hevc_hw,
-        )?;
+            probe_report.as_ref(),
+            self.width,
+            self.height,
+            self.fps,
+        )
+    }
+
+    pub(super) fn setup(&self) -> io::Result<SetupRequest<'_>> {
+        let codec = self.resolve_codec()?;
         let mut version = [7, 1, 450, -1];
         if let Some(value) = &self.app_version {
             if value.split('.').count() == 3 {
@@ -205,12 +227,24 @@ impl Drop for Config {
     }
 }
 
+fn av1_mode_mask(hdr: bool, enable_yuv444: bool) -> u32 {
+    match (hdr, enable_yuv444) {
+        (false, false) => 0x010000,
+        (true, false) => 0x020000,
+        (false, true) => 0x200000,
+        (true, true) => 0x400000,
+    }
+}
+
 pub(super) fn resolve_video_codec(
     requested: &str,
     server_codec_modes: Option<u32>,
     hdr: bool,
     enable_yuv444: bool,
-    hevc_hw: bool,
+    probe_report: Option<&DecodeProbeReport>,
+    width: u32,
+    height: u32,
+    fps: u16,
 ) -> io::Result<Codec> {
     let normalized = requested.trim().to_ascii_lowercase();
     match normalized.as_str() {
@@ -222,18 +256,32 @@ pub(super) fn resolve_video_codec(
                     "The host did not advertise a compatible 4:4:4 codec",
                 )
             }),
-        "auto"
-            if hdr
-                && server_codec_modes
-                    .is_some_and(|modes| modes & 0x0200 == 0 && modes & 0x020000 != 0) =>
-        {
-            Ok(Codec::Av1)
+        "auto" => {
+            if let Some(report) = probe_report {
+                if let Some(codec) = decode_probe::recommended_codec_for_host(
+                    report,
+                    server_codec_modes,
+                    hdr,
+                    width,
+                    height,
+                    fps,
+                ) {
+                    return Ok(codec);
+                }
+            }
+            if hdr {
+                if server_codec_modes
+                    .is_some_and(|modes| modes & 0x0200 == 0 && modes & 0x020000 != 0)
+                {
+                    Ok(Codec::Av1)
+                } else {
+                    Ok(Codec::Hevc)
+                }
+            } else {
+                Ok(Codec::H264)
+            }
         }
-        "auto" if hdr => Ok(Codec::Hevc),
-        "auto" if server_codec_modes.is_some_and(|modes| modes & 0x0100 != 0) && hevc_hw => {
-            Ok(Codec::Hevc)
-        }
-        "auto" | "h.264" | "h264" | "avc" => Ok(Codec::H264),
+        "h.264" | "h264" | "avc" => Ok(Codec::H264),
         "hevc" | "h265" | "h.265" => {
             if !hdr
                 && !enable_yuv444
@@ -245,14 +293,18 @@ pub(super) fn resolve_video_codec(
             }
         }
         "av1" => {
-            let av1_mask = match (hdr, enable_yuv444) {
-                (false, false) => 0x010000,
-                (true, false) => 0x020000,
-                (false, true) => 0x200000,
-                (true, true) => 0x400000,
-            };
+            let av1_mask = av1_mode_mask(hdr, enable_yuv444);
             if server_codec_modes.is_some_and(|modes| modes & av1_mask == 0) {
-                resolve_video_codec("auto", server_codec_modes, hdr, enable_yuv444, hevc_hw)
+                resolve_video_codec(
+                    "auto",
+                    server_codec_modes,
+                    hdr,
+                    enable_yuv444,
+                    probe_report,
+                    width,
+                    height,
+                    fps,
+                )
             } else {
                 Ok(Codec::Av1)
             }
@@ -267,40 +319,273 @@ pub(super) fn resolve_video_codec(
 #[cfg(test)]
 mod codec_tests {
     use super::*;
+    use piulink_windows_player::decode_probe::{
+        CodecTierResult, ProbeCodec, ProbeResolution, BACKEND_D3D11VA, BACKEND_SOFTWARE,
+    };
+
+    fn sample_probe_report(results: Vec<CodecTierResult>) -> DecodeProbeReport {
+        DecodeProbeReport::new("0.7.0", "RTX 5090 D", "572.16", 60, results)
+    }
 
     #[test]
-    fn auto_and_av1_fallback_when_host_lacks_av1() {
-        // macOS M4 host: H.264 + HEVC + HEVC Main10 + HEVC 4:4:4, no AV1 bits.
-        let mac_m4_modes = Some(0x180301);
+    fn auto_and_av1_fallback_use_decode_probe_intersection_with_host_support() {
+        let all_fast = sample_probe_report(vec![
+            CodecTierResult::new(
+                "RTX 5090 D",
+                "572.16",
+                ProbeCodec::Av1,
+                ProbeResolution::P1080,
+                60,
+                BACKEND_D3D11VA,
+                Some(0.4),
+            ),
+            CodecTierResult::new(
+                "RTX 5090 D",
+                "572.16",
+                ProbeCodec::Hevc,
+                ProbeResolution::P1080,
+                60,
+                BACKEND_D3D11VA,
+                Some(0.3),
+            ),
+            CodecTierResult::new(
+                "RTX 5090 D",
+                "572.16",
+                ProbeCodec::H264,
+                ProbeResolution::P1080,
+                60,
+                BACKEND_D3D11VA,
+                Some(0.25),
+            ),
+        ]);
+        let h264_only_fast = sample_probe_report(vec![
+            CodecTierResult::new(
+                "Legacy GPU",
+                "309.08",
+                ProbeCodec::Av1,
+                ProbeResolution::P1080,
+                60,
+                BACKEND_SOFTWARE,
+                Some(32.0),
+            ),
+            CodecTierResult::new(
+                "Legacy GPU",
+                "309.08",
+                ProbeCodec::Hevc,
+                ProbeResolution::P1080,
+                60,
+                BACKEND_SOFTWARE,
+                Some(24.0),
+            ),
+            CodecTierResult::new(
+                "Legacy GPU",
+                "309.08",
+                ProbeCodec::H264,
+                ProbeResolution::P1080,
+                60,
+                BACKEND_D3D11VA,
+                Some(4.0),
+            ),
+        ]);
+
+        // Host supporting AV1 + HEVC + H.264 SDR: benchmark-driven auto picks AV1 SDR.
+        let full_host_modes = Some(0x010301);
         assert_eq!(
-            resolve_video_codec("AV1", mac_m4_modes, false, false, true).unwrap(),
-            Codec::Hevc
-        );
-        assert_eq!(
-            resolve_video_codec("AV1", mac_m4_modes, false, false, false).unwrap(),
-            Codec::H264
-        );
-        assert_eq!(
-            resolve_video_codec("auto", mac_m4_modes, false, false, true).unwrap(),
-            Codec::Hevc
-        );
-        assert_eq!(
-            resolve_video_codec("auto", mac_m4_modes, true, false, true).unwrap(),
-            Codec::Hevc
-        );
-        // Host supporting AV1 SDR keeps AV1 when explicitly selected.
-        assert_eq!(
-            resolve_video_codec("AV1", Some(0x010301), false, false, true).unwrap(),
+            resolve_video_codec(
+                "auto",
+                full_host_modes,
+                false,
+                false,
+                Some(&all_fast),
+                1920,
+                1080,
+                60,
+            )
+            .unwrap(),
             Codec::Av1
         );
-        // Host supporting only H.264 falls back from HEVC/AV1 to H.264.
+
+        // macOS M4 host: H.264 + HEVC + HEVC Main10 + HEVC 4:4:4, no AV1 bits.
+        // Auto intersects probe with host -> selects HEVC; legacy GPU where HEVC is over budget -> selects H.264.
+        let mac_m4_modes = Some(0x180301);
         assert_eq!(
-            resolve_video_codec("HEVC", Some(0x0001), false, false, true).unwrap(),
+            resolve_video_codec(
+                "AV1",
+                mac_m4_modes,
+                false,
+                false,
+                Some(&all_fast),
+                1920,
+                1080,
+                60,
+            )
+            .unwrap(),
+            Codec::Hevc
+        );
+        assert_eq!(
+            resolve_video_codec(
+                "AV1",
+                mac_m4_modes,
+                false,
+                false,
+                Some(&h264_only_fast),
+                1920,
+                1080,
+                60,
+            )
+            .unwrap(),
             Codec::H264
         );
         assert_eq!(
-            resolve_video_codec("AV1", Some(0x0001), false, false, true).unwrap(),
+            resolve_video_codec(
+                "auto",
+                mac_m4_modes,
+                false,
+                false,
+                Some(&all_fast),
+                1920,
+                1080,
+                60,
+            )
+            .unwrap(),
+            Codec::Hevc
+        );
+        assert_eq!(
+            resolve_video_codec(
+                "auto",
+                mac_m4_modes,
+                false,
+                false,
+                Some(&h264_only_fast),
+                1920,
+                1080,
+                60,
+            )
+            .unwrap(),
             Codec::H264
+        );
+        assert_eq!(
+            resolve_video_codec(
+                "auto",
+                mac_m4_modes,
+                true,
+                false,
+                Some(&all_fast),
+                1920,
+                1080,
+                60,
+            )
+            .unwrap(),
+            Codec::Hevc
+        );
+
+        // Host supporting AV1 SDR keeps AV1 when explicitly selected.
+        assert_eq!(
+            resolve_video_codec("AV1", full_host_modes, false, false, None, 1920, 1080, 60)
+                .unwrap(),
+            Codec::Av1
+        );
+        // Host supporting only H.264 falls back from auto/HEVC/AV1 to H.264.
+        assert_eq!(
+            resolve_video_codec(
+                "auto",
+                Some(0x0001),
+                false,
+                false,
+                Some(&all_fast),
+                1920,
+                1080,
+                60,
+            )
+            .unwrap(),
+            Codec::H264
+        );
+        assert_eq!(
+            resolve_video_codec("HEVC", Some(0x0001), false, false, None, 1920, 1080, 60)
+                .unwrap(),
+            Codec::H264
+        );
+        assert_eq!(
+            resolve_video_codec(
+                "AV1",
+                Some(0x0001),
+                false,
+                false,
+                Some(&all_fast),
+                1920,
+                1080,
+                60,
+            )
+            .unwrap(),
+            Codec::H264
+        );
+        // Safe fallback when probe is absent (e.g. probe failed): SDR -> H.264, HDR -> HEVC/AV1.
+        assert_eq!(
+            resolve_video_codec("auto", full_host_modes, false, false, None, 1920, 1080, 60)
+                .unwrap(),
+            Codec::H264
+        );
+    }
+
+    #[test]
+    fn auto_avoids_codec_that_exceeds_frame_budget_even_if_host_supports_it() {
+        // AV1 is over the 10ms (0.6 * 16.67ms) 60fps budget; HEVC is well under budget.
+        let report = sample_probe_report(vec![
+            CodecTierResult::new(
+                "Midrange GPU",
+                "560.94",
+                ProbeCodec::Av1,
+                ProbeResolution::Uhd4k,
+                60,
+                BACKEND_SOFTWARE,
+                Some(18.5),
+            ),
+            CodecTierResult::new(
+                "Midrange GPU",
+                "560.94",
+                ProbeCodec::Hevc,
+                ProbeResolution::Uhd4k,
+                60,
+                BACKEND_D3D11VA,
+                Some(2.1),
+            ),
+            CodecTierResult::new(
+                "Midrange GPU",
+                "560.94",
+                ProbeCodec::H264,
+                ProbeResolution::Uhd4k,
+                60,
+                BACKEND_D3D11VA,
+                Some(1.8),
+            ),
+        ]);
+        assert_eq!(
+            resolve_video_codec(
+                "auto",
+                Some(0x030301),
+                false,
+                false,
+                Some(&report),
+                3840,
+                2160,
+                60,
+            )
+            .unwrap(),
+            Codec::Hevc
+        );
+        assert_eq!(
+            resolve_video_codec(
+                "auto",
+                Some(0x030301),
+                true,
+                false,
+                Some(&report),
+                3840,
+                2160,
+                60,
+            )
+            .unwrap(),
+            Codec::Hevc
         );
     }
 }

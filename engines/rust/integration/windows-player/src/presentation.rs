@@ -247,12 +247,36 @@ impl Drop for PresenterInner {
     }
 }
 
-fn swap_chain_flags(allow_tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
+pub(crate) fn swap_chain_flags(allow_tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
     let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
     if allow_tearing {
         flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
     }
     DXGI_SWAP_CHAIN_FLAG(flags)
+}
+
+pub(crate) fn present_sync_and_flags(vsync: bool, allow_tearing: bool) -> (u32, DXGI_PRESENT) {
+    if vsync {
+        (1, DXGI_PRESENT(0))
+    } else if allow_tearing {
+        (0, DXGI_PRESENT_ALLOW_TEARING)
+    } else {
+        (0, DXGI_PRESENT(0))
+    }
+}
+
+/// Wait budget for `GetFrameLatencyWaitableObject()` before touching the shared
+/// D3D11 immediate context.
+/// - With VSync enabled, wait slightly longer than one refresh period outside
+///   the D3D11 lock so `Present(1, 0)` does not stall the shared device lock.
+/// - With VSync disabled, poll non-blockingly (`0 ms`) so low-latency tearing
+///   presents never stall behind display scanout.
+pub(crate) fn frame_latency_wait_ms(vsync: bool, fps_timeout_ms: u32) -> u32 {
+    if vsync {
+        fps_timeout_ms.saturating_add(2).clamp(6, 40)
+    } else {
+        0
+    }
 }
 
 impl D3dPresenter {
@@ -403,17 +427,14 @@ impl D3dPresenter {
             if !inner.frame_latency_waitable.is_invalid()
                 && !inner.frame_latency_waitable.0.is_null()
             {
+                let wait_ms = frame_latency_wait_ms(vsync, latency_timeout);
                 let _ = windows_sys::Win32::System::Threading::WaitForSingleObjectEx(
                     inner.frame_latency_waitable.0,
-                    latency_timeout,
+                    wait_ms,
                     0,
                 );
             }
-            let present_flags = if !vsync && inner.allow_tearing {
-                DXGI_PRESENT_ALLOW_TEARING
-            } else {
-                DXGI_PRESENT(0)
-            };
+            let (sync_interval, present_flags) = present_sync_and_flags(vsync, inner.allow_tearing);
             let blit_started = Instant::now();
             {
                 let back_buffer: ID3D11Texture2D = inner.chain.GetBuffer(0)?;
@@ -422,7 +443,7 @@ impl D3dPresenter {
                     .blit_gpu(frame, target, draw_viewport, &back_buffer)?;
             }
             let blit_duration = blit_started.elapsed();
-            let present_hr = inner.chain.Present(u32::from(vsync), present_flags);
+            let present_hr = inner.chain.Present(sync_interval, present_flags);
             format_dxgi_present_result(present_hr, blit_duration)
         }
     }
@@ -526,17 +547,14 @@ impl D3dPresenter {
             if !inner.frame_latency_waitable.is_invalid()
                 && !inner.frame_latency_waitable.0.is_null()
             {
+                let wait_ms = frame_latency_wait_ms(vsync, latency_timeout);
                 let _ = windows_sys::Win32::System::Threading::WaitForSingleObjectEx(
                     inner.frame_latency_waitable.0,
-                    latency_timeout,
+                    wait_ms,
                     0,
                 );
             }
-            let present_flags = if !vsync && inner.allow_tearing {
-                DXGI_PRESENT_ALLOW_TEARING
-            } else {
-                DXGI_PRESENT(0)
-            };
+            let (sync_interval, present_flags) = present_sync_and_flags(vsync, inner.allow_tearing);
             let blit_started = Instant::now();
             {
                 let back_buffer: ID3D11Texture2D = inner.chain.GetBuffer(0)?;
@@ -545,7 +563,7 @@ impl D3dPresenter {
                     .blit(data, source, target, draw_viewport, &back_buffer)?;
             }
             let blit_duration = blit_started.elapsed();
-            let present_hr = inner.chain.Present(u32::from(vsync), present_flags);
+            let present_hr = inner.chain.Present(sync_interval, present_flags);
             format_dxgi_present_result(present_hr, blit_duration)
         }
     }
@@ -1631,6 +1649,38 @@ mod tests {
             format_dxgi_present_result(HRESULT(0), Duration::from_millis(2)).unwrap(),
             PresentOutcome::Presented(Duration::from_millis(2))
         );
+    }
+
+    #[test]
+    fn swap_chain_tearing_and_waitable_flags_match_vsync_mode() {
+        let with_tearing = swap_chain_flags(true);
+        assert_ne!(
+            with_tearing.0 & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0,
+            0
+        );
+        assert_ne!(with_tearing.0 & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0, 0);
+
+        let without_tearing = swap_chain_flags(false);
+        assert_ne!(
+            without_tearing.0 & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0,
+            0
+        );
+        assert_eq!(without_tearing.0 & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0, 0);
+
+        assert_eq!(
+            present_sync_and_flags(false, true),
+            (0, DXGI_PRESENT_ALLOW_TEARING)
+        );
+        assert_eq!(present_sync_and_flags(false, false), (0, DXGI_PRESENT(0)));
+        assert_eq!(present_sync_and_flags(true, true), (1, DXGI_PRESENT(0)));
+        assert_eq!(present_sync_and_flags(true, false), (1, DXGI_PRESENT(0)));
+
+        // VSync off must never block on the frame-latency waitable handle.
+        assert_eq!(frame_latency_wait_ms(false, 16), 0);
+        // VSync on waits slightly beyond one refresh period outside the D3D11 lock.
+        assert_eq!(frame_latency_wait_ms(true, 16), 18);
+        assert_eq!(frame_latency_wait_ms(true, 4), 6);
+        assert_eq!(frame_latency_wait_ms(true, 38), 40);
     }
 
     #[test]

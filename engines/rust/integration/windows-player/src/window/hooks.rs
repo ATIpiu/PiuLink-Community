@@ -135,6 +135,12 @@ impl PlaybackHooks for Hooks {
         }
     }
 
+    fn decoder_backend(&mut self, backend: &'static str) {
+        if let Ok(mut performance) = self.controls.performance.lock() {
+            performance.decoder_backend = Some(backend);
+        }
+    }
+
     fn service_presentation(&mut self) -> io::Result<()> {
         if self.telemetry.is_none() && self.sequence > 0 {
             self.maybe_connect_telemetry(Instant::now());

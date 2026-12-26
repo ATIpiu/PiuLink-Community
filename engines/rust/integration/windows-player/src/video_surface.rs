@@ -197,7 +197,7 @@ impl VideoSurface {
                 target_size: size,
                 draw_viewport: None,
                 target_fps: 60,
-                vsync: true,
+                vsync: false,
                 monitor_changed: false,
                 layout_dirty: false,
                 stopped: false,

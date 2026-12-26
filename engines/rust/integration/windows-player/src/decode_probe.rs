@@ -1,4 +1,4 @@
-use crate::decode::{Codec, Decoder};
+use crate::decode::{Codec, Decoder, P010Decoder};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -25,6 +25,10 @@ pub const BACKEND_UNAVAILABLE: &str = "unavailable";
 const CACHE_VENDOR_DIR: &str = "ATIPiu Labs";
 const CACHE_APP_DIR: &str = "PiuLink Client";
 const CACHE_FILE_NAME: &str = "decode-probe-cache.json";
+
+const PROBE_UNIT_H264: &[u8] = include_bytes!("../test-data/white-640x360.h264");
+const PROBE_UNIT_HEVC: &[u8] = include_bytes!("../test-data/white-pq-640x360.hevc");
+const PROBE_UNIT_AV1: &[u8] = include_bytes!("../test-data/white-pq-640x360.obu");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum ProbeCodec {
@@ -108,6 +112,16 @@ impl ProbeResolution {
             Self::P720 => 1,
             Self::P1080 => 2,
             Self::Uhd4k => 3,
+        }
+    }
+
+    pub fn from_dimensions(width: u32, height: u32) -> Self {
+        if width >= 3840 || height >= 2160 {
+            Self::Uhd4k
+        } else if width >= 1920 || height >= 1080 {
+            Self::P1080
+        } else {
+            Self::P720
         }
     }
 }
@@ -491,6 +505,260 @@ pub fn probe_hardware_support(codec: Codec, width: u32, height: u32, fps: u16) -
     }
 }
 
+/// Benchmarks actual decode latency for a single `(codec, resolution, target_fps)`
+/// tier by opening a real Media Foundation decoder (D3D11VA preferred, software
+/// fallback) and decoding embedded Annex-B / OBU keyframes.
+pub fn benchmark_codec_tier(
+    gpu: &GpuIdentity,
+    codec: ProbeCodec,
+    resolution: ProbeResolution,
+    target_fps: u16,
+) -> CodecTierResult {
+    let (width, height) = resolution.dimensions();
+    let fps = target_fps.max(1);
+    let frame_step_100ns = (10_000_000i64 / i64::from(fps)).max(1);
+    let unavailable = || {
+        let stats = DecodeProbeSampleStats {
+            attempted_samples: DEFAULT_PROBE_SAMPLES,
+            succeeded_samples: 0,
+            median_decode_ms: None,
+            max_decode_ms: None,
+        };
+        CodecTierResult::from_samples(
+            &gpu.gpu_name,
+            &gpu.driver_version,
+            codec,
+            resolution,
+            fps,
+            BACKEND_UNAVAILABLE,
+            &stats,
+        )
+    };
+
+    match codec {
+        ProbeCodec::H264 => {
+            let Ok(mut decoder) = Decoder::open(Codec::H264, width, height, fps) else {
+                return unavailable();
+            };
+            let backend = decoder.backend_name();
+            if decoder.uses_d3d11() {
+                decoder.set_zero_copy(true);
+            }
+            let stats = measure_decode_samples(DEFAULT_PROBE_SAMPLES, |idx| {
+                let ts = (idx as i64) * frame_step_100ns;
+                let mut ok = decoder
+                    .push(PROBE_UNIT_H264, ts)
+                    .is_ok_and(|frames| !frames.is_empty());
+                if idx == 0 && !ok {
+                    ok = decoder
+                        .push(PROBE_UNIT_H264, ts + (frame_step_100ns / 2).max(1))
+                        .is_ok_and(|frames| !frames.is_empty());
+                }
+                ok
+            });
+            CodecTierResult::from_samples(
+                &gpu.gpu_name,
+                &gpu.driver_version,
+                codec,
+                resolution,
+                fps,
+                backend,
+                &stats,
+            )
+        }
+        ProbeCodec::Hevc | ProbeCodec::Av1 => {
+            let unit = match codec {
+                ProbeCodec::Hevc => PROBE_UNIT_HEVC,
+                ProbeCodec::Av1 => PROBE_UNIT_AV1,
+                ProbeCodec::H264 => unreachable!(),
+            };
+            let Ok(mut decoder) = P010Decoder::open(Codec::from(codec), width, height, fps) else {
+                return unavailable();
+            };
+            let backend = decoder.backend_name();
+            if decoder.uses_d3d11() {
+                decoder.set_zero_copy(true);
+            }
+            let stats = measure_decode_samples(DEFAULT_PROBE_SAMPLES, |idx| {
+                let ts = (idx as i64) * frame_step_100ns;
+                let mut ok = decoder
+                    .push(unit, ts)
+                    .is_ok_and(|frames| !frames.is_empty());
+                if idx == 0 && !ok {
+                    ok = decoder
+                        .push(unit, ts + (frame_step_100ns / 2).max(1))
+                        .is_ok_and(|frames| !frames.is_empty());
+                }
+                ok
+            });
+            CodecTierResult::from_samples(
+                &gpu.gpu_name,
+                &gpu.driver_version,
+                codec,
+                resolution,
+                fps,
+                backend,
+                &stats,
+            )
+        }
+    }
+}
+
+/// Runs real decode benchmarks across H.264, HEVC, and AV1 for the given GPU and tier.
+pub fn run_decode_probe_for_gpu(
+    app_version: &str,
+    gpu: &GpuIdentity,
+    resolution: ProbeResolution,
+    target_fps: u16,
+) -> DecodeProbeReport {
+    let fps = target_fps.max(1);
+    let results = [ProbeCodec::H264, ProbeCodec::Hevc, ProbeCodec::Av1]
+        .into_iter()
+        .map(|codec| benchmark_codec_tier(gpu, codec, resolution, fps))
+        .collect();
+    DecodeProbeReport::new(
+        app_version,
+        &gpu.gpu_name,
+        &gpu.driver_version,
+        fps,
+        results,
+    )
+}
+
+/// Runs real decode benchmarks on the primary GPU for the target stream dimensions and FPS.
+pub fn run_decode_probe(
+    app_version: &str,
+    width: u32,
+    height: u32,
+    target_fps: u16,
+) -> DecodeProbeReport {
+    let gpu = detect_primary_gpu();
+    let resolution = ProbeResolution::from_dimensions(width, height);
+    run_decode_probe_for_gpu(app_version, &gpu, resolution, target_fps)
+}
+
+/// Loads a cached `DecodeProbeReport` from `path` if it matches `(app_version, gpu, driver)`
+/// and covers the requested resolution tier; otherwise runs the supplied benchmark probe
+/// function and persists the updated cache best-effort.
+pub fn load_or_run_decode_probe_with<F>(
+    path: Option<&Path>,
+    app_version: &str,
+    gpu: &GpuIdentity,
+    width: u32,
+    height: u32,
+    target_fps: u16,
+    mut run_probe_tier: F,
+) -> DecodeProbeReport
+where
+    F: FnMut(&GpuIdentity, ProbeResolution, u16) -> Vec<CodecTierResult>,
+{
+    let target_res = ProbeResolution::from_dimensions(width, height);
+    let fps = target_fps.max(1);
+    if let Some(cache_path) = path {
+        if let Some(mut cached) =
+            load_cached_report_from(cache_path, app_version, &gpu.gpu_name, &gpu.driver_version)
+        {
+            if cached.results.iter().any(|r| r.resolution == target_res) {
+                return cached;
+            }
+            cached
+                .results
+                .extend(run_probe_tier(gpu, target_res, fps));
+            cached.target_fps = fps;
+            let _ = save_report_to(cache_path, &cached);
+            return cached;
+        }
+    }
+    let results = run_probe_tier(gpu, target_res, fps);
+    let report = DecodeProbeReport::new(
+        app_version,
+        &gpu.gpu_name,
+        &gpu.driver_version,
+        fps,
+        results,
+    );
+    if let Some(cache_path) = path {
+        let _ = save_report_to(cache_path, &report);
+    }
+    report
+}
+
+/// Loads `%LOCALAPPDATA%\ATIPiu Labs\PiuLink Client\decode-probe-cache.json` on cache hit
+/// (<1ms), or runs real decode benchmarks and persists the cache on miss / GPU / driver /
+/// app-version change.
+pub fn load_or_run_decode_probe(
+    app_version: &str,
+    width: u32,
+    height: u32,
+    target_fps: u16,
+) -> DecodeProbeReport {
+    let gpu = detect_primary_gpu();
+    let cache_path = default_cache_path();
+    load_or_run_decode_probe_with(
+        cache_path.as_deref(),
+        app_version,
+        &gpu,
+        width,
+        height,
+        target_fps,
+        |gpu, resolution, fps| {
+            [ProbeCodec::H264, ProbeCodec::Hevc, ProbeCodec::Av1]
+                .into_iter()
+                .map(|codec| benchmark_codec_tier(gpu, codec, resolution, fps))
+                .collect()
+        },
+    )
+}
+
+/// Returns whether the host's `ServerCodecModeSupport` bitmask supports `codec`
+/// for the requested SDR/HDR mode.
+pub fn host_supports_codec(
+    codec: ProbeCodec,
+    server_codec_modes: Option<u32>,
+    hdr: bool,
+) -> bool {
+    match (codec, hdr) {
+        (ProbeCodec::H264, true) => false,
+        (ProbeCodec::H264, false) => server_codec_modes.map_or(true, |modes| modes & 0x0001 != 0),
+        (ProbeCodec::Hevc, false) => server_codec_modes.is_some_and(|modes| modes & 0x0100 != 0),
+        (ProbeCodec::Hevc, true) => server_codec_modes.map_or(true, |modes| modes & 0x0200 != 0),
+        (ProbeCodec::Av1, false) => server_codec_modes.is_some_and(|modes| modes & 0x010000 != 0),
+        (ProbeCodec::Av1, true) => server_codec_modes.is_some_and(|modes| modes & 0x020000 != 0),
+    }
+}
+
+/// Selects the optimal codec from a measured `DecodeProbeReport` intersected with
+/// the host's `ServerCodecModeSupport` bitmask.
+pub fn recommended_codec_for_host(
+    report: &DecodeProbeReport,
+    server_codec_modes: Option<u32>,
+    hdr: bool,
+    width: u32,
+    height: u32,
+    target_fps: u16,
+) -> Option<Codec> {
+    let target_res = ProbeResolution::from_dimensions(width, height);
+    let matching_res: Vec<CodecTierResult> = report
+        .results
+        .iter()
+        .filter(|tier| {
+            tier.resolution == target_res
+                && host_supports_codec(tier.codec, server_codec_modes, hdr)
+        })
+        .cloned()
+        .collect();
+    if let Some(best) = recommended_tier(&matching_res, target_fps) {
+        return Some(Codec::from(best.codec));
+    }
+    let compatible: Vec<CodecTierResult> = report
+        .results
+        .iter()
+        .filter(|tier| host_supports_codec(tier.codec, server_codec_modes, hdr))
+        .cloned()
+        .collect();
+    recommended_tier(&compatible, target_fps).map(|best| Codec::from(best.codec))
+}
+
 /// Detects the primary non-software DXGI adapter name and UMD driver version.
 pub fn detect_primary_gpu() -> GpuIdentity {
     unsafe {
@@ -825,5 +1093,115 @@ mod tests {
         assert!(load_cached_report_from(&path, "0.6.5", "NVIDIA Quadro K1000M", "309.08").is_none());
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn load_or_run_uses_cached_report_and_reruns_on_context_change() {
+        let path = unique_temp_cache_path("load_or_run");
+        let gpu_a = GpuIdentity {
+            gpu_name: "RTX 5090 D".into(),
+            driver_version: "572.16".into(),
+        };
+        let mut probe_calls = 0usize;
+
+        let first = load_or_run_decode_probe_with(
+            Some(&path),
+            "0.7.0",
+            &gpu_a,
+            1920,
+            1080,
+            60,
+            |gpu, res, fps| {
+                probe_calls += 1;
+                vec![
+                    CodecTierResult::new(
+                        &gpu.gpu_name,
+                        &gpu.driver_version,
+                        ProbeCodec::Av1,
+                        res,
+                        fps,
+                        BACKEND_D3D11VA,
+                        Some(0.4),
+                    ),
+                    CodecTierResult::new(
+                        &gpu.gpu_name,
+                        &gpu.driver_version,
+                        ProbeCodec::Hevc,
+                        res,
+                        fps,
+                        BACKEND_D3D11VA,
+                        Some(0.3),
+                    ),
+                ]
+            },
+        );
+        assert_eq!(probe_calls, 1);
+        assert_eq!(
+            recommended_codec_for_host(&first, Some(0x010301), false, 1920, 1080, 60),
+            Some(Codec::Av1)
+        );
+
+        // Second call with identical context hits cache without re-running probe.
+        let second = load_or_run_decode_probe_with(
+            Some(&path),
+            "0.7.0",
+            &gpu_a,
+            1920,
+            1080,
+            60,
+            |_gpu, _res, _fps| {
+                probe_calls += 1;
+                Vec::new()
+            },
+        );
+        assert_eq!(probe_calls, 1);
+        assert_eq!(second, first);
+
+        // Driver update invalidates cache and triggers a fresh benchmark run.
+        let gpu_a_new_driver = GpuIdentity {
+            gpu_name: "RTX 5090 D".into(),
+            driver_version: "576.02".into(),
+        };
+        let third = load_or_run_decode_probe_with(
+            Some(&path),
+            "0.7.0",
+            &gpu_a_new_driver,
+            1920,
+            1080,
+            60,
+            |gpu, res, fps| {
+                probe_calls += 1;
+                vec![CodecTierResult::new(
+                    &gpu.gpu_name,
+                    &gpu.driver_version,
+                    ProbeCodec::Hevc,
+                    res,
+                    fps,
+                    BACKEND_D3D11VA,
+                    Some(0.5),
+                )]
+            },
+        );
+        assert_eq!(probe_calls, 2);
+        assert_eq!(third.driver_version, "576.02");
+        assert_eq!(
+            recommended_codec_for_host(&third, Some(0x010301), false, 1920, 1080, 60),
+            Some(Codec::Hevc)
+        );
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn benchmark_codec_tier_measures_real_h264_decode() {
+        let gpu = detect_primary_gpu();
+        let tier = benchmark_codec_tier(&gpu, ProbeCodec::H264, ProbeResolution::P720, 60);
+        assert_ne!(tier.backend, BACKEND_UNAVAILABLE);
+        assert_eq!(tier.attempted_samples, DEFAULT_PROBE_SAMPLES);
+        assert!(
+            tier.succeeded_samples >= MIN_RECOMMENDED_SAMPLES,
+            "expected reliable H.264 decode samples, got {tier:?}"
+        );
+        assert!(tier.median_decode_ms.is_some());
     }
 }
