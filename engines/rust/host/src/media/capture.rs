@@ -731,6 +731,7 @@ pub(super) struct Refresh {
     pub(super) spawning: Option<mpsc::Receiver<Result<Capture>>>,
     pub(super) last_native_idr: Option<Instant>,
     pub(super) idr_storm_count: u32,
+    pub(super) rfi_storm_count: u32,
     pub(super) pending_relief: bool,
     pub(super) relief_original_kbps: Option<u32>,
     pub(super) last_relief_step: Option<Instant>,
@@ -780,6 +781,17 @@ impl Refresh {
         if let Some((f, l)) = active.last_sent.and_then(|p| p.encoder_range(first, last)) {
             if let Some(pipe) = active.child.stdin_mut() {
                 if writeln!(pipe, "invalidate {f} {l}").is_ok() {
+                    if self
+                        .last_rfi
+                        .is_some_and(|t| t.elapsed() <= IDR_STORM_WINDOW)
+                    {
+                        self.rfi_storm_count = self.rfi_storm_count.saturating_add(1);
+                        if self.rfi_storm_count >= 3 && mode.bitrate_kbps > IDR_RELIEF_FLOOR_KBPS {
+                            self.pending_relief = true;
+                        }
+                    } else {
+                        self.rfi_storm_count = 1;
+                    }
                     self.last_invalidation = active.last_sent.map(|p| p.wire);
                     self.last_rfi = Some(Instant::now());
                     return;
@@ -883,7 +895,10 @@ impl Refresh {
         } else if let Some(original) = self.relief_original_kbps {
             let idle = self
                 .last_native_idr
-                .is_none_or(|t| t.elapsed() >= IDR_RELIEF_RESTORE_IDLE);
+                .is_none_or(|t| t.elapsed() >= IDR_RELIEF_RESTORE_IDLE)
+                && self
+                    .last_rfi
+                    .is_none_or(|t| t.elapsed() >= IDR_RELIEF_RESTORE_IDLE);
             let step_ready = self
                 .last_relief_step
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(8));
@@ -897,6 +912,7 @@ impl Refresh {
                 .map_or(original, |cap| original.min(cap));
             if idle && step_ready && carrying_video {
                 self.idr_storm_count = 0;
+                self.rfi_storm_count = 0;
                 if current_kbps >= effective_ceiling {
                     if self.qos_ceiling_kbps.is_none() {
                         self.relief_original_kbps = None;
