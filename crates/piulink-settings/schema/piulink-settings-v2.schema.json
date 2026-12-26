@@ -66,7 +66,7 @@
         "smallIconMode": { "type": "boolean", "default": false },
         "backgroundImageType": { "type": "string", "enum": ["default", "custom", "api"], "default": "default" },
         "backgroundImageUrl": { "type": "string", "default": "" },
-        "traySilentStart": { "type": "boolean", "default": true },
+        "traySilentStart": { "type": "boolean", "default": false },
         "defaultHttpPort": { "type": "integer", "minimum": 1024, "maximum": 65514, "default": 48989 },
         "rendezvousServers": {
           "type": "array",

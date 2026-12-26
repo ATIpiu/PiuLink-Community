@@ -432,7 +432,7 @@ pub(crate) fn set_local_host_pref(
     let target = access::Target::beside(executable)
         .filter(|t| t.is_installed())
         .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
-    // Keep the desktop client's own HKCU\...\Run\PiuLink entry & tray-prefs in sync
+    // Keep the desktop client's own HKCU\...\Run\PiuLink entry in sync
     // only after the host accepts the preference change.
     apply_host_pref_with(
         || {
@@ -449,13 +449,13 @@ pub(crate) fn set_local_host_pref(
         |summary| {
             match name {
                 "autoStart" => {
-                    let silent = super::local_direct::current_client_silent_pref();
+                    let silent = summary.silent_start;
                     super::local_direct::sync_client_autostart(value, silent)?;
                     summary.auto_start =
                         value && super::local_direct::is_registry_autostart_enabled();
                 }
                 "silentStart" => {
-                    super::local_direct::sync_client_silent_pref(value)?;
+                    super::local_direct::sync_client_silent_autostart(value)?;
                     summary.silent_start = value;
                 }
                 _ => {}

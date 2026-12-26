@@ -20,8 +20,6 @@ const DEFAULT_HOST_PORT: u16 = 48989;
 
 #[derive(Deserialize, Serialize)]
 struct TrayPrefs {
-    #[serde(default = "default_true")]
-    silent_start: bool,
     #[serde(default = "default_language")]
     language: String,
 }
@@ -29,14 +27,9 @@ struct TrayPrefs {
 impl Default for TrayPrefs {
     fn default() -> Self {
         Self {
-            silent_start: true,
             language: default_language(),
         }
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_language() -> String {
@@ -85,7 +78,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
         Command::SetHostPref { name, value } => {
             match name.as_str() {
                 "autoStart" => {
-                    let silent = load_tray_prefs().silent_start;
+                    let silent = HostConfig::default().load_preferences().silent_start;
                     sync_client_autostart(*value, silent)?;
                     update_host_prefs(|hp| hp.auto_start = *value)?;
                     if let Err(err) = piulink_host_core::service_control::set_service_start_type_with_fallback(
@@ -112,8 +105,8 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                     }
                 }
                 "silentStart" => {
-                    sync_client_silent_pref(*value)?;
                     update_host_prefs(|hp| hp.silent_start = *value)?;
+                    sync_client_silent_autostart(*value)?;
                 }
                 "recoverWindows" => update_host_prefs(|hp| hp.recover_windows = *value)?,
                 "sessionGuardian" => update_host_prefs(|hp| hp.session_guardian = *value)?,
@@ -403,7 +396,7 @@ fn build_state() -> State {
         has_physical_display,
         display_ready,
         auto_start: host_prefs.auto_start && is_registry_autostart_enabled(),
-        silent_start: load_tray_prefs().silent_start,
+        silent_start: host_prefs.silent_start,
         recover_windows: host_prefs.recover_windows,
         exclusive_display: host_prefs.exclusive_display,
         smart_display: host_prefs.smart_display,
@@ -756,18 +749,11 @@ pub(super) fn sync_client_autostart(enabled: bool, silent: bool) -> Result<(), S
     Ok(())
 }
 
-pub(super) fn sync_client_silent_pref(silent: bool) -> Result<(), String> {
-    let mut prefs = load_tray_prefs();
-    prefs.silent_start = silent;
-    save_tray_prefs(&prefs)?;
+pub(super) fn sync_client_silent_autostart(silent: bool) -> Result<(), String> {
     if is_registry_autostart_enabled() {
         sync_client_autostart(true, silent)?;
     }
     Ok(())
-}
-
-pub(super) fn current_client_silent_pref() -> bool {
-    load_tray_prefs().silent_start
 }
 
 /// Ensures the desktop client's `HKCU\...\Run\PiuLink` startup entry is registered
@@ -783,7 +769,7 @@ pub(crate) fn ensure_client_autostart_on_launch() {
     if !host_prefs.auto_start {
         return;
     }
-    let silent = load_tray_prefs().silent_start;
+    let silent = host_prefs.silent_start;
     let Ok(desired_cmd) = client_autostart_command_line(silent) else {
         return;
     };
@@ -801,6 +787,16 @@ pub(crate) fn ensure_client_autostart_on_launch() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_preferences_own_silent_start_and_legacy_tray_field_is_ignored() {
+        assert!(!piulink_host_core::config::HostPreferences::default().silent_start);
+        let parsed: TrayPrefs =
+            serde_json::from_str(r#"{"silent_start":true,"language":"en-US"}"#).unwrap();
+        assert_eq!(parsed.language, "en-US");
+        let saved = serde_json::to_string(&parsed).unwrap();
+        assert!(!saved.contains("silent_start"));
+    }
 
     #[test]
     fn handles_status_language_and_reveal_without_legacy_pipe_error() {
