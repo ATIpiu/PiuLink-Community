@@ -2,6 +2,7 @@ mod access;
 mod authorized_devices;
 mod chrome;
 mod connection_history;
+mod decode_probe_cache;
 mod dialog;
 mod dialog_access;
 mod dialog_paint;
@@ -27,6 +28,9 @@ use self::system::wide;
 use crate::window_style::Bounds;
 
 pub(crate) use connection_history::{choose_connection_history, Selection as HistorySelection};
+pub(crate) use decode_probe_cache::{
+    format_auto_decode_hint, load_cached_report as load_decode_probe_cache,
+};
 pub(crate) use dialog_window::{open, open_local_access};
 pub(crate) use host_bridge::{
     approve_local_request, change_authorized_device, disable_local_invite, enable_local_invite,

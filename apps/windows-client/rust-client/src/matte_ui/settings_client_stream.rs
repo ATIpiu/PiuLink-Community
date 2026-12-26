@@ -116,6 +116,11 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
     let mut custom_res_w = use_signal(|| String::new());
     let mut custom_res_h = use_signal(|| String::new());
     let mut custom_res_err = use_signal(|| None::<String>);
+    let auto_decode_hint = use_memo(|| {
+        crate::settings::format_auto_decode_hint(
+            crate::settings::load_decode_probe_cache().as_ref(),
+        )
+    });
     let s = state.read();
     let dev = s.selected_device().cloned();
     let privacy_device = dev.as_ref().map(|d| d.target().to_owned());
@@ -315,7 +320,12 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                         label { class: "p-setting-row",
-                            span { "视频编码" }
+                            span {
+                                "视频编码"
+                                if stgs.video_codec.eq_ignore_ascii_case("auto") {
+                                    small { "{auto_decode_hint}" }
+                                }
+                            }
                             select {
                                 class: "p-field",
                                 value: if codec_options.contains(&stgs.video_codec.as_str()) { stgs.video_codec.as_str() } else { "auto" },

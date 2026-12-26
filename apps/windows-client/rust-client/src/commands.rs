@@ -718,4 +718,18 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&rich).unwrap()).unwrap();
         assert_eq!(roundtrip, rich);
     }
+
+    #[test]
+    fn stream_settings_defaults_prefer_low_latency_and_auto_codec() {
+        let defaults = StreamSettings::default();
+        assert!(!defaults.enable_vsync);
+        assert_eq!(defaults.video_codec, "auto");
+
+        let partial: StreamSettings =
+            serde_json::from_str(r#"{"resolution":"2560x1440","framesPerSecond":120}"#).unwrap();
+        assert!(!partial.enable_vsync);
+        assert_eq!(partial.video_codec, "auto");
+        assert_eq!(partial.resolution, "2560x1440");
+        assert_eq!(partial.frames_per_second, 120);
+    }
 }
