@@ -3,16 +3,16 @@
   "items": [
     {
       "id": "release-0.7.11",
-      "title": "PiuLink v0.7.11 已发布（跨网 QUIC BBR 抗限速、Linux Wayland 原生采图与输入、Android 16x 自由保留黑边缩放、全端新手体验与默认值收口）",
-      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.11：新增 QUIC BBR 可靠视频通道与公网 UDP QoS 自动缓解策略，修复跨网限速/丢包导致首帧卡死与 IDR 死锁；Linux 原生接入 xdg-desktop-portal（ScreenCast + RemoteDesktop）与 PipeWire，根治 GNOME Wayland 黑屏与无响应并提供锁屏中文引导、毫秒级服务重启与桌面图标；Android 端双指缩放放宽至 16x 并保留黑边留白（任务栏不再被按死底边），修复本机被控深色模式、过滤本机设备、抽屉单列防截断与单击展开；Windows 与 macOS 统一 silentStart 默认值与单一事实源，补齐邀请校验、中文错误提示、文件传输修正、设备切换器、macOS 局域网发现首页直显与密钥日志脱敏。iOS、HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
+      "title": "PiuLink v0.7.11 已发布（全桌面任意键自定义映射、QUIC BBR 抗限速、Linux Wayland 原生采图与输入、Android 16x 自由保留黑边缩放、iOS 同步更新）",
+      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.7.11：桌面三端新增任意硬件按键自定义映射（支持任意键单向/双向互换及跨 macOS 自动互换 Ctrl ↔ Command 预设）；新增 QUIC BBR 可靠视频通道与公网 UDP QoS 缓解策略；Linux 原生接入 xdg-desktop-portal 与 PipeWire 根治 Wayland 黑屏与无响应；Android 双指缩放放宽至 16x 并保留黑边留白；Windows 与 macOS 统一 silentStart 默认值并全面打磨新手体验与 macOS 首页紧凑二维码布局；iOS 同步补发 0.7.11。HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.7.11 Released (QUIC BBR WAN QoS Resilience, Native Linux Wayland Capture & Input, Android 16x Free-Margin Zoom, Cross-Platform UX Polish)",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.11: adds QUIC BBR reliable video transport and WAN UDP QoS relief to prevent first-frame stalls and IDR deadlocks; Linux adds native xdg-desktop-portal (ScreenCast + RemoteDesktop) + PipeWire capture and input with persistent restore tokens, Chinese lock-screen guidance, sub-second service restarts, and packaged desktop icons; Android expands pinch-to-zoom to 16x while preserving black letterbox margins around the taskbar, fixes dark mode on Phone Host, filters self-device entries, and refines drawer/settings layouts; Windows and macOS unify silentStart defaults as a single source of truth and polish invite validation, Chinese errors, file transfer, LAN discovery inline cards, and log secret redaction. iOS, HarmonyOS, and macOS x64 are not rebuilt in this minor release."
+          "title": "PiuLink v0.7.11 Released (Desktop Arbitrary Key Remapping, QUIC BBR WAN QoS, Native Linux Wayland, Android 16x Free-Margin Zoom, iOS Updated)",
+          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.7.11: Windows, macOS, and Linux add full arbitrary hardware key remapping (any key to any key, one-way or two-way swap, plus automatic cross-macOS Ctrl <-> Command presets); adds QUIC BBR reliable video transport and WAN UDP QoS relief; Linux adds native xdg-desktop-portal + PipeWire capture and input; Android expands pinch-to-zoom to 16x while preserving black letterbox margins; Windows and macOS unify silentStart defaults and polish novice UX and compact macOS Home QR layout; iOS is updated to 0.7.11. HarmonyOS and macOS x64 are not rebuilt in this minor release."
         },
         "zh-TW": {
-          "title": "PiuLink v0.7.11 已發布（跨網 QUIC BBR 抗限速、Linux Wayland 原生擷取與輸入、Android 16x 自由保留黑邊縮放、全端新手體驗與預設值收口）",
-          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.11：新增 QUIC BBR 可靠視訊通道與公網 UDP QoS 自動緩解策略，修正跨網限速/丟包導致首幀卡死與 IDR 死鎖；Linux 原生接入 xdg-desktop-portal（ScreenCast + RemoteDesktop）與 PipeWire，根治 GNOME Wayland 黑屏與無回應並提供鎖屏中文引導、毫秒級服務重啟與桌面圖示；Android 端雙指縮放放寬至 16x 並保留黑邊留白（工作列不再被按死底邊），修正本機被控深色模式、過濾本機裝置、抽屜單列防截斷與單擊展開；Windows 與 macOS 統一 silentStart 預設值與單一事實源，補齊邀請校驗、中文錯誤提示、檔案傳輸修正、裝置切換器、macOS 區域網路發現首頁直顯與金鑰日誌脫敏。iOS、HarmonyOS 與 macOS x64 本次小版本暫未重新建置。"
+          "title": "PiuLink v0.7.11 已發布（全桌面任意鍵自訂映射、QUIC BBR 抗限速、Linux Wayland 原生擷取與輸入、Android 16x 自由保留黑邊縮放、iOS 同步更新）",
+          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.7.11：桌面三端新增任意硬體按鍵自訂映射（支援任意鍵單向/雙向互換及跨 macOS 自動互換 Ctrl ↔ Command 預設）；新增 QUIC BBR 可靠視訊通道與公網 UDP QoS 緩解策略；Linux 原生接入 xdg-desktop-portal 與 PipeWire 根治 Wayland 黑屏與無回應；Android 雙指縮放放寬至 16x 並保留黑邊留白；Windows 與 macOS 統一 silentStart 預設值並全面打磨新手體驗與 macOS 首頁緊湊 QR 碼排版；iOS 同步補發 0.7.11。HarmonyOS 與 macOS x64 本次小版本暫未重新建置。"
         }
       }
     }
