@@ -7,15 +7,15 @@ description: Remote Windows host debugging playbook using PiuLink-RemoteAssist a
 
 Use this skill whenever you need to inspect, diagnose, or apply minimal fixes on a **remote Windows host** (e.g. PiuLink Host/Client connection failures, P2P hole-punching, firewall/port/service issues, or identity/pairing errors) via `PiuLink-RemoteAssist` and `assist/mc-shell.js`.
 
-## Safety & Privacy Practices
+## Safety & Privacy Rules (Mandatory)
 
-1. **Consent-Gated Session**: Connect after the remote user launches `PiuLink-RemoteAssist` and approves the local Chinese consent prompt.
-2. **Keep Session Alive**: Keep the daemon session open throughout debugging, and run `close` once the remote user explicitly confirms the issue is resolved.
-3. **Read-Only First**: Complete read-only diagnostics (Step 3) and identify the root cause before making any state changes.
-4. **Minimal Incremental Patches**: Apply the smallest targeted fix needed.
-   - Create a timestamped backup before editing `device-access.json` or `host-prefs.json`.
+1. **Consent-Gated Session**: Never connect without the remote user launching `PiuLink-RemoteAssist` and approving the local Chinese consent prompt.
+2. **Keep Session Alive**: **NEVER** run `close` or terminate the daemon until the remote user explicitly confirms the issue is resolved and debugging is complete.
+3. **Read-Only First**: Always complete read-only diagnostics (Step 3) and identify the root cause before making any state changes.
+4. **Minimal Incremental Patches**: Apply only the smallest targeted fix needed.
+   - **NEVER** overwrite or delete existing `device-access.json` or `host-prefs.json` without first creating a timestamped backup.
    - Preserve existing pairing certificates, device access entries, and user preferences.
-5. **Zero Secret / PII Leaks**: Summarize only relevant error codes, service states, and masked/structural details in chat replies, keeping passwords, `PIULINK_MC_PASS`, bearer tokens, pairing keys, private IPs, invite links, and raw logs private.
+5. **Zero Secret / PII Leaks**: **NEVER** print or echo passwords, `PIULINK_MC_PASS`, bearer tokens, pairing keys, private IPs, invite links, or full raw logs in chat replies. Summarize only relevant error codes, service states, and masked/structural details.
 6. **Live Verification**: After any patch or service restart, re-run targeted health/status checks to verify the fix live before reporting back.
 
 ---
@@ -62,7 +62,7 @@ Ask the remote user to:
 2. Click **「开始远程协助」** in the UI.
 3. Watch for and **approve the local Chinese consent prompt** when the operator initiates the shell connection.
 
-Proceed to `exec` once the user has launched the tool and `wait-ready` confirms `OPENED`.
+Do not attempt `exec` until the user has launched the tool and `wait-ready` confirms `OPENED`.
 
 ---
 
@@ -106,6 +106,14 @@ node assist/mc-shell.js interrupt
 # ONLY after the user confirms debugging is complete:
 node assist/mc-shell.js close
 ```
+
+### 2.5 Remote PowerShell & File Transfer Best Practices
+
+- **Prefer lightweight .NET / native commands over WMI/CIM**: On remote Windows hosts where WMI is busy or slow, query network interfaces via `[System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()` and check processes/services via `Get-Process` / `Get-Service` for fast, reliable responses.
+- **Keep `exec` output ASCII-clean**: When filtering logs or tables that may contain localized characters, pipe through `ForEach-Object { $_ -replace '[^\x20-\x7E]','' }` so remote terminal framing stays fast and lossless.
+- **Quote remote commands cleanly**: Place single quotes inside remote PowerShell expressions passed to `node mc-shell.js exec "..."` so Windows `CreateProcess` preserves paths and regexes verbatim.
+- **Recover cleanly after any timeout**: Whenever an `exec` call times out, run `node mc-shell.js interrupt` before issuing the next command so the remote prompt returns to a clean state.
+- **Use P2P `push`/`pull` with `.orig` backups for hot-swaps**: Transfer release binaries or `pktmon` captures directly via `node mc-shell.js push <local> <remote>` / `pull <remote> <local>`, and copy existing `.exe` files to `.orig` before replacing them.
 
 ---
 
@@ -162,3 +170,23 @@ Once the root cause is confirmed:
    - Re-run `Get-Service *piu*`, `piulink-host status --json`, `piulink-host doctor --json`, or `piulink tunnel --json`.
    - Confirm the target listener/port or P2P state is healthy and no new `ERROR` lines appear in `stream-host.log`.
 4. **Report to user without secrets**: Summarize the root cause, exact minimal change applied, and post-fix verification status. Keep the `mc-shell.js` session open until the user confirms everything works and says it is okay to close.
+
+---
+
+## Step 5 — Minimal Binary Patch & Delivery (Skip Full MSI/EXE Reinstall)
+
+When the user asks for a **patch ("小补丁 / 替换文件，别全量更新")** to deploy recent Rust/UI/P2P changes to both the local machine and a remote host:
+
+1. **Build only the changed release binaries** (do not run full MSI/Bundle packaging unless an installer/WXS/driver change requires it):
+   - Host engine: `cargo build -p piulink-stream-host --release` (`target\release\piulink-stream-host.exe`)
+   - Tunnel sidecar: `cargo build -p piulink-tunnel --bin piulink-direct --release` (`target\release\piulink-direct.exe`)
+   - Client UI: `cargo build -p piulink-windows-client --release` (`target\release\piulink-windows-client.exe` → staged as `PiuLink.Client.Rust.exe`)
+2. **Package a minimal patch ZIP** (`artifacts\PiuLink-Patch-<ver>-<date>.zip`) containing:
+   - Only the changed `.exe` binaries (`Host\engine\piulink-stream-host.exe`, `Host\piulink-direct.exe`, `Client\PiuLink.Client.Rust.exe`, `Client\piulink-direct.exe`, etc.)
+   - A small `apply-patch.ps1` script that:
+     1. Stops `PiuLinkRustStream` (`Stop-Service PiuLinkRustStream -Force`) and any running `piulink-stream-host`, `PiuLink.Client.Rust`, `piulink-direct` processes.
+     2. Copies only the patched binaries into `C:\Program Files\ATIPiu Labs\PiuLink Host\` and `C:\Program Files\ATIPiu Labs\PiuLink Client\`.
+     3. Restarts `PiuLinkRustStream` (`Start-Service PiuLinkRustStream`) and verifies `Get-Service PiuLinkRustStream` is `Running`.
+3. **Apply locally & deliver to remote host**:
+   - Apply the patch locally if requested (stopping `PiuLinkRustStream`, replacing the binaries, restarting `PiuLinkRustStream`).
+   - Transfer the small ZIP to the remote host (e.g. `Desktop\PiuLink-Patch-<ver>-<date>.zip`), verify SHA-256, and clean up any temporary relay file. Keep existing `state.json`, `device-access.json`, and `host-prefs.json` untouched.

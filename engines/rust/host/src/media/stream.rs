@@ -803,6 +803,7 @@ pub fn stream(
                     }
                     let captured = capture.presentation_time(frame.pts);
                     let next_wire = video_tx.next_wire_frame(&frame)?;
+                    let frame_bytes = frame.data.len();
                     let target_update = frame.target_update;
                     let is_key = frame.key;
                     let native_index = frame.native_index;
@@ -820,6 +821,7 @@ pub fn stream(
                         true
                     };
                     if enqueued {
+                        refresh.observe_sent_frame(frame_bytes);
                         capture.record_sent(native_index, next_wire);
                         if let Some(kbps) = target_update {
                             rates.reply(1, kbps, &control, key)?;
