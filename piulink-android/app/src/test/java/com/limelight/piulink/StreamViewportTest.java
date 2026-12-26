@@ -148,4 +148,75 @@ public class StreamViewportTest {
         assertEquals(0f,v.x,0f);
         assertEquals(0f,v.y,0f);
     }
+
+    @Test public void maxZoomReachesSixAndPinsFingerFocalPoint() {
+        StreamViewport v = new StreamViewport();
+        v.layout(1000, 600, 0, 0, 1000, 600, false);
+
+        float anchorX = 760f;
+        float anchorY = 420f;
+        // Remote pixel under fingers before zoom (at 1x, x=0, y=0) is (760, 420).
+        v.pinch(2.5f, anchorX, anchorY);
+        assertEquals(2.5f, v.scale, 0.0001f);
+        assertEquals(anchorX, anchorX * v.scale + v.x, 0.01f);
+        assertEquals(anchorY, anchorY * v.scale + v.y, 0.01f);
+
+        // Pinch further up to MAX_ZOOM (6.0f) and verify clamping & focal stability.
+        v.pinch(3.0f, anchorX, anchorY);
+        assertEquals(StreamViewport.MAX_ZOOM, v.scale, 0.0001f);
+        assertEquals(6f, v.scale, 0.0001f);
+        assertEquals(anchorX, anchorX * v.scale + v.x, 0.01f);
+        assertEquals(anchorY, anchorY * v.scale + v.y, 0.01f);
+
+        float clampedX = v.x;
+        float clampedY = v.y;
+        // Further outward pinch at MAX_ZOOM must not drift pan offset.
+        v.pinch(1.5f, 200f, 100f);
+        assertEquals(StreamViewport.MAX_ZOOM, v.scale, 0.0001f);
+        assertEquals(clampedX, v.x, 0.0001f);
+        assertEquals(clampedY, v.y, 0.0001f);
+
+        // Non-finite anchors are ignored.
+        v.pinch(0.5f, Float.NaN, 100f);
+        v.pinch(0.5f, 100f, Float.POSITIVE_INFINITY);
+        assertEquals(StreamViewport.MAX_ZOOM, v.scale, 0.0001f);
+        assertEquals(clampedX, v.x, 0.0001f);
+        assertEquals(clampedY, v.y, 0.0001f);
+    }
+
+    @Test public void pinchAnchoredAtPreviousMidpointPlusPanTracksMovingFingersAndClampsBounds() {
+        StreamViewport v = new StreamViewport();
+        v.layout(1000, 600, 0, 0, 1000, 600, false);
+
+        // Fingers start at (300, 200), spread 2x while midpoint shifts to (340, 230).
+        float prevMidX = 300f, prevMidY = 200f;
+        float nextMidX = 340f, nextMidY = 230f;
+        float contentX = (prevMidX - v.x) / v.scale;
+        float contentY = (prevMidY - v.y) / v.scale;
+
+        v.pinch(2.0f, prevMidX, prevMidY);
+        v.pan(nextMidX - prevMidX, nextMidY - prevMidY);
+
+        assertEquals(2.0f, v.scale, 0.0001f);
+        assertEquals(nextMidX, contentX * v.scale + v.x, 0.01f);
+        assertEquals(nextMidY, contentY * v.scale + v.y, 0.01f);
+
+        // Zoom near top-left corner and pan past edge: bounds must stay cleanly clamped.
+        v.pinch(3.0f, 20f, 20f);
+        assertEquals(6.0f, v.scale, 0.0001f);
+        v.pan(5000f, 5000f);
+        assertEquals(0f, v.x, 0.0001f);
+        assertEquals(0f, v.y, 0.0001f);
+
+        // Pan to bottom-right extreme: clamped to right - width * scale, bottom - height * scale.
+        v.pan(-99999f, -99999f);
+        assertEquals(1000f - 1000f * 6.0f, v.x, 0.0001f);
+        assertEquals(600f - 600f * 6.0f, v.y, 0.0001f);
+
+        // Zooming back to 1x resets pan cleanly to origin.
+        v.pinch(0.1f, 500f, 300f);
+        assertEquals(1.0f, v.scale, 0.0001f);
+        assertEquals(0f, v.x, 0.0001f);
+        assertEquals(0f, v.y, 0.0001f);
+    }
 }

@@ -5176,10 +5176,13 @@ PerformanceOverlayView performanceOverlayView;
                 pinchMidY = my;
                 return true;
             }
+            boolean directPan = !prefConfig.touchscreenTrackpad && !zoomLocked;
             if (pinchSpan > 0 && span > 0) {
-                viewport.pinch(span / pinchSpan, mx, my);
+                float anchorX = directPan ? pinchMidX : mx;
+                float anchorY = directPan ? pinchMidY : my;
+                viewport.pinch(span / pinchSpan, anchorX, anchorY);
             }
-            if (!prefConfig.touchscreenTrackpad && viewport.isZoomed() && !zoomLocked) {
+            if (directPan && viewport.isZoomed()) {
                 viewport.pan(mx - pinchMidX, my - pinchMidY);
             }
             applyViewport();
@@ -7705,10 +7708,12 @@ private String hudModeKey(int mode) {
                 int buttonState = event.getButtonState();
                 int changedButtons = buttonState ^ lastButtonState;
 
+                boolean twoFingerSwipe = com.limelight.binding.input.ExternalTrackpadScrollHelper.isTwoFingerSwipeEvent(event);
+
                 // The DeX touchpad on the Fold 4 sends proper right click events using BUTTON_SECONDARY,
                 // but doesn't send BUTTON_PRIMARY for a regular click. Instead it sends ACTION_DOWN/UP,
                 // so we need to fix that up to look like a sane input event to process it correctly.
-                if (eventSource == 12290) {
+                if (eventSource == 12290 && !twoFingerSwipe) {
                     if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                         buttonState |= MotionEvent.BUTTON_PRIMARY;
                     }
@@ -7733,22 +7738,24 @@ private String hudModeKey(int mode) {
                     return true;
                 }
 
+                // Suppress cursor movement when translating multi-finger trackpad scroll,
+                // while still letting mouse button deltas and lastButtonState stay in sync.
+                boolean suppressCursorMove = false;
                 // Android 14+ delivers uncaptured external trackpad two-finger scroll via
                 // CLASSIFICATION_TWO_FINGER_SWIPE touch events rather than ACTION_SCROLL.
-                if (com.limelight.binding.input.ExternalTrackpadScrollHelper.isTwoFingerSwipeEvent(event)) {
+                if (twoFingerSwipe) {
                     externalTrackpadScroll.handleTwoFingerSwipe(
                             event,
                             getVerticalScrollFactorPx(),
                             getHorizontalScrollFactorPx(),
                             this::sendHighResScroll);
-                    return true;
+                    relativeMouseMotion.reset();
+                    suppressCursorMove = true;
                 }
-
                 // Pointer-captured external touchpads emit raw multi-finger SOURCE_TOUCHPAD
                 // events without system gesture recognition; translate two-finger drag to scroll
                 // and suppress cursor movement until all fingers lift.
-                boolean suppressCursorMove = false;
-                if (event.isFromSource(InputDevice.SOURCE_TOUCHPAD)
+                else if (event.isFromSource(InputDevice.SOURCE_TOUCHPAD)
                         && event.getActionMasked() != MotionEvent.ACTION_SCROLL) {
                     suppressCursorMove = externalTrackpadScroll.handleCapturedTouchpadMotion(
                             event,
@@ -7791,29 +7798,30 @@ private String hudModeKey(int mode) {
                         }
                     }
                 }
-                else if ((eventSource & InputDevice.SOURCE_CLASS_POSITION) != 0
-                        && event.getActionMasked() != MotionEvent.ACTION_SCROLL) {
-                    // If this input device is not associated with the view itself (like a trackpad),
-                    // we'll convert the device-specific coordinates to use to send the cursor position.
-                    // This really isn't ideal but it's probably better than nothing.
-                    //
-                    // Trackpad on newer versions of Android (Oreo and later) should be caught by the
-                    // relative axes case above. If we get here, we're on an older version that doesn't
-                    // support pointer capture.
-                    InputDevice device = event.getDevice();
-                    if (device != null) {
-                        InputDevice.MotionRange xRange = device.getMotionRange(MotionEvent.AXIS_X, eventSource);
-                        InputDevice.MotionRange yRange = device.getMotionRange(MotionEvent.AXIS_Y, eventSource);
+                else if ((eventSource & InputDevice.SOURCE_CLASS_POSITION) != 0) {
+                    if (event.getActionMasked() != MotionEvent.ACTION_SCROLL) {
+                        // If this input device is not associated with the view itself (like a trackpad),
+                        // we'll convert the device-specific coordinates to use to send the cursor position.
+                        // This really isn't ideal but it's probably better than nothing.
+                        //
+                        // Trackpad on newer versions of Android (Oreo and later) should be caught by the
+                        // relative axes case above. If we get here, we're on an older version that doesn't
+                        // support pointer capture.
+                        InputDevice device = event.getDevice();
+                        if (device != null) {
+                            InputDevice.MotionRange xRange = device.getMotionRange(MotionEvent.AXIS_X, eventSource);
+                            InputDevice.MotionRange yRange = device.getMotionRange(MotionEvent.AXIS_Y, eventSource);
 
-                        // All touchpads coordinate planes should start at (0, 0)
-                        if (xRange != null && yRange != null && xRange.getMin() == 0 && yRange.getMin() == 0) {
-                            int xMax = (int)xRange.getMax();
-                            int yMax = (int)yRange.getMax();
+                            // All touchpads coordinate planes should start at (0, 0)
+                            if (xRange != null && yRange != null && xRange.getMin() == 0 && yRange.getMin() == 0) {
+                                int xMax = (int)xRange.getMax();
+                                int yMax = (int)yRange.getMax();
 
-                            // Touchpads must be smaller than (65535, 65535)
-                            if (xMax <= Short.MAX_VALUE && yMax <= Short.MAX_VALUE) {
-                                conn.sendMousePosition((short)event.getX(), (short)event.getY(),
-                                                       (short)xMax, (short)yMax);
+                                // Touchpads must be smaller than (65535, 65535)
+                                if (xMax <= Short.MAX_VALUE && yMax <= Short.MAX_VALUE) {
+                                    conn.sendMousePosition((short)event.getX(), (short)event.getY(),
+                                                           (short)xMax, (short)yMax);
+                                }
                             }
                         }
                     }
@@ -8334,10 +8342,9 @@ private String hudModeKey(int mode) {
         }
         if (!television && connected && !leavingStream) {
             boolean leftHidden = StreamLayout.leftHandleHidden(layoutPrefs);
-            boolean rightHidden = !StreamLayout.rightDockEnabled(layoutPrefs);
             boolean handleNotVisible = streamMenuHandle != null
                     && streamMenuHandle.getVisibility() != View.VISIBLE;
-            if (leftHidden || rightHidden || handleNotVisible) {
+            if (leftHidden || handleNotVisible) {
                 if (isHidingOverlays && !inPictureInPicture()) {
                     isHidingOverlays = false;
                 }

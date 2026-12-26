@@ -1,5 +1,7 @@
 use std::{ffi::c_void, mem, ptr};
 
+const MAX_ZOOM: f32 = 6.0;
+
 #[repr(C)]
 struct Viewport {
     // The first four floats are the transform read by Android's view adapter.
@@ -119,7 +121,7 @@ impl Viewport {
         // While the keyboard is open without keep-zoom, the displayed scale can
         // differ from the saved zoom. Start a manual gesture from what is shown.
         let auto_keyboard = self.keyboard && !self.keep_keyboard_zoom && !self.keyboard_manual_zoom;
-        let next = (self.scale * factor).clamp(1.0, 4.0);
+        let next = (self.scale * factor).clamp(1.0, MAX_ZOOM);
         self.manual_x = anchor_x - (anchor_x - self.x) * next / self.scale;
         self.manual_y = anchor_y - (anchor_y - self.y) * next / self.scale;
         self.zoom = next;
@@ -592,5 +594,47 @@ mod tests {
             pl_android_viewport_approach(10.0, 100.0, 8.0, f32::INFINITY),
             100.0
         );
+    }
+
+    #[test]
+    fn max_zoom_reaches_six_and_pins_finger_focal_point() {
+        let mut v = Viewport::default();
+        v.layout([1000., 600., 0., 0., 1000., 600.], false);
+
+        let (anchor_x, anchor_y) = (760.0f32, 420.0f32);
+        v.pinch(2.5, anchor_x, anchor_y);
+        assert!((v.scale - 2.5).abs() < 0.0001);
+        assert!((anchor_x * v.scale + v.x - anchor_x).abs() < 0.01);
+        assert!((anchor_y * v.scale + v.y - anchor_y).abs() < 0.01);
+
+        v.pinch(3.0, anchor_x, anchor_y);
+        assert!((v.scale - MAX_ZOOM).abs() < 0.0001);
+        assert!((anchor_x * v.scale + v.x - anchor_x).abs() < 0.01);
+        assert!((anchor_y * v.scale + v.y - anchor_y).abs() < 0.01);
+
+        let (clamped_x, clamped_y) = (v.x, v.y);
+        v.pinch(1.5, 200.0, 100.0);
+        assert!((v.scale - MAX_ZOOM).abs() < 0.0001);
+        assert_eq!((v.x, v.y), (clamped_x, clamped_y));
+
+        // Pinch anchored at previous midpoint followed by pan tracks moving fingers exactly.
+        let mut v2 = Viewport::default();
+        v2.layout([1000., 600., 0., 0., 1000., 600.], false);
+        let (prev_x, prev_y) = (300.0f32, 200.0f32);
+        let (next_x, next_y) = (340.0f32, 230.0f32);
+        let content_x = (prev_x - v2.x) / v2.scale;
+        let content_y = (prev_y - v2.y) / v2.scale;
+        v2.pinch(2.0, prev_x, prev_y);
+        v2.pan(next_x - prev_x, next_y - prev_y);
+        assert!((content_x * v2.scale + v2.x - next_x).abs() < 0.01);
+        assert!((content_y * v2.scale + v2.y - next_y).abs() < 0.01);
+
+        // Bounds remain clamped at 6x extremes.
+        v2.pinch(3.0, 20.0, 20.0);
+        assert!((v2.scale - 6.0).abs() < 0.0001);
+        v2.pan(5000.0, 5000.0);
+        assert_eq!((v2.x, v2.y), (0.0, 0.0));
+        v2.pan(-99999.0, -99999.0);
+        assert_eq!((v2.x, v2.y), (1000.0 - 6000.0, 600.0 - 3600.0));
     }
 }

@@ -6,6 +6,8 @@ import java.nio.ByteOrder;
 
 /** Maps the Rust viewport transform to Android's original, untransformed video origin. */
 public final class StreamViewport {
+    public static final float MAX_ZOOM = 6f;
+
     private static final int INITIALIZE = 0;
     private static final int LAYOUT = 1;
     private static final int PINCH = 2;
@@ -124,11 +126,12 @@ public final class StreamViewport {
             step(PINCH, factor, anchorX, anchorY, 0, 0, 0, false);
             return;
         }
-        if (width <= 0 || factor <= 0 || !Float.isFinite(factor)) return;
+        if (width <= 0 || scale <= 0 || factor <= 0 || !Float.isFinite(factor)
+                || !Float.isFinite(anchorX) || !Float.isFinite(anchorY)) return;
         // While the keyboard is open without keep-zoom, the displayed scale can
         // differ from the saved zoom. Start a manual gesture from what is shown.
         boolean autoKeyboard = keyboard && !keepKeyboardZoom && !keyboardManualZoom;
-        float next = Math.max(1f, Math.min(4f, scale * factor));
+        float next = Math.max(1f, Math.min(MAX_ZOOM, scale * factor));
         manualX = anchorX - (anchorX - x) * next / scale;
         manualY = anchorY - (anchorY - y) * next / scale;
         zoom = next;
