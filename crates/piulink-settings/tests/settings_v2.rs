@@ -4,6 +4,13 @@ use std::fs;
 use tempfile::TempDir;
 
 #[test]
+fn tray_silent_start_defaults_to_false() {
+    assert!(!ClientGlobalSettings::default().tray_silent_start);
+    let parsed: ClientGlobalSettings = serde_json::from_str("{}").unwrap();
+    assert!(!parsed.tray_silent_start);
+}
+
+#[test]
 fn schema_roundtrip_full_document_and_embedded_schema_json() {
     // Embedded JSON schema is valid JSON with expected $id and title.
     let schema_val: serde_json::Value =

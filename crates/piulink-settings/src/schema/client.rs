@@ -416,7 +416,7 @@ pub struct ClientGlobalSettings {
     pub background_image_type: BackgroundImageType,
     #[serde(default)]
     pub background_image_url: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub tray_silent_start: bool,
     #[serde(default = "default_http_port")]
     pub default_http_port: u16,
@@ -484,7 +484,7 @@ impl Default for ClientGlobalSettings {
             small_icon_mode: false,
             background_image_type: BackgroundImageType::Default,
             background_image_url: String::new(),
-            tray_silent_start: true,
+            tray_silent_start: false,
             default_http_port: DEFAULT_HTTP_PORT,
             rendezvous_servers: default_rendezvous_servers(),
             direct_invite_network: true,
