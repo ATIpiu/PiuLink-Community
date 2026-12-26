@@ -251,19 +251,9 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
             (fullscreen && !loading && show_toolbar).then(|| self.fullscreen_layout(viewport, screens, pending));
         let toolbar = fs_layout.as_ref().map(|layout| layout.panel);
         if let Some(layout) = &fs_layout {
-            for slot in &layout.tab_slots {
-                if inside(slot.bounds, x, y) {
-                    return slot.button;
-                }
-            }
-            if inside(layout.exit_fullscreen, x, y) {
-                return Button::ExitFullscreen;
-            }
-            if inside(layout.controls, x, y) {
-                return Button::Controls;
-            }
-            if inside(layout.disconnect, x, y) {
-                return Button::Close;
+            let hit = hit_test_fullscreen_bar(layout, x, y);
+            if hit != Button::None {
+                return hit;
             }
         }
         if !loading && show_guide {
@@ -566,24 +556,18 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
             };
         }
 
-        let avail_outer = (area.right - area.left - s(16)).max(s(260));
-        let pad = s(8);
-        let gap = s(8);
+        let avail_outer = (area.right - area.left - s(16)).max(s(220));
+        let narrow = avail_outer < s(380);
+        let pad = if narrow { s(6) } else { s(8) };
+        let gap = if narrow { s(4) } else { s(8) };
         let top = s(6);
         let panel_h = s(42);
         let row_top = top + s(6);
         let row_h = s(30);
-        let has_overflow = screens.len() > MAX_VISIBLE_DISPLAY_SLOTS;
-        let max_tabs = if has_overflow {
-            MAX_VISIBLE_DISPLAY_SLOTS - 1
-        } else {
-            screens.len()
-        };
-        let focus_idx = focus_screen_index(screens, pending);
-        let indices = select_visible_screen_indices(screens.len(), max_tabs, focus_idx);
-        let total_pills = indices.len() + usize::from(has_overflow);
+        let divider_gap = if narrow { s(5) } else { s(8) };
+        let divider_span = divider_gap * 2 + 1;
 
-        let use_short_label = !has_overflow && screens.len() <= 3 && avail_outer >= s(490);
+        let use_short_label = screens.len() <= 3 && avail_outer >= s(490);
         let density = if use_short_label {
             TabDensity::Short
         } else {
@@ -599,11 +583,49 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         let overflow_pill_w = if avail_outer >= s(430) { s(30) } else { s(24) };
         let track_pad = s(3);
         let pill_gap = s(2);
-        let pills_sum_w = (indices.len() as i32) * pill_w
-            + if has_overflow { overflow_pill_w } else { 0 }
-            + (total_pills.saturating_sub(1) as i32) * pill_gap;
-        let track_w = pills_sum_w + track_pad * 2;
-        let divider_span = s(17);
+
+        // Reserve enough horizontal space for all 3 action buttons so narrow
+        // borderless windows never overlap Control & Disconnect; shed extra
+        // display tabs into the overflow "⋯" pill when space is tight.
+        let min_actions_total_w = s(144) + gap * 2;
+        let max_track_w = (avail_outer - pad * 2 - divider_span - min_actions_total_w).max(0);
+        let track_width_for = |visible_tabs: usize, overflow: bool| -> i32 {
+            let total_pills = visible_tabs + usize::from(overflow);
+            if total_pills == 0 {
+                return 0;
+            }
+            let pills_sum = (visible_tabs as i32) * pill_w
+                + if overflow { overflow_pill_w } else { 0 }
+                + (total_pills.saturating_sub(1) as i32) * pill_gap;
+            pills_sum + track_pad * 2
+        };
+
+        let mut has_overflow = screens.len() > MAX_VISIBLE_DISPLAY_SLOTS;
+        let mut max_tabs = if has_overflow {
+            MAX_VISIBLE_DISPLAY_SLOTS - 1
+        } else {
+            screens.len()
+        };
+        while max_tabs > 1 && track_width_for(max_tabs, has_overflow) > max_track_w {
+            has_overflow = true;
+            max_tabs -= 1;
+        }
+        if has_overflow && max_tabs == 1 && track_width_for(1, true) > max_track_w {
+            // Even 1 tab + overflow is tight: keep overflow pill only when
+            // still wider than budget, otherwise keep 1 tab + overflow.
+            if track_width_for(0, true) <= max_track_w {
+                max_tabs = 0;
+            }
+        }
+
+        let focus_idx = focus_screen_index(screens, pending);
+        let indices = if max_tabs == 0 {
+            Vec::new()
+        } else {
+            select_visible_screen_indices(screens.len(), max_tabs, focus_idx)
+        };
+        let total_pills = indices.len() + usize::from(has_overflow);
+        let track_w = track_width_for(indices.len(), has_overflow);
         let ideal_btn_w = s(96);
         let ideal_total_w = pad * 2 + track_w + divider_span + ideal_btn_w * 3 + gap * 2;
         let panel_w = ideal_total_w.min(avail_outer);
@@ -642,15 +664,17 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
             });
         }
 
-        let div_x = track.right + s(8);
-        let actions_left = div_x + 1 + s(8);
-        let actions_avail = (panel.right - pad - actions_left - gap * 2).max(s(144));
-        let btn_w = actions_avail / 3;
+        let div_x = track.right + divider_gap;
+        let actions_left = div_x + 1 + divider_gap;
+        let actions_span = (panel.right - pad - actions_left - gap * 2).max(3);
+        let btn_w = (actions_span / 3).max(1);
         let act_top = panel.top + s(6);
         let act_h = s(29);
         let first = rect(actions_left, act_top, btn_w, act_h);
         let second = rect(first.right + gap, act_top, btn_w, act_h);
-        let third = rect(panel.right - pad - btn_w, act_top, btn_w, act_h);
+        let third_left = second.right + gap;
+        let third_w = (panel.right - pad - third_left).max(1);
+        let third = rect(third_left, act_top, third_w, act_h);
 
         FullscreenBarLayout {
             panel,
@@ -2547,4 +2571,160 @@ mod tests {
             HTBOTTOMRIGHT
         );
     }
+
+    #[test]
+    fn narrow_borderless_window_multi_display_buttons_never_overlap_and_hit_test_matches_paint_order()
+    {
+        let chrome = Chrome {
+            dpi: 96,
+            title: null_mut(),
+            body: null_mut(),
+            heading: null_mut(),
+            waiting: loading::Palette::new(true),
+        };
+        let center = |r: RECT| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        for screen_count in [5usize, 6, 8] {
+            let titles: Vec<String> = (1..=screen_count).map(|i| format!("Display {i}")).collect();
+            let specs: Vec<(&str, bool)> = titles
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.as_str(), i == 2))
+                .collect();
+            let screens = make_screens(&specs);
+            for width in [330, 300, 260] {
+                let area = rect(0, 0, width, 600);
+                let layout = chrome.fullscreen_layout(area, &screens, None);
+                let track = layout.tab_track.expect("multi-display track");
+                let div_x = layout.divider_x.expect("divider");
+
+                // Strictly non-overlapping left-to-right geometry within panel.
+                assert!(
+                    track.left >= layout.panel.left,
+                    "w={width} n={screen_count}: track left outside panel"
+                );
+                assert!(
+                    track.right < div_x,
+                    "w={width} n={screen_count}: track overlaps divider"
+                );
+                assert!(
+                    div_x < layout.exit_fullscreen.left,
+                    "w={width} n={screen_count}: divider overlaps exit button"
+                );
+                assert!(
+                    layout.exit_fullscreen.right < layout.controls.left,
+                    "w={width} n={screen_count}: exit overlaps controls"
+                );
+                assert!(
+                    layout.controls.right < layout.disconnect.left,
+                    "w={width} n={screen_count}: controls ({:?}) overlaps disconnect ({:?})",
+                    (layout.controls.left, layout.controls.right),
+                    (layout.disconnect.left, layout.disconnect.right)
+                );
+                assert!(
+                    layout.disconnect.right <= layout.panel.right,
+                    "w={width} n={screen_count}: disconnect overflows panel right"
+                );
+
+                // Every action button and visible tab/overflow slot is clickable.
+                assert_eq!(
+                    chrome.button_with_displays(
+                        area,
+                        center(layout.exit_fullscreen),
+                        true,
+                        false,
+                        true,
+                        false,
+                        &screens,
+                        None,
+                    ),
+                    Button::ExitFullscreen
+                );
+                assert_eq!(
+                    chrome.button_with_displays(
+                        area,
+                        center(layout.controls),
+                        true,
+                        false,
+                        true,
+                        false,
+                        &screens,
+                        None,
+                    ),
+                    Button::Controls
+                );
+                assert_eq!(
+                    chrome.button_with_displays(
+                        area,
+                        center(layout.disconnect),
+                        true,
+                        false,
+                        true,
+                        false,
+                        &screens,
+                        None,
+                    ),
+                    Button::Close
+                );
+                for slot in &layout.tab_slots {
+                    assert_eq!(
+                        chrome.button_with_displays(
+                            area,
+                            center(slot.bounds),
+                            true,
+                            false,
+                            true,
+                            false,
+                            &screens,
+                            None,
+                        ),
+                        slot.button
+                    );
+                }
+            }
+        }
+
+        // Verify hit-test priority matches paint order (Disconnect painted on top of Controls).
+        let overlapping = FullscreenBarLayout {
+            panel: rect(0, 6, 300, 42),
+            tab_track: None,
+            tab_slots: vec![ScreenTabSlot {
+                button: Button::DisplayTab(1000),
+                bounds: rect(10, 12, 80, 29),
+                label: "1".into(),
+                ordinal: 1,
+                active: true,
+                pending: false,
+                show_icon: false,
+            }],
+            divider_x: None,
+            exit_fullscreen: rect(50, 12, 80, 29),
+            controls: rect(100, 12, 80, 29),
+            disconnect: rect(140, 12, 80, 29),
+        };
+        assert_eq!(hit_test_fullscreen_bar(&overlapping, 150, 20), Button::Close);
+        assert_eq!(hit_test_fullscreen_bar(&overlapping, 110, 20), Button::Controls);
+        assert_eq!(hit_test_fullscreen_bar(&overlapping, 60, 20), Button::ExitFullscreen);
+        assert_eq!(hit_test_fullscreen_bar(&overlapping, 20, 20), Button::DisplayTab(1000));
+    }
+}
+
+/// Hit-tests the fullscreen/borderless floating bar in reverse paint order
+/// (Disconnect -> Controls -> ExitFullscreen -> display tabs in reverse),
+/// so the topmost painted element always receives the click.
+pub(crate) fn hit_test_fullscreen_bar(layout: &FullscreenBarLayout, x: i32, y: i32) -> Button {
+    if inside(layout.disconnect, x, y) {
+        return Button::Close;
+    }
+    if inside(layout.controls, x, y) {
+        return Button::Controls;
+    }
+    if inside(layout.exit_fullscreen, x, y) {
+        return Button::ExitFullscreen;
+    }
+    for slot in layout.tab_slots.iter().rev() {
+        if inside(slot.bounds, x, y) {
+            return slot.button;
+        }
+    }
+    Button::None
 }

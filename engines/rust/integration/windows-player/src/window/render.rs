@@ -227,28 +227,28 @@ impl State {
         });
         let moved = should_reconfigure_monitor(self.surface_monitor.replace(monitor), monitor);
         let succeeded = surface.as_mut().is_some_and(|surface| {
-            surface.set_draw_viewport(draw_viewport);
-            let prepared = surface
-                .prepare(area, overlays, self.enable_vsync, moved)
-                .is_ok();
-            if prepared && (newly_created || self.presented.get() != picture.serial) {
-                let fallback = Arc::clone(picture) as Arc<dyn piulink_windows_player::FrameBytes>;
-                if let Some(gpu) = picture.gpu_frame.clone() {
-                    surface.handle().submit_gpu_frame(
-                        gpu,
+            let pending_frame = (newly_created || self.presented.get() != picture.serial).then(
+                || {
+                    let fallback =
+                        Arc::clone(picture) as Arc<dyn piulink_windows_player::FrameBytes>;
+                    (
+                        picture.gpu_frame.clone(),
                         fallback,
                         (picture.width, picture.height),
                         picture.serial,
-                    );
-                } else {
-                    surface.handle().submit_frame(
-                        fallback,
-                        (picture.width, picture.height),
-                        picture.serial,
-                    );
-                }
-            }
-            prepared
+                    )
+                },
+            );
+            surface
+                .prepare_with_viewport(
+                    area,
+                    overlays,
+                    draw_viewport,
+                    self.enable_vsync,
+                    moved,
+                    pending_frame,
+                )
+                .is_ok()
         });
         if !succeeded {
             if let Ok(mut slot) = self.gpu_surface.lock() {

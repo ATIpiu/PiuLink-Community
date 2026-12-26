@@ -4,12 +4,13 @@ use piulink_windows_player::Input;
 use std::ptr::null;
 use std::sync::{atomic::Ordering, Mutex};
 use windows_sys::Win32::{
-    Foundation::HWND,
-    Graphics::Gdi::InvalidateRect,
+    Foundation::{HWND, POINT},
+    Graphics::Gdi::{InvalidateRect, ScreenToClient},
     UI::{
         Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
         WindowsAndMessaging::{
-            IsZoomed, PostMessageW, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
+            GetCursorPos, IsZoomed, PostMessageW, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+            WM_CLOSE,
         },
     },
 };
@@ -386,6 +387,15 @@ impl State {
             stream_bar::SET_VIEWPORT_ZOOM => {
                 let next = super::layout::normalize_zoom_percent(action.value.max(0) as u16);
                 self.zoom_percent.set(next);
+                if self.absolute.get() && !self.relative_mouse.active() && !self.view_only() {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt) != 0
+                        && ScreenToClient(window, &mut pt) != 0
+                        && self.video_point(window, (pt.x, pt.y))
+                    {
+                        self.move_mouse(window, (pt.x, pt.y));
+                    }
+                }
                 stream_bar::push_hot_apply_toast(if next == 100 {
                     "画面缩放 · 已重置为 100%".to_string()
                 } else {

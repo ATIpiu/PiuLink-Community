@@ -293,6 +293,26 @@ impl VideoSurface {
         vsync: bool,
         monitor_changed: bool,
     ) -> io::Result<()> {
+        let current_viewport = self.shared.lock_state().draw_viewport;
+        self.prepare_with_viewport(
+            region,
+            overlays,
+            current_viewport,
+            vsync,
+            monitor_changed,
+            None,
+        )
+    }
+
+    pub fn prepare_with_viewport(
+        &mut self,
+        region: RECT,
+        overlays: [Option<RECT>; 4],
+        draw_viewport: Option<(f32, f32, f32, f32)>,
+        vsync: bool,
+        monitor_changed: bool,
+        pending_frame: Option<(Option<GpuFrame>, Arc<dyn FrameBytes>, (u32, u32), u64)>,
+    ) -> io::Result<()> {
         if self.shared.failed.load(Ordering::Acquire) {
             return Err(io::Error::other("D3D11 present failed"));
         }
@@ -322,13 +342,30 @@ impl VideoSurface {
         }
         let mut state = self.shared.lock_state();
         let target_changed = state.target_size != size;
+        let viewport_changed = state.draw_viewport != draw_viewport;
         state.target_size = size;
+        state.draw_viewport = draw_viewport;
         state.vsync = vsync;
         if monitor_changed {
             state.monitor_changed = true;
         }
-        if resized || target_changed || monitor_changed {
+        let mut submitted = false;
+        if let Some((gpu, bytes, source, serial)) = pending_frame {
+            if !state.stopped {
+                state.pending = Some(PendingFrame {
+                    bytes,
+                    gpu,
+                    source,
+                    serial,
+                });
+                state.request_seq = state.request_seq.wrapping_add(1);
+                submitted = true;
+            }
+        }
+        if resized || target_changed || viewport_changed || monitor_changed {
             state.layout_dirty = true;
+        }
+        if submitted || state.layout_dirty {
             self.shared.wake.notify_one();
         }
         Ok(())

@@ -100,16 +100,25 @@ fn show_picture(
         .and_then(|slot| slot.clone())
         .filter(|handle| !handle.is_failed());
     if let Some(handle) = gpu_ready {
-        let source = (picture.width, picture.height);
-        let serial = picture.serial;
-        if let Some(gpu) = picture.gpu_frame.clone() {
-            handle.submit_gpu_frame(gpu, picture, source, serial);
-        } else {
-            handle.submit_frame(picture, source, serial);
-        }
-        if !controls.first_presented.load(Ordering::Acquire) || size_changed {
+        if size_changed {
+            // Defer submission to the UI thread's NEW_FRAME handler so the
+            // child-window target size, draw_viewport, and new frame are
+            // updated atomically without a transient frame/viewport mismatch.
             unsafe {
                 PostMessageW(window as HWND, NEW_FRAME, 0, 0);
+            }
+        } else {
+            let source = (picture.width, picture.height);
+            let serial = picture.serial;
+            if let Some(gpu) = picture.gpu_frame.clone() {
+                handle.submit_gpu_frame(gpu, picture, source, serial);
+            } else {
+                handle.submit_frame(picture, source, serial);
+            }
+            if !controls.first_presented.load(Ordering::Acquire) {
+                unsafe {
+                    PostMessageW(window as HWND, NEW_FRAME, 0, 0);
+                }
             }
         }
     } else {

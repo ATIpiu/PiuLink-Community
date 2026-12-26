@@ -1,8 +1,8 @@
 use super::{
     client_area,
     drop_target::{
-        normalize_drop_point, revoke_drop_target, screen_to_client, DropHoverState, DropSignal,
-        DroppedFilesEvent,
+        normalize_drop_point_in_zoomed, revoke_drop_target, screen_to_client, DropHoverState,
+        DropSignal, DroppedFilesEvent,
     },
     input::{
         compute_key_modifiers, is_non_repeating_key, modifiers, physical_virtual_key,
@@ -410,9 +410,11 @@ unsafe fn wndproc_inner(
                 .as_ref()
                 .map(|rx| rx.try_iter().collect())
                 .unwrap_or_default();
-            let rect = state
-                .video_bounds(window)
-                .unwrap_or_else(|| state.viewport(window));
+            let (visible_rect, zoomed_rect) =
+                state.video_bounds_pair(window).unwrap_or_else(|| {
+                    let vp = state.viewport(window);
+                    (vp, vp)
+                });
             for signal in signals {
                 match signal {
                     DropSignal::Hover {
@@ -421,7 +423,8 @@ unsafe fn wndproc_inner(
                         file_count,
                     } => {
                         let client_pt = screen_to_client(window, screen_x, screen_y);
-                        let (nx, ny) = normalize_drop_point(client_pt, rect);
+                        let (nx, ny) =
+                            normalize_drop_point_in_zoomed(client_pt, visible_rect, zoomed_rect);
                         let next = Some(DropHoverState {
                             nx,
                             ny,
@@ -457,7 +460,7 @@ unsafe fn wndproc_inner(
                         if !paths.is_empty() {
                             let (drop_nx, drop_ny) = frozen_norm.unwrap_or_else(|| {
                                 let client_pt = screen_to_client(window, screen_x, screen_y);
-                                normalize_drop_point(client_pt, rect)
+                                normalize_drop_point_in_zoomed(client_pt, visible_rect, zoomed_rect)
                             });
                             if let Ok(mut queue) = state.controls.pending_drops.lock() {
                                 queue.push_back(DroppedFilesEvent {
@@ -790,11 +793,14 @@ unsafe fn wndproc_inner(
                         state.mouse.set(Some(point));
                     }
                 }
-                if state.absolute.get()
-                    && !state.relative_mouse.active()
-                    && state.buttons.borrow().is_empty()
-                {
-                    windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(window);
+                if state.absolute.get() && !state.relative_mouse.active() {
+                    if state.buttons.borrow().is_empty() {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(window);
+                    }
+                    // Sync cursor coordinates right before emitting button DOWN so
+                    // clicking immediately after a zoom or viewport change without
+                    // moving the mouse lands on the updated remote pixel.
+                    state.move_mouse(window, point);
                 }
                 state.buttons.borrow_mut().insert(button);
             }

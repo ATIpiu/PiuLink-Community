@@ -158,6 +158,23 @@ pub(super) fn normalize_drop_point(
     (nx, ny)
 }
 
+/// Normalizes a client-area drop coordinate against `zoomed_rect` after clamping
+/// to the visible video bounds (`visible_rect`), so file drops land at the exact
+/// remote pixel even when viewport zoom crops the video.
+pub(super) fn normalize_drop_point_in_zoomed(
+    pt_client: (i32, i32),
+    visible_rect: windows_sys::Win32::Foundation::RECT,
+    zoomed_rect: windows_sys::Win32::Foundation::RECT,
+) -> (f32, f32) {
+    let max_x = visible_rect.right.max(visible_rect.left);
+    let max_y = visible_rect.bottom.max(visible_rect.top);
+    let clamped = (
+        pt_client.0.clamp(visible_rect.left, max_x),
+        pt_client.1.clamp(visible_rect.top, max_y),
+    );
+    normalize_drop_point(clamped, zoomed_rect)
+}
+
 /// Converts a screen-space coordinate into client-area coordinates for `hwnd`.
 pub(super) fn screen_to_client(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -719,15 +736,31 @@ fn extract_virtual_files_to_staging(data_obj: &IDataObject) -> VirtualStagingRes
 
 fn snapshot_normalized_drop_point(hwnd: HWND, screen_x: i32, screen_y: i32) -> Option<(f32, f32)> {
     let raw_hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
-    let mut client_rect = windows_sys::Win32::Foundation::RECT::default();
-    if unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(raw_hwnd, &mut client_rect)
-    } == 0
-    {
-        return None;
-    }
     let client_pt = screen_to_client(raw_hwnd, screen_x, screen_y);
-    Some(normalize_drop_point(client_pt, client_rect))
+    let bounds = unsafe {
+        let ptr = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+            raw_hwnd,
+            windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+        ) as *const super::state::State;
+        if let Some(state) = ptr.as_ref() {
+            Some(state.video_bounds_pair(raw_hwnd).unwrap_or_else(|| {
+                let vp = state.viewport(raw_hwnd);
+                (vp, vp)
+            }))
+        } else {
+            let mut client_rect = windows_sys::Win32::Foundation::RECT::default();
+            if windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(
+                raw_hwnd,
+                &mut client_rect,
+            ) == 0
+            {
+                None
+            } else {
+                Some((client_rect, client_rect))
+            }
+        }
+    }?;
+    Some(normalize_drop_point_in_zoomed(client_pt, bounds.0, bounds.1))
 }
 
 fn spawn_async_virtual_extraction(
@@ -1144,6 +1177,53 @@ mod tests {
         let (nx, ny) = normalize_drop_point((600, 270), video_rect);
         assert!((nx - 0.25).abs() < 1e-4);
         assert!((ny - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn normalize_drop_point_in_zoomed_maps_exact_remote_pixel_and_clamps_to_visible() {
+        let viewport = RECT {
+            left: 0,
+            top: 40,
+            right: 1920,
+            bottom: 1120,
+        };
+        // At 200% zoom, 1920x1080 video expands to 3840x2160 centered in viewport.
+        let zoomed = super::super::layout::zoomed_video_rect(viewport, 1920, 1080, 200);
+        let visible = super::super::layout::visible_video_rect(viewport, zoomed);
+        assert_eq!(visible.left, 0);
+        assert_eq!(visible.top, 40);
+        assert_eq!(visible.right, 1920);
+        assert_eq!(visible.bottom, 1120);
+        assert_eq!(zoomed.right - zoomed.left, 3840);
+        assert_eq!(zoomed.bottom - zoomed.top, 2160);
+
+        // Center of visible viewport still maps to remote center (0.5, 0.5).
+        let (cx, cy) = normalize_drop_point_in_zoomed((960, 580), visible, zoomed);
+        assert!((cx - 0.5).abs() < 1e-4);
+        assert!((cy - 0.5).abs() < 1e-4);
+
+        // Top-left of visible viewport at 200% zoom maps to (0.25, 0.25), NOT (0.0, 0.0).
+        let (tlx, tly) = normalize_drop_point_in_zoomed((0, 40), visible, zoomed);
+        assert!((tlx - 0.25).abs() < 1e-4);
+        assert!((tly - 0.25).abs() < 1e-4);
+
+        // Bottom-right of visible viewport at 200% zoom maps to (0.75, 0.75).
+        let (brx, bry) = normalize_drop_point_in_zoomed((1920, 1120), visible, zoomed);
+        assert!((brx - 0.75).abs() < 1e-4);
+        assert!((bry - 0.75).abs() < 1e-4);
+
+        // Dropping above the visible video (e.g. on the title bar at y = 10) clamps to
+        // the visible top edge (0.25) rather than into the cropped off-screen region.
+        let (clx, cly) = normalize_drop_point_in_zoomed((960, 10), visible, zoomed);
+        assert!((clx - 0.5).abs() < 1e-4);
+        assert!((cly - 0.25).abs() < 1e-4);
+
+        // At 150% zoom, top-left of visible viewport maps to (1/6, 1/6).
+        let zoomed_150 = super::super::layout::zoomed_video_rect(viewport, 1920, 1080, 150);
+        let visible_150 = super::super::layout::visible_video_rect(viewport, zoomed_150);
+        let (z150_x, z150_y) = normalize_drop_point_in_zoomed((0, 40), visible_150, zoomed_150);
+        assert!((z150_x - (1.0 / 6.0)).abs() < 1e-3);
+        assert!((z150_y - (1.0 / 6.0)).abs() < 1e-3);
     }
 
     #[test]

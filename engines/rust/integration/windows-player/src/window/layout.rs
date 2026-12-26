@@ -8,7 +8,7 @@ use crate::{
 };
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{GetLastError, SetLastError, HWND, RECT},
     Graphics::Gdi::{
         GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO,
         MONITOR_DEFAULTTONEAREST,
@@ -62,17 +62,18 @@ impl State {
     }
 
     pub(super) unsafe fn video_bounds(&self, window: HWND) -> Option<RECT> {
-        let viewport = self.viewport(window);
-        let zoomed = self.zoomed_video_bounds(window)?;
-        Some(visible_video_rect(viewport, zoomed))
+        self.video_bounds_pair(window).map(|(visible, _)| visible)
     }
 
-    pub(super) unsafe fn zoomed_video_bounds(&self, window: HWND) -> Option<RECT> {
+    /// Reads `self.picture` once and returns a consistent `(visible, zoomed)`
+    /// pair so coordinate mapping never mixes two frames across a resize.
+    pub(super) unsafe fn video_bounds_pair(&self, window: HWND) -> Option<(RECT, RECT)> {
         let viewport = self.viewport(window);
         let zoom = self.zoom_percent.get();
-        self.picture.lock().ok()?.as_ref().map(|frame| {
+        let zoomed = self.picture.lock().ok()?.as_ref().map(|frame| {
             zoomed_video_rect(viewport, frame.width as i32, frame.height as i32, zoom)
-        })
+        })?;
+        Some((visible_video_rect(viewport, zoomed), zoomed))
     }
 
     pub(super) unsafe fn toggle_compact(&self, window: HWND) {
@@ -160,15 +161,17 @@ impl State {
             return;
         }
         let previous_style = GetWindowLongPtrW(window, GWL_STYLE) as u32;
+        let next_style = borderless_window_style(previous_style);
         self.borderless_window
             .set(Some(BorderlessWindowState { previous_style }));
         self.show_toolbar.set(false);
-        SetWindowLongPtrW(
-            window,
-            GWL_STYLE,
-            borderless_window_style(previous_style) as isize,
-        );
-        SetWindowPos(
+        SetLastError(0);
+        let prev = SetWindowLongPtrW(window, GWL_STYLE, next_style as isize);
+        if prev == 0 && GetLastError() != 0 {
+            self.borderless_window.set(None);
+            return;
+        }
+        if SetWindowPos(
             window,
             null_mut(),
             rect.left,
@@ -176,7 +179,12 @@ impl State {
             rect.right - rect.left,
             rect.bottom - rect.top,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
+        ) == 0
+        {
+            SetWindowLongPtrW(window, GWL_STYLE, previous_style as isize);
+            self.borderless_window.set(None);
+            return;
+        }
         Chrome::set_fullscreen(window, true);
         crate::stream_bar::push_hot_apply_toast("无边框窗口 · 已开启（移至顶部居中呼出控制栏）");
         self.schedule_auto_fit(window, true);
@@ -193,13 +201,15 @@ impl State {
         };
         let mut rect = RECT::default();
         let has_rect = GetWindowRect(window, &mut rect) != 0;
+        let restored_style = restore_windowed_style(saved.previous_style);
         self.show_toolbar.set(false);
-        SetWindowLongPtrW(
-            window,
-            GWL_STYLE,
-            restore_windowed_style(saved.previous_style) as isize,
-        );
-        if has_rect {
+        SetLastError(0);
+        let prev = SetWindowLongPtrW(window, GWL_STYLE, restored_style as isize);
+        if prev == 0 && GetLastError() != 0 {
+            self.borderless_window.set(Some(saved));
+            return false;
+        }
+        let pos_ok = if has_rect {
             SetWindowPos(
                 window,
                 null_mut(),
@@ -208,7 +218,7 @@ impl State {
                 rect.right - rect.left,
                 rect.bottom - rect.top,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
+            ) != 0
         } else {
             SetWindowPos(
                 window,
@@ -218,7 +228,16 @@ impl State {
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            ) != 0
+        };
+        if !pos_ok {
+            SetWindowLongPtrW(
+                window,
+                GWL_STYLE,
+                borderless_window_style(saved.previous_style) as isize,
             );
+            self.borderless_window.set(Some(saved));
+            return false;
         }
         Chrome::set_fullscreen(window, false);
         if notify_toast {
@@ -231,7 +250,7 @@ impl State {
 
     pub(super) unsafe fn toggle_fullscreen(&self, window: HWND) {
         self.restore_compact(window);
-        self.borderless_window.take();
+        let previous_borderless = self.borderless_window.take();
         self.release(window);
         self.show_toolbar.set(false);
         let entered_fullscreen = if let Some(placement) = self.windowed.take() {
@@ -258,6 +277,7 @@ impl State {
                 ..Default::default()
             };
             if GetWindowPlacement(window, &mut placement) == 0 {
+                self.borderless_window.set(previous_borderless);
                 return;
             }
             let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
@@ -266,6 +286,7 @@ impl State {
                 ..Default::default()
             };
             if GetMonitorInfoW(monitor, &mut info) == 0 {
+                self.borderless_window.set(previous_borderless);
                 return;
             }
             self.windowed.set(Some(placement));

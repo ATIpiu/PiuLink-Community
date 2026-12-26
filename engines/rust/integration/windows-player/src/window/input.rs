@@ -387,9 +387,7 @@ impl State {
             return;
         }
         if self.absolute.get() {
-            if let (Some(visible), Some(zoomed)) =
-                (self.video_bounds(window), self.zoomed_video_bounds(window))
-            {
+            if let Some((visible, zoomed)) = self.video_bounds_pair(window) {
                 if let Some((px, py, width, height)) = map_pointer_to_video((x, y), visible, zoomed)
                 {
                     self.enqueue(Input::Position {
