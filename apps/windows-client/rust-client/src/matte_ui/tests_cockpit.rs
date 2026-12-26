@@ -797,7 +797,7 @@ use super::tests_helpers::*;
             ),
             (
                 HostSettingsTab::FilesService,
-                vec!["host-save-file-inbox", "host-restart-engine"],
+                vec!["host-save-file-inbox"],
             ),
         ] {
             let (mut ts, _rx) = populated_state();

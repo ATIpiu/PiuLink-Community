@@ -490,7 +490,7 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                             class: "p-switch",
                                             r#type: "checkbox",
                                             "data-act": "bento-service-toggle",
-                                            "aria-label": "服务开启",
+                                            "aria-label": "远程邀请",
                                             disabled: busy || !host.installed,
                                             checked: service_on,
                                             onchange: move |e| {
@@ -538,7 +538,7 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                     }
                                 }
                             }
-                            span { "服务开启" }
+                            span { "远程邀请" }
                         }
                     }
                 }

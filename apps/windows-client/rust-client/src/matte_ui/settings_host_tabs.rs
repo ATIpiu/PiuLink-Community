@@ -783,43 +783,17 @@ pub(super) fn render_host_files_service_sections(mut state: Signal<MatteUiState>
         host.file_inbox.clone()
     };
     let file_inbox_err = s.host_file_inbox_error.clone();
-    let skill_export_busy = s.skill_export_busy;
     let busy = s.local_host_busy;
     drop(s);
-    let svc_port = if host.host_port == 0 {
-        crate::devices::DEFAULT_PORT
-    } else {
-        host.host_port
-    };
-    let svc_label = match host.stream_service_state.as_deref() {
-        Some("Running") => "运行中",
-        Some("Stopped") => "已停止",
-        Some("StartPending") => "启动中",
-        Some("StopPending") => "停止中",
-        Some("NotInstalled") => "未注册",
-        _ if host.stream_service_running => "运行中",
-        _ => "未就绪",
-    };
-    let port_label = if host.stream_port_listening { "监听中" } else { "未监听" };
-    let daemon_label = if host.host_daemon_connected { "已连接" } else { "未运行" };
     rsx! {
         section { class: "sec-row",
             div { class: "sec-meta",
-                h2 { "文件收发与后台服务" }
-                p { "管理接收文件的默认保存目录、被控端界面语言与后台串流守护服务。" }
+                h2 { "文件收发与界面语言" }
+                p { "管理接收文件的默认保存目录与被控端界面语言。" }
             }
             div { class: "sec-card",
                 div { class: "v6-card-rows",
                     div { class: "v6-field-block",
-                        p { class: "p-note", style: "margin: 0;",
-                            "串流服务(PiuLinkRustStream)：{svc_label} · 端口({svc_port})：{port_label} · 宿主守护：{daemon_label}"
-                        }
-                        p { class: "p-note", style: "margin: 4px 0 0;",
-                            "伴随服务(48011)：",
-                            if host.companion_listening { "监听中" } else { "待机" },
-                            " · 文件传输(48012)：",
-                            if host.file_transfer_listening { "监听中" } else { "待机" }
-                        }
                         label { class: "p-form-field", "自定义收件目录 (file_inbox)" }
                         div { class: "p-inline-actions", style: "margin-top: 0;",
                             input {
@@ -920,52 +894,6 @@ pub(super) fn render_host_files_service_sections(mut state: Signal<MatteUiState>
                                 class: "p-field",
                                 disabled: true,
                                 option { value: "zh-CN", selected: true, "简体中文（默认）" }
-                            }
-                        }
-                    }
-                    div { class: "v6-field-block",
-                        div { class: "p-inline-actions", style: "margin-top: 0; flex-wrap: wrap;",
-                            if host.installed && !host.stream_service_running && host.stream_service_state.as_deref() != Some("NotInstalled") {
-                                button {
-                                    r#type: "button",
-                                    class: "p-btn p-primary v6-sm",
-                                    "data-act": "host-start-engine",
-                                    disabled: busy,
-                                    onclick: move |_| {
-                                        spawn_host_action(state, "start", "已启动本机串流服务");
-                                    },
-                                    "启动串流服务"
-                                }
-                            }
-                            button {
-                                r#type: "button",
-                                class: if host.stream_service_running { "p-btn p-primary v6-sm" } else { "p-btn p-secondary v6-sm" },
-                                "data-act": "host-restart-engine",
-                                disabled: busy || !host.installed,
-                                onclick: move |_| {
-                                    spawn_restart_host_engine(state, "已重启本机串流引擎");
-                                },
-                                "重启串流引擎"
-                            }
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-secondary v6-sm",
-                                disabled: busy || !host.installed,
-                                onclick: move |_| { spawn_host_action(state, "openHostLogs", "已打开被控端日志目录"); },
-                                "打开被控端日志"
-                            }
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-secondary v6-sm",
-                                disabled: skill_export_busy,
-                                onclick: move |_| { trigger_export_skill(state); },
-                                if skill_export_busy { "正在导出诊断 Skill…" } else { "导出诊断 Skill" }
-                            }
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-ghost v6-sm",
-                                onclick: move |_| open_diagnostics_upload(state, String::new()),
-                                "上传诊断日志"
                             }
                         }
                     }
