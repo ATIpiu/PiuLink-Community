@@ -965,9 +965,6 @@ def main():
                 "    }\n"
                 "    return UIInterfaceOrientationMaskLandscape;\n"
                 "}",
-                "- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {\n"
-                "    return UIRectEdgeAll;\n"
-                "}\n\n"
                 "- (UIInterfaceOrientationMask)supportedInterfaceOrientations {\n"
                 "    NSInteger mode = [NSUserDefaults.standardUserDefaults integerForKey:@\"PiuLink.StreamOrientation\"];\n"
                 "    if (mode == 1) return UIInterfaceOrientationMaskLandscape;\n"
