@@ -838,6 +838,115 @@ impl Default for HostSettingsState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct KeyMappingRule {
+    pub from: u8,
+    pub to: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyMapPreset {
+    #[default]
+    None,
+    AutoCrossOs,
+    SwapCtrlMeta,
+}
+
+impl KeyMapPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::AutoCrossOs => "auto_cross_os",
+            Self::SwapCtrlMeta => "swap_ctrl_meta",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "auto_cross_os" | "auto-cross-os" => Self::AutoCrossOs,
+            "swap" | "swap_ctrl_meta" | "swap-ctrl-meta" | "ctrl_cmd" => Self::SwapCtrlMeta,
+            _ => Self::None,
+        }
+    }
+}
+
+pub fn swap_ctrl_meta_rules() -> [KeyMappingRule; 4] {
+    [
+        KeyMappingRule { from: 0xA2, to: 0x5B },
+        KeyMappingRule { from: 0x5B, to: 0xA2 },
+        KeyMappingRule { from: 0xA3, to: 0x5C },
+        KeyMappingRule { from: 0x5C, to: 0xA3 },
+    ]
+}
+
+pub fn resolve_effective_rules(
+    preset: KeyMapPreset,
+    cross_macos: bool,
+    custom_rules: &[KeyMappingRule],
+) -> Vec<KeyMappingRule> {
+    let mut table = [0u8; 256];
+    let apply_swap = match preset {
+        KeyMapPreset::None => false,
+        KeyMapPreset::SwapCtrlMeta => true,
+        KeyMapPreset::AutoCrossOs => cross_macos,
+    };
+    if apply_swap {
+        for r in swap_ctrl_meta_rules() {
+            table[r.from as usize] = r.to;
+        }
+    }
+    for r in custom_rules {
+        if r.from != 0 && r.to != 0 {
+            table[r.from as usize] = if r.from == r.to { 0 } else { r.to };
+        }
+    }
+    let mut out = Vec::new();
+    for from in 1u16..=255 {
+        let to = table[from as usize];
+        if to != 0 && to != from as u8 {
+            out.push(KeyMappingRule { from: from as u8, to });
+        }
+    }
+    out
+}
+
+pub fn format_spec(rules: &[KeyMappingRule]) -> String {
+    rules
+        .iter()
+        .filter(|r| r.from != 0 && r.to != 0 && r.from != r.to)
+        .map(|r| format!("{}={}", r.from, r.to))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Heuristic for whether a remote host is macOS so `AutoCrossOs` on macOS client
+/// automatically activates Command<->Ctrl swap when connecting to Windows/Linux hosts.
+pub fn is_likely_macos_host(host_name: &str, display_name: &str) -> bool {
+    for raw in [host_name, display_name] {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if lower.contains("macos")
+            || lower.contains("darwin")
+            || lower.contains("macbook")
+            || lower.contains("imac")
+            || lower.contains("mac mini")
+            || lower.contains("mac-mini")
+            || lower.contains("macmini")
+            || lower.contains("mac studio")
+            || lower.contains("mac-studio")
+            || lower.contains("mac pro")
+            || lower.contains("mac-pro")
+            || lower.contains("piulink mac")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamSettingsState {
@@ -864,6 +973,10 @@ pub struct StreamSettingsState {
     pub mute_on_blur: bool,
     pub multiple_gamepads: bool,
     pub capture_system_keys: String,
+    #[serde(default = "default_key_map_preset")]
+    pub key_map_preset: String,
+    #[serde(default)]
+    pub key_mappings: Vec<KeyMappingRule>,
     #[serde(default)]
     pub auto_microphone_on_demand: bool,
     pub background_gamepad: bool,
@@ -898,6 +1011,10 @@ fn default_audio_sink() -> String {
     "default".into()
 }
 
+fn default_key_map_preset() -> String {
+    "none".into()
+}
+
 impl Default for StreamSettingsState {
     fn default() -> Self {
         Self {
@@ -924,6 +1041,8 @@ impl Default for StreamSettingsState {
             mute_on_blur: false,
             multiple_gamepads: false,
             capture_system_keys: "fullscreen".into(),
+            key_map_preset: default_key_map_preset(),
+            key_mappings: Vec::new(),
             auto_microphone_on_demand: false,
             background_gamepad: false,
             swap_gamepad_face_buttons: false,
@@ -1339,5 +1458,39 @@ Timestamp     A/R    Flags if Hostname                               Address    
             parse_arp_an_lan_ipv4s(arp),
             vec![Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(192, 168, 1, 42)]
         );
+    }
+
+    #[test]
+    fn key_mapping_preset_and_custom_rules_resolve_and_format_spec() {
+        use super::{
+            format_spec, is_likely_macos_host, resolve_effective_rules, KeyMapPreset,
+            KeyMappingRule,
+        };
+
+        assert!(!is_likely_macos_host("WIN-DESKTOP", "Office PC"));
+        assert!(!is_likely_macos_host("atipiu-home", "Linux Box"));
+        assert!(is_likely_macos_host("Mac-mini.local", "Mac mini"));
+        assert!(is_likely_macos_host("Alice-MacBook-Pro", "Work"));
+
+        // AutoCrossOs against Windows/Linux (cross_macos = true) + CapsLock -> Ctrl(L)
+        let rules = resolve_effective_rules(
+            KeyMapPreset::parse("auto_cross_os"),
+            true,
+            &[KeyMappingRule { from: 20, to: 162 }],
+        );
+        let spec = format_spec(&rules);
+        assert!(spec.contains("20=162"));
+        assert!(spec.contains("91=162"));
+        assert!(spec.contains("162=91"));
+        assert!(spec.contains("92=163"));
+        assert!(spec.contains("163=92"));
+
+        // AutoCrossOs against macOS host (cross_macos = false) only keeps custom rules.
+        let mac_rules = resolve_effective_rules(
+            KeyMapPreset::AutoCrossOs,
+            false,
+            &[KeyMappingRule { from: 65, to: 66 }, KeyMappingRule { from: 66, to: 65 }],
+        );
+        assert_eq!(format_spec(&mac_rules), "65=66,66=65");
     }
 }

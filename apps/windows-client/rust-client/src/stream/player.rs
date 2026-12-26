@@ -96,6 +96,14 @@ impl Player {
         if let Some(id) = profile_id {
             command.env("PIULINK_PROFILE_ID", id.to_string());
         }
+        if let Some(spec) = parameters
+            .key_map
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            command.arg("--key-map").arg(spec);
+        }
         let job = create_job()?;
         let mut child = command.spawn().map_err(|_| "无法启动整合端播放器。")?;
         let last_stderr = spawn_stderr_tail(child.stderr.take());

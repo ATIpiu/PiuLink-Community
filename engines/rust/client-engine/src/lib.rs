@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod c_abi;
 pub mod control;
+pub mod key_mapping;
 mod live_bitrate;
 pub mod net_utils;
 pub mod platform;

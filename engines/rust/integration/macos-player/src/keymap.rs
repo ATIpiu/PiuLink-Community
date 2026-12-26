@@ -1,5 +1,7 @@
 //! macOS CGKeyCode (kVK_*) -> Windows VK keycode translation & player hotkeys.
 
+use piulink_client_engine::key_mapping::KeyMappingTable;
+
 pub const MOD_SHIFT: i32 = 0x01;
 pub const MOD_CTRL: i32 = 0x02;
 pub const MOD_ALT: i32 = 0x04;
@@ -240,6 +242,40 @@ pub fn mac_keycode_to_moonlight_vk(keycode: u16) -> Option<i16> {
     Some((0x8000u16 | vk) as i16)
 }
 
+/// Remapped Moonlight keyboard event ready to transmit via `session::send_keyboard_input`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RemappedKeyEvent {
+    pub moonlight_vk: i16,
+    pub action: i8,
+    pub modifiers: i8,
+    pub flags: i8,
+}
+
+/// Translates a physical macOS `CGKeyCode` to Windows VK and applies arbitrary hardware
+/// key remapping via `KeyMappingTable`.
+///
+/// Callers must run `LocalHotkeyTracker::on_key_event` on the **physical** keycode and
+/// modifiers BEFORE calling this function so local macOS player hotkeys never break.
+pub fn translate_and_remap_key(
+    table: &mut KeyMappingTable,
+    keycode: u16,
+    is_down: bool,
+    modifiers: i32,
+) -> Option<RemappedKeyEvent> {
+    let raw_vk = mac_keycode_to_moonlight_vk(keycode)?;
+    let source_vk = ((raw_vk as u16) & 0x00FF) as u8;
+    let mapped = table.map_event(source_vk, is_down, (modifiers & 0xFF) as u8, 0);
+    if !mapped.send {
+        return None;
+    }
+    Some(RemappedKeyEvent {
+        moonlight_vk: (0x8000u16 | u16::from(mapped.key)) as i16,
+        action: if is_down { 0x03 } else { 0x04 },
+        modifiers: mapped.modifiers as i8,
+        flags: mapped.flags as i8,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +463,92 @@ mod tests {
             tracker.on_key_event(0x03, false, 0, false),
             HotkeyKeyDecision::Forward
         );
+    }
+
+    #[test]
+    fn command_c_with_ctrl_cmd_swap_sends_ctrl_c_while_preserving_physical_hotkeys() {
+        use piulink_client_engine::key_mapping::{
+            MODIFIER_CTRL, MODIFIER_META, VK_LCONTROL, VK_LWIN,
+        };
+
+        let mut tracker = LocalHotkeyTracker::default();
+        let mut table = KeyMappingTable::from_spec("91=162,162=91");
+
+        // Physical Ctrl+Cmd+F still triggers fullscreen BEFORE remapping.
+        assert_eq!(
+            tracker.on_key_event(0x03, true, MOD_CTRL | MOD_META, false),
+            HotkeyKeyDecision::Trigger(PlayerHotkey::ToggleFullscreen)
+        );
+        assert_eq!(
+            tracker.on_key_event(0x03, false, 0, false),
+            HotkeyKeyDecision::Swallow
+        );
+        // Physical Ctrl+Option+Shift+Q still triggers Quit BEFORE remapping.
+        assert_eq!(
+            tracker.on_key_event(0x0C, true, MOD_CTRL | MOD_ALT | MOD_SHIFT, false),
+            HotkeyKeyDecision::Trigger(PlayerHotkey::Quit)
+        );
+        assert_eq!(
+            tracker.on_key_event(0x0C, false, 0, false),
+            HotkeyKeyDecision::Swallow
+        );
+
+        // Press physical Left Command (kVK_Command = 0x37) -> sends VK_LCONTROL + MODIFIER_CTRL.
+        let cmd_down = translate_and_remap_key(&mut table, 0x37, true, MOD_META).unwrap();
+        assert_eq!(cmd_down.moonlight_vk, (0x8000u16 | u16::from(VK_LCONTROL)) as i16);
+        assert_eq!(cmd_down.action, 0x03);
+        assert_eq!((cmd_down.modifiers as u8) & 0x0F, MODIFIER_CTRL);
+
+        // Press physical 'C' (kVK_ANSI_C = 0x08) while Command is held -> sends 'C' + MODIFIER_CTRL.
+        let c_down = translate_and_remap_key(&mut table, 0x08, true, MOD_META).unwrap();
+        assert_eq!(c_down.moonlight_vk, (0x8000u16 | u16::from(b'C')) as i16);
+        assert_eq!(c_down.action, 0x03);
+        assert_eq!((c_down.modifiers as u8) & 0x0F, MODIFIER_CTRL);
+
+        let c_up = translate_and_remap_key(&mut table, 0x08, false, MOD_META).unwrap();
+        assert_eq!(c_up.moonlight_vk, (0x8000u16 | u16::from(b'C')) as i16);
+        assert_eq!(c_up.action, 0x04);
+        assert_eq!((c_up.modifiers as u8) & 0x0F, MODIFIER_CTRL);
+
+        let cmd_up = translate_and_remap_key(&mut table, 0x37, false, 0).unwrap();
+        assert_eq!(cmd_up.moonlight_vk, (0x8000u16 | u16::from(VK_LCONTROL)) as i16);
+        assert_eq!(cmd_up.action, 0x04);
+        assert_eq!((cmd_up.modifiers as u8) & 0x0F, 0);
+
+        // Physical Left Control (0x3B) -> sends VK_LWIN + MODIFIER_META.
+        let ctrl_down = translate_and_remap_key(&mut table, 0x3B, true, MOD_CTRL).unwrap();
+        assert_eq!(ctrl_down.moonlight_vk, (0x8000u16 | u16::from(VK_LWIN)) as i16);
+        assert_eq!((ctrl_down.modifiers as u8) & 0x0F, MODIFIER_META);
+    }
+
+    #[test]
+    fn arbitrary_key_swap_and_caps_lock_to_ctrl_remap_cleanly() {
+        use piulink_client_engine::key_mapping::{MODIFIER_CTRL, VK_LCONTROL};
+
+        // Swap A(65) <-> B(66) and map CapsLock(20) -> Ctrl(L)(162)
+        let mut table = KeyMappingTable::from_spec("65=66,66=65,20=162");
+
+        // Physical A (kVK_ANSI_A = 0x00) -> remote B
+        let a_down = translate_and_remap_key(&mut table, 0x00, true, 0).unwrap();
+        assert_eq!(a_down.moonlight_vk, (0x8000u16 | u16::from(b'B')) as i16);
+        assert_eq!(a_down.action, 0x03);
+        let a_up = translate_and_remap_key(&mut table, 0x00, false, 0).unwrap();
+        assert_eq!(a_up.moonlight_vk, (0x8000u16 | u16::from(b'B')) as i16);
+        assert_eq!(a_up.action, 0x04);
+
+        // Physical B (kVK_ANSI_B = 0x0B) -> remote A
+        let b_down = translate_and_remap_key(&mut table, 0x0B, true, 0).unwrap();
+        assert_eq!(b_down.moonlight_vk, (0x8000u16 | u16::from(b'A')) as i16);
+        let b_up = translate_and_remap_key(&mut table, 0x0B, false, 0).unwrap();
+        assert_eq!(b_up.moonlight_vk, (0x8000u16 | u16::from(b'A')) as i16);
+
+        // Physical Caps Lock (kVK_CapsLock = 0x39) -> remote VK_LCONTROL + MODIFIER_CTRL
+        let caps_down = translate_and_remap_key(&mut table, 0x39, true, 0).unwrap();
+        assert_eq!(caps_down.moonlight_vk, (0x8000u16 | u16::from(VK_LCONTROL)) as i16);
+        assert_eq!((caps_down.modifiers as u8) & 0x0F, MODIFIER_CTRL);
+
+        // Focus loss / modifier reset clears held state so subsequent key-up does not fire.
+        table.clear_held();
+        assert_eq!(translate_and_remap_key(&mut table, 0x39, false, 0), None);
     }
 }

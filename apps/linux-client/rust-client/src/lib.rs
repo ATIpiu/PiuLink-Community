@@ -32,9 +32,13 @@ pub use invite::{
 pub use ui_assets::{app_stylesheet, export_ui_bundle, render_app_html, UiBundleManifest};
 
 use anyhow::{bail, Result};
+use piulink_client_app::key_mapping::{
+    format_spec, parse_spec, resolve_effective_rules, KeyMapPreset, KeyMappingRule,
+};
 use piulink_client_app::{ComputerRecord, ComputerRegistry, PairState, StreamPrefs};
 use piulink_matte_ui::supported_languages;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -241,6 +245,15 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostKeyMapPref {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_map_preset: Option<KeyMapPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_mappings: Option<Vec<KeyMappingRule>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiPrefs {
@@ -256,6 +269,12 @@ pub struct UiPrefs {
     pub lock_on_disconnect: bool,
     #[serde(default = "default_true")]
     pub capture_system_keys: bool,
+    #[serde(default)]
+    pub key_map_preset: KeyMapPreset,
+    #[serde(default)]
+    pub key_mappings: Vec<KeyMappingRule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_key_maps: BTreeMap<String, HostKeyMapPref>,
 }
 
 impl Default for UiPrefs {
@@ -268,7 +287,75 @@ impl Default for UiPrefs {
             privacy_screen: false,
             lock_on_disconnect: false,
             capture_system_keys: true,
+            key_map_preset: KeyMapPreset::None,
+            key_mappings: Vec::new(),
+            host_key_maps: BTreeMap::new(),
         }
+    }
+}
+
+/// Best-effort heuristic to detect whether a remote host is macOS for `KeyMapPreset::AutoCrossOs`.
+pub fn infer_remote_is_macos(host_name: &str, app_version: Option<&str>) -> bool {
+    let name_lc = host_name.to_ascii_lowercase();
+    if name_lc.contains("macos")
+        || name_lc.contains("darwin")
+        || name_lc.contains("macbook")
+        || name_lc.contains("imac")
+        || name_lc.contains("mac mini")
+        || name_lc.contains("mac-mini")
+        || name_lc.contains("mac studio")
+        || name_lc.contains("mac pro")
+    {
+        return true;
+    }
+    if let Some(ver) = app_version {
+        let ver_lc = ver.to_ascii_lowercase();
+        if ver_lc.contains("macos") || ver_lc.contains("darwin") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves the effective `--key-map <spec>` string from CLI overrides, per-host prefs, and global `UiPrefs`.
+pub fn resolve_effective_key_map_spec(
+    ui_prefs: &UiPrefs,
+    host_uuid: Option<&str>,
+    remote_is_macos: bool,
+    cli_preset: Option<KeyMapPreset>,
+    cli_key_map: Option<&str>,
+) -> Option<String> {
+    let host_pref = host_uuid
+        .map(|u| u.trim().to_ascii_lowercase())
+        .filter(|u| !u.is_empty())
+        .and_then(|key| {
+            ui_prefs.host_key_maps.get(&key).or_else(|| {
+                ui_prefs
+                    .host_key_maps
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+                    .map(|(_, v)| v)
+            })
+        });
+
+    let preset = cli_preset
+        .or_else(|| host_pref.and_then(|h| h.key_map_preset))
+        .unwrap_or(ui_prefs.key_map_preset);
+
+    let custom_rules: Vec<KeyMappingRule> = if let Some(raw_spec) = cli_key_map {
+        parse_spec(raw_spec)
+    } else if let Some(rules) = host_pref.and_then(|h| h.key_mappings.as_ref()) {
+        rules.clone()
+    } else {
+        ui_prefs.key_mappings.clone()
+    };
+
+    let effective = resolve_effective_rules(preset, remote_is_macos, &custom_rules);
+    let spec = format_spec(&effective);
+    if spec.is_empty() {
+        None
+    } else {
+        Some(spec)
     }
 }
 
@@ -888,5 +975,49 @@ mod tests {
         assert_eq!(reg.get_by_uuid(uuid_b).unwrap().name, "HostB");
 
         let _ = fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn key_map_prefs_resolve_global_per_host_and_cli_overrides() {
+        let mut ui = UiPrefs::default();
+        assert_eq!(
+            resolve_effective_key_map_spec(&ui, None, false, None, None),
+            None
+        );
+
+        // AutoCrossOs swaps Ctrl<->Meta only when remote is macOS
+        ui.key_map_preset = KeyMapPreset::AutoCrossOs;
+        assert_eq!(
+            resolve_effective_key_map_spec(&ui, None, false, None, None),
+            None
+        );
+        let mac_spec = resolve_effective_key_map_spec(&ui, None, true, None, None)
+            .expect("auto cross-OS macOS swap spec");
+        assert!(mac_spec.contains("162=91"));
+        assert!(mac_spec.contains("91=162"));
+
+        // Per-host override applies custom arbitrary key swap (CapsLock -> Ctrl, A <-> B)
+        ui.host_key_maps.insert(
+            "host-abc".to_string(),
+            HostKeyMapPref {
+                key_map_preset: Some(KeyMapPreset::None),
+                key_mappings: Some(parse_spec("20=162,65=66,66=65")),
+            },
+        );
+        let host_spec = resolve_effective_key_map_spec(&ui, Some("HOST-ABC"), true, None, None)
+            .expect("per-host override");
+        assert_eq!(host_spec, "20=162,65=66,66=65");
+
+        // CLI override wins over per-host and global prefs
+        let cli_spec = resolve_effective_key_map_spec(
+            &ui,
+            Some("host-abc"),
+            false,
+            Some(KeyMapPreset::SwapCtrlMeta),
+            Some("20=27"),
+        )
+        .expect("cli override");
+        assert!(cli_spec.contains("20=27"));
+        assert!(cli_spec.contains("162=91"));
     }
 }

@@ -83,6 +83,8 @@ pub struct PlayerLaunchConfig {
     pub color_range: String,
     pub show_performance_overlay: bool,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_map: Option<String>,
 }
 
 impl Drop for PlayerLaunchConfig {
@@ -332,6 +334,14 @@ impl PlayerManager {
         let normalized_range = config.color_range.trim().to_ascii_lowercase();
         if matches!(normalized_range.as_str(), "auto" | "limited" | "full") {
             cmd.env("PIULINK_COLOR_RANGE", &normalized_range);
+        }
+        if let Some(spec) = config
+            .key_map
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.arg("--key-map").arg(spec);
         }
 
         let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));

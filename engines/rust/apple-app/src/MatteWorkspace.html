@@ -691,6 +691,28 @@ let state = {}, scope = 'client', tab = 'stream', hostTab = 'overview', filter =
 let topView = 'devices', localModal = '', streamSettingsDirty = false;
 let seenToast = '', toastTimeout;
 let streamDraft, newName = '', newAddress = '', newPort = '', newMode = 'invite', inputRevision;
+const KM_KEY_CATALOG = [
+  [162,'Ctrl (左)'],[163,'Ctrl (右)'],[91,'Win / Command (左)'],[92,'Win / Command (右)'],
+  [164,'Alt / Option (左)'],[165,'Alt / Option (右)'],[160,'Shift (左)'],[161,'Shift (右)'],[20,'Caps Lock'],
+  [27,'Esc'],[9,'Tab'],[13,'Enter'],[32,'Space'],[8,'Backspace'],[46,'Delete'],[45,'Insert'],
+  [36,'Home'],[35,'End'],[33,'Page Up'],[34,'Page Down'],[37,'Left'],[38,'Up'],[39,'Right'],[40,'Down'],
+  [44,'Print Screen'],[19,'Pause'],[93,'Menu'],
+  [48,'0'],[49,'1'],[50,'2'],[51,'3'],[52,'4'],[53,'5'],[54,'6'],[55,'7'],[56,'8'],[57,'9'],
+  [65,'A'],[66,'B'],[67,'C'],[68,'D'],[69,'E'],[70,'F'],[71,'G'],[72,'H'],[73,'I'],[74,'J'],[75,'K'],[76,'L'],[77,'M'],
+  [78,'N'],[79,'O'],[80,'P'],[81,'Q'],[82,'R'],[83,'S'],[84,'T'],[85,'U'],[86,'V'],[87,'W'],[88,'X'],[89,'Y'],[90,'Z'],
+  [112,'F1'],[113,'F2'],[114,'F3'],[115,'F4'],[116,'F5'],[117,'F6'],[118,'F7'],[119,'F8'],[120,'F9'],[121,'F10'],[122,'F11'],[123,'F12'],
+  [186,';'],[187,'='],[188,','],[189,'-'],[190,'.'],[191,'/'],[192,'`'],[219,'['],[220,'\\'],[221,']'],[222,"'"],
+  [96,'Numpad 0'],[97,'Numpad 1'],[98,'Numpad 2'],[99,'Numpad 3'],[100,'Numpad 4'],
+  [101,'Numpad 5'],[102,'Numpad 6'],[103,'Numpad 7'],[104,'Numpad 8'],[105,'Numpad 9'],
+  [106,'Numpad *'],[107,'Numpad +'],[109,'Numpad -'],[110,'Numpad .'],[111,'Numpad /'],
+  [144,'Num Lock'],[145,'Scroll Lock']
+];
+let kmFromVk = 20, kmToVk = 162;
+const kmLabel = vk => {
+  const n = Number(vk);
+  const found = KM_KEY_CATALOG.find(([code]) => code === n);
+  return found ? found[1] : ('VK ' + n);
+};
 let routeAddress = '', routeName = '', routeTunnel = false, renameRouteId = '', renameRouteValue = '';
 let remarkDraft = '', addressDraft = '', wakeMacDraft = '', hostPwdDraft = '', hostPortDraft = '48989', opener = '', lastMenu = false;
 let customPortEnabled = false, customPortDraft = '48989', hostPwdRevealed = false, hostPwdEditing = false, hostPwdSaving = false, hostPortCustom = false, inviteCopied = false;
@@ -1560,6 +1582,23 @@ function settings() {
         '</div></div>') +
     '</div>';
   } else if (activeTab === 'input') {
+    const curKeyMapPreset = s.keyMapPreset || s.key_map_preset || 'none';
+    const curKeyMappings = Array.isArray(s.keyMappings)
+      ? s.keyMappings
+      : (Array.isArray(s.key_mappings) ? s.key_mappings : []);
+    const kmOptionsHtml = selectedVk => KM_KEY_CATALOG.map(([code, label]) =>
+      '<option value="' + code + '"' + (Number(selectedVk) === code ? ' selected' : '') + '>' + esc(label) + '</option>'
+    ).join('');
+    const kmRulesHtml = curKeyMappings.length
+      ? '<div class="v6-row-block" style="display:flex;flex-wrap:wrap;gap:6px;padding-top:4px">' +
+          curKeyMappings.map(r =>
+            '<span class="p-port-pill" style="display:inline-flex;align-items:center;gap:6px;padding:4px 8px">' +
+              '<span>' + esc(kmLabel(r.from)) + ' → ' + esc(kmLabel(r.to)) + '</span>' +
+              '<button type="button" class="p-btn p-ghost p-compact-pill" style="padding:0 5px;min-height:20px;line-height:1" data-km-action="remove" data-from="' + esc(r.from) + '" title="删除此规则">×</button>' +
+            '</span>'
+          ).join('') +
+        '</div>'
+      : '<div class="v6-row-block"><p class="p-note" style="margin:0">暂无自定义规则，可使用上方快捷预设或下方任意按键组合添加单向/双向映射。</p></div>';
     body = '<div class="sec-list">' +
       secRow('鼠标、键盘与麦克风', '配置桌面绝对鼠标、系统热键捕获与远端麦克风回传。',
         toggle('desktopMouse','桌面绝对鼠标',s.desktopMouse !== false,'采用绝对坐标定位，光标跟手无加速漂移') +
@@ -1571,6 +1610,22 @@ function settings() {
           withAction('open-gesture-guide','触控板与快捷键指南','HelpCircle','p-btn p-ghost p-compact-pill') +
           withAction('native-settings',state.isMac ? '更多 macOS 串流选项' : '更多串流选项',null,'p-btn p-ghost p-compact-pill') +
         '</div><p class="p-note" style="margin:0">串流快捷键：Ctrl+Alt+Shift+Q 退出串流 · Ctrl+Alt+Shift+Z 释放鼠标</p></div>') +
+      secRow('自定义键盘按键映射', '支持跨 Windows/Linux 自动互换 Command ↔ Ctrl，以及任意物理按键的单向重映射或双向互换（本地串流热键始终按物理键位触发）。',
+        segChoice('keyMapPreset','修饰键快捷预设',curKeyMapPreset,[['none','关闭'],['auto_cross_os','跨 Windows/Linux 自动互换'],['swap_ctrl_meta','始终互换 Command ↔ Ctrl']],'在 macOS 连接 Windows/Linux 主机时自动互换 Command 与 Ctrl') +
+        '<div class="v6-row-block"><div class="p-inline-actions" style="margin:0;flex-wrap:wrap;gap:6px">' +
+          '<button type="button" class="p-btn p-secondary p-compact-pill" data-km-action="quick-swap-cmd-ctrl">+ 互换 Command ↔ Ctrl</button>' +
+          '<button type="button" class="p-btn p-secondary p-compact-pill" data-km-action="quick-caps-ctrl">+ Caps Lock → Ctrl</button>' +
+          '<button type="button" class="p-btn p-ghost p-compact-pill" data-km-action="clear-all"' + (curKeyMappings.length ? '' : ' disabled') + '>清空全部</button>' +
+        '</div></div>' +
+        '<div class="p-setting-row"><span>添加任意按键规则<small>选择物理源按键与远端目标按键，支持单向映射或双向互换</small></span>' +
+          '<div class="p-inline-actions" style="gap:6px;flex-wrap:wrap">' +
+            '<select class="p-field" id="p-km-from" style="width:auto;min-width:132px">' + kmOptionsHtml(kmFromVk) + '</select>' +
+            '<span>→</span>' +
+            '<select class="p-field" id="p-km-to" style="width:auto;min-width:132px">' + kmOptionsHtml(kmToVk) + '</select>' +
+            '<button type="button" class="p-btn p-primary p-compact-pill" data-km-action="add-one">添加单向</button>' +
+            '<button type="button" class="p-btn p-secondary p-compact-pill" data-km-action="add-swap">双向互换</button>' +
+          '</div></div>' +
+        kmRulesHtml) +
       secRow('游戏手柄配置', '配置远端模拟手柄型号、多手柄、后台响应与摇杆死区。',
         segChoice('hostGamepad','主机模拟手柄类型',s.hostGamepad || 'default',[['default','沿用主机'],['x360','Xbox'],['ds4','PS4'],['ds5','DualSense']]) +
         toggle('multipleGamepads','允许多个手柄',!!s.multipleGamepads) +
@@ -2439,6 +2494,57 @@ document.addEventListener('click', event => {
     if (state.modal === 'host-trusted') modal(); else paintWorkspace();
     return;
   }
+  const kmBtn = event.target.closest('button[data-km-action]');
+  if (kmBtn) {
+    const kmAct = kmBtn.dataset.kmAction;
+    const curScope = resolveSettingsScope(state);
+    if (!streamDraft) streamDraft = draftForScope(state, curScope);
+    const rules = Array.isArray(streamDraft.keyMappings)
+      ? streamDraft.keyMappings.map(r => ({ from: Number(r.from), to: Number(r.to) }))
+      : [];
+    const upsert = (from, to) => {
+      if (!from || !to || from === to) return;
+      const idx = rules.findIndex(r => r.from === from);
+      if (idx >= 0) rules[idx].to = to;
+      else rules.push({ from, to });
+    };
+    if (kmAct === 'quick-swap-cmd-ctrl') {
+      upsert(91, 162); upsert(162, 91); upsert(92, 163); upsert(163, 92);
+      toast('已添加 Command ↔ Ctrl 互换规则');
+    } else if (kmAct === 'quick-caps-ctrl') {
+      upsert(20, 162);
+      toast('已添加 Caps Lock → Ctrl (左)');
+    } else if (kmAct === 'clear-all') {
+      rules.length = 0;
+      toast('已清空全部自定义按键映射');
+    } else if (kmAct === 'add-one' || kmAct === 'add-swap') {
+      const from = Number($('#p-km-from')?.value || kmFromVk);
+      const to = Number($('#p-km-to')?.value || kmToVk);
+      if (!from || !to || from === to) {
+        toast('源按键与目标按键不能相同');
+        return;
+      }
+      upsert(from, to);
+      if (kmAct === 'add-swap') {
+        upsert(to, from);
+        toast('已添加双向互换：' + kmLabel(from) + ' ↔ ' + kmLabel(to));
+      } else {
+        toast('已添加映射：' + kmLabel(from) + ' → ' + kmLabel(to));
+      }
+    } else if (kmAct === 'remove') {
+      const targetFrom = Number(kmBtn.dataset.from || 0);
+      const next = rules.filter(r => r.from !== targetFrom);
+      rules.length = 0;
+      next.forEach(r => rules.push(r));
+    }
+    streamDraft.keyMappings = rules;
+    if (state.liveStream?.active || state.liveStream?.available) streamSettingsDirty = true;
+    if ((curScope === '__global__' || state.selected) && !state.busy) {
+      msg('save-settings', { draft: streamDraft, scope: curScope });
+    }
+    paintWorkspace();
+    return;
+  }
   const button=event.target.closest('button[data-action]');
   if(!button) {
     if(event.target.id==='p-overlay'||state.menu&&!event.target.closest('#p-context')) {
@@ -2898,6 +3004,8 @@ document.addEventListener('change', event => {
     return;
   }
   if(event.target.id==='p-sc-key') { scKey = event.target.value; return; }
+  if(event.target.id==='p-km-from') { kmFromVk = Number(event.target.value || 20); return; }
+  if(event.target.id==='p-km-to') { kmToVk = Number(event.target.value || 162); return; }
   if(event.target.id==='p-live-res') { liveResDraft=event.target.value; return; }
   if(event.target.id==='p-live-fps') { liveFpsDraft=event.target.value; return; }
   if(event.target.id==='p-host-port-custom') {

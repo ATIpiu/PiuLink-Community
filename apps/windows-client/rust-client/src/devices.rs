@@ -1323,6 +1323,15 @@ pub(crate) fn normalize_stream_settings(settings: &mut StreamSettings) {
     if let Some(p) = canonical_auto_bitrate_preference(&settings.auto_bitrate_preference) {
         settings.auto_bitrate_preference = p.into();
     }
+    let preset_trim = settings.key_map_preset.trim();
+    if !preset_trim.is_empty() {
+        settings.key_map_preset = crate::key_mapping::KeyMapPreset::parse(preset_trim)
+            .as_str()
+            .into();
+    }
+    settings
+        .key_mappings
+        .retain(|r| r.from != 0 && r.to != 0 && r.from != r.to);
 }
 
 pub(crate) fn validate_settings(settings: &StreamSettings) -> Result<(), String> {
@@ -1356,6 +1365,20 @@ pub(crate) fn validate_settings(settings: &StreamSettings) -> Result<(), String>
         || canonical_audio_configuration(&settings.audio_configuration).is_none()
     {
         return Err("请检查串流编码、显示、声音和自动码率设置。".into());
+    }
+    let preset_norm = settings.key_map_preset.trim().to_ascii_lowercase();
+    if !matches!(
+        preset_norm.as_str(),
+        "" | "none" | "auto" | "auto_cross_os" | "auto-cross-os" | "swap" | "swap_ctrl_meta" | "swap-ctrl-meta" | "ctrl_cmd"
+    ) {
+        return Err("键盘映射预设值无效。".into());
+    }
+    if settings
+        .key_mappings
+        .iter()
+        .any(|r| r.from == 0 || r.to == 0 || r.from == r.to)
+    {
+        return Err("键盘映射规则包含无效按键或同键映射。".into());
     }
     Ok(())
 }

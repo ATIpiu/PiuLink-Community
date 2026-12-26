@@ -88,6 +88,8 @@ pub struct PlayerConfig {
     pub packet_size: Option<i32>,
     #[serde(default)]
     pub streaming_remotely: i32,
+    #[serde(default)]
+    pub key_map: Option<String>,
 }
 
 fn default_width() -> u32 {
@@ -163,6 +165,7 @@ impl Default for PlayerConfig {
             ipc_socket: None,
             packet_size: None,
             streaming_remotely: 2, // auto-detect LAN/WAN
+            key_map: None,
         }
     }
 }
@@ -258,6 +261,22 @@ impl PlayerConfig {
             if let Ok(env_sock) = std::env::var("PIULINK_PLAYER_IPC_SOCKET") {
                 if !env_sock.trim().is_empty() {
                     self.ipc_socket = Some(PathBuf::from(env_sock.trim()));
+                }
+            }
+        }
+        if let Some(ref mut spec) = self.key_map {
+            let trimmed = spec.trim().to_string();
+            if trimmed.is_empty() {
+                self.key_map = None;
+            } else {
+                *spec = trimmed;
+            }
+        }
+        if self.key_map.is_none() {
+            if let Ok(env_spec) = std::env::var("PIULINK_KEY_MAP") {
+                let trimmed = env_spec.trim();
+                if !trimmed.is_empty() {
+                    self.key_map = Some(trimmed.to_string());
                 }
             }
         }
@@ -580,6 +599,14 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                         .map_err(|_| "--packet-size must be an integer")?,
                 );
             }
+            "--key-map" => {
+                i += 1;
+                cfg.key_map = Some(
+                    args.get(i)
+                        .ok_or("--key-map requires a mapping spec")?
+                        .to_string(),
+                );
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -600,6 +627,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         }
         if let Some(sock) = cfg.ipc_socket {
             stdin_cfg.ipc_socket = Some(sock);
+        }
+        if let Some(key_map) = cfg.key_map {
+            stdin_cfg.key_map = Some(key_map);
         }
         if has_endpoint_override {
             stdin_cfg.endpoint = cfg.endpoint;
@@ -744,5 +774,30 @@ mod tests {
         assert!(!defaults.privacy_screen);
         assert!(!defaults.lock_on_disconnect);
         assert!(defaults.capture_system_keys);
+    }
+
+    #[test]
+    fn parses_key_map_from_cli_and_json() {
+        let args: Vec<String> = [
+            "--endpoint",
+            "127.0.0.1:47989",
+            "--key-map",
+            "162=91,91=162",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+        let CliAction::Run(cfg) = parse_cli_args(&args).expect("parse") else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.key_map.as_deref(), Some("162=91,91=162"));
+
+        let raw = br#"{
+            "endpoint": "192.168.1.30:47989",
+            "keyMap": "20=162,65=66,66=65"
+        }"#;
+        let json_cfg = PlayerConfig::from_json_slice(raw).expect("json");
+        assert_eq!(json_cfg.key_map.as_deref(), Some("20=162,65=66,66=65"));
     }
 }

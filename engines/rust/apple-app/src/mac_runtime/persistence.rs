@@ -2,7 +2,9 @@ use super::paths::{
     app_support_dir, custom_port_json_path, custom_shortcuts_json_path, host_onboarding_json_path,
     host_profile_dir, hosts_json_path, notices_json_path, rendezvous_servers_json_path,
 };
-use crate::state::{AppleAppState, DeviceEntry, RouteEntry, StreamSettingsState};
+use crate::state::{
+    AppleAppState, DeviceEntry, KeyMapPreset, KeyMappingRule, RouteEntry, StreamSettingsState,
+};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -480,6 +482,8 @@ fn stream_settings_to_json(effective: &StreamSettingsState) -> Value {
         "swapGamepadFaceButtons": effective.swap_gamepad_face_buttons,
         "enableYuv444": effective.yuv444,
         "captureSystemKeys": effective.capture_system_keys,
+        "keyMapPreset": effective.key_map_preset,
+        "keyMappings": effective.key_mappings,
         "colorRange": effective.color_range,
         "gamepadDeadzonePercent": effective.gamepad_deadzone_percent,
         "displayScalePercent": effective.display_scale_percent,
@@ -922,6 +926,40 @@ fn apply_stream_settings_json(stream: &mut StreamSettingsState, ss: &Map<String,
         }
     } else if let Some(v) = ss.get("captureSystemKeys").and_then(Value::as_bool) {
         stream.capture_system_keys = if v { "fullscreen".into() } else { "never".into() };
+    }
+    if let Some(v) = ss
+        .get("keyMapPreset")
+        .or_else(|| ss.get("key_map_preset"))
+        .and_then(Value::as_str)
+    {
+        stream.key_map_preset = KeyMapPreset::parse(v).as_str().to_owned();
+    }
+    if let Some(arr) = ss
+        .get("keyMappings")
+        .or_else(|| ss.get("key_mappings"))
+        .and_then(Value::as_array)
+    {
+        let mut parsed: Vec<KeyMappingRule> = Vec::with_capacity(arr.len());
+        for item in arr {
+            let from = item
+                .get("from")
+                .and_then(Value::as_u64)
+                .and_then(|n| u8::try_from(n).ok())
+                .unwrap_or(0);
+            let to = item
+                .get("to")
+                .and_then(Value::as_u64)
+                .and_then(|n| u8::try_from(n).ok())
+                .unwrap_or(0);
+            if from != 0 && to != 0 && from != to {
+                if let Some(existing) = parsed.iter_mut().find(|r| r.from == from) {
+                    existing.to = to;
+                } else {
+                    parsed.push(KeyMappingRule { from, to });
+                }
+            }
+        }
+        stream.key_mappings = parsed;
     }
     if let Some(v) = ss.get("colorRange").and_then(Value::as_str) {
         if !v.is_empty() {

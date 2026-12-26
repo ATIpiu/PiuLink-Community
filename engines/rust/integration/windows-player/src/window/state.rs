@@ -8,7 +8,6 @@ use crate::{
     compact::CompactWindow,
     ipc::MicrophoneStatus,
     loading::Phase as WaitPhase,
-    mappings::KeyMap,
     mouse::{AbsoluteClip, RelativeMouse},
     performance::Performance,
     stats_hud::StatsHud,
@@ -571,7 +570,7 @@ pub(super) struct State {
     pub(super) keys: RefCell<BTreeSet<u8>>,
     pub(super) shortcut_keys: RefCell<BTreeSet<u8>>,
     pub(super) hotkey_keys: RefCell<BTreeMap<u8, HotkeyAction>>,
-    pub(super) mapping: RefCell<KeyMap>,
+    pub(super) key_mapping: RefCell<piulink_client_app::key_mapping::KeyMappingTable>,
     pub(super) buttons: RefCell<BTreeSet<u8>>,
     pub(super) mouse: Cell<Option<(i32, i32)>>,
     pub(super) relative_mouse: RelativeMouse,
@@ -819,7 +818,7 @@ pub(super) fn cursor_ack_wait_decision(
 pub(super) fn new_state(
     config: &Config,
     input: mpsc::Sender<Input>,
-    mapping: KeyMap,
+    key_mapping: piulink_client_app::key_mapping::KeyMappingTable,
     has_bridge: bool,
 ) -> Box<State> {
     let initial_hud_mode = config.initial_hud_mode();
@@ -923,7 +922,7 @@ pub(super) fn new_state(
         keys: RefCell::new(BTreeSet::new()),
         shortcut_keys: RefCell::new(BTreeSet::new()),
         hotkey_keys: RefCell::new(BTreeMap::new()),
-        mapping: RefCell::new(mapping),
+        key_mapping: RefCell::new(key_mapping),
         buttons: RefCell::new(BTreeSet::new()),
         mouse: Cell::new(None),
         relative_mouse: RelativeMouse::default(),

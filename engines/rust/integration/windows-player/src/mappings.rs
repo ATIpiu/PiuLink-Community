@@ -144,8 +144,22 @@ fn extended(key: u8) -> u8 {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn load() -> Result<KeyMap, String> {
     rows().map(|rows| KeyMap::new(&rows))
+}
+
+pub(crate) fn load_rules() -> Result<Vec<piulink_client_app::key_mapping::KeyMappingRule>, String> {
+    rows().map(|rows| {
+        rows.into_iter()
+            .filter_map(|row| {
+                let from = u8::try_from(row.source).ok()?;
+                let to = u8::try_from(row.target).ok()?;
+                (from != 0 && to != 0 && from != to)
+                    .then_some(piulink_client_app::key_mapping::KeyMappingRule { from, to })
+            })
+            .collect()
+    })
 }
 
 pub(crate) fn edit() -> Result<(), String> {

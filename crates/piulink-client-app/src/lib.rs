@@ -2,6 +2,7 @@
 
 pub mod companion;
 pub mod hud;
+pub mod key_mapping;
 pub mod prefs;
 pub mod registry;
 pub mod viewport;

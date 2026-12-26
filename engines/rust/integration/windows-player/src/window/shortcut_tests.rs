@@ -69,7 +69,7 @@ fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
     }))
     .unwrap();
     let (sender, received) = mpsc::channel();
-    let state = new_state(&config, sender, KeyMap::default(), false);
+    let state = new_state(&config, sender, KeyMappingTable::default(), false);
     state.controls.persist_hud_mode.store(false, Ordering::Relaxed);
     let window = TestWindow::new(&state);
     let mouse_move = || event(window.0, WM_MOUSEMOVE, 0, 70 << 16 | 100);
@@ -411,7 +411,7 @@ fn display_switch_hotkeys_and_title_tab_clicks_queue_display_tokens_without_hija
     }))
     .unwrap();
     let (sender, received) = mpsc::channel();
-    let mut state = new_state(&config, sender, KeyMap::default(), true);
+    let mut state = new_state(&config, sender, KeyMappingTable::default(), true);
     Arc::get_mut(&mut state.controls).unwrap().live_display = true;
     state.playing.set(true);
     let window = TestWindow::new(&state);
@@ -499,7 +499,7 @@ fn borderless_window_toggle_strips_and_restores_frame_while_preserving_rect() {
     }))
     .unwrap();
     let (sender, _received) = mpsc::channel();
-    let state = new_state(&config, sender, KeyMap::default(), false);
+    let state = new_state(&config, sender, KeyMappingTable::default(), false);
     state.playing.set(true);
     let window = TestWindow::new(&state);
     state
@@ -543,4 +543,167 @@ fn borderless_window_toggle_strips_and_restores_frame_while_preserving_rect() {
     assert_eq!(restored_style & (WS_CAPTION | WS_THICKFRAME), WS_CAPTION | WS_THICKFRAME);
     assert_eq!(restored_style & WS_POPUP, 0);
     assert_eq!(window_rect(window.0), before_rect);
+}
+
+#[test]
+fn key_mapping_remaps_ctrl_c_to_meta_c_and_preserves_physical_quit_hotkey() {
+    use piulink_client_app::key_mapping::{
+        MODIFIER_CTRL, MODIFIER_META, VK_CAPITAL, VK_LCONTROL, VK_LWIN,
+    };
+
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "endpoint": "127.0.0.1",
+        "rtspUrl": "rtspenc://127.0.0.1:48010",
+        "riKey": ([0u8; 16]),
+        "riKeyId": 0,
+        "width": 1280,
+        "height": 720,
+        "fps": 60,
+        "codec": "H.264",
+        "bitrateKbps": 15000,
+        "audioChannels": 2,
+        "displayMode": "windowed",
+        "desktopMouseMode": true,
+        "hdr": false,
+    }))
+    .unwrap();
+
+    // Verify CLI --key-map parsing and PIULINK_KEY_MAP fallback precedence.
+    assert_eq!(
+        parse_key_map_from_args(["--key-map", "162=91,91=162"]).as_deref(),
+        Some("162=91,91=162")
+    );
+    assert_eq!(
+        parse_key_map_from_args(["--key-map=65=66,66=65"]).as_deref(),
+        Some("65=66,66=65")
+    );
+    assert_eq!(
+        config
+            .resolve_key_map_spec(Some("162=91,91=162"), Some("65=66"))
+            .as_deref(),
+        Some("162=91,91=162")
+    );
+    assert_eq!(
+        config.resolve_key_map_spec(None, Some("65=66")).as_deref(),
+        Some("65=66")
+    );
+
+    // 1. Ctrl+C with 162=91,91=162 sends VK_LWIN + MODIFIER_META and 'C' + MODIFIER_META.
+    let (sender, received) = mpsc::channel();
+    let table = KeyMappingTable::from_spec("162=91,91=162,65=66,66=65,20=162");
+    let state = new_state(&config, sender, table, false);
+    state.playing.set(true);
+    let window = TestWindow::new(&state);
+
+    let lctrl_lparam = (0x1D << 16) as isize;
+    let lalt_lparam = (0x38 << 16) as isize;
+    let lshift_lparam = (0x2A << 16) as isize;
+
+    event(window.0, WM_KEYDOWN, VK_CONTROL as usize, lctrl_lparam);
+    event(window.0, WM_KEYDOWN, b'C' as usize, 1);
+    event(window.0, WM_KEYUP, b'C' as usize, 1);
+    event(window.0, WM_KEYUP, VK_CONTROL as usize, lctrl_lparam);
+
+    let sent: Vec<_> = received.try_iter().collect();
+    assert!(
+        sent.iter().any(|ev| matches!(
+            ev,
+            Input::Key {
+                code,
+                released: false,
+                modifiers,
+                ..
+            } if *code == VK_LWIN && (*modifiers & 0x0F) == MODIFIER_META
+        )),
+        "Expected physical LCtrl down to emit VK_LWIN + MODIFIER_META"
+    );
+    assert!(
+        sent.iter().any(|ev| matches!(
+            ev,
+            Input::Key {
+                code: b'C',
+                released: false,
+                modifiers,
+                ..
+            } if (*modifiers & 0x0F) == MODIFIER_META
+        )),
+        "Expected 'C' down while LCtrl held to emit 'C' + MODIFIER_META"
+    );
+    assert!(
+        sent.iter().any(|ev| matches!(
+            ev,
+            Input::Key {
+                code,
+                released: true,
+                modifiers,
+                ..
+            } if *code == VK_LWIN && (*modifiers & 0x0F) == 0
+        )),
+        "Expected physical LCtrl up to emit VK_LWIN up with modifiers=0"
+    );
+
+    // 2. Arbitrary key swap A <-> B and CapsLock -> Ctrl(L), plus focus-loss clean release.
+    event(window.0, WM_KEYDOWN, b'A' as usize, 1);
+    event(window.0, WM_KEYUP, b'A' as usize, 1);
+    event(window.0, WM_KEYDOWN, b'B' as usize, 1);
+    event(window.0, WM_KEYUP, b'B' as usize, 1);
+    let swap_events: Vec<_> = received.try_iter().collect();
+    assert!(swap_events.iter().any(|ev| matches!(
+        ev,
+        Input::Key { code: b'B', released: false, .. }
+    )));
+    assert!(swap_events.iter().any(|ev| matches!(
+        ev,
+        Input::Key { code: b'A', released: false, .. }
+    )));
+
+    event(window.0, WM_KEYDOWN, VK_CAPITAL as usize, 1);
+    event(window.0, WM_KEYDOWN, b'K' as usize, 1);
+    // Simulate focus loss while CapsLock (remapped to LCtrl) and 'K' are held.
+    event(window.0, WM_KILLFOCUS, 0, 0);
+    let caps_events: Vec<_> = received.try_iter().collect();
+    assert!(caps_events.iter().any(|ev| matches!(
+        ev,
+        Input::Key {
+            code,
+            released: false,
+            modifiers,
+            ..
+        } if *code == VK_LCONTROL && (*modifiers & 0x0F) == MODIFIER_CTRL
+    )));
+    assert!(caps_events.iter().any(|ev| matches!(
+        ev,
+        Input::Key {
+            code: b'K',
+            released: false,
+            modifiers,
+            ..
+        } if (*modifiers & 0x0F) == MODIFIER_CTRL
+    )));
+    assert!(caps_events.iter().any(|ev| matches!(
+        ev,
+        Input::Key {
+            code,
+            released: true,
+            ..
+        } if *code == VK_LCONTROL
+    )));
+
+    // 3. Physical Ctrl+Alt+Shift+Q still triggers local WM_CLOSE even with LCtrl<->LWin remapping active!
+    event(window.0, WM_KEYDOWN, VK_CONTROL as usize, lctrl_lparam);
+    event(window.0, WM_KEYDOWN, VK_MENU as usize, lalt_lparam);
+    event(window.0, WM_KEYDOWN, VK_SHIFT as usize, lshift_lparam);
+    event(window.0, WM_SYSKEYDOWN, b'Q' as usize, 1 | (1 << 29));
+    let mut quit = MSG::default();
+    assert_ne!(
+        unsafe { PeekMessageW(&mut quit, window.0, WM_CLOSE, WM_CLOSE, PM_REMOVE) },
+        0,
+        "Physical Ctrl+Alt+Shift+Q must still trigger WM_CLOSE when Ctrl<->Win is remapped"
+    );
+    assert!(
+        received
+            .try_iter()
+            .all(|ev| !matches!(ev, Input::Key { code: b'Q', .. })),
+        "Physical Ctrl+Alt+Shift+Q must not leak 'Q' to remote host"
+    );
 }

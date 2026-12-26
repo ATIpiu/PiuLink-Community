@@ -1,6 +1,7 @@
 //! Shared CLI dispatcher for `piulink-linux` and `piulink-linux-client`.
 
 use anyhow::{bail, Result};
+use piulink_client_app::key_mapping::{parse_spec, KeyMapPreset};
 use piulink_client_app::{
     parse_mac_address, send_wol, AudioConfigPref, FramePacingPref, StreamPrefs, VideoCodecPref,
     DEFAULT_WOL_PORT,
@@ -45,7 +46,7 @@ pub fn print_help(bin_name: &str) {
            pair <uuid>               Alias for authorize-connect\n\
            remove-host <uuid>        Remove a saved host by UUID\n\
            apps <uuid>               Fetch remote app list from an authorized host\n\
-           launch <uuid> <app-id>    Negotiate and launch stream via piulink-linux-player ([--title <t>] [--password-stdin] or PIULINK_ACCESS_PASSWORD)\n\
+           launch <uuid> <app-id>    Negotiate and launch stream via piulink-linux-player ([--title <t>] [--key-map <spec>] [--key-map-preset <none|auto|swap>] [--password-stdin] or PIULINK_ACCESS_PASSWORD)\n\
            stream <uuid> <app-id>    Alias for launch\n\
            quit <uuid>               Quit the currently running app on a paired host\n\
            wake <uuid-or-mac>        Send Wake-on-LAN magic packet ([--address <255.255.255.255>] [--port <9>])\n\
@@ -329,6 +330,8 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             let mut title = "Desktop".to_string();
             let mut headless_frames: Option<u32> = None;
             let mut password_from_stdin = false;
+            let mut cli_key_map: Option<String> = None;
+            let mut cli_key_map_preset: Option<KeyMapPreset> = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
@@ -339,6 +342,15 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                     "--headless-frames" => {
                         i += 1;
                         headless_frames = Some(next_arg(rest, i, "--headless-frames")?.parse()?);
+                    }
+                    "--key-map" => {
+                        i += 1;
+                        cli_key_map = Some(next_arg(rest, i, "--key-map")?.to_string());
+                    }
+                    "--key-map-preset" => {
+                        i += 1;
+                        cli_key_map_preset =
+                            Some(KeyMapPreset::parse(next_arg(rest, i, "--key-map-preset")?));
                     }
                     "--password-stdin" => {
                         password_from_stdin = true;
@@ -380,7 +392,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 password.as_deref(),
                 Duration::from_secs(10),
             )?;
-            let cfg = gamestream::negotiate_stream_launch(
+            let mut cfg = gamestream::negotiate_stream_launch(
                 host,
                 rec.http_port,
                 rec.https_port,
@@ -393,21 +405,31 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 Duration::from_secs(8),
             )
             .map_err(|e| anyhow::anyhow!("negotiate_stream_launch failed for {host}: {e:#}"))?;
+            let remote_is_macos = crate::infer_remote_is_macos(&rec.name, cfg.app_version.as_deref());
+            cfg.key_map = crate::resolve_effective_key_map_spec(
+                &ui_prefs,
+                Some(uuid),
+                remote_is_macos,
+                cli_key_map_preset,
+                cli_key_map.as_deref(),
+            );
             if let Some(frames) = headless_frames {
                 let bin = crate::player::resolve_linux_player_binary()
                     .ok_or_else(|| anyhow::anyhow!("piulink-linux-player binary not found"))?;
-                let mut child = std::process::Command::new(&bin)
-                    .args([
-                        "--stdin-config",
-                        "--headless",
-                        "--headless-frames",
-                        &frames.to_string(),
-                        "--timeout-secs",
-                        "20",
-                        "--json-stats",
-                    ])
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()?;
+                let mut cmd = std::process::Command::new(&bin);
+                cmd.args([
+                    "--stdin-config",
+                    "--headless",
+                    "--headless-frames",
+                    &frames.to_string(),
+                    "--timeout-secs",
+                    "20",
+                    "--json-stats",
+                ]);
+                if let Some(spec) = cfg.key_map.as_deref().filter(|s| !s.is_empty()) {
+                    cmd.arg("--key-map").arg(spec);
+                }
+                let mut child = cmd.stdin(std::process::Stdio::piped()).spawn()?;
                 if let Some(mut stdin) = child.stdin.take() {
                     use std::io::Write as _;
                     let json = serde_json::to_string(&cfg)?;
@@ -538,6 +560,11 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
         }
         ["prefs", "set", rest @ ..] => {
             let mut prefs = load_prefs(&paths)?;
+            let mut ui_prefs = crate::load_ui_prefs(&paths);
+            let mut ui_dirty = false;
+            let mut host_scope: Option<String> = None;
+            let mut key_map_preset_update: Option<KeyMapPreset> = None;
+            let mut key_map_rules_update: Option<Vec<piulink_client_app::key_mapping::KeyMappingRule>> = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
@@ -592,9 +619,43 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                             other => bail!("Unsupported frame pacing: {other}"),
                         };
                     }
+                    "--host" => {
+                        i += 1;
+                        host_scope = Some(next_arg(rest, i, "--host")?.trim().to_ascii_lowercase());
+                    }
+                    "--key-map-preset" => {
+                        i += 1;
+                        key_map_preset_update =
+                            Some(KeyMapPreset::parse(next_arg(rest, i, "--key-map-preset")?));
+                        ui_dirty = true;
+                    }
+                    "--key-map" => {
+                        i += 1;
+                        key_map_rules_update = Some(parse_spec(next_arg(rest, i, "--key-map")?));
+                        ui_dirty = true;
+                    }
                     flag => bail!("Unknown prefs set option: {flag}"),
                 }
                 i += 1;
+            }
+            if ui_dirty {
+                if let Some(host_uuid) = host_scope.filter(|s| !s.is_empty()) {
+                    let entry = ui_prefs.host_key_maps.entry(host_uuid).or_default();
+                    if let Some(p) = key_map_preset_update {
+                        entry.key_map_preset = Some(p);
+                    }
+                    if let Some(r) = key_map_rules_update {
+                        entry.key_mappings = Some(r);
+                    }
+                } else {
+                    if let Some(p) = key_map_preset_update {
+                        ui_prefs.key_map_preset = p;
+                    }
+                    if let Some(r) = key_map_rules_update {
+                        ui_prefs.key_mappings = r;
+                    }
+                }
+                crate::save_ui_prefs(&paths, &ui_prefs)?;
             }
             save_prefs(&paths, &prefs)?;
             print_json(&prefs)?;
@@ -727,6 +788,8 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             let mut password_from_stdin = false;
             let mut app_id_override: Option<u32> = None;
             let mut headless_frames: Option<u32> = None;
+            let mut cli_key_map: Option<String> = None;
+            let mut cli_key_map_preset: Option<KeyMapPreset> = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i] {
@@ -749,6 +812,15 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                     "--headless-frames" => {
                         i += 1;
                         headless_frames = Some(next_arg(rest, i, "--headless-frames")?.parse()?);
+                    }
+                    "--key-map" => {
+                        i += 1;
+                        cli_key_map = Some(next_arg(rest, i, "--key-map")?.to_string());
+                    }
+                    "--key-map-preset" => {
+                        i += 1;
+                        cli_key_map_preset =
+                            Some(KeyMapPreset::parse(next_arg(rest, i, "--key-map-preset")?));
                     }
                     flag => bail!("Unknown p2p-stream option: {flag}"),
                 }
@@ -835,7 +907,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 Duration::from_secs(10),
             )?;
 
-            let cfg = gamestream::negotiate_stream_launch(
+            let mut cfg = gamestream::negotiate_stream_launch(
                 &addr,
                 http_port,
                 https_port,
@@ -847,22 +919,33 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 prepared_id.as_deref(),
                 Duration::from_secs(10),
             )?;
+            let remote_is_macos =
+                crate::infer_remote_is_macos(&parsed.host_id, cfg.app_version.as_deref());
+            cfg.key_map = crate::resolve_effective_key_map_spec(
+                &ui_prefs,
+                Some(&parsed.host_id),
+                remote_is_macos,
+                cli_key_map_preset,
+                cli_key_map.as_deref(),
+            );
 
             if let Some(frames) = headless_frames {
                 let bin = crate::player::resolve_linux_player_binary()
                     .ok_or_else(|| anyhow::anyhow!("piulink-linux-player binary not found"))?;
-                let mut child = std::process::Command::new(&bin)
-                    .args([
-                        "--stdin-config",
-                        "--headless",
-                        "--headless-frames",
-                        &frames.to_string(),
-                        "--timeout-secs",
-                        "25",
-                        "--json-stats",
-                    ])
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()?;
+                let mut cmd = std::process::Command::new(&bin);
+                cmd.args([
+                    "--stdin-config",
+                    "--headless",
+                    "--headless-frames",
+                    &frames.to_string(),
+                    "--timeout-secs",
+                    "25",
+                    "--json-stats",
+                ]);
+                if let Some(spec) = cfg.key_map.as_deref().filter(|s| !s.is_empty()) {
+                    cmd.arg("--key-map").arg(spec);
+                }
+                let mut child = cmd.stdin(std::process::Stdio::piped()).spawn()?;
                 if let Some(mut stdin) = child.stdin.take() {
                     use std::io::Write as _;
                     let json = serde_json::to_string(&cfg)?;

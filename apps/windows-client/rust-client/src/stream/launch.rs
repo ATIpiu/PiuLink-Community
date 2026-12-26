@@ -57,6 +57,8 @@ pub(crate) struct NegotiatedLaunch<'a> {
     pub remote_os: Option<String>,
     pub host_name: Option<String>,
     pub exclusive_display: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_map: Option<String>,
 }
 
 impl Drop for NegotiatedLaunch<'_> {
@@ -251,6 +253,15 @@ pub(super) fn negotiate_with_permit<'a>(
         peer,
     )
     .ok_or("Host 没有返回有效的 RTSP 会话地址。")?;
+    let remote_os = infer_remote_os(
+        status.remote_os.as_deref(),
+        lease.remote_os.as_deref(),
+        &lease.display_id,
+        status.gfe_version.as_deref(),
+        status.app_version.as_deref(),
+    );
+    let host_name = (!label.trim().is_empty()).then(|| label.trim().to_owned());
+    let key_map_spec = resolve_key_map_spec(settings, remote_os.as_deref(), host_name.as_deref());
     Ok(NegotiatedLaunch {
         application,
         endpoint,
@@ -286,16 +297,46 @@ pub(super) fn negotiate_with_permit<'a>(
         server_codec_modes: status.codec_modes,
         lease_id: &lease.id,
         display_id: &lease.display_id,
-        remote_os: infer_remote_os(
-            status.remote_os.as_deref(),
-            lease.remote_os.as_deref(),
-            &lease.display_id,
-            status.gfe_version.as_deref(),
-            status.app_version.as_deref(),
-        ),
-        host_name: (!label.trim().is_empty()).then(|| label.trim().to_owned()),
+        remote_os,
+        host_name,
         exclusive_display: lease.exclusive,
+        key_map: (!key_map_spec.is_empty()).then_some(key_map_spec),
     })
+}
+
+fn is_macos_remote(remote_os: Option<&str>, host_name: Option<&str>) -> bool {
+    if let Some(os) = remote_os.map(str::trim).filter(|s| !s.is_empty()) {
+        return os.eq_ignore_ascii_case("macos")
+            || os.eq_ignore_ascii_case("darwin")
+            || os.eq_ignore_ascii_case("osx");
+    }
+    host_name.map(str::trim).is_some_and(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower == "mac"
+            || lower.contains("macos")
+            || lower.contains("macbook")
+            || lower.contains("imac")
+            || lower.contains("mac mini")
+            || lower.contains("mac-mini")
+            || lower.contains("mac studio")
+            || lower.contains("mac pro")
+            || lower.contains("darwin")
+    })
+}
+
+pub(crate) fn resolve_key_map_spec(
+    settings: &StreamSettings,
+    remote_os: Option<&str>,
+    host_name: Option<&str>,
+) -> String {
+    let preset = crate::key_mapping::KeyMapPreset::parse(&settings.key_map_preset);
+    let cross_macos = is_macos_remote(remote_os, host_name);
+    let rules = crate::key_mapping::resolve_effective_rules(
+        preset,
+        cross_macos,
+        &settings.key_mappings,
+    );
+    crate::key_mapping::format_spec(&rules)
 }
 
 fn infer_remote_os(
@@ -995,5 +1036,29 @@ mod tests {
             600.0,
         );
         assert_eq!(s, "34000x16000x13250x34500x7500x3000x15635x16450x1000x5x600");
+    }
+
+    #[test]
+    fn resolve_key_map_spec_handles_auto_cross_os_swap_and_custom_rules() {
+        use crate::key_mapping::{KeyMappingRule, VK_CAPITAL, VK_LCONTROL, VK_LWIN};
+
+        let mut settings = StreamSettings::default();
+        assert_eq!(resolve_key_map_spec(&settings, Some("macos"), None), "");
+
+        settings.key_map_preset = "auto_cross_os".into();
+        let mac_spec = resolve_key_map_spec(&settings, Some("macos"), None);
+        assert!(mac_spec.contains("162=91") && mac_spec.contains("91=162"));
+        assert_eq!(resolve_key_map_spec(&settings, Some("windows"), None), "");
+        let mac_name_spec = resolve_key_map_spec(&settings, None, Some("Office Mac Mini"));
+        assert!(mac_name_spec.contains("162=91"));
+
+        settings.key_map_preset = "swap_ctrl_meta".into();
+        settings.key_mappings.push(KeyMappingRule {
+            from: VK_CAPITAL,
+            to: VK_LCONTROL,
+        });
+        let combined = resolve_key_map_spec(&settings, Some("windows"), None);
+        assert!(combined.contains("20=162"));
+        assert!(combined.contains(&format!("{VK_LCONTROL}={VK_LWIN}")));
     }
 }

@@ -936,6 +936,53 @@ fn dispatch_api(
             if let Some(v) = body.get("captureSystemKeys").and_then(Value::as_bool) {
                 ui.capture_system_keys = v;
             }
+            let host_scope = body
+                .get("hostUuid")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let preset_update = body
+                .get("keyMapPreset")
+                .and_then(Value::as_str)
+                .map(piulink_client_app::key_mapping::KeyMapPreset::parse);
+            let rules_update = if let Some(arr) = body.get("keyMappings").and_then(Value::as_array)
+            {
+                let parsed: Vec<piulink_client_app::key_mapping::KeyMappingRule> = arr
+                    .iter()
+                    .filter_map(|item| {
+                        let from = item.get("from").and_then(Value::as_u64)?;
+                        let to = item.get("to").and_then(Value::as_u64)?;
+                        let from = u8::try_from(from).ok()?;
+                        let to = u8::try_from(to).ok()?;
+                        (from != 0 && to != 0 && from != to).then_some(
+                            piulink_client_app::key_mapping::KeyMappingRule { from, to },
+                        )
+                    })
+                    .collect();
+                Some(parsed)
+            } else {
+                body.get("keyMap")
+                    .and_then(Value::as_str)
+                    .map(piulink_client_app::key_mapping::parse_spec)
+            };
+            if preset_update.is_some() || rules_update.is_some() {
+                if let Some(host_uuid) = host_scope {
+                    let entry = ui.host_key_maps.entry(host_uuid).or_default();
+                    if let Some(p) = preset_update {
+                        entry.key_map_preset = Some(p);
+                    }
+                    if let Some(r) = rules_update {
+                        entry.key_mappings = Some(r);
+                    }
+                } else {
+                    if let Some(p) = preset_update {
+                        ui.key_map_preset = p;
+                    }
+                    if let Some(r) = rules_update {
+                        ui.key_mappings = r;
+                    }
+                }
+            }
             crate::save_ui_prefs(&state.paths, &ui)?;
             let mut ipc_notes: Vec<String> = Vec::new();
             if let Some(enabled) = body.get("privacyScreen").and_then(Value::as_bool) {
@@ -1357,6 +1404,28 @@ fn dispatch_api(
             cfg.capture_system_keys = rec
                 .capture_system_keys
                 .unwrap_or(ui_prefs.capture_system_keys);
+            let req_key_map = body
+                .get("keyMap")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let req_key_map_preset = body
+                .get("keyMapPreset")
+                .and_then(Value::as_str)
+                .map(piulink_client_app::key_mapping::KeyMapPreset::parse);
+            let remote_is_macos = body
+                .get("remoteIsMacos")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    crate::infer_remote_is_macos(&rec.name, cfg.app_version.as_deref())
+                });
+            cfg.key_map = crate::resolve_effective_key_map_spec(
+                &ui_prefs,
+                Some(uuid),
+                remote_is_macos,
+                req_key_map_preset,
+                req_key_map,
+            );
             if let Some(raw_range) = body
                 .get("colorRange")
                 .and_then(Value::as_str)

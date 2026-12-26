@@ -71,6 +71,10 @@ pub struct StreamSettings {
     pub share_clipboard: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub display_uninitialized: bool,
+    #[serde(default)]
+    pub key_map_preset: String,
+    #[serde(default)]
+    pub key_mappings: Vec<crate::key_mapping::KeyMappingRule>,
     #[serde(flatten)]
     pub extras: crate::profile_settings::StreamExtras,
 }
@@ -92,6 +96,8 @@ impl Default for StreamSettings {
             enable_vsync: false,
             share_clipboard: true,
             display_uninitialized: false,
+            key_map_preset: String::new(),
+            key_mappings: Vec::new(),
             extras: crate::profile_settings::StreamExtras::default(),
         }
     }

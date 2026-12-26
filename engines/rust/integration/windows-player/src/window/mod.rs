@@ -38,11 +38,11 @@ mod state;
 mod wndproc;
 
 #[cfg(test)]
-use config::Config;
+use config::{parse_key_map_from_args, Config};
 #[cfg(test)]
 use input::physical_virtual_key;
 #[cfg(test)]
-use mappings::KeyMap;
+use piulink_client_app::key_mapping::KeyMappingTable;
 #[cfg(test)]
 use state::{new_state, Picture, PictureFormat, State};
 #[cfg(test)]
@@ -136,12 +136,18 @@ pub fn run() -> io::Result<()> {
             && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
     });
     let (sender, inbox) = mpsc::channel();
-    let state = create_state(
-        &config,
-        sender,
-        mappings::load().unwrap_or_default(),
-        name.is_some(),
-    );
+    let cli_key_map = config::parse_key_map_from_args(std::env::args().skip(1));
+    let env_key_map = std::env::var("PIULINK_KEY_MAP").ok();
+    let key_mapping = match config.resolve_key_map_spec(
+        cli_key_map.as_deref(),
+        env_key_map.as_deref(),
+    ) {
+        Some(spec) => piulink_client_app::key_mapping::KeyMappingTable::from_spec(&spec),
+        None => mappings::load_rules()
+            .map(|rules| piulink_client_app::key_mapping::KeyMappingTable::from_rules(&rules))
+            .unwrap_or_default(),
+    };
+    let state = create_state(&config, sender, key_mapping, name.is_some());
     let controls = state.controls.clone();
     let ceiling = controls.bitrate_ceiling as u32;
     let _ole_guard = drop_target::OleGuard::initialize();

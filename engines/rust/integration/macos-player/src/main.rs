@@ -1,4 +1,5 @@
 use piulink_client_engine::{
+    key_mapping::KeyMappingTable,
     platform::register_platform_bridge,
     session::{self, StartParams},
 };
@@ -14,7 +15,7 @@ use piulink_macos_player::{
         classify_display_switch_response, AutoFitStreamRequest, DisplayResponseDisposition,
         DisplayTabItem, IpcBridge, IpcCommand, TelemetryMessage,
     },
-    keymap::{mac_keycode_to_moonlight_vk, HotkeyKeyDecision, LocalHotkeyTracker, PlayerHotkey},
+    keymap::{translate_and_remap_key, HotkeyKeyDecision, LocalHotkeyTracker, PlayerHotkey},
     native::{
         poll_gamepads, probe_native_capabilities, NativeWindow, EV_CLOSE, EV_FOCUS_LOST, EV_KEY,
         EV_MOUSE_ABS, EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_RESIZED, EV_SCROLL, EV_SELECT_DISPLAY,
@@ -65,6 +66,7 @@ fn print_help() {
            --yuv444 / --no-yuv444      Toggle 4:4:4 chroma negotiation\n\
            --absolute-mouse            Absolute desktop cursor mode (default)\n\
            --no-absolute-mouse         Relative captured mouse mode\n\
+           --key-map <spec>            Hardware key remapping spec (e.g. 91=162,162=91)\n\
            --performance-overlay       Show live FPS/RTT HUD overlay\n\
            --headless                  Run without opening a Cocoa window\n\
            --headless-frames <N>       Headless mode: exit 0 after decoding N frames\n\
@@ -354,6 +356,11 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
     let mut viewport_zoom = ViewportZoom::default();
     let mut held_keys: std::collections::HashSet<i16> = std::collections::HashSet::new();
     let mut local_hotkeys = LocalHotkeyTracker::default();
+    let mut key_mapping = cfg
+        .key_map
+        .as_deref()
+        .map(KeyMappingTable::from_spec)
+        .unwrap_or_default();
     let mut held_mouse_buttons: std::collections::HashSet<i8> = std::collections::HashSet::new();
     let mut last_fps_tick = Instant::now();
     let mut last_fps_frames = 0u64;
@@ -550,6 +557,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                     IpcCommand::ToggleViewOnly => {
                         view_only = !view_only;
                         if view_only {
+                            key_mapping.clear_held();
                             for vk in held_keys.drain() {
                                 session::send_keyboard_input(vk, 0x04i8, 0, 0);
                             }
@@ -675,6 +683,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                     EV_CLOSE => quit = true,
                     EV_FOCUS_LOST => {
                         local_hotkeys.clear();
+                        key_mapping.clear_held();
                         for vk in held_keys.drain() {
                             session::send_keyboard_input(vk, 0x04i8, 0, 0);
                         }
@@ -712,6 +721,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                                         }
                                     }
                                     PlayerHotkey::ToggleFullscreen => {
+                                        key_mapping.clear_held();
                                         for vk in held_keys.drain() {
                                             session::send_keyboard_input(vk, 0x04i8, 0, 0);
                                         }
@@ -747,17 +757,31 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                             HotkeyKeyDecision::Swallow => continue,
                             HotkeyKeyDecision::Forward => {}
                         }
-                        if let Some(vk) = mac_keycode_to_moonlight_vk(keycode) {
-                            if is_down {
-                                if !view_only {
-                                    held_keys.insert(vk);
-                                    session::send_keyboard_input(vk, 0x03i8, mods as i8, 0);
+                        if is_down {
+                            if !view_only {
+                                if let Some(ev) =
+                                    translate_and_remap_key(&mut key_mapping, keycode, true, mods)
+                                {
+                                    held_keys.insert(ev.moonlight_vk);
+                                    session::send_keyboard_input(
+                                        ev.moonlight_vk,
+                                        ev.action,
+                                        ev.modifiers,
+                                        ev.flags,
+                                    );
                                 }
-                            } else {
-                                let was_held = held_keys.remove(&vk);
-                                if !view_only || was_held {
-                                    session::send_keyboard_input(vk, 0x04i8, mods as i8, 0);
-                                }
+                            }
+                        } else if let Some(ev) =
+                            translate_and_remap_key(&mut key_mapping, keycode, false, mods)
+                        {
+                            let was_held = held_keys.remove(&ev.moonlight_vk);
+                            if !view_only || was_held {
+                                session::send_keyboard_input(
+                                    ev.moonlight_vk,
+                                    ev.action,
+                                    ev.modifiers,
+                                    ev.flags,
+                                );
                             }
                         }
                     }
@@ -852,6 +876,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                         TOOLBAR_VIEW_ONLY => {
                             view_only = !view_only;
                             if view_only {
+                                key_mapping.clear_held();
                                 for vk in held_keys.drain() {
                                     session::send_keyboard_input(vk, 0x04i8, 0, 0);
                                 }

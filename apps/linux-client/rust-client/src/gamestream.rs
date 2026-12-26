@@ -870,6 +870,7 @@ pub fn negotiate_stream_launch_with_client_size(
         color_range: "auto".to_string(),
         show_performance_overlay: false,
         title: format!("PiuLink — {app_title} ({host})"),
+        key_map: None,
     })
 }
 

@@ -1,3 +1,4 @@
+use piulink_client_app::key_mapping::KeyMappingTable;
 use piulink_client_engine::{
     platform::register_platform_bridge,
     session::{self, StartParams},
@@ -9,9 +10,9 @@ use piulink_linux_player::{
     ffmpeg::{probe_ffmpeg, DecodedFrame},
     ipc::{DisplayTabInfo, IpcBridge, IpcCommand, TelemetryMessage},
     keymap::{
-        encode_moonlight_key, PlayerHotkey, BUTTON_ACTION_PRESS, BUTTON_ACTION_RELEASE,
-        BUTTON_LEFT, KEY_ACTION_DOWN, KEY_ACTION_UP, KEY_PREFIX, MODIFIER_ALT, MODIFIER_CTRL,
-        MODIFIER_META, MODIFIER_SHIFT,
+        encode_moonlight_key, remap_key_event, PlayerHotkey, BUTTON_ACTION_PRESS,
+        BUTTON_ACTION_RELEASE, BUTTON_LEFT, KEY_ACTION_DOWN, KEY_ACTION_UP, KEY_PREFIX,
+        MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_META, MODIFIER_SHIFT,
     },
     x11::{probe_x11, WindowEvent, X11Window},
     yuv::{
@@ -72,6 +73,7 @@ fn print_help() {
            --timeout-secs <S>         Max runtime in headless mode (default: 15)\n\
            --json-stats               Print structured JSON session stats on exit\n\
            --ipc-socket <path>        Unix socket for client telemetry/control IPC\n\
+           --key-map <spec>           Hardware key remap spec (e.g. 162=91,91=162)\n\
            --stdin-config             Read single-line camelCase JSON config from stdin\n\
            --probe-codecs             Probe dynamic FFmpeg/PulseAudio/X11 availability\n\
            -V, --version              Print version\n\
@@ -393,6 +395,11 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut remote_displays: Vec<DisplayTabInfo> = Vec::new();
     let mut pending_display: Option<PendingDisplaySwitch> = None;
     let mut held_keys: std::collections::HashSet<i16> = std::collections::HashSet::new();
+    let mut key_mapping = cfg
+        .key_map
+        .as_deref()
+        .map(KeyMappingTable::from_spec)
+        .unwrap_or_default();
     let mut held_mouse_buttons: std::collections::HashSet<i8> = std::collections::HashSet::new();
     let mut last_cursor_shape = 0i32;
     let pacing_mode = parse_frame_pacing_mode(&cfg.frame_pacing);
@@ -587,6 +594,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             for vk in held_keys.drain() {
                                 session::send_keyboard_input(vk, KEY_ACTION_UP, 0, 0);
                             }
+                            key_mapping.clear_held();
                             for btn in held_mouse_buttons.drain() {
                                 session::send_mouse_button(BUTTON_ACTION_RELEASE, btn);
                             }
@@ -729,6 +737,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         for vk in held_keys.drain() {
                             session::send_keyboard_input(vk, KEY_ACTION_UP, 0, 0);
                         }
+                        key_mapping.clear_held();
                         for btn in held_mouse_buttons.drain() {
                             session::send_mouse_button(BUTTON_ACTION_RELEASE, btn);
                         }
@@ -836,17 +845,20 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         action,
                         modifiers,
                     } => {
-                        if action == KEY_ACTION_DOWN {
-                            if !view_only {
-                                held_keys.insert(vk_moonlight);
-                                session::send_keyboard_input(vk_moonlight, action, modifiers as i8, 0);
-                            }
-                        } else {
-                            // Only release keys that were actually sent DOWN to the remote host,
-                            // preventing unpaired KEY_ACTION_UP leaks (e.g. from local hotkeys).
-                            if held_keys.remove(&vk_moonlight) {
-                                session::send_keyboard_input(vk_moonlight, action, modifiers as i8, 0);
-                            }
+                        if let Some(ev) = remap_key_event(
+                            &mut key_mapping,
+                            vk_moonlight,
+                            action,
+                            modifiers,
+                            &mut held_keys,
+                            view_only,
+                        ) {
+                            session::send_keyboard_input(
+                                ev.vk_moonlight,
+                                ev.action,
+                                ev.modifiers,
+                                ev.flags,
+                            );
                         }
                     }
                     WindowEvent::MouseButton { button, action, x, y } => {
@@ -1265,6 +1277,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         }
     }
 
+    key_mapping.clear_held();
     let snap = bridge.snapshot(current_rtt_ms());
     session::stop_connection();
 

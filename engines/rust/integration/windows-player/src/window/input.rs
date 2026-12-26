@@ -22,16 +22,16 @@ use windows_sys::Win32::{
 
 impl State {
     pub(super) fn map_key(&self, source: u8, released: bool, modifiers: u8, flags: u8) {
-        if let Some(event) = self
-            .mapping
+        let mapped = self
+            .key_mapping
             .borrow_mut()
-            .event(source, !released, modifiers, flags)
-        {
+            .map_event(source, !released, modifiers, flags);
+        if mapped.send {
             self.enqueue(Input::Key {
-                code: event.key,
+                code: mapped.key,
                 released,
-                modifiers: event.modifiers,
-                flags: event.flags,
+                modifiers: mapped.modifiers,
+                flags: mapped.flags,
             });
         }
     }
@@ -355,7 +355,7 @@ impl State {
         for code in ordered_release_keys(&held) {
             self.map_key(code, true, 0, 0);
         }
-        self.mapping.borrow_mut().clear();
+        self.key_mapping.borrow_mut().clear_held();
     }
 
     pub(super) fn release(&self, window: HWND) {

@@ -1,5 +1,8 @@
 use super::{AppleAppController, DispatchResult};
-use crate::state::{default_rendezvous_servers, DisplayOption, HistoryItem, PromptState};
+use crate::state::{
+    default_rendezvous_servers, DisplayOption, HistoryItem, KeyMapPreset, KeyMappingRule,
+    PromptState,
+};
 use serde_json::Value;
 
 impl AppleAppController {
@@ -663,6 +666,42 @@ impl AppleAppController {
                     }
                     if let Some(v) = read_str("captureSystemKeys") {
                         working.capture_system_keys = v;
+                    }
+                    if let Some(v) = read_str("keyMapPreset").or_else(|| read_str("key_map_preset")) {
+                        working.key_map_preset = KeyMapPreset::parse(&v).as_str().to_owned();
+                    }
+                    if let Some(arr) = draft
+                        .get("keyMappings")
+                        .or_else(|| draft.get("key_mappings"))
+                        .and_then(Value::as_array)
+                    {
+                        let mut parsed: Vec<KeyMappingRule> = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let from = item
+                                .get("from")
+                                .and_then(|v| {
+                                    v.as_u64()
+                                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                                })
+                                .and_then(|n| u8::try_from(n).ok())
+                                .unwrap_or(0);
+                            let to = item
+                                .get("to")
+                                .and_then(|v| {
+                                    v.as_u64()
+                                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                                })
+                                .and_then(|n| u8::try_from(n).ok())
+                                .unwrap_or(0);
+                            if from != 0 && to != 0 && from != to {
+                                if let Some(existing) = parsed.iter_mut().find(|r| r.from == from) {
+                                    existing.to = to;
+                                } else {
+                                    parsed.push(KeyMappingRule { from, to });
+                                }
+                            }
+                        }
+                        working.key_mappings = parsed;
                     }
                     if let Some(v) = read_bool("autoMicrophoneOnDemand") {
                         working.auto_microphone_on_demand = v;
@@ -1573,5 +1612,35 @@ mod drop_tests {
             Some((1920, 1080, Some(360)))
         );
         assert_eq!(AppleAppController::parse_live_mode("1920x1080@361"), None);
+    }
+
+    #[test]
+    fn save_settings_persists_key_map_preset_and_custom_rules() {
+        let mut controller = AppleAppController::new(false);
+        let res = controller.dispatch_mac_action(
+            "save-settings",
+            &serde_json::json!({
+                "scope": "__global__",
+                "draft": {
+                    "keyMapPreset": "auto_cross_os",
+                    "keyMappings": [
+                        { "from": 20, "to": 162 },
+                        { "from": 65, "to": 66 },
+                        { "from": 66, "to": 65 },
+                        { "from": 67, "to": 67 }
+                    ]
+                }
+            }),
+        );
+        assert!(res.ok);
+        assert_eq!(controller.state.stream.key_map_preset, "auto_cross_os");
+        assert_eq!(
+            controller.state.stream.key_mappings,
+            vec![
+                crate::state::KeyMappingRule { from: 20, to: 162 },
+                crate::state::KeyMappingRule { from: 65, to: 66 },
+                crate::state::KeyMappingRule { from: 66, to: 65 },
+            ]
+        );
     }
 }

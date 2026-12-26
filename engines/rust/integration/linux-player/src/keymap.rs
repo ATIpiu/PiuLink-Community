@@ -1,3 +1,6 @@
+use piulink_client_app::key_mapping::KeyMappingTable;
+use std::collections::HashSet;
+
 /// Moonlight keyboard protocol constants.
 pub const KEY_ACTION_DOWN: i8 = 0x03;
 pub const KEY_ACTION_UP: i8 = 0x04;
@@ -177,6 +180,65 @@ pub fn encode_moonlight_key(vk: u8) -> i16 {
     (KEY_PREFIX | u16::from(vk)) as i16
 }
 
+/// Output of hardware key remapping ready for `session::send_keyboard_input`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RemappedKeyEvent {
+    pub vk_moonlight: i16,
+    pub action: i8,
+    pub modifiers: i8,
+    pub flags: i8,
+}
+
+/// Remaps a physical key event through `KeyMappingTable` and updates `held_keys`.
+///
+/// Local PiuLink hotkeys (`detect_hotkey`) must already have been checked on the physical
+/// keysym/modifiers before calling this function.
+pub fn remap_key_event(
+    table: &mut KeyMappingTable,
+    vk_moonlight: i16,
+    action: i8,
+    modifiers: u8,
+    held_keys: &mut HashSet<i16>,
+    view_only: bool,
+) -> Option<RemappedKeyEvent> {
+    let source_vk = ((vk_moonlight as u16) & 0x00FF) as u8;
+    if action == KEY_ACTION_DOWN {
+        if view_only {
+            return None;
+        }
+        let mapped = table.map_event(source_vk, true, modifiers, 0);
+        if !mapped.send {
+            return None;
+        }
+        let out_vk = encode_moonlight_key(mapped.key);
+        held_keys.insert(out_vk);
+        Some(RemappedKeyEvent {
+            vk_moonlight: out_vk,
+            action: KEY_ACTION_DOWN,
+            modifiers: mapped.modifiers as i8,
+            flags: mapped.flags as i8,
+        })
+    } else {
+        let mapped = table.map_event(source_vk, false, modifiers, 0);
+        if !mapped.send {
+            return None;
+        }
+        let out_vk = encode_moonlight_key(mapped.key);
+        // Only release keys that were actually sent DOWN to the remote host,
+        // preventing unpaired KEY_ACTION_UP leaks (e.g. from local hotkeys).
+        if held_keys.remove(&out_vk) {
+            Some(RemappedKeyEvent {
+                vk_moonlight: out_vk,
+                action: KEY_ACTION_UP,
+                modifiers: mapped.modifiers as i8,
+                flags: mapped.flags as i8,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 /// Maps an X11 mouse button number (1..9) to either a Moonlight mouse button or scroll delta.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum X11ButtonAction {
@@ -282,5 +344,104 @@ mod tests {
         assert_eq!(map_x11_button(4), Some(X11ButtonAction::ScrollVertical(120)));
         assert_eq!(map_x11_button(5), Some(X11ButtonAction::ScrollVertical(-120)));
         assert_eq!(map_x11_button(8), Some(X11ButtonAction::MouseButton(BUTTON_X1)));
+    }
+
+    #[test]
+    fn ctrl_c_with_ctrl_meta_swap_sends_meta_c() {
+        let mut table = KeyMappingTable::from_spec("162=91,91=162");
+        let mut held = HashSet::new();
+
+        // Physical Left Ctrl down (X11 state before event = 0)
+        let ctrl_vk = encode_moonlight_key(x11_keysym_to_vk(0xFFE3).unwrap());
+        let ev1 = remap_key_event(&mut table, ctrl_vk, KEY_ACTION_DOWN, 0, &mut held, false)
+            .expect("Ctrl down remapped to Meta down");
+        assert_eq!(ev1.vk_moonlight, encode_moonlight_key(91));
+        assert_eq!(ev1.action, KEY_ACTION_DOWN);
+        assert_eq!((ev1.modifiers as u8) & 0x0F, MODIFIER_META);
+
+        // Physical 'C' down while physical Ctrl is held (X11 state has MODIFIER_CTRL)
+        let c_vk = encode_moonlight_key(x11_keysym_to_vk(b'c' as u32).unwrap());
+        let ev2 = remap_key_event(
+            &mut table,
+            c_vk,
+            KEY_ACTION_DOWN,
+            MODIFIER_CTRL,
+            &mut held,
+            false,
+        )
+        .expect("C down with Meta modifier");
+        assert_eq!(ev2.vk_moonlight, encode_moonlight_key(b'C'));
+        assert_eq!(ev2.action, KEY_ACTION_DOWN);
+        assert_eq!((ev2.modifiers as u8) & 0x0F, MODIFIER_META);
+
+        // Physical 'C' up
+        let ev3 = remap_key_event(
+            &mut table,
+            c_vk,
+            KEY_ACTION_UP,
+            MODIFIER_CTRL,
+            &mut held,
+            false,
+        )
+        .expect("C up with Meta modifier");
+        assert_eq!(ev3.vk_moonlight, encode_moonlight_key(b'C'));
+        assert_eq!(ev3.action, KEY_ACTION_UP);
+        assert_eq!((ev3.modifiers as u8) & 0x0F, MODIFIER_META);
+
+        // Physical Left Ctrl up
+        let ev4 = remap_key_event(
+            &mut table,
+            ctrl_vk,
+            KEY_ACTION_UP,
+            MODIFIER_CTRL,
+            &mut held,
+            false,
+        )
+        .expect("Ctrl up remapped to Meta up");
+        assert_eq!(ev4.vk_moonlight, encode_moonlight_key(91));
+        assert_eq!(ev4.action, KEY_ACTION_UP);
+        assert_eq!((ev4.modifiers as u8) & 0x0F, 0);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn arbitrary_key_swaps_capslock_to_ctrl_and_a_b() {
+        let mut table = KeyMappingTable::from_spec("20=162,65=66,66=65");
+        let mut held = HashSet::new();
+
+        // CapsLock -> Left Ctrl, then 'A' -> 'B' while CapsLock held => Ctrl+B
+        let caps_vk = encode_moonlight_key(x11_keysym_to_vk(0xFFE5).unwrap());
+        let ev_caps_down = remap_key_event(&mut table, caps_vk, KEY_ACTION_DOWN, 0, &mut held, false)
+            .expect("CapsLock down remapped to Ctrl");
+        assert_eq!(ev_caps_down.vk_moonlight, encode_moonlight_key(162));
+        assert_eq!((ev_caps_down.modifiers as u8) & 0x0F, MODIFIER_CTRL);
+
+        let a_vk = encode_moonlight_key(b'A');
+        let ev_a_down = remap_key_event(&mut table, a_vk, KEY_ACTION_DOWN, 0, &mut held, false)
+            .expect("A down remapped to B with Ctrl");
+        assert_eq!(ev_a_down.vk_moonlight, encode_moonlight_key(b'B'));
+        assert_eq!((ev_a_down.modifiers as u8) & 0x0F, MODIFIER_CTRL);
+
+        let b_vk = encode_moonlight_key(b'B');
+        let ev_b_down = remap_key_event(&mut table, b_vk, KEY_ACTION_DOWN, 0, &mut held, false)
+            .expect("B down remapped to A with Ctrl");
+        assert_eq!(ev_b_down.vk_moonlight, encode_moonlight_key(b'A'));
+        assert_eq!((ev_b_down.modifiers as u8) & 0x0F, MODIFIER_CTRL);
+
+        // Focus loss clears held state cleanly
+        table.clear_held();
+        held.clear();
+        assert!(remap_key_event(&mut table, caps_vk, KEY_ACTION_UP, 0, &mut held, false).is_none());
+    }
+
+    #[test]
+    fn physical_hotkeys_still_trigger_before_remapping() {
+        // Even with Ctrl<->Meta swapped, detect_hotkey runs on physical keysym/modifiers first.
+        let chord = MODIFIER_CTRL | MODIFIER_ALT | MODIFIER_SHIFT;
+        assert_eq!(detect_hotkey(b'q' as u32, chord), Some(PlayerHotkey::Quit));
+        assert_eq!(
+            detect_hotkey(0xFFC8, 0),
+            Some(PlayerHotkey::ToggleFullscreen)
+        );
     }
 }

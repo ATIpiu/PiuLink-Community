@@ -680,6 +680,9 @@ pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
     let mut new_sc_win = use_signal(|| false);
     let mut new_sc_vk = use_signal(|| 0x53u8);
     let mut new_sc_err = use_signal(String::new);
+    let mut km_from = use_signal(|| crate::key_mapping::VK_LCONTROL);
+    let mut km_to = use_signal(|| crate::key_mapping::VK_LWIN);
+    let mut km_err = use_signal(String::new);
     let s = state.read();
     let dev = s.settings_target_device().cloned();
     let gamepad_modes = dev
@@ -734,6 +737,241 @@ pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
                                 option { value: "never", selected: stgs.extras.capture_system_keys == "never", "从不捕获" }
                                 option { value: "fullscreen", selected: stgs.extras.capture_system_keys == "fullscreen", "仅全屏时捕获" }
                                 option { value: "always", selected: stgs.extras.capture_system_keys == "always", "始终捕获" }
+                            }
+                        }
+                    }
+                }
+            }
+
+            section { class: "sec-row",
+                div { class: "sec-meta",
+                    h2 { "自定义键盘按键映射" }
+                    p {
+                        if let Some(ref d) = dev {
+                            "为「{d.name}」单独配置硬件按键重映射；支持 Ctrl ↔ Cmd 预设与任意键对任意键映射。"
+                        } else {
+                            "配置全局默认硬件按键重映射；支持跨 macOS 自动互换 Ctrl ↔ Cmd 与任意键映射。"
+                        }
+                    }
+                }
+                div { class: "sec-card",
+                    div { class: "v6-card-rows",
+                        {
+                            let active_preset = crate::key_mapping::KeyMapPreset::parse(&stgs.key_map_preset);
+                            let active_rules = stgs.key_mappings.clone();
+                            let rules_empty = active_rules.is_empty();
+                            rsx! {
+                                div { class: "p-setting-row",
+                                    span {
+                                        "Ctrl ↔ Command / Win 快捷预设"
+                                        small { "不影响本机 Ctrl+Alt+Shift 快捷键（如退出串流、全屏、切屏）" }
+                                    }
+                                    div { style: "display: inline-flex; gap: 6px; flex-wrap: wrap;",
+                                        button {
+                                            r#type: "button",
+                                            class: if active_preset == crate::key_mapping::KeyMapPreset::None { "p-btn p-tint v6-sm" } else { "p-btn p-ghost v6-sm" },
+                                            onclick: move |_| {
+                                                state.write().draft_settings.key_map_preset = "none".into();
+                                                km_err.set(String::new());
+                                                persist_draft_settings(state);
+                                            },
+                                            "关闭"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: if active_preset == crate::key_mapping::KeyMapPreset::AutoCrossOs { "p-btn p-tint v6-sm" } else { "p-btn p-ghost v6-sm" },
+                                            onclick: move |_| {
+                                                state.write().draft_settings.key_map_preset = "auto_cross_os".into();
+                                                km_err.set(String::new());
+                                                persist_draft_settings(state);
+                                            },
+                                            "跨 macOS 自动互换"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: if active_preset == crate::key_mapping::KeyMapPreset::SwapCtrlMeta { "p-btn p-tint v6-sm" } else { "p-btn p-ghost v6-sm" },
+                                            onclick: move |_| {
+                                                state.write().draft_settings.key_map_preset = "swap_ctrl_meta".into();
+                                                km_err.set(String::new());
+                                                persist_draft_settings(state);
+                                            },
+                                            "始终互换 Ctrl ↔ Cmd"
+                                        }
+                                    }
+                                }
+
+                                div { class: "v6-field-block", style: "display: flex; align-items: center; gap: 8px; flex-wrap: wrap;",
+                                    button {
+                                        r#type: "button",
+                                        class: "p-btn p-ghost v6-sm",
+                                        onclick: move |_| {
+                                            {
+                                                let mut st = state.write();
+                                                let rules = &mut st.draft_settings.key_mappings;
+                                                for rule in crate::key_mapping::swap_ctrl_meta_rules() {
+                                                    rules.retain(|existing| existing.from != rule.from);
+                                                    rules.push(rule);
+                                                }
+                                            }
+                                            km_err.set(String::new());
+                                            persist_draft_settings(state);
+                                        },
+                                        "+ 互换 Ctrl ↔ Command/Win"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "p-btn p-ghost v6-sm",
+                                        onclick: move |_| {
+                                            {
+                                                let mut st = state.write();
+                                                let rules = &mut st.draft_settings.key_mappings;
+                                                let rule = crate::key_mapping::KeyMappingRule {
+                                                    from: crate::key_mapping::VK_CAPITAL,
+                                                    to: crate::key_mapping::VK_LCONTROL,
+                                                };
+                                                rules.retain(|existing| existing.from != rule.from);
+                                                rules.push(rule);
+                                            }
+                                            km_err.set(String::new());
+                                            persist_draft_settings(state);
+                                        },
+                                        "+ Caps Lock → Ctrl"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "p-btn p-ghost v6-sm",
+                                        disabled: rules_empty && active_preset == crate::key_mapping::KeyMapPreset::None,
+                                        onclick: move |_| {
+                                            {
+                                                let mut st = state.write();
+                                                st.draft_settings.key_map_preset = "none".into();
+                                                st.draft_settings.key_mappings.clear();
+                                            }
+                                            km_err.set(String::new());
+                                            persist_draft_settings(state);
+                                        },
+                                        "清空全部"
+                                    }
+                                }
+
+                                div { class: "v6-field-block", style: "display: flex; flex-direction: column; gap: 8px;",
+                                    div { style: "display: flex; align-items: center; gap: 8px; flex-wrap: wrap;",
+                                        select {
+                                            class: "p-field",
+                                            style: "min-width: 150px;",
+                                            value: "{km_from}",
+                                            onchange: move |e| {
+                                                if let Ok(vk) = e.value().parse::<u8>() {
+                                                    km_from.set(vk);
+                                                    km_err.set(String::new());
+                                                }
+                                            },
+                                            for (vk, label) in crate::key_mapping::KEY_CATALOG.iter().copied() {
+                                                option { value: "{vk}", selected: *km_from.read() == vk, "{label}" }
+                                            }
+                                        }
+                                        span { class: "p-note", style: "margin: 0;", "→" }
+                                        select {
+                                            class: "p-field",
+                                            style: "min-width: 150px;",
+                                            value: "{km_to}",
+                                            onchange: move |e| {
+                                                if let Ok(vk) = e.value().parse::<u8>() {
+                                                    km_to.set(vk);
+                                                    km_err.set(String::new());
+                                                }
+                                            },
+                                            for (vk, label) in crate::key_mapping::KEY_CATALOG.iter().copied() {
+                                                option { value: "{vk}", selected: *km_to.read() == vk, "{label}" }
+                                            }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-tint v6-sm",
+                                            onclick: move |_| {
+                                                let from = *km_from.read();
+                                                let to = *km_to.read();
+                                                if from == to {
+                                                    km_err.set("源按键和目标按键不能相同。".into());
+                                                    return;
+                                                }
+                                                {
+                                                    let mut st = state.write();
+                                                    let rules = &mut st.draft_settings.key_mappings;
+                                                    rules.retain(|r| r.from != from);
+                                                    rules.push(crate::key_mapping::KeyMappingRule { from, to });
+                                                }
+                                                km_err.set(String::new());
+                                                persist_draft_settings(state);
+                                            },
+                                            "添加单向"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-ghost v6-sm",
+                                            onclick: move |_| {
+                                                let from = *km_from.read();
+                                                let to = *km_to.read();
+                                                if from == to {
+                                                    km_err.set("源按键和目标按键不能相同。".into());
+                                                    return;
+                                                }
+                                                {
+                                                    let mut st = state.write();
+                                                    let rules = &mut st.draft_settings.key_mappings;
+                                                    rules.retain(|r| r.from != from && r.from != to);
+                                                    rules.push(crate::key_mapping::KeyMappingRule { from, to });
+                                                    rules.push(crate::key_mapping::KeyMappingRule { from: to, to: from });
+                                                }
+                                                km_err.set(String::new());
+                                                persist_draft_settings(state);
+                                            },
+                                            "双向互换"
+                                        }
+                                    }
+                                    if !km_err.read().is_empty() {
+                                        p { class: "p-form-error", style: "margin: 0;", "{km_err}" }
+                                    }
+                                }
+
+                                if rules_empty {
+                                    div { class: "v6-field-block",
+                                        p { class: "p-note", style: "margin: 0;",
+                                            match active_preset {
+                                                crate::key_mapping::KeyMapPreset::None => "暂未添加自定义按键映射规则。可选择上方预设，或点击快速添加 / 任意键映射。",
+                                                crate::key_mapping::KeyMapPreset::AutoCrossOs => "已启用「跨 macOS 自动互换」预设（连接 macOS 主机时自动生效）；可在上方追加更多自定义规则。",
+                                                crate::key_mapping::KeyMapPreset::SwapCtrlMeta => "已启用「始终互换 Ctrl ↔ Cmd」预设；可在上方追加或覆盖单键规则。",
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for rule in active_rules {
+                                        {
+                                            let from_label = crate::key_mapping::key_display_name(rule.from);
+                                            let to_label = crate::key_mapping::key_display_name(rule.to);
+                                            let from_vk = rule.from;
+                                            let to_vk = rule.to;
+                                            rsx! {
+                                                div { class: "p-setting-row",
+                                                    span { "{from_label} → {to_label}" }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "p-btn p-ghost v6-sm",
+                                                        onclick: move |_| {
+                                                            state
+                                                                .write()
+                                                                .draft_settings
+                                                                .key_mappings
+                                                                .retain(|r| !(r.from == from_vk && r.to == to_vk));
+                                                            persist_draft_settings(state);
+                                                        },
+                                                        "删除"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

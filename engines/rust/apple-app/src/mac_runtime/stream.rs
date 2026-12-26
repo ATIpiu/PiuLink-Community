@@ -10,7 +10,10 @@ use crate::client_companion::{
     sync_companion_display_tabs_with_session, CompanionDisplayItem, LiveStreamIpc,
     LiveStreamIpcSender,
 };
-use crate::state::{extract_invite_host_pin_and_id, DeviceEntry, LiveTelemetry, StreamSettingsState};
+use crate::state::{
+    extract_invite_host_pin_and_id, format_spec, is_likely_macos_host, resolve_effective_rules,
+    DeviceEntry, KeyMapPreset, LiveTelemetry, StreamSettingsState,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -697,6 +700,13 @@ impl MacRuntime {
 
         let is_fixed_bitrate =
             stream.bitrate_mode == "fixed" || stream.bitrate_mode == "manual";
+        let cross_non_macos = !is_likely_macos_host(&device.host_name, &device.name);
+        let effective_key_rules = resolve_effective_rules(
+            KeyMapPreset::parse(&stream.key_map_preset),
+            cross_non_macos,
+            &stream.key_mappings,
+        );
+        let key_map_spec = format_spec(&effective_key_rules);
 
         let mut args: Vec<String> = vec![
             "stream".into(),
@@ -733,6 +743,10 @@ impl MacRuntime {
             if stream.hdr { "--hdr" } else { "--no-hdr" }.into(),
             if stream.desktop_mouse { "--absolute-mouse" } else { "--no-absolute-mouse" }.into(),
         ];
+        if !key_map_spec.is_empty() {
+            args.push("--key-map".into());
+            args.push(key_map_spec.clone());
+        }
         if let Some(ref pin) = known_pin {
             args.push("--host-pin".into());
             args.push(pin.clone());
@@ -785,6 +799,9 @@ impl MacRuntime {
             );
         if let Some(ref sock) = ipc_path {
             cmd.env("PIULINK_STREAM_IPC", sock);
+        }
+        if !key_map_spec.is_empty() {
+            cmd.env("PIULINK_KEY_MAP", &key_map_spec);
         }
         if let Some(ref l) = lease {
             cmd.env("PIULINK_DISPLAY_LEASE", l);

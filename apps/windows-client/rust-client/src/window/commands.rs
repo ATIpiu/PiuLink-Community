@@ -586,6 +586,7 @@ impl Window {
             share_clipboard: checked(controls.share_clipboard),
             display_uninitialized: false,
             extras: self.profile_extras.clone(),
+            ..StreamSettings::default()
         };
         Ok((settings, self.selected_display()))
     }

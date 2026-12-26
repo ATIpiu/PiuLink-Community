@@ -73,6 +73,8 @@ pub(super) struct Config {
     pub(super) multi_controller: bool,
     #[serde(default)]
     pub(super) gamepad_deadzone_percent: u8,
+    #[serde(default)]
+    pub(super) key_map: Option<String>,
 }
 
 impl Config {
@@ -89,6 +91,19 @@ impl Config {
             ));
         }
         serde_json::from_slice(&line).map_err(io::Error::other)
+    }
+
+    pub(super) fn resolve_key_map_spec(
+        &self,
+        cli_spec: Option<&str>,
+        env_spec: Option<&str>,
+    ) -> Option<String> {
+        cli_spec
+            .or(env_spec)
+            .or(self.key_map.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     }
 
     pub(super) fn initial_hud_mode(&self) -> piulink_client_app::HudMode {
@@ -227,6 +242,31 @@ impl Drop for Config {
         self.ri_key_id.zeroize();
         self.rtsp_url.zeroize();
     }
+}
+
+pub(super) fn parse_key_map_from_args<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if s == "--key-map" {
+            if let Some(value) = iter.next() {
+                let trimmed = value.as_ref().trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        } else if let Some(value) = s.strip_prefix("--key-map=") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn av1_mode_mask(hdr: bool, enable_yuv444: bool) -> u32 {
