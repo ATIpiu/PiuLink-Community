@@ -1,6 +1,5 @@
 package com.limelight.piulink.host;
 
-import android.app.Activity;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -9,28 +8,45 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import androidx.core.content.ContextCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.limelight.R;
+import com.limelight.utils.ThemedActivity;
+import com.limelight.utils.UiHelper;
 
 /**
  * Standalone Activity hosting {@link PhoneHostPanel} so both touchscreen Matte Home UI
  * and direct intents / shortcuts can open the Android Phone Host control surface.
  */
-public final class PhoneHostActivity extends Activity {
+public final class PhoneHostActivity extends ThemedActivity {
     private PhoneHostPanel panel;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        UiHelper.setLocale(this);
+
+        boolean isDark = UiHelper.isDarkThemeResolved(this);
+        int bgColor = ContextCompat.getColor(this, R.color.piulink_background);
+        int barColor = ContextCompat.getColor(this, R.color.piulink_rail);
+        getWindow().setStatusBarColor(barColor);
+        getWindow().setNavigationBarColor(bgColor);
+        WindowInsetsControllerCompat insetsController =
+                WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        if (insetsController != null) {
+            insetsController.setAppearanceLightStatusBars(!isDark);
+            insetsController.setAppearanceLightNavigationBars(!isDark);
+        }
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(ContextCompat.getColor(this, R.color.piulink_background));
+        root.setBackgroundColor(bgColor);
 
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setBackgroundColor(ContextCompat.getColor(this, R.color.piulink_rail));
+        topBar.setBackgroundColor(barColor);
         int padH = dp(16);
         int padV = dp(12);
         topBar.setPadding(padH, padV, padH, padV);
@@ -45,7 +61,7 @@ public final class PhoneHostActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView title = new TextView(this);
-        title.setText("本机访问");
+        title.setText(R.string.nav_phone_host);
         title.setTextSize(17);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(ContextCompat.getColor(this, R.color.piulink_text_primary));

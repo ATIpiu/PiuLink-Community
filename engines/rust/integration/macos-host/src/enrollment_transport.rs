@@ -304,8 +304,64 @@ pub(crate) fn wake_mac(local: HostAddress, remote: HostAddress) -> Option<String
         return None;
     }
     let name = unsafe { CStr::from_ptr(matched.ifa_name) };
-    let address = list.iter().find_map(|link| {
+    link_mac_for_interface(&list, name)
+}
+
+/// Returns the hardware MAC address of the active primary LAN interface (preferring `en0`,
+/// then any active `en*` interface with a private IPv4, then any active `en*` interface).
+pub(crate) fn primary_wake_mac() -> Option<String> {
+    let list = InterfaceList::open()?;
+    let mut best: Option<(u8, String)> = None;
+
+    for interface in list.iter() {
+        if interface.ifa_name.is_null() {
+            continue;
+        }
+        let flags = interface.ifa_flags as i32;
+        if (flags & libc::IFF_UP) == 0
+            || (flags & libc::IFF_RUNNING) == 0
+            || (flags & libc::IFF_LOOPBACK) != 0
+        {
+            continue;
+        }
+        let cname = unsafe { CStr::from_ptr(interface.ifa_name) };
+        let Ok(name) = cname.to_str() else {
+            continue;
+        };
+        let has_private_v4 = private_ipv4_interface(interface).is_some();
+        let priority = if name == "en0" && has_private_v4 {
+            0
+        } else if name.starts_with("en") && has_private_v4 {
+            1
+        } else if has_private_v4 {
+            2
+        } else if name == "en0" {
+            3
+        } else if name.starts_with("en") {
+            4
+        } else {
+            continue;
+        };
+        if best.as_ref().is_some_and(|(p, _)| *p <= priority) {
+            continue;
+        }
+        if let Some(mac) = link_mac_for_interface(&list, cname) {
+            best = Some((priority, mac));
+            if priority == 0 {
+                break;
+            }
+        }
+    }
+
+    best.map(|(_, mac)| mac)
+}
+
+fn link_mac_for_interface(list: &InterfaceList, name: &CStr) -> Option<String> {
+    list.iter().find_map(|link| {
         if link.ifa_name.is_null() || unsafe { CStr::from_ptr(link.ifa_name) } != name {
+            return None;
+        }
+        if link.ifa_addr.is_null() {
             return None;
         }
         // getifaddrs owns each Darwin sockaddr for the lifetime of this list.
@@ -315,8 +371,7 @@ pub(crate) fn wake_mac(local: HostAddress, remote: HostAddress) -> Option<String
         let mac = wake_link_address(bytes)?;
         let [a, b, c, d, e, f] = mac;
         Some(format!("{a:02X}:{b:02X}:{c:02X}:{d:02X}:{e:02X}:{f:02X}"))
-    });
-    address
+    })
 }
 
 fn wake_link_address(bytes: &[u8]) -> Option<[u8; 6]> {

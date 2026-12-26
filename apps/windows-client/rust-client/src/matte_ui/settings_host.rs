@@ -674,8 +674,13 @@ pub(super) fn spawn_refresh_host_all(mut state: Signal<MatteUiState>) {
 }
 
 pub(super) fn spawn_load_host_languages(state: Signal<MatteUiState>) {
-    let exe = state.read().exe_path.clone();
-    let tx = state.read().tx.clone();
+    let (installed, exe, tx) = {
+        let s = state.read();
+        (s.local_host.installed, s.exe_path.clone(), s.tx.clone())
+    };
+    if !installed {
+        return;
+    }
     std::thread::spawn(move || {
         let stop = AtomicBool::new(false);
         let result = settings::local_host_languages(&exe, &stop);
@@ -700,8 +705,14 @@ pub(super) fn spawn_set_host_language(state: Signal<MatteUiState>, code: String)
 }
 
 pub(super) fn spawn_load_authorized_devices(mut state: Signal<MatteUiState>) {
-    let exe = state.read().exe_path.clone();
-    let tx = state.read().tx.clone();
+    let (installed, exe, tx) = {
+        let s = state.read();
+        (s.local_host.installed, s.exe_path.clone(), s.tx.clone())
+    };
+    if !installed {
+        state.write().auth_devices_loading = false;
+        return;
+    }
     state.write().auth_devices_loading = true;
     std::thread::spawn(move || {
         let stop = AtomicBool::new(false);

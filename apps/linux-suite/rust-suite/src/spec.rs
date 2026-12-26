@@ -142,6 +142,7 @@ pub fn render_systemd_unit(host_exec: &str) -> String {
          Type=simple\n\
          ExecStartPre=-{host_exec} repair-desktop\n\
          ExecStart={host_exec} run\n\
+         KillMode=control-group\n\
          Restart=on-failure\n\
          RestartSec=3\n\
          TimeoutStopSec=15\n\

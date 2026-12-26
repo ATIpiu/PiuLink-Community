@@ -179,10 +179,10 @@
   backdrop-filter: none !important;
 }
 #piulink-demo #p-window { display: flex; flex-direction: column; height: 100vh; width: 100%; overflow: hidden; }
-#piulink-demo #p-home { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; overflow-x: hidden; padding: 0 !important; background: var(--v6-bg); }
-#piulink-demo #p-home::-webkit-scrollbar { width: 6px; }
-#piulink-demo #p-home::-webkit-scrollbar-thumb { background: var(--v6-line); border-radius: 6px; }
-#piulink-demo #p-home-content { flex: 1 0 auto; width: 100%; padding: 0; margin: 0; }
+#piulink-demo #p-home { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding: 0 !important; background: var(--v6-bg); }
+#piulink-demo #p-home-content { flex: 1 1 auto; min-height: 0; width: 100%; overflow-y: auto; overflow-x: hidden; padding: 0; margin: 0; }
+#piulink-demo #p-home-content::-webkit-scrollbar { width: 6px; }
+#piulink-demo #p-home-content::-webkit-scrollbar-thumb { background: var(--v6-line); border-radius: 6px; }
 #p-context { max-height: calc(100% - 72px); overflow-y: auto; }
 
 /* V6.6 Top Navigation Bar */
@@ -381,7 +381,7 @@
 #piulink-demo .p-host-home-card {
   background: var(--v6-paper) !important; border: 1px solid var(--v6-line) !important;
   border-radius: 18px !important; box-shadow: var(--v6-shadow) !important;
-  padding: 20px 22px 0 !important; display: flex; flex-direction: column; justify-content: space-between; min-height: 360px;
+  padding: 16px 18px 0 !important; display: flex; flex-direction: column; justify-content: space-between; min-height: 0;
 }
 #piulink-demo .p-host-home-head h2 { margin: 0; font-size: 16.5px; font-weight: 650; color: var(--v6-text); }
 #piulink-demo .p-host-sub { color: var(--v6-sub); font-size: 12.5px; }
@@ -514,16 +514,17 @@
 /* Legacy & Feature Panels harmonized to V6.6 */
 #piulink-demo .p-bento-card { background: var(--v6-paper) !important; border: 1px solid var(--v6-line) !important; border-radius: 15px !important; box-shadow: var(--v6-shadow) !important; backdrop-filter: none !important; }
 #piulink-demo .p-modal-backdrop, #piulink-demo #p-overlay { background: var(--v6-veil) !important; backdrop-filter: blur(5px); }
-#piulink-demo #p-modal { background: var(--v6-paper) !important; border: 1px solid var(--v6-line) !important; border-radius: 21px !important; box-shadow: 0 22px 72px rgba(14, 35, 65, .20), 0 2px 9px rgba(14, 35, 65, .07) !important; color: var(--v6-text) !important; }
-#piulink-demo .p-modal-head { border-bottom: 1px solid var(--v6-line) !important; }
-#piulink-demo .p-modal-foot { border-top: 1px solid var(--v6-line) !important; background: transparent !important; }
+#piulink-demo #p-modal { display: flex; flex-direction: column; max-height: calc(100vh - 40px); overflow: hidden; background: var(--v6-paper) !important; border: 1px solid var(--v6-line) !important; border-radius: 21px !important; box-shadow: 0 22px 72px rgba(14, 35, 65, .20), 0 2px 9px rgba(14, 35, 65, .07) !important; color: var(--v6-text) !important; }
+#piulink-demo .p-modal-head { flex-shrink: 0; border-bottom: 1px solid var(--v6-line) !important; }
+#piulink-demo .p-modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-bottom: 24px; }
+#piulink-demo .p-modal-foot { flex-shrink: 0; border-top: 1px solid var(--v6-line) !important; background: var(--v6-paper) !important; }
 #piulink-demo .p-modal-group { background: var(--v6-paper) !important; border: 1px solid var(--v6-line) !important; border-radius: 15px !important; box-shadow: none !important; }
 #piulink-demo .p-modal-group-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 6px; margin-bottom: 8px; border-bottom: 1px solid var(--v6-line); font-weight: 640; color: var(--v6-text); }
 #piulink-demo #p-context { background: var(--v6-paper) !important; border: 1px solid var(--v6-line) !important; border-radius: 14px !important; box-shadow: 0 14px 40px rgba(14, 35, 65, .16) !important; }
 #piulink-demo .p-menu-item:hover { background: var(--v6-hover) !important; }
 #piulink-demo #p-toast { background: #152039f2 !important; color: #ffffff !important; border: none !important; border-radius: 12px !important; box-shadow: 0 8px 26px rgba(16, 25, 49, .18) !important; }
-#p-modal.p-modal-wide { width: min(760px, 100%); height: min(700px, calc(100vh - 48px)); }
-#p-modal-content { display: flex; flex-direction: column; min-height: 0; height: 100%; max-height: 100%; }
+#p-modal.p-modal-wide { width: min(760px, 100%); height: min(700px, calc(100vh - 40px)); }
+#p-modal-content { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; max-height: 100%; }
 
 #piulink-demo .p-log-box { background: #101b2e !important; color: #d2e0ff !important; font: 12px/1.75 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important; padding: 14px 16px !important; border-radius: 11px !important; border: 1px solid var(--v6-line) !important; min-height: 110px; max-height: 240px; overflow: auto; }
 .p-engine-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -581,14 +582,19 @@
 
 /* Compact V6.6 Footer */
 #piulink-demo .p-footer-bar {
-  width: min(1136px, 92%) !important; margin: auto auto 10px !important; padding: 11px 16px !important;
+  flex-shrink: 0;
+  width: min(1136px, 92%) !important; margin: 8px auto 6px !important; padding: 9px 14px !important;
   background: var(--v6-paper) !important; border: 1px solid var(--v6-line) !important;
   border-radius: 14px !important; box-shadow: var(--v6-shadow) !important; color: var(--v6-sub) !important;
 }
 #piulink-demo .p-community-pill { background: var(--v6-soft) !important; color: var(--v6-sub) !important; border: 1px solid transparent !important; border-radius: 8px !important; }
 #piulink-demo .p-community-pill:hover { background: var(--v6-hover) !important; color: var(--v6-blue) !important; }
 #piulink-demo .p-community-pill.is-glacier { background: var(--v6-tint) !important; color: var(--v6-blue) !important; }
-#piulink-demo .p-home-skill-hint { width: min(1136px, 92%); margin: 0 auto 16px; font-size: 12px; color: var(--v6-mute); }
+#piulink-demo .p-home-skill-hint {
+  flex-shrink: 0;
+  width: min(1136px, 92%); margin: 0 auto 10px; font-size: 12px; color: var(--v6-mute);
+  display: flex; align-items: center; justify-content: flex-end; gap: 10px;
+}
 
 @media (max-width: 920px) {
   #piulink-demo .p-home-top, .sec-row, .v6-host-bento-top, .v6-host-bento-bot, .v6-selfcheck-grid { grid-template-columns: minmax(0, 1fr) !important; }
@@ -607,7 +613,7 @@
 </div>
 <section id="p-window" class="p-windows" aria-label="PiuLink">
 <header id="p-titlebar" class="v6-top"></header>
-<main id="p-home"><div id="p-home-content"></div><footer id="p-footer" class="p-footer-bar"></footer><div class="p-home-skill-hint"><span>遇到问题了？用 AI 导出诊断 Skill 试着自己解决一下</span></div></main>
+<main id="p-home"><div id="p-home-content"></div><footer id="p-footer" class="p-footer-bar"></footer><div class="p-home-skill-hint"><span>遇到问题了？点击右侧「导出诊断包」快速排查定位</span><button type="button" class="p-community-pill is-glacier" data-action="export-skill" title="导出便携式诊断包">导出诊断包</button></div></main>
 <div id="p-overlay" hidden><section id="p-modal" role="dialog" aria-modal="true"><div id="p-modal-content"></div></section></div>
 <div id="p-context" hidden role="menu"></div>
 <div id="p-toast" role="status" aria-live="polite" hidden></div>
@@ -823,10 +829,30 @@ function hostHomeCard() {
       '<button type="button" class="p-btn p-ghost p-compact-pill" data-action="host-settings-cmd" data-cmd="recheck-permissions" ' + disabled(!!hs.checkingPermissions) + '>重检</button>' +
       '</div></div>'
     : '';
-  const switchRowHtml = '<div class="p-host-toggle-row" style="margin-top:12px">' +
+  const switchRowHtml = '<div class="p-host-toggle-row" style="margin-top:8px">' +
     '<span><strong>开启邀请</strong></span>' +
     '<input id="p-host-invite-switch" class="p-switch" type="checkbox" aria-label="开启邀请" ' + (inviteActive ? 'checked ' : '') + disabled(!running || inviteBusy) + '>' +
     '</div>';
+  const primaryLanAddr = (Array.isArray(hostSettings.addresses) && hostSettings.addresses.length)
+    ? hostSettings.addresses[0]
+    : ('127.0.0.1:' + (hostSettings.port || state.defaultPort || 48989));
+  const pairedCount = Number(hostSettings.authorizedDeviceCount || (Array.isArray(hostSettings.authorizedDevices) ? hostSettings.authorizedDevices.length : 0) || 0);
+  const localInfoBoxHtml = '<div class="p-summary-box" style="margin-top:8px;padding:8px 10px;display:flex;flex-direction:column;gap:6px">' +
+    '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">' +
+      '<span style="display:inline-flex;align-items:center;gap:6px;font-weight:600">' +
+        '<span class="p-host-dot ' + (running ? 'is-running' : '') + '"></span>' +
+        '<span>' + (running ? '本机服务运行中' : '本机服务已暂停') + '</span>' +
+      '</span>' +
+      '<span class="p-badge">' + (hs.activeSessionPeer ? '已连接' : ('待机 · ' + pairedCount + ' 台已配对')) + '</span>' +
+    '</div>' +
+    '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+      '<div><small class="p-note" style="display:block;margin:0">局域网直连地址</small><strong style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px">' + esc(primaryLanAddr) + '</strong></div>' +
+      '<div class="p-inline-actions" style="margin-top:0">' +
+        withAction('host-copy-address', '复制地址', 'Copy', 'p-btn p-secondary p-compact-pill') +
+        (!running ? withAction('host-toggle-service', '启动服务', null, 'p-btn p-primary p-compact-pill', disabled(changing || state.busy)) : '') +
+      '</div>' +
+    '</div>' +
+  '</div>';
   const activeSessionHtml = hs.activeSessionPeer
     ? '<div class="p-banner is-success" role="status" style="margin:8px 0 0">' +
       '<span><strong>正在被远程连接</strong>' + (typeof hs.activeSessionPeer === 'string' && hs.activeSessionPeer !== 'true' ? ' · ' + esc(hs.activeSessionPeer) : '') + '</span>' +
@@ -836,14 +862,17 @@ function hostHomeCard() {
   const qrSize = Number(hs.inviteQrSize || 0);
   const qrPath = typeof hs.inviteQrPath === 'string' && /^[MmHhVvZz0-9.,\s-]+$/.test(hs.inviteQrPath) ? hs.inviteQrPath : '';
   const inlineInviteHtml = (running && (inviteActive || inviteLink))
-    ? '<div class="p-invite-inline">' +
+    ? '<div class="p-invite-inline" style="flex-direction:row;align-items:center;justify-content:center;gap:12px;margin-top:8px">' +
         ((inviteLink && qrSize > 0 && qrPath)
-          ? '<div class="p-qr-inline-frame" role="button" tabindex="0" data-action="host-invite-view"><svg width="132" height="132" viewBox="0 0 ' + qrSize + ' ' + qrSize + '" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><path fill="#0E151B" d="' + qrPath + '"/></svg></div>'
+          ? '<div class="p-qr-inline-frame" style="margin-bottom:0;padding:7px" role="button" tabindex="0" data-action="host-invite-view" title="点击放大二维码"><svg width="88" height="88" viewBox="0 0 ' + qrSize + ' ' + qrSize + '" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><path fill="#0E151B" d="' + qrPath + '"/></svg></div>'
           : '<div class="p-qr-inline-wait">' + glyph('LoaderCircle', 22, 'p-spinner') + '<span>正在生成二维码…</span></div>') +
         (inviteLink
-          ? '<div class="p-invite-inline-actions">' +
+          ? '<div class="p-invite-inline-actions" style="flex-direction:column;align-items:stretch;gap:6px">' +
             withAction('host-invite-copy', inviteCopied ? '已复制' : '复制邀请链接', inviteCopied ? 'CircleCheck' : null, 'p-btn p-primary p-compact-pill', disabled(inviteBusy)) +
+            '<div style="display:flex;gap:6px;align-items:center">' +
+            withAction('host-invite-view', '放大二维码', null, 'p-btn p-secondary p-compact-pill') +
             withAction('host-invite-rotate', '', 'RefreshCw', 'p-icon-button', 'title="刷新二维码" aria-label="刷新二维码" ' + disabled(inviteBusy)) +
+            '</div>' +
             '</div>'
           : '') +
       '</div>'
@@ -857,7 +886,7 @@ function hostHomeCard() {
     '<h2>接收连接</h2>' +
     '<small class="p-host-sub" style="display:block;margin-top:4px">' + esc(subText) + '</small>' +
     '</div>' +
-    hostErrHtml + permBannerHtml + switchRowHtml + inlineInviteHtml + activeSessionHtml + approvalHtml +
+    hostErrHtml + permBannerHtml + localInfoBoxHtml + switchRowHtml + inlineInviteHtml + activeSessionHtml + approvalHtml +
     '</div>' +
     '<div class="p-host-footer-rows">' + footerRows + '</div></aside>';
 }
@@ -906,17 +935,45 @@ function hostInviteModal() {
 }
 function home() {
   const d = state.selected;
+  const discoveredList = Array.isArray(state.discovered) ? state.discovered : [];
+  const savedAddrs = new Set((state.devices || []).map(item => String(item.address || '').toLowerCase()));
+  const discoveredCardsHtml = (items) => items.map(({ item, idx }) =>
+    '<div class="p-device-card" style="padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px">' +
+      '<div style="display:flex;align-items:center;gap:10px;min-width:0">' +
+        '<span class="v6-dev-thumb">' + glyph('Monitor', 17) + '</span>' +
+        '<span class="v6-dev-info"><span class="p-device-name">' + esc(item.name || item.address) + '</span>' +
+        '<span class="v6-dev-sub" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace">' + esc(item.address || '') + '</span></span>' +
+      '</div>' +
+      withAction('save-found', '添加并连接', 'ArrowRight', 'p-btn p-primary p-compact-pill', 'data-index="' + idx + '" ' + disabled(state.busy)) +
+    '</div>'
+  ).join('');
   let left;
   let othersSection = '';
   if (!d) {
-    left = '<div class="p-empty">' + deviceArt +
-      '<span class="p-eyebrow">控制端 · 从这里开始</span>' +
-      '<h1>连接第一台电脑</h1>' +
-      '<p class="p-note">输入 IP 或邀请链接、导入二维码图片，或扫描局域网中的 PiuLink 主机。</p>' +
-      '<div class="p-inline-actions" style="justify-content: center; margin-top: 4px;">' +
-        withAction('new','新建连接','Plus','p-btn p-primary',disabled(state.busy)) +
-        withAction('discover','发现附近电脑','Radar','p-btn p-secondary',disabled(state.busy)) +
-      '</div></div>';
+    if (discoveredList.length > 0) {
+      const indexed = discoveredList.map((item, idx) => ({ item, idx }));
+      left = '<div class="v6-leftpane">' +
+        '<section class="p-bento-card" style="padding:18px 20px">' +
+          '<div class="p-section-head" style="margin-bottom:10px">' +
+            '<span>附近发现的电脑<span class="v6-count">' + discoveredList.length + '</span></span>' +
+            '<div class="p-inline-actions" style="margin-top:0">' +
+              withAction('discover', '重新扫描', 'Radar', 'p-btn p-secondary p-compact-pill', disabled(state.busy)) +
+              withAction('new', '手动添加', 'Plus', 'p-btn p-ghost p-compact-pill', disabled(state.busy)) +
+            '</div>' +
+          '</div>' +
+          '<p class="p-note" style="margin:0 0 12px">已扫描到以下局域网 PiuLink 主机，点击即可添加并开始连接：</p>' +
+          '<div class="p-device-grid" style="grid-template-columns:minmax(0,1fr)">' + discoveredCardsHtml(indexed) + '</div>' +
+        '</section></div>';
+    } else {
+      left = '<div class="p-empty">' + deviceArt +
+        '<span class="p-eyebrow">控制端 · 从这里开始</span>' +
+        '<h1>连接第一台电脑</h1>' +
+        '<p class="p-note">输入 IP 或邀请链接、导入二维码图片，或扫描局域网中的 PiuLink 主机。</p>' +
+        '<div class="p-inline-actions" style="justify-content: center; margin-top: 4px;">' +
+          withAction('new','新建连接','Plus','p-btn p-primary',disabled(state.busy)) +
+          withAction('discover','发现附近电脑','Radar','p-btn p-secondary',disabled(state.busy)) +
+        '</div></div>';
+    }
   } else {
     const connecting = state.connecting;
     const title = connecting ? (state.status || '正在连接…') : state.error ? '重新连接' : '连接桌面';
@@ -962,6 +1019,13 @@ function home() {
           (item.address ? '<span class="v6-dev-sub">' + esc(item.address) + '</span>' : '') + '</span>' +
           glyph('ChevronRight',15).replace('<svg ','<svg class="p-device-chevron" ')+'</button></div>').join('') +
         '</div></section>';
+    }
+    const newDiscovered = discoveredList
+      .map((item, idx) => ({ item, idx }))
+      .filter(({ item }) => !savedAddrs.has(String(item.address || '').toLowerCase()));
+    if (newDiscovered.length > 0) {
+      othersSection += '<section class="p-devices-section"><div class="p-section-head"><span>附近发现的电脑<span class="v6-count">' + newDiscovered.length + '</span></span></div><div class="p-device-grid" style="grid-template-columns:minmax(0,1fr)">' +
+        discoveredCardsHtml(newDiscovered) + '</div></section>';
     }
     left += othersSection + '</div>';
   }
@@ -1104,7 +1168,13 @@ function renderHostSettingsBody() {
       ((!sc.screenOk || !sc.inputOk) ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="reset-tcc-permissions">重置旧版权限</button>' : '') +
       '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="recheck-permissions">重新自查</button>' +
     '</div>' +
-  '</section>';
+  '</section>' +
+  (!hs.gamepadAuthorized
+    ? '<div class="p-banner" role="status" style="margin:0 0 12px">' +
+        glyph('Info', 15) +
+        '<span><strong>虚拟手柄说明</strong>：当前为本地签名版本，未包含 Apple 虚拟 HID 授权（<code>com.apple.developer.hid.virtual.device</code>），作为 macOS 主机暂不支持虚拟手柄输入；键盘、鼠标与触控板远程控制完全正常。</span>' +
+      '</div>'
+    : '');
 
   const encoderBtns = [['auto','自动'],['videotoolbox','VideoToolbox 硬编'],['software','软件编码']].map(([val, text]) =>
     '<button type="button" class="v6-seg-btn' + (curEncoder === val ? ' is-on' : '') + '" data-action="host-settings-cmd" data-cmd="set-encoder" data-val="' + val + '">' + text + '</button>'
@@ -1544,14 +1614,14 @@ function settings() {
           withAction('copy-logs','复制日志',null,'p-btn p-ghost p-compact-pill') +
           withAction('open-log-dir','打开日志目录',null,'p-btn p-ghost p-compact-pill') +
           withAction('clear-logs','清空',null,'p-btn p-danger p-compact-pill') +
-          withAction('export-skill','导出 AI 诊断 Skill','ArrowDownToLine','p-btn p-secondary p-compact-pill') +
+          withAction('export-skill','导出诊断包','ArrowDownToLine','p-btn p-secondary p-compact-pill') +
         '</div>' +
         '<div class="p-summary-box">' + esc(state.diagnosticsSummary || '正在收集本机环境与系统摘要…') + '</div>' +
         '<pre class="p-log-box">' + esc((state.logsText || '').trim() ? state.logsText : '暂无运行日志，点击上方「刷新日志」加载最新记录。') + '</pre>' +
         row('logs','打开日志窗口','在独立窗口查看完整日志','File') +
         row('diagnostics','上传脱敏诊断摘要','自动过滤 IP、路径与链接，仅在确认后上传','Upload') + '</div>') +
       (!state.appStore
-        ? secRow('版本与更新', 'PiuLink 统一整包更新（控制端 macOS 12+ / 被控端 macOS 13+）。',
+        ? secRow('版本与更新', 'PiuLink 统一整包更新（macOS 13+）。',
             '<div class="v6-row-block"><p class="p-note" style="margin:0">当前版本 v' + esc(state.version) + '</p>' +
             (upd.hasOffered ? '<p class="p-note" style="margin:0">发现可用更新' + (upd.offeredVersion ? ' v' + esc(upd.offeredVersion) : '') + (upd.previousInstaller ? ' · 已选旧包：' + esc(upd.previousInstaller) : '') + '</p>' : '') +
             (upd.error ? '<p class="p-note" style="margin:0;color:var(--piu-error)">' + esc(upd.error) + '</p>' : (upd.status && !upd.hasOffered ? '<p class="p-note" style="margin:0">' + esc(upd.status) + '</p>' : '')) +
@@ -1572,7 +1642,7 @@ function settings() {
     ? (isStreaming ? withAction('apply-live-reconfigure','串流中应用并重连','RefreshCw','p-btn p-secondary',disabled(state.busy)) : '') +
       withAction('save-settings','保存并应用',null,'p-btn p-primary',disabled((!isGlobalScope && !scopedDevice) || state.busy))
     : activeTab === 'appearance'
-      ? withAction('export-skill','导出诊断 Skill','ArrowDownToLine','p-btn p-secondary') + withAction('about','关于 PiuLink')
+      ? withAction('export-skill','导出诊断包','ArrowDownToLine','p-btn p-secondary') + withAction('about','关于 PiuLink')
       : '';
 
   return '<div class="p-cockpit-shell">' +
@@ -1722,6 +1792,13 @@ function selfCheckModal() {
         (hs.hasPassword ? '访问密码已设置 · ' : '尚未设置访问密码 · ') + (summary.inviteActive ? 'P2P 邀请已开启' : '局域网直连可用') + ' · macOS 15+ 请确认「隐私与安全性 → 本地网络」已允许 PiuLink',
         (hs.hasPassword ? '' : '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-access">设置连接密码</button> ') +
         '<button type="button" class="p-btn p-ghost p-compact-pill" data-action="host-settings-cmd" data-cmd="open-local-network-settings">本地网络设置</button>') +
+    '</div>' +
+    '<div class="p-summary-box" style="margin-top:12px">' +
+      '<strong>虚拟手柄（可选）：</strong>' +
+      (hs.gamepadAuthorized
+        ? '已获 Apple 虚拟 HID 授权，支持作为主机接收虚拟手柄输入。'
+        : '当前为本地签名版本，未包含 Apple 虚拟 HID 授权，macOS 主机暂不支持虚拟手柄（键鼠与触控板远程控制完全正常）。') +
+      '<br><strong>签名与权限提示：</strong>本地签名版本覆盖升级后，如系统设置中开关已开但仍提示未授权，请点下方「重置旧版权限记录」并在系统设置重新勾选 PiuLink。' +
     '</div>' +
     '<div class="p-summary-box" style="margin-top:12px">自查结果：' + sc.okCount + ' 项正常' + (sc.total - sc.okCount > 0 ? (' · ' + (sc.total - sc.okCount) + ' 项建议修复') : sc.appTranslocated ? ' · 需先移入 /Applications' : ' · 全部就绪') +
       (state.diagnosticsSummary ? ('<br>' + esc(state.diagnosticsSummary)) : '') + '</div>' +
@@ -2286,7 +2363,7 @@ window.PiuLinkRender = next => {
   const hasOverlayModal = !!localModal || (!!nextMode && nextMode !== 'settings') || approvalPending;
   paintTitlebar();
   paintWorkspace();
-  const macCompatNote = state.isMac ? ' · 控制端 macOS 12+ / 被控端 macOS 13+' : '';
+  const macCompatNote = state.isMac ? ' · macOS 13+' : '';
   const footerStatus = (state.connecting && state.status)
     ? state.status
     : state.error
@@ -2294,13 +2371,13 @@ window.PiuLinkRender = next => {
       : state.status || ((!state.appStore && state.hostSummary?.running)
         ? ('客户端与被控端已就绪 · 端口 ' + (state.defaultPort || 48989) + macCompatNote)
         : ((state.appStore ? '远程桌面客户端 · 端口 ' : 'PiuLink 工作台 · 端口 ') + (state.defaultPort || 48989) + macCompatNote));
-  paint('#p-footer', '<span class="p-footer-status"><span class="p-host-dot ' + (state.error ? 'is-error' : 'is-running') + '"></span><span>' + esc(footerStatus) + '</span></span>' +
+  const versionPill = state.version ? ('<span class="p-badge" style="flex-shrink:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">v' + esc(state.version) + '</span>') : '';
+  paint('#p-footer', '<span class="p-footer-status">' + versionPill + '<span class="p-host-dot ' + (state.error ? 'is-error' : 'is-running') + '"></span><span>' + esc(footerStatus) + '</span></span>' +
     '<div class="p-community-strip">' +
       withAction('link', 'GitHub 开源', null, 'p-community-pill', 'data-index="0"') +
       withAction('link', 'BUG 反馈群', null, 'p-community-pill', 'data-index="1"') +
       withAction('about', '博客与社媒', null, 'p-community-pill') +
       withAction('diagnostics', '上传日志反馈', null, 'p-community-pill', 'title="查看脱敏预览并上传客户端诊断日志"') +
-      withAction('export-skill', '导出诊断 Skill', null, 'p-community-pill is-glacier', 'title="导出便携式 AI 诊断 Skill 包"') +
     '</div>');
   modal();
   context();

@@ -18,7 +18,7 @@ pub const FILE_TRANSFER_PORT: u16 = 48012;
 pub struct HostPreferences {
     #[serde(default = "default_true")]
     pub auto_start: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub silent_start: bool,
     #[serde(default = "default_true")]
     pub recover_windows: bool,
@@ -52,7 +52,7 @@ impl Default for HostPreferences {
     fn default() -> Self {
         Self {
             auto_start: true,
-            silent_start: false,
+            silent_start: true,
             recover_windows: true,
             session_guardian: true,
             auto_unlock_enabled: false,
@@ -467,6 +467,31 @@ mod tests {
         let prefs = cfg.load_preferences();
         assert!(prefs.public_enabled);
         assert!(!prefs.static_low_hz);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn silent_start_defaults_true_and_respects_explicit_false() {
+        assert!(HostPreferences::default().silent_start);
+
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-cfg-silent-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = HostConfig::new(dir.clone());
+
+        // Missing file defaults to true.
+        assert!(cfg.load_preferences().silent_start);
+
+        // Legacy file omitting silentStart defaults to true.
+        fs::write(cfg.preferences_path(), r#"{"autoStart":true}"#).unwrap();
+        assert!(cfg.load_preferences().silent_start);
+
+        // Explicit false is preserved on round-trip.
+        fs::write(cfg.preferences_path(), r#"{"silentStart":false}"#).unwrap();
+        assert!(!cfg.load_preferences().silent_start);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -163,7 +163,15 @@ impl XdgPaths {
     }
 
     pub fn sunshine_conf_file(&self) -> PathBuf {
-        self.sunshine_dir.join("host.conf")
+        let host_conf = self.sunshine_dir.join("host.conf");
+        if host_conf.exists() {
+            return host_conf;
+        }
+        let legacy_conf = self.sunshine_dir.join("sunshine.conf");
+        if legacy_conf.exists() {
+            return legacy_conf;
+        }
+        host_conf
     }
 
     pub fn display_journal_file(&self) -> PathBuf {

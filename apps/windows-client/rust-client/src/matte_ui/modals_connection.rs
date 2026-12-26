@@ -56,7 +56,13 @@ pub(super) fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
     let title = match &modal {
         ModalKind::NewConnection => "新连接".to_string(),
         ModalKind::Discovered => "发现附近的电脑".to_string(),
-        ModalKind::HistoryRoutes { retry_reason: Some(_), .. } => "选择历史线路重试".to_string(),
+        ModalKind::HistoryRoutes { retry_reason: Some(_), .. } => {
+            if s.history_entries.is_empty() {
+                "连接失败".to_string()
+            } else {
+                "选择历史线路重试".to_string()
+            }
+        }
         ModalKind::HistoryRoutes { .. } => "连接历史路线".to_string(),
         ModalKind::DeviceRoutes => format!("{dev_name} · 连接线路"),
         ModalKind::EditDevice => "编辑名称与地址".to_string(),
@@ -75,6 +81,7 @@ pub(super) fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
         ModalKind::HostPassword => "修改访问密码".to_string(),
         ModalKind::About => "关于 PiuLink · 开源与交流".to_string(),
         ModalKind::RemoveDeviceConfirm => "移除设备？".to_string(),
+        ModalKind::SelfStreamConfirm { .. } => "确认连接本机？".to_string(),
         ModalKind::HostInviteQr => "邀请连接".to_string(),
         ModalKind::Settings | ModalKind::None => String::new(),
     };
@@ -279,6 +286,9 @@ pub(super) fn ModalBody(mut state: Signal<MatteUiState>, modal: ModalKind) -> El
         ModalKind::HostPassword => render_host_password_modal(state),
         ModalKind::About => render_about_modal(state),
         ModalKind::RemoveDeviceConfirm => render_remove_confirm_modal(state),
+        ModalKind::SelfStreamConfirm { target, name } => {
+            render_self_stream_confirm_modal(state, target, name)
+        }
         ModalKind::HostInviteQr => render_host_invite_qr_modal(state),
         ModalKind::Settings | ModalKind::None => rsx! {},
     }
@@ -561,8 +571,18 @@ pub(super) fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> El
                         NewConnTab::Manual => combine_host_and_port(&addr_raw, &port_raw),
                     };
                     if combined.is_empty() || combined.contains(['\r', '\n']) {
-                        state.write().new_addr_error = "请输入有效的 IP 地址、主机名或 PiuLink 邀请链接。".to_string();
+                        state.write().new_addr_error = if cur_tab == NewConnTab::Invite {
+                            "请输入从 PiuLink Host 复制的完整邀请链接。".to_string()
+                        } else {
+                            "请输入有效的 IP 地址、主机名或 PiuLink 邀请链接。".to_string()
+                        };
                         return;
+                    }
+                    if cur_tab == NewConnTab::Invite {
+                        if let Err(err) = crate::devices::Invite::parse(&combined) {
+                            state.write().new_addr_error = err;
+                            return;
+                        }
                     }
                     let final_name = derive_device_name(&name_raw, &combined);
                     let status_msg = if cur_tab == NewConnTab::Invite || combined.contains("://") {

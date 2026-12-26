@@ -729,3 +729,83 @@ use super::tests_helpers::*;
             );
         }
     }
+
+    #[test]
+    fn new_connection_modal_clears_previous_inputs_and_closes_context_menu() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = MatteUiState::new(PathBuf::from("PiuLink.Client.Rust.exe"), tx, false);
+        state.new_invite_input = "hello".to_string();
+        state.new_addr_input = "192.168.1.99".to_string();
+        state.new_manual_port = "48989".to_string();
+        state.new_name_input = "old".to_string();
+        state.new_addr_error = "old error".to_string();
+        state.menu_open = true;
+
+        state.navigate_to_modal(ModalKind::NewConnection);
+        assert!(!state.menu_open);
+        assert!(state.new_invite_input.is_empty());
+        assert!(state.new_addr_input.is_empty());
+        assert!(state.new_manual_port.is_empty());
+        assert!(state.new_name_input.is_empty());
+        assert!(state.new_addr_error.is_empty());
+        assert!(crate::devices::Invite::parse("hello").is_err());
+    }
+
+    #[test]
+    fn settings_target_device_switches_between_global_default_and_saved_device() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = MatteUiState::new(PathBuf::from("PiuLink.Client.Rust.exe"), tx, false);
+        state.devices.push(Device {
+            id: Some("dev-1".to_string()),
+            name: "Mac mini".to_string(),
+            address: "192.168.1.46".to_string(),
+            ..Device::default()
+        });
+        state.selected_id = "dev-1".to_string();
+        assert_eq!(
+            state.settings_target_device().map(|d| d.name.as_str()),
+            Some("Mac mini")
+        );
+        state.settings_use_global_default = true;
+        assert!(state.settings_target_device().is_none());
+        // Home selected_device() still stays on Mac mini
+        assert_eq!(
+            state.selected_device().map(|d| d.name.as_str()),
+            Some("Mac mini")
+        );
+    }
+
+    #[test]
+    fn local_machine_detection_flags_loopback_and_localhost() {
+        let local_ip = Device {
+            name: "LocalPC".to_string(),
+            address: "127.0.0.1:48989".to_string(),
+            ..Device::default()
+        };
+        let local_name = Device {
+            name: "LocalHost".to_string(),
+            address: "localhost".to_string(),
+            ..Device::default()
+        };
+        let remote_lan = Device {
+            name: "piu的Mac mini".to_string(),
+            address: "192.168.1.46".to_string(),
+            ..Device::default()
+        };
+        let remote_p2p_tunnel = Device {
+            name: "SK-20240922SNKU".to_string(),
+            address: "127.141.72.134".to_string(),
+            ..Device::default()
+        };
+        let remote_p2p_tunnel_port = Device {
+            name: "SK-20240922SNKU".to_string(),
+            address: "127.141.72.134:48989".to_string(),
+            ..Device::default()
+        };
+        assert!(is_local_machine_device(&local_ip));
+        assert!(is_local_machine_device(&local_name));
+        assert!(!is_local_machine_device(&remote_lan));
+        assert!(!is_local_machine_device(&remote_p2p_tunnel));
+        assert!(!is_local_machine_device(&remote_p2p_tunnel_port));
+        assert!(!crate::devices::is_self_host_address("127.141.72.134"));
+    }

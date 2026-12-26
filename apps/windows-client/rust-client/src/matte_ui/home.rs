@@ -189,9 +189,8 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                         }
                     }
                 }
-                div { class: "p-home-top",
-                    if update_banner.is_some() || !announcements.is_empty() {
-                        div { class: "p-notice-stack",
+                if update_banner.is_some() || !announcements.is_empty() {
+                    div { class: "p-notice-stack",
                             if let Some(rel) = update_banner.clone() {
                                 {
                                     let skip_ver = rel.version.clone();
@@ -269,8 +268,9 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                     }
                                 }
                             }
-                        }
                     }
+                }
+                div { class: "p-home-top",
                     div { class: "v6-leftpane",
                         if let Some(d) = active {
                         {
@@ -278,7 +278,23 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                             let target_menu = target.clone();
                             let target_cancel = target.clone();
                             let dev_name_menu = d.name.clone();
-                            let route_badge = if d.address.trim().is_empty() {
+                            let dev_name_connect = d.name.clone();
+                            let is_local = is_local_machine_device(&d);
+                            let online_state = if is_local {
+                                Some(state.read().local_host.ready)
+                            } else {
+                                state.read().device_online.get(d.target()).copied()
+                            };
+                            let hero_dot_cls = if !error.is_empty() {
+                                "p-dot warning"
+                            } else if online_state == Some(false) {
+                                "p-dot offline"
+                            } else {
+                                "p-dot online"
+                            };
+                            let route_badge = if is_local {
+                                "本机"
+                            } else if d.address.trim().is_empty() {
                                 "已配对"
                             } else if d.address.trim().starts_with("127.")
                                 && !d.address.trim().starts_with("127.0.0.1")
@@ -327,14 +343,25 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                             }
                                         }
                                         div { class: "p-hero-text",
-                                            h1 { "{d.name}" }
+                                            h1 {
+                                                "{d.name}"
+                                                if is_local {
+                                                    span { class: "p-local-badge", "本机" }
+                                                }
+                                            }
                                             div { class: "p-hero-status",
-                                                span { class: if !error.is_empty() { "p-dot warning" } else { "p-dot online" } }
+                                                span { class: "{hero_dot_cls}" }
                                                 span {
                                                     if !error.is_empty() {
                                                         "连接异常 · 可重试"
                                                     } else if connecting {
                                                         "正在建立加密连接"
+                                                    } else if online_state == Some(false) {
+                                                        if !d.address.trim().is_empty() {
+                                                            "离线 · {d.address} · {route_badge}"
+                                                        } else {
+                                                            "离线 · {route_badge}"
+                                                        }
                                                     } else if !d.address.trim().is_empty() {
                                                         "在线 · {d.address} · {route_badge}"
                                                     } else {
@@ -356,10 +383,18 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                     r#type: "button",
                                                     id: "p-connect-main",
                                                     class: "p-btn p-primary p-connect-button pl-interactive",
+                                                    "aria-label": "连接 {dev_name_connect}",
                                                     disabled: busy,
-                                                    title: String::from(if busy { "当前有连接或操作正在进行" } else { "开始桌面串流" }),
+                                                    title: String::from(if busy { "当前有连接或操作正在进行" } else if is_local { "这是本机，点击前请确认" } else { "开始桌面串流" }),
                                                     onclick: move |_| {
-                                                        start_stream(state, target.clone(), "Desktop".to_string(), None, None);
+                                                        if is_local {
+                                                            state.write().navigate_to_modal(ModalKind::SelfStreamConfirm {
+                                                                target: target.clone(),
+                                                                name: dev_name_connect.clone(),
+                                                            });
+                                                        } else {
+                                                            start_stream(state, target.clone(), "Desktop".to_string(), None, None);
+                                                        }
                                                     },
                                                     span { "{connect_label}" }
                                                     Icon {
@@ -936,11 +971,8 @@ pub(super) fn HomeFooterBar(mut state: Signal<MatteUiState>) -> Element {
         )
     } else {
         (
-            format!(
-                "客户端与被控端一体化工作台 · 默认端口 {}",
-                crate::devices::DEFAULT_PORT
-            ),
-            "p-dot online",
+            "未安装本机接收组件 · 仅客户端控制模式".to_string(),
+            "p-dot offline",
         )
     };
     drop(s);
@@ -1002,10 +1034,10 @@ pub(super) fn HomeFooterBar(mut state: Signal<MatteUiState>) -> Element {
                 button {
                     r#type: "button",
                     class: "p-community-pill p-skill-export-btn",
-                    title: "导出便携式 AI 诊断 Skill 包 (piulink-diagnose-skill.zip)",
+                    title: "导出便携式诊断包 (piulink-diagnose-skill.zip)",
                     onclick: move |_| trigger_export_skill(state),
                     Icon { kind: IconKind::ArrowDownToLine, size: 14 }
-                    span { "导出诊断 Skill" }
+                    span { "导出诊断包" }
                 }
             }
         }
@@ -1022,11 +1054,34 @@ pub(super) fn DeviceRow(
     let target_sel = target.clone();
     let target_connect = target.clone();
     let target_menu_ctx = target.clone();
-    let target_menu_btn = target;
+    let target_menu_btn = target.clone();
     let dev_name = name.clone();
+    let dev_name_connect = name.clone();
     let dev_name_btn = name.clone();
-    let busy = state.read().busy;
-    let route_label = if address.trim().is_empty() {
+    let temp_dev = Device {
+        id: None,
+        name: name.clone(),
+        address: address.clone(),
+        ..Device::default()
+    };
+    let is_local = is_local_machine_device(&temp_dev);
+    let (busy, online_state) = {
+        let s = state.read();
+        let online = if is_local {
+            Some(s.local_host.ready)
+        } else {
+            s.device_online.get(&target).copied()
+        };
+        (s.busy, online)
+    };
+    let (status_dot_cls, status_word) = match online_state {
+        Some(true) => ("p-dot online", "在线"),
+        Some(false) => ("p-dot offline", "离线"),
+        None => ("p-dot offline", "未检测"),
+    };
+    let route_label = if is_local {
+        "本机"
+    } else if address.trim().is_empty() {
         "已配对设备"
     } else if is_lan_address(&address) {
         "局域网"
@@ -1056,20 +1111,27 @@ pub(super) fn DeviceRow(
                         st.error.clear();
                         st.sync_draft_from_selected();
                     }
-                    let dev_name_r = dev_name.clone();
-                    spawn_background_receiver(state, target_sel.clone(), dev_name_r);
+                    if !is_local {
+                        let dev_name_r = dev_name.clone();
+                        spawn_background_receiver(state, target_sel.clone(), dev_name_r);
+                    }
                 },
                 span { class: "v6-dev-thumb",
                     Icon { kind: IconKind::Monitor, size: 18 }
                 }
                 div { class: "v6-dev-info",
-                    span { class: "p-device-name", "{name}" }
+                    span { class: "p-device-name",
+                        "{name}"
+                        if is_local {
+                            span { class: "p-local-badge", "本机" }
+                        }
+                    }
                     small { class: "v6-dev-sub", "{sub_label}" }
                 }
                 div { class: "v6-dev-status",
                     div { class: "v6-dev-status-top",
-                        span { class: "p-dot online" }
-                        span { "在线" }
+                        span { class: "{status_dot_cls}" }
+                        span { "{status_word}" }
                     }
                     small { class: "v6-dev-status-sub", "{route_label}" }
                 }
@@ -1078,6 +1140,7 @@ pub(super) fn DeviceRow(
                 button {
                     r#type: "button",
                     class: "p-btn p-tint v6-sm v6-dev-connect",
+                    "aria-label": "连接 {dev_name_connect}",
                     disabled: busy,
                     onclick: move |e| {
                         e.stop_propagation();
@@ -1087,7 +1150,14 @@ pub(super) fn DeviceRow(
                             st.error.clear();
                             st.sync_draft_from_selected();
                         }
-                        start_stream(state, target_connect.clone(), "Desktop".to_string(), None, None);
+                        if is_local {
+                            state.write().navigate_to_modal(ModalKind::SelfStreamConfirm {
+                                target: target_connect.clone(),
+                                name: dev_name_connect.clone(),
+                            });
+                        } else {
+                            start_stream(state, target_connect.clone(), "Desktop".to_string(), None, None);
+                        }
                     },
                     "连接"
                 }
@@ -1110,6 +1180,10 @@ pub(super) fn DeviceRow(
 
 pub(super) fn open_device_menu(mut state: Signal<MatteUiState>, target: String, click_x: f64, click_y: f64) {
     let mut st = state.write();
+    if st.modal != ModalKind::None {
+        st.menu_open = false;
+        return;
+    }
     if st.menu_open && st.selected_id == target {
         st.menu_open = false;
         return;

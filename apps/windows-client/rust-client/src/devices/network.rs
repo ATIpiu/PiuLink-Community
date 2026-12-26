@@ -136,8 +136,16 @@ pub(crate) fn is_self_host_address(raw_target: &str) -> bool {
     let Ok(ip) = host_no_zone.parse::<IpAddr>() else {
         return false;
     };
-    if ip.is_loopback() || ip.is_unspecified() {
+    let is_exact_localhost = match ip {
+        IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST,
+        IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::LOCALHOST,
+    };
+    if is_exact_localhost || ip.is_unspecified() {
         return true;
+    }
+    // PiuLink P2P virtual tunnels bind 127.1..=254.y.z; never classify them as local machine.
+    if matches!(ip, IpAddr::V4(v4) if v4.is_loopback()) {
+        return false;
     }
     match ip {
         IpAddr::V4(v4) => ipv4_interfaces()

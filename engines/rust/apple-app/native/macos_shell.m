@@ -116,7 +116,11 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 @property(nonatomic, assign) BOOL initialGuideChecked;
 @property(nonatomic, copy) NSString *lastPendingApprovalId;
 @property(nonatomic, strong) NSStatusItem *statusItem;
+@property(nonatomic, strong) NSMenuItem *trayStatusMenuItem;
+@property(nonatomic, strong) NSMenuItem *trayClientMenuItem;
+@property(nonatomic, strong) NSMenuItem *trayCopyAddressMenuItem;
 @property(nonatomic, strong) NSMenuItem *hostToggleMenuItem;
+@property(nonatomic, copy) NSString *cachedPrimaryAddress;
 - (void)handleScriptMessage:(WKScriptMessage *)message;
 - (void)teardown;
 @end
@@ -138,8 +142,13 @@ static PLRustMacShell *gActiveRustMacShell = nil;
 
     NSMenuItem *appItem = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"PiuLink"];
-    [appMenu addItemWithTitle:@"最小化" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
-    [appMenu addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
+    NSMenuItem *aboutItem = [appMenu addItemWithTitle:@"关于 PiuLink" action:@selector(openAboutFromMenu:) keyEquivalent:@""];
+    aboutItem.target = self;
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"隐藏 PiuLink" action:@selector(hide:) keyEquivalent:@"h"];
+    NSMenuItem *hideOthersItem = [appMenu addItemWithTitle:@"隐藏其他" action:@selector(hideOtherApplications:) keyEquivalent:@"h"];
+    hideOthersItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    [appMenu addItemWithTitle:@"全部显示" action:@selector(unhideAllApplications:) keyEquivalent:@""];
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"退出 PiuLink" action:@selector(terminate:) keyEquivalent:@"q"];
     appItem.submenu = appMenu;
@@ -158,7 +167,57 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     editItem.submenu = editMenu;
     [mainMenu addItem:editItem];
 
+    NSMenuItem *windowItem = [[NSMenuItem alloc] initWithTitle:@"窗口" action:nil keyEquivalent:@""];
+    NSMenu *windowMenu = [[NSMenu alloc] initWithTitle:@"窗口"];
+    [windowMenu addItemWithTitle:@"最小化" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [windowMenu addItemWithTitle:@"缩放" action:@selector(performZoom:) keyEquivalent:@""];
+    [windowMenu addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
+    [windowMenu addItem:[NSMenuItem separatorItem]];
+    [windowMenu addItemWithTitle:@"前置全部窗口" action:@selector(arrangeInFront:) keyEquivalent:@""];
+    windowItem.submenu = windowMenu;
+    [mainMenu addItem:windowItem];
+
+    NSMenuItem *helpItem = [[NSMenuItem alloc] initWithTitle:@"帮助" action:nil keyEquivalent:@""];
+    NSMenu *helpMenu = [[NSMenu alloc] initWithTitle:@"帮助"];
+    NSMenuItem *docsItem = [helpMenu addItemWithTitle:@"PiuLink 官网与使用文档" action:@selector(openDocsFromMenu:) keyEquivalent:@""];
+    docsItem.target = self;
+    NSMenuItem *selfCheckItem = [helpMenu addItemWithTitle:@"环境与权限自检" action:@selector(openSelfCheckFromMenu:) keyEquivalent:@""];
+    selfCheckItem.target = self;
+    [helpMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *helpAboutItem = [helpMenu addItemWithTitle:@"关于 PiuLink" action:@selector(openAboutFromMenu:) keyEquivalent:@""];
+    helpAboutItem.target = self;
+    helpItem.submenu = helpMenu;
+    [mainMenu addItem:helpItem];
+
     NSApp.mainMenu = mainMenu;
+    NSApp.windowsMenu = windowMenu;
+    NSApp.helpMenu = helpMenu;
+}
+
+- (void)openAboutFromMenu:(id)sender {
+    (void)sender;
+    if (self.tornDown || !self.app) return;
+    [self showMainWindowFromTray:nil];
+    char *r = pl_apple_app_dispatch_mac_json(self.app, "{\"action\":\"about\"}");
+    if (r) pl_apple_app_free_string(r);
+    [self pushRustState];
+}
+
+- (void)openDocsFromMenu:(id)sender {
+    (void)sender;
+    [self openValidatedURLString:@"https://blog.atipiu.org/piulink/" allowedSchemes:@[@"https"]];
+}
+
+- (void)openSelfCheckFromMenu:(id)sender {
+    (void)sender;
+    if (self.tornDown || !self.app) return;
+    [self showMainWindowFromTray:nil];
+    char *r = pl_apple_app_dispatch_mac_json(self.app, "{\"action\":\"host-settings-cmd\",\"cmd\":\"recheck-permissions\"}");
+    if (r) pl_apple_app_free_string(r);
+    [self pushRustState];
+    if (self.webView && self.committed) {
+        [self.webView evaluateJavaScript:@"if (typeof localModal !== 'undefined') { localModal = 'self-check'; if (typeof modal === 'function') modal(); }" completionHandler:nil];
+    }
 }
 
 - (void)syncSystemAccessibilityToRust {
@@ -219,9 +278,38 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     [self syncWindowAppearanceFromStateDict:stateDict];
     if ([stateDict isKindOfClass:[NSDictionary class]]) {
         NSDictionary *hostSettings = stateDict[@"hostSettings"];
-        if ([hostSettings isKindOfClass:[NSDictionary class]] && self.hostToggleMenuItem) {
+        if ([hostSettings isKindOfClass:[NSDictionary class]]) {
             BOOL running = [hostSettings[@"running"] boolValue];
-            self.hostToggleMenuItem.title = running ? @"停止本机共享服务" : @"启动本机共享服务";
+            NSArray *addrs = [hostSettings[@"addresses"] isKindOfClass:[NSArray class]] ? hostSettings[@"addresses"] : nil;
+            NSString *primaryAddr = (addrs.count > 0 && [addrs.firstObject isKindOfClass:[NSString class]])
+                ? addrs.firstObject
+                : [NSString stringWithFormat:@"127.0.0.1:%@", hostSettings[@"port"] ?: @48989];
+            self.cachedPrimaryAddress = primaryAddr;
+            if (self.trayStatusMenuItem) {
+                self.trayStatusMenuItem.title = running
+                    ? [NSString stringWithFormat:@"主机运行中 · %@", primaryAddr]
+                    : @"主机已暂停";
+            }
+            if (self.trayClientMenuItem) {
+                NSString *peer = [hostSettings[@"activeSessionPeer"] isKindOfClass:[NSString class]]
+                    ? hostSettings[@"activeSessionPeer"]
+                    : nil;
+                NSInteger streamCount = [hostSettings[@"activeStreamCount"] integerValue];
+                if (peer.length > 0) {
+                    self.trayClientMenuItem.title = [NSString stringWithFormat:@"当前连接：%@", peer];
+                } else if (streamCount > 0) {
+                    self.trayClientMenuItem.title = [NSString stringWithFormat:@"当前连接：%ld 台设备", (long)streamCount];
+                } else {
+                    self.trayClientMenuItem.title = @"当前连接：空闲（0 台在线）";
+                }
+            }
+            if (self.trayCopyAddressMenuItem) {
+                self.trayCopyAddressMenuItem.title = [NSString stringWithFormat:@"复制本机地址 (%@)", primaryAddr];
+                self.trayCopyAddressMenuItem.enabled = (primaryAddr.length > 0);
+            }
+            if (self.hostToggleMenuItem) {
+                self.hostToggleMenuItem.title = running ? @"停止本机共享服务" : @"启动本机共享服务";
+            }
         }
         NSDictionary *hostSummary = stateDict[@"hostSummary"];
         NSString *approvalId = ([hostSummary isKindOfClass:[NSDictionary class]] &&
@@ -287,6 +375,9 @@ static PLRustMacShell *gActiveRustMacShell = nil;
         [NSStatusBar.systemStatusBar removeStatusItem:self.statusItem];
         self.statusItem = nil;
     }
+    self.trayStatusMenuItem = nil;
+    self.trayClientMenuItem = nil;
+    self.trayCopyAddressMenuItem = nil;
     self.hostToggleMenuItem = nil;
     [self closePermissionGuide];
     [NSNotificationCenter.defaultCenter removeObserver:self];
@@ -443,16 +534,28 @@ static PLRustMacShell *gActiveRustMacShell = nil;
         }
     }
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"PiuLink"];
-    [menu addItemWithTitle:@"打开 PiuLink 主界面" action:@selector(showMainWindowFromTray:) keyEquivalent:@""];
+    menu.autoenablesItems = NO;
+    self.trayStatusMenuItem = [menu addItemWithTitle:@"主机状态：检查中…" action:nil keyEquivalent:@""];
+    self.trayStatusMenuItem.enabled = NO;
+    self.trayClientMenuItem = [menu addItemWithTitle:@"当前连接：空闲（0 台在线）" action:nil keyEquivalent:@""];
+    self.trayClientMenuItem.enabled = NO;
+    self.trayCopyAddressMenuItem = [menu addItemWithTitle:@"复制本机局域网地址" action:@selector(copyPrimaryAddressFromTray:) keyEquivalent:@""];
+    self.trayCopyAddressMenuItem.target = self;
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *openItem = [menu addItemWithTitle:@"打开 PiuLink 主界面" action:@selector(showMainWindowFromTray:) keyEquivalent:@""];
+    openItem.target = self;
     self.hostToggleMenuItem = [menu addItemWithTitle:@"切换本机共享服务" action:@selector(toggleHostFromTray:) keyEquivalent:@""];
+    self.hostToggleMenuItem.target = self;
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"退出 PiuLink" action:@selector(terminate:) keyEquivalent:@"q"];
-    for (NSMenuItem *item in menu.itemArray) {
-        if (item.action == @selector(showMainWindowFromTray:) || item.action == @selector(toggleHostFromTray:)) {
-            item.target = self;
-        }
-    }
     self.statusItem.menu = menu;
+}
+
+- (void)copyPrimaryAddressFromTray:(id)sender {
+    (void)sender;
+    if (self.cachedPrimaryAddress.length > 0) {
+        [self copyTextToPasteboard:self.cachedPrimaryAddress];
+    }
 }
 
 - (void)toggleHostFromTray:(id)sender {
@@ -904,7 +1007,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
                 [self.window miniaturize:nil];
             } else if ([act isEqualToString:@"maximize"]) {
                 [self.window zoom:nil];
-            } else if ([act isEqualToString:@"host-invite-copy"] || [act isEqualToString:@"copy-logs"]) {
+            } else if ([act isEqualToString:@"host-invite-copy"] || [act isEqualToString:@"host-copy-address"] || [act isEqualToString:@"copy-logs"]) {
                 char *stateRaw = pl_apple_app_state_json(self.app);
                 if (stateRaw) {
                     NSString *stateStr = [NSString stringWithUTF8String:stateRaw];
@@ -913,6 +1016,13 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
                     if ([act isEqualToString:@"host-invite-copy"]) {
                         NSDictionary *hs = [st[@"hostSettings"] isKindOfClass:NSDictionary.class] ? st[@"hostSettings"] : nil;
                         [self copyTextToPasteboard:hs[@"inviteLink"]];
+                    } else if ([act isEqualToString:@"host-copy-address"]) {
+                        NSDictionary *hs = [st[@"hostSettings"] isKindOfClass:NSDictionary.class] ? st[@"hostSettings"] : nil;
+                        NSArray *addrs = [hs[@"addresses"] isKindOfClass:NSArray.class] ? hs[@"addresses"] : nil;
+                        NSString *primary = (addrs.count > 0 && [addrs.firstObject isKindOfClass:NSString.class])
+                            ? addrs.firstObject
+                            : [NSString stringWithFormat:@"127.0.0.1:%@", hs[@"port"] ?: @48989];
+                        [self copyTextToPasteboard:primary];
                     } else {
                         [self copyTextToPasteboard:st[@"logsText"]];
                     }

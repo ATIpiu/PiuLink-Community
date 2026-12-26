@@ -1,13 +1,18 @@
 use std::{
     env,
-    ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString},
+    ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString},
     fs,
     io::Write,
     mem::transmute,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    ptr::null,
-    sync::OnceLock,
+    ptr::{null, null_mut},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -37,10 +42,19 @@ struct LibX11Test {
     XStringToKeysym: unsafe extern "C" fn(*const c_char) -> c_ulong,
     XKeysymToKeycode: unsafe extern "C" fn(*mut c_void, c_ulong) -> u8,
     XFlush: unsafe extern "C" fn(*mut c_void) -> c_int,
+    XSetErrorHandler:
+        unsafe extern "C" fn(Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>) -> *mut c_void,
     XTestFakeRelativeMotionEvent: unsafe extern "C" fn(*mut c_void, c_int, c_int, c_ulong) -> c_int,
     XTestFakeMotionEvent: unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_ulong) -> c_int,
     XTestFakeButtonEvent: unsafe extern "C" fn(*mut c_void, c_uint, c_int, c_ulong) -> c_int,
     XTestFakeKeyEvent: unsafe extern "C" fn(*mut c_void, c_uint, c_int, c_ulong) -> c_int,
+}
+
+static X11_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "C" fn piulink_x11_error_handler(_dpy: *mut c_void, _ev: *mut c_void) -> c_int {
+    X11_ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+    0
 }
 
 unsafe impl Send for LibX11Test {}
@@ -92,6 +106,7 @@ fn libx11_test() -> Option<&'static LibX11Test> {
             XStringToKeysym: sym!(x11_guard.0, c"XStringToKeysym"),
             XKeysymToKeycode: sym!(x11_guard.0, c"XKeysymToKeycode"),
             XFlush: sym!(x11_guard.0, c"XFlush"),
+            XSetErrorHandler: sym!(x11_guard.0, c"XSetErrorHandler"),
             XTestFakeRelativeMotionEvent: sym!(xtst_guard.0, c"XTestFakeRelativeMotionEvent"),
             XTestFakeMotionEvent: sym!(xtst_guard.0, c"XTestFakeMotionEvent"),
             XTestFakeButtonEvent: sym!(xtst_guard.0, c"XTestFakeButtonEvent"),
@@ -116,20 +131,31 @@ fn map_abs_axis(value: i16, extent: i16, source: u32, frame: u32, scale: f64) ->
 
 /// Pure-Rust XTest input sink using runtime `dlopen("libX11.so.6")` + `dlopen("libXtst.so.6")`.
 /// Replaces both `apps/linux-host/input/x11-input.c` and external `xdotool` spawning.
+/// Includes Wayland lock-state gating and an X11 error circuit breaker so locked Xwayland
+/// sessions never trigger D-Bus `Session creation inhibited` error storms.
 struct DirectXTestInput {
     lib: &'static LibX11Test,
     display: *mut c_void,
     screen: c_int,
     desktop: [u32; 2],
     video: [u32; 2],
+    wayland_mode: bool,
+    last_lock_check: Option<Instant>,
+    cached_locked: bool,
+    warned_blocked: bool,
+    error_streak: u32,
+    muted_until: Option<Instant>,
 }
 
 // `DirectXTestInput` owns its private `Display*` connection and is only accessed via `&mut self`.
 unsafe impl Send for DirectXTestInput {}
 
 impl DirectXTestInput {
-    fn try_open(display_name: &str, video: [u32; 2]) -> Option<Self> {
+    fn try_open(display_name: &str, video: [u32; 2], wayland_mode: bool) -> Option<Self> {
         let lib = libx11_test()?;
+        unsafe {
+            (lib.XSetErrorHandler)(Some(piulink_x11_error_handler));
+        }
         let name_c = if display_name.is_empty() {
             None
         } else {
@@ -150,7 +176,57 @@ impl DirectXTestInput {
             screen,
             desktop,
             video,
+            wayland_mode,
+            last_lock_check: None,
+            cached_locked: false,
+            warned_blocked: false,
+            error_streak: 0,
+            muted_until: None,
         })
+    }
+
+    fn allow_event(&mut self) -> bool {
+        let now = Instant::now();
+        if self.muted_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        if self.wayland_mode {
+            let need_refresh = self
+                .last_lock_check
+                .map_or(true, |prev| now.saturating_duration_since(prev) >= Duration::from_secs(2));
+            if need_refresh {
+                self.cached_locked = super::linux_unlock::is_screen_locked();
+                self.last_lock_check = Some(now);
+            }
+            if self.cached_locked {
+                if !self.warned_blocked {
+                    self.warned_blocked = true;
+                    eprintln!(
+                        "[piulink-linux] Wayland 输入受阻：当前桌面已锁屏，已暂停 XTest 回退以避免 Xwayland/D-Bus 错误风暴（请先解锁主机或授予 RemoteDesktop 权限）"
+                    );
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    fn finish_call(&mut self, errors_before: u64) {
+        let errors_after = X11_ERROR_COUNT.load(Ordering::Relaxed);
+        if errors_after > errors_before {
+            self.error_streak = self.error_streak.saturating_add(1);
+            if self.error_streak >= 3 {
+                self.muted_until = Some(Instant::now() + Duration::from_secs(15));
+                if !self.warned_blocked {
+                    self.warned_blocked = true;
+                    eprintln!(
+                        "[piulink-linux] XTest 输入连续失败，已自动熔断 15 秒以避免 D-Bus/X11 错误刷屏（Wayland 下请授予 RemoteDesktop 权限或配置 /dev/uinput 写权限）"
+                    );
+                }
+            }
+        } else {
+            self.error_streak = 0;
+        }
     }
 }
 
@@ -168,6 +244,10 @@ impl Drop for DirectXTestInput {
 
 impl InputSink for DirectXTestInput {
     fn mouse_move_rel(&mut self, dx: i16, dy: i16) {
+        if !self.allow_event() {
+            return;
+        }
+        let before = X11_ERROR_COUNT.load(Ordering::Relaxed);
         unsafe {
             (self.lib.XTestFakeRelativeMotionEvent)(
                 self.display,
@@ -177,23 +257,29 @@ impl InputSink for DirectXTestInput {
             );
             (self.lib.XFlush)(self.display);
         }
+        self.finish_call(before);
     }
 
     fn mouse_move_abs(&mut self, x: i16, y: i16, ref_w: i16, ref_h: i16) {
-        if ref_w <= 0 || ref_h <= 0 {
+        if ref_w <= 0 || ref_h <= 0 || !self.allow_event() {
             return;
         }
         let scale = (f64::from(self.video[0]) / f64::from(self.desktop[0]))
             .min(f64::from(self.video[1]) / f64::from(self.desktop[1]));
         let abs_x = map_abs_axis(x, ref_w, self.desktop[0], self.video[0], scale) as c_int;
         let abs_y = map_abs_axis(y, ref_h, self.desktop[1], self.video[1], scale) as c_int;
+        let before = X11_ERROR_COUNT.load(Ordering::Relaxed);
         unsafe {
             (self.lib.XTestFakeMotionEvent)(self.display, self.screen, abs_x, abs_y, 0);
             (self.lib.XFlush)(self.display);
         }
+        self.finish_call(before);
     }
 
     fn mouse_button(&mut self, down: bool, button: u8) {
+        if !self.allow_event() {
+            return;
+        }
         let xbtn: c_uint = match button {
             1 => 1,
             2 => 2,
@@ -202,18 +288,21 @@ impl InputSink for DirectXTestInput {
             5 => 9,
             _ => 1,
         };
+        let before = X11_ERROR_COUNT.load(Ordering::Relaxed);
         unsafe {
             (self.lib.XTestFakeButtonEvent)(self.display, xbtn, c_int::from(down), 0);
             (self.lib.XFlush)(self.display);
         }
+        self.finish_call(before);
     }
 
     fn mouse_scroll(&mut self, clicks: i16) {
-        if clicks == 0 {
+        if clicks == 0 || !self.allow_event() {
             return;
         }
         let clamped = clicks.clamp(-64, 64);
         let xbtn: c_uint = if clamped > 0 { 4 } else { 5 };
+        let before = X11_ERROR_COUNT.load(Ordering::Relaxed);
         for _ in 0..clamped.unsigned_abs() {
             unsafe {
                 (self.lib.XTestFakeButtonEvent)(self.display, xbtn, 1, 0);
@@ -223,15 +312,20 @@ impl InputSink for DirectXTestInput {
         unsafe {
             (self.lib.XFlush)(self.display);
         }
+        self.finish_call(before);
     }
 
     fn key_event(&mut self, vk_code: u16, down: bool) {
+        if !self.allow_event() {
+            return;
+        }
         let Some(keysym_name) = super::linux_keysym::vk_to_x11_keysym(vk_code) else {
             return;
         };
         let Ok(name_c) = CString::new(keysym_name) else {
             return;
         };
+        let before = X11_ERROR_COUNT.load(Ordering::Relaxed);
         unsafe {
             let keysym = (self.lib.XStringToKeysym)(name_c.as_ptr());
             if keysym == 0 {
@@ -249,6 +343,7 @@ impl InputSink for DirectXTestInput {
             );
             (self.lib.XFlush)(self.display);
         }
+        self.finish_call(before);
     }
 }
 
@@ -884,6 +979,2150 @@ fn detect_ffmpeg_hw_encoder(ffmpeg: &Path, codec: VideoCodec) -> String {
     }
 }
 
+fn is_wayland_session() -> bool {
+    if env::var("XDG_SESSION_TYPE")
+        .map(|v| v.trim().eq_ignore_ascii_case("wayland"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    env::var("WAYLAND_DISPLAY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn piulink_linux_state_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("piulink-linux").join("state"));
+        }
+    }
+    let home = env::var("HOME").ok()?;
+    let trimmed = home.trim();
+    (!trimmed.is_empty())
+        .then(|| PathBuf::from(trimmed).join(".local/share/piulink-linux/state"))
+}
+
+fn portal_restore_token_path() -> Option<PathBuf> {
+    piulink_linux_state_dir().map(|dir| dir.join("wayland-portal-restore-token"))
+}
+
+fn load_portal_restore_token() -> Option<String> {
+    let path = portal_restore_token_path()?;
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn save_portal_restore_token(token: &str) {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Some(path) = portal_restore_token_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tmp");
+    if let Ok(mut f) = fs::File::create(&tmp) {
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        if f.write_all(trimmed.as_bytes()).is_ok() && f.sync_all().is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn vk_to_evdev_keycode(vk_code: u16) -> Option<i32> {
+    let code = match vk_code {
+        0x08 => 14,  // KEY_BACKSPACE
+        0x09 => 15,  // KEY_TAB
+        0x0D => 28,  // KEY_ENTER
+        0x10 | 0xA0 => 42, // KEY_LEFTSHIFT
+        0xA1 => 54,  // KEY_RIGHTSHIFT
+        0x11 | 0xA2 => 29, // KEY_LEFTCTRL
+        0xA3 => 97,  // KEY_RIGHTCTRL
+        0x12 | 0xA4 => 56, // KEY_LEFTALT
+        0xA5 => 100, // KEY_RIGHTALT
+        0x13 => 119, // KEY_PAUSE
+        0x14 => 58,  // KEY_CAPSLOCK
+        0x1B => 1,   // KEY_ESC
+        0x20 => 57,  // KEY_SPACE
+        0x21 => 104, // KEY_PAGEUP
+        0x22 => 109, // KEY_PAGEDOWN
+        0x23 => 107, // KEY_END
+        0x24 => 102, // KEY_HOME
+        0x25 => 105, // KEY_LEFT
+        0x26 => 103, // KEY_UP
+        0x27 => 106, // KEY_RIGHT
+        0x28 => 108, // KEY_DOWN
+        0x2C => 99,  // KEY_SYSRQ
+        0x2D => 110, // KEY_INSERT
+        0x2E => 111, // KEY_DELETE
+        0x30 => 11,  // KEY_0
+        0x31 => 2,   // KEY_1
+        0x32 => 3,   // KEY_2
+        0x33 => 4,   // KEY_3
+        0x34 => 5,   // KEY_4
+        0x35 => 6,   // KEY_5
+        0x36 => 7,   // KEY_6
+        0x37 => 8,   // KEY_7
+        0x38 => 9,   // KEY_8
+        0x39 => 10,  // KEY_9
+        0x41 => 30,  // KEY_A
+        0x42 => 48,  // KEY_B
+        0x43 => 46,  // KEY_C
+        0x44 => 32,  // KEY_D
+        0x45 => 18,  // KEY_E
+        0x46 => 33,  // KEY_F
+        0x47 => 34,  // KEY_G
+        0x48 => 35,  // KEY_H
+        0x49 => 23,  // KEY_I
+        0x4A => 36,  // KEY_J
+        0x4B => 37,  // KEY_K
+        0x4C => 38,  // KEY_L
+        0x4D => 50,  // KEY_M
+        0x4E => 49,  // KEY_N
+        0x4F => 24,  // KEY_O
+        0x50 => 25,  // KEY_P
+        0x51 => 16,  // KEY_Q
+        0x52 => 19,  // KEY_R
+        0x53 => 31,  // KEY_S
+        0x54 => 20,  // KEY_T
+        0x55 => 22,  // KEY_U
+        0x56 => 47,  // KEY_V
+        0x57 => 17,  // KEY_W
+        0x58 => 45,  // KEY_X
+        0x59 => 21,  // KEY_Y
+        0x5A => 44,  // KEY_Z
+        0x5B => 125, // KEY_LEFTMETA
+        0x5C => 126, // KEY_RIGHTMETA
+        0x60 => 82,  // KEY_KP0
+        0x61 => 79,  // KEY_KP1
+        0x62 => 80,  // KEY_KP2
+        0x63 => 81,  // KEY_KP3
+        0x64 => 75,  // KEY_KP4
+        0x65 => 76,  // KEY_KP5
+        0x66 => 77,  // KEY_KP6
+        0x67 => 71,  // KEY_KP7
+        0x68 => 72,  // KEY_KP8
+        0x69 => 73,  // KEY_KP9
+        0x6A => 55,  // KEY_KPASTERISK
+        0x6B => 78,  // KEY_KPPLUS
+        0x6D => 74,  // KEY_KPMINUS
+        0x6E => 83,  // KEY_KPDOT
+        0x6F => 98,  // KEY_KPSLASH
+        0x70 => 59,  // KEY_F1
+        0x71 => 60,  // KEY_F2
+        0x72 => 61,  // KEY_F3
+        0x73 => 62,  // KEY_F4
+        0x74 => 63,  // KEY_F5
+        0x75 => 64,  // KEY_F6
+        0x76 => 65,  // KEY_F7
+        0x77 => 66,  // KEY_F8
+        0x78 => 67,  // KEY_F9
+        0x79 => 68,  // KEY_F10
+        0x7A => 87,  // KEY_F11
+        0x7B => 88,  // KEY_F12
+        0x90 => 69,  // KEY_NUMLOCK
+        0x91 => 70,  // KEY_SCROLLLOCK
+        0xBA => 39,  // KEY_SEMICOLON
+        0xBB => 13,  // KEY_EQUAL
+        0xBC => 51,  // KEY_COMMA
+        0xBD => 12,  // KEY_MINUS
+        0xBE => 52,  // KEY_DOT
+        0xBF => 53,  // KEY_SLASH
+        0xC0 => 41,  // KEY_GRAVE
+        0xDB => 26,  // KEY_LEFTBRACE
+        0xDC => 43,  // KEY_BACKSLASH
+        0xDD => 27,  // KEY_RIGHTBRACE
+        0xDE => 40,  // KEY_APOSTROPHE
+        _ => return None,
+    };
+    Some(code)
+}
+
+fn button_to_evdev(button: u8) -> i32 {
+    match button {
+        1 => 0x110, // BTN_LEFT
+        2 => 0x112, // BTN_MIDDLE
+        3 => 0x111, // BTN_RIGHT
+        4 => 0x113, // BTN_SIDE
+        5 => 0x114, // BTN_EXTRA
+        _ => 0x110,
+    }
+}
+
+#[allow(non_snake_case)]
+struct LibSdBus {
+    sd_bus_open_user: unsafe extern "C" fn(*mut *mut c_void) -> c_int,
+    sd_bus_flush_close_unref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    sd_bus_set_method_call_timeout: unsafe extern "C" fn(*mut c_void, u64) -> c_int,
+    sd_bus_get_unique_name: unsafe extern "C" fn(*mut c_void, *mut *const c_char) -> c_int,
+    sd_bus_add_match: unsafe extern "C" fn(
+        *mut c_void,
+        *mut *mut c_void,
+        *const c_char,
+        *const c_void,
+        *mut c_void,
+    ) -> c_int,
+    sd_bus_slot_unref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    sd_bus_message_new_method_call: unsafe extern "C" fn(
+        *mut c_void,
+        *mut *mut c_void,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+    ) -> c_int,
+    sd_bus_message_open_container:
+        unsafe extern "C" fn(*mut c_void, c_char, *const c_char) -> c_int,
+    sd_bus_message_close_container: unsafe extern "C" fn(*mut c_void) -> c_int,
+    sd_bus_message_append_basic:
+        unsafe extern "C" fn(*mut c_void, c_char, *const c_void) -> c_int,
+    sd_bus_message_enter_container:
+        unsafe extern "C" fn(*mut c_void, c_char, *const c_char) -> c_int,
+    sd_bus_message_exit_container: unsafe extern "C" fn(*mut c_void) -> c_int,
+    sd_bus_message_read_basic: unsafe extern "C" fn(*mut c_void, c_char, *mut c_void) -> c_int,
+    sd_bus_message_peek_type:
+        unsafe extern "C" fn(*mut c_void, *mut c_char, *mut *const c_char) -> c_int,
+    sd_bus_message_skip: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
+    sd_bus_message_unref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    sd_bus_call: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        u64,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> c_int,
+    sd_bus_process: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> c_int,
+    sd_bus_wait: unsafe extern "C" fn(*mut c_void, u64) -> c_int,
+    sd_bus_message_is_signal:
+        unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
+    sd_bus_message_get_path: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+}
+
+unsafe impl Send for LibSdBus {}
+unsafe impl Sync for LibSdBus {}
+
+fn libsdbus() -> Option<&'static LibSdBus> {
+    static LIB: OnceLock<Option<LibSdBus>> = OnceLock::new();
+    LIB.get_or_init(|| unsafe {
+        let raw = dlopen(c"libsystemd.so.0".as_ptr(), RTLD_LAZY | RTLD_LOCAL);
+        if raw.is_null() {
+            return None;
+        }
+        macro_rules! sym {
+            ($name:literal) => {{
+                let p = dlsym(raw, $name.as_ptr());
+                if p.is_null() {
+                    let _ = dlclose(raw);
+                    return None;
+                }
+                transmute(p)
+            }};
+        }
+        Some(LibSdBus {
+            sd_bus_open_user: sym!(c"sd_bus_open_user"),
+            sd_bus_flush_close_unref: sym!(c"sd_bus_flush_close_unref"),
+            sd_bus_set_method_call_timeout: sym!(c"sd_bus_set_method_call_timeout"),
+            sd_bus_get_unique_name: sym!(c"sd_bus_get_unique_name"),
+            sd_bus_add_match: sym!(c"sd_bus_add_match"),
+            sd_bus_slot_unref: sym!(c"sd_bus_slot_unref"),
+            sd_bus_message_new_method_call: sym!(c"sd_bus_message_new_method_call"),
+            sd_bus_message_open_container: sym!(c"sd_bus_message_open_container"),
+            sd_bus_message_close_container: sym!(c"sd_bus_message_close_container"),
+            sd_bus_message_append_basic: sym!(c"sd_bus_message_append_basic"),
+            sd_bus_message_enter_container: sym!(c"sd_bus_message_enter_container"),
+            sd_bus_message_exit_container: sym!(c"sd_bus_message_exit_container"),
+            sd_bus_message_read_basic: sym!(c"sd_bus_message_read_basic"),
+            sd_bus_message_peek_type: sym!(c"sd_bus_message_peek_type"),
+            sd_bus_message_skip: sym!(c"sd_bus_message_skip"),
+            sd_bus_message_unref: sym!(c"sd_bus_message_unref"),
+            sd_bus_call: sym!(c"sd_bus_call"),
+            sd_bus_process: sym!(c"sd_bus_process"),
+            sd_bus_wait: sym!(c"sd_bus_wait"),
+            sd_bus_message_is_signal: sym!(c"sd_bus_message_is_signal"),
+            sd_bus_message_get_path: sym!(c"sd_bus_message_get_path"),
+        })
+    })
+    .as_ref()
+}
+
+struct PortalBus {
+    raw: *mut c_void,
+    lib: &'static LibSdBus,
+}
+
+unsafe impl Send for PortalBus {}
+
+impl Drop for PortalBus {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                (self.lib.sd_bus_flush_close_unref)(self.raw);
+            }
+            self.raw = null_mut();
+        }
+    }
+}
+
+struct PortalMsg {
+    raw: *mut c_void,
+    lib: &'static LibSdBus,
+}
+
+impl Drop for PortalMsg {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                (self.lib.sd_bus_message_unref)(self.raw);
+            }
+            self.raw = null_mut();
+        }
+    }
+}
+
+struct PortalSlot {
+    raw: *mut c_void,
+    lib: &'static LibSdBus,
+}
+
+impl Drop for PortalSlot {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                (self.lib.sd_bus_slot_unref)(self.raw);
+            }
+            self.raw = null_mut();
+        }
+    }
+}
+
+const PORTAL_DEST: &CStr = c"org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &CStr = c"/org/freedesktop/portal/desktop";
+const PORTAL_RD_IFACE: &CStr = c"org.freedesktop.portal.RemoteDesktop";
+const PORTAL_SC_IFACE: &CStr = c"org.freedesktop.portal.ScreenCast";
+const PORTAL_REQ_IFACE: &CStr = c"org.freedesktop.portal.Request";
+const PORTAL_CALL_TIMEOUT_USEC: u64 = 5_000_000;
+
+static PORTAL_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_portal_token(prefix: &str) -> String {
+    let seq = PORTAL_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("piulink_{prefix}_{}_{}", std::process::id(), seq)
+}
+
+#[derive(Debug)]
+enum PortalBlockReason {
+    ScreenLocked(String),
+    UserCancelled,
+    Inhibited,
+    ApprovalTimeout,
+    Unavailable(String),
+}
+
+impl PortalBlockReason {
+    fn chinese_log(&self) -> String {
+        match self {
+            Self::ScreenLocked(detail) => format!(
+                "Wayland 录屏受阻：{detail}。正在输出诊断提示画面，请先解锁主机桌面或使用自动解锁功能后重连"
+            ),
+            Self::UserCancelled => {
+                "Wayland 录屏受阻：主机用户取消了屏幕共享授权对话框，正在输出诊断提示画面".into()
+            }
+            Self::Inhibited => {
+                "Wayland 录屏受阻：桌面环境抑制了会话创建（常见于锁屏或 gdm-greeter 界面），请先解锁主机后重试".into()
+            }
+            Self::ApprovalTimeout => {
+                "Wayland 录屏受阻：等待主机确认 Wayland 屏幕共享授权超时（首次连接需在主机桌面点击允许，后续将自动复用持久令牌）".into()
+            }
+            Self::Unavailable(msg) => {
+                format!("Wayland 录屏门户不可用（{msg}），正在输出诊断提示画面")
+            }
+        }
+    }
+
+    fn slate_zh(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::ScreenLocked(_) => (
+                "Linux 桌面已锁定",
+                "请到 Linux 电脑前解锁屏幕，解锁后画面将自动恢复",
+            ),
+            Self::UserCancelled => (
+                "Linux 屏幕共享已取消",
+                "请重新发起连接，并在 Linux 电脑弹窗中点击「允许」",
+            ),
+            Self::Inhibited => (
+                "Linux 桌面暂不可录屏",
+                "当前处于锁屏或登录界面，请解锁 Linux 电脑后重试",
+            ),
+            Self::ApprovalTimeout => (
+                "等待 Linux 屏幕共享授权",
+                "请在 Linux 电脑弹窗中点击「允许」，勾选记住后无需重复授权",
+            ),
+            Self::Unavailable(_) => (
+                "Wayland 录屏门户不可用",
+                "请检查 xdg-desktop-portal 与 PipeWire 服务状态",
+            ),
+        }
+    }
+
+    fn slate_en(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::ScreenLocked(_) => (
+                "PiuLink Linux Wayland",
+                "Desktop Locked - Unlock host to resume Wayland stream",
+            ),
+            Self::UserCancelled => (
+                "PiuLink Linux Wayland",
+                "Wayland ScreenCast cancelled on host",
+            ),
+            Self::Inhibited => (
+                "PiuLink Linux Wayland",
+                "Wayland session inhibited (host locked / gdm-greeter)",
+            ),
+            Self::ApprovalTimeout => (
+                "PiuLink Linux Wayland",
+                "Waiting for Wayland ScreenCast approval on host",
+            ),
+            Self::Unavailable(_) => (
+                "PiuLink Linux Wayland",
+                "Wayland ScreenCast portal unavailable",
+            ),
+        }
+    }
+}
+
+enum PortalVariant<'a> {
+    Str(&'a str),
+    U32(u32),
+    Bool(bool),
+}
+
+fn append_portal_options(
+    lib: &'static LibSdBus,
+    msg: *mut c_void,
+    entries: &[(&str, PortalVariant<'_>)],
+) -> Result<()> {
+    unsafe {
+        if (lib.sd_bus_message_open_container)(msg, b'a' as c_char, c"{sv}".as_ptr()) < 0 {
+            anyhow::bail!("sd_bus_message_open_container a{{sv}} failed");
+        }
+        for (k, v) in entries {
+            let kc = CString::new(*k)?;
+            if (lib.sd_bus_message_open_container)(msg, b'e' as c_char, c"sv".as_ptr()) < 0 {
+                anyhow::bail!("sd_bus_message_open_container dict entry failed");
+            }
+            if (lib.sd_bus_message_append_basic)(msg, b's' as c_char, kc.as_ptr().cast()) < 0 {
+                anyhow::bail!("sd_bus_message_append_basic dict key failed");
+            }
+            match v {
+                PortalVariant::Str(s) => {
+                    let sc = CString::new(*s)?;
+                    if (lib.sd_bus_message_open_container)(msg, b'v' as c_char, c"s".as_ptr()) < 0
+                        || (lib.sd_bus_message_append_basic)(
+                            msg,
+                            b's' as c_char,
+                            sc.as_ptr().cast(),
+                        ) < 0
+                        || (lib.sd_bus_message_close_container)(msg) < 0
+                    {
+                        anyhow::bail!("append variant string failed");
+                    }
+                }
+                PortalVariant::U32(n) => {
+                    let val = *n;
+                    if (lib.sd_bus_message_open_container)(msg, b'v' as c_char, c"u".as_ptr()) < 0
+                        || (lib.sd_bus_message_append_basic)(
+                            msg,
+                            b'u' as c_char,
+                            (&raw const val).cast(),
+                        ) < 0
+                        || (lib.sd_bus_message_close_container)(msg) < 0
+                    {
+                        anyhow::bail!("append variant u32 failed");
+                    }
+                }
+                PortalVariant::Bool(b) => {
+                    let val: c_int = if *b { 1 } else { 0 };
+                    if (lib.sd_bus_message_open_container)(msg, b'v' as c_char, c"b".as_ptr()) < 0
+                        || (lib.sd_bus_message_append_basic)(
+                            msg,
+                            b'b' as c_char,
+                            (&raw const val).cast(),
+                        ) < 0
+                        || (lib.sd_bus_message_close_container)(msg) < 0
+                    {
+                        anyhow::bail!("append variant bool failed");
+                    }
+                }
+            }
+            if (lib.sd_bus_message_close_container)(msg) < 0 {
+                anyhow::bail!("close dict entry failed");
+            }
+        }
+        if (lib.sd_bus_message_close_container)(msg) < 0 {
+            anyhow::bail!("close a{{sv}} failed");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default, Debug)]
+struct PortalResponseData {
+    code: u32,
+    session_handle: Option<String>,
+    restore_token: Option<String>,
+    stream_node_id: Option<u32>,
+    stream_size: Option<[u32; 2]>,
+    devices: Option<u32>,
+}
+
+fn parse_portal_response(lib: &'static LibSdBus, msg: *mut c_void) -> Result<PortalResponseData> {
+    let mut data = PortalResponseData::default();
+    unsafe {
+        let mut code: u32 = 2;
+        if (lib.sd_bus_message_read_basic)(msg, b'u' as c_char, (&raw mut code).cast()) <= 0 {
+            anyhow::bail!("failed to read portal response code");
+        }
+        data.code = code;
+        if (lib.sd_bus_message_enter_container)(msg, b'a' as c_char, c"{sv}".as_ptr()) <= 0 {
+            return Ok(data);
+        }
+        while (lib.sd_bus_message_enter_container)(msg, b'e' as c_char, c"sv".as_ptr()) > 0 {
+            let mut key_ptr: *const c_char = null();
+            if (lib.sd_bus_message_read_basic)(msg, b's' as c_char, (&raw mut key_ptr).cast()) <= 0
+                || key_ptr.is_null()
+            {
+                let _ = (lib.sd_bus_message_exit_container)(msg);
+                break;
+            }
+            let key = CStr::from_ptr(key_ptr).to_string_lossy().into_owned();
+            let mut vtype: c_char = 0;
+            let mut vcontents: *const c_char = null();
+            if (lib.sd_bus_message_peek_type)(msg, &mut vtype, &mut vcontents) <= 0
+                || vcontents.is_null()
+            {
+                let _ = (lib.sd_bus_message_skip)(msg, c"v".as_ptr());
+                let _ = (lib.sd_bus_message_exit_container)(msg);
+                continue;
+            }
+            let sig = CStr::from_ptr(vcontents).to_string_lossy().into_owned();
+            match (key.as_str(), sig.as_str()) {
+                ("session_handle", "s") | ("restore_token", "s") => {
+                    if (lib.sd_bus_message_enter_container)(msg, b'v' as c_char, c"s".as_ptr()) > 0 {
+                        let mut val_ptr: *const c_char = null();
+                        if (lib.sd_bus_message_read_basic)(
+                            msg,
+                            b's' as c_char,
+                            (&raw mut val_ptr).cast(),
+                        ) > 0
+                            && !val_ptr.is_null()
+                        {
+                            let val = CStr::from_ptr(val_ptr).to_string_lossy().into_owned();
+                            if key == "session_handle" {
+                                data.session_handle = Some(val);
+                            } else {
+                                data.restore_token = Some(val);
+                            }
+                        }
+                        let _ = (lib.sd_bus_message_exit_container)(msg);
+                    }
+                }
+                ("devices", "u") => {
+                    if (lib.sd_bus_message_enter_container)(msg, b'v' as c_char, c"u".as_ptr()) > 0 {
+                        let mut val: u32 = 0;
+                        if (lib.sd_bus_message_read_basic)(
+                            msg,
+                            b'u' as c_char,
+                            (&raw mut val).cast(),
+                        ) > 0
+                        {
+                            data.devices = Some(val);
+                        }
+                        let _ = (lib.sd_bus_message_exit_container)(msg);
+                    }
+                }
+                ("streams", "a(ua{sv})") => {
+                    if (lib.sd_bus_message_enter_container)(
+                        msg,
+                        b'v' as c_char,
+                        c"a(ua{sv})".as_ptr(),
+                    ) > 0
+                    {
+                        if (lib.sd_bus_message_enter_container)(
+                            msg,
+                            b'a' as c_char,
+                            c"(ua{sv})".as_ptr(),
+                        ) > 0
+                        {
+                            while (lib.sd_bus_message_enter_container)(
+                                msg,
+                                b'r' as c_char,
+                                c"ua{sv}".as_ptr(),
+                            ) > 0
+                            {
+                                let mut node_id: u32 = 0;
+                                if (lib.sd_bus_message_read_basic)(
+                                    msg,
+                                    b'u' as c_char,
+                                    (&raw mut node_id).cast(),
+                                ) > 0
+                                    && data.stream_node_id.is_none()
+                                {
+                                    data.stream_node_id = Some(node_id);
+                                }
+                                if (lib.sd_bus_message_enter_container)(
+                                    msg,
+                                    b'a' as c_char,
+                                    c"{sv}".as_ptr(),
+                                ) > 0
+                                {
+                                    while (lib.sd_bus_message_enter_container)(
+                                        msg,
+                                        b'e' as c_char,
+                                        c"sv".as_ptr(),
+                                    ) > 0
+                                    {
+                                        let mut sk_ptr: *const c_char = null();
+                                        let read_sk = (lib.sd_bus_message_read_basic)(
+                                            msg,
+                                            b's' as c_char,
+                                            (&raw mut sk_ptr).cast(),
+                                        );
+                                        if read_sk > 0
+                                            && !sk_ptr.is_null()
+                                            && CStr::from_ptr(sk_ptr).to_str() == Ok("size")
+                                        {
+                                            let mut stype: c_char = 0;
+                                            let mut scontents: *const c_char = null();
+                                            if (lib.sd_bus_message_peek_type)(
+                                                msg,
+                                                &mut stype,
+                                                &mut scontents,
+                                            ) > 0
+                                                && !scontents.is_null()
+                                                && CStr::from_ptr(scontents).to_str() == Ok("(ii)")
+                                                && (lib.sd_bus_message_enter_container)(
+                                                    msg,
+                                                    b'v' as c_char,
+                                                    c"(ii)".as_ptr(),
+                                                ) > 0
+                                            {
+                                                if (lib.sd_bus_message_enter_container)(
+                                                    msg,
+                                                    b'r' as c_char,
+                                                    c"ii".as_ptr(),
+                                                ) > 0
+                                                {
+                                                    let mut w: i32 = 0;
+                                                    let mut h: i32 = 0;
+                                                    if (lib.sd_bus_message_read_basic)(
+                                                        msg,
+                                                        b'i' as c_char,
+                                                        (&raw mut w).cast(),
+                                                    ) > 0
+                                                        && (lib.sd_bus_message_read_basic)(
+                                                            msg,
+                                                            b'i' as c_char,
+                                                            (&raw mut h).cast(),
+                                                        ) > 0
+                                                        && w > 0
+                                                        && h > 0
+                                                        && data.stream_size.is_none()
+                                                    {
+                                                        data.stream_size =
+                                                            Some([w as u32, h as u32]);
+                                                    }
+                                                    let _ = (lib.sd_bus_message_exit_container)(msg);
+                                                }
+                                                let _ = (lib.sd_bus_message_exit_container)(msg);
+                                            } else {
+                                                let _ = (lib.sd_bus_message_skip)(msg, c"v".as_ptr());
+                                            }
+                                        } else {
+                                            let _ = (lib.sd_bus_message_skip)(msg, c"v".as_ptr());
+                                        }
+                                        let _ = (lib.sd_bus_message_exit_container)(msg);
+                                    }
+                                    let _ = (lib.sd_bus_message_exit_container)(msg);
+                                }
+                                let _ = (lib.sd_bus_message_exit_container)(msg);
+                            }
+                            let _ = (lib.sd_bus_message_exit_container)(msg);
+                        }
+                        let _ = (lib.sd_bus_message_exit_container)(msg);
+                    }
+                }
+                _ => {
+                    let _ = (lib.sd_bus_message_skip)(msg, c"v".as_ptr());
+                }
+            }
+            let _ = (lib.sd_bus_message_exit_container)(msg);
+        }
+        let _ = (lib.sd_bus_message_exit_container)(msg);
+    }
+    Ok(data)
+}
+
+impl PortalBus {
+    fn open_user() -> Result<Self> {
+        let lib = libsdbus().context("libsystemd.so.0 not available")?;
+        let mut raw = null_mut();
+        let rc = unsafe { (lib.sd_bus_open_user)(&mut raw) };
+        if rc < 0 || raw.is_null() {
+            anyhow::bail!("sd_bus_open_user failed (rc={rc})");
+        }
+        unsafe {
+            (lib.sd_bus_set_method_call_timeout)(raw, PORTAL_CALL_TIMEOUT_USEC);
+        }
+        Ok(Self { raw, lib })
+    }
+
+    fn expected_request_path(&self, handle_token: &str) -> Result<String> {
+        let mut unique_ptr: *const c_char = null();
+        let rc = unsafe { (self.lib.sd_bus_get_unique_name)(self.raw, &mut unique_ptr) };
+        if rc < 0 || unique_ptr.is_null() {
+            anyhow::bail!("sd_bus_get_unique_name failed (rc={rc})");
+        }
+        let unique = unsafe { CStr::from_ptr(unique_ptr) }.to_str()?;
+        let sender = unique.trim_start_matches(':').replace('.', "_");
+        Ok(format!(
+            "/org/freedesktop/portal/desktop/request/{sender}/{handle_token}"
+        ))
+    }
+
+    fn call_portal_request<F>(
+        &self,
+        iface: &CStr,
+        member: &CStr,
+        handle_token: &str,
+        timeout: Duration,
+        build_args: F,
+    ) -> Result<Option<PortalResponseData>>
+    where
+        F: FnOnce(&'static LibSdBus, *mut c_void) -> Result<()>,
+    {
+        let expected_path = self.expected_request_path(handle_token)?;
+        let rule = CString::new(format!(
+            "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='{expected_path}'"
+        ))?;
+        let mut slot_raw = null_mut();
+        let rc = unsafe {
+            (self.lib.sd_bus_add_match)(self.raw, &mut slot_raw, rule.as_ptr(), null(), null_mut())
+        };
+        if rc < 0 {
+            anyhow::bail!("sd_bus_add_match failed (rc={rc})");
+        }
+        let _slot = PortalSlot {
+            raw: slot_raw,
+            lib: self.lib,
+        };
+
+        let mut call_raw = null_mut();
+        let rc = unsafe {
+            (self.lib.sd_bus_message_new_method_call)(
+                self.raw,
+                &mut call_raw,
+                PORTAL_DEST.as_ptr(),
+                PORTAL_PATH.as_ptr(),
+                iface.as_ptr(),
+                member.as_ptr(),
+            )
+        };
+        if rc < 0 || call_raw.is_null() {
+            anyhow::bail!("sd_bus_message_new_method_call failed (rc={rc})");
+        }
+        let call = PortalMsg {
+            raw: call_raw,
+            lib: self.lib,
+        };
+        build_args(self.lib, call.raw)?;
+
+        let mut reply_raw = null_mut();
+        let rc = unsafe {
+            (self.lib.sd_bus_call)(
+                self.raw,
+                call.raw,
+                PORTAL_CALL_TIMEOUT_USEC,
+                null_mut(),
+                &mut reply_raw,
+            )
+        };
+        if rc < 0 || reply_raw.is_null() {
+            anyhow::bail!("portal method {:?} failed (rc={rc})", member);
+        }
+        let reply = PortalMsg {
+            raw: reply_raw,
+            lib: self.lib,
+        };
+        let mut actual_path_ptr: *const c_char = null();
+        let actual_path = if unsafe {
+            (self.lib.sd_bus_message_read_basic)(
+                reply.raw,
+                b'o' as c_char,
+                (&raw mut actual_path_ptr).cast(),
+            )
+        } > 0
+            && !actual_path_ptr.is_null()
+        {
+            unsafe { CStr::from_ptr(actual_path_ptr) }
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            expected_path
+        };
+
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let mut sig_raw = null_mut();
+            let proc_rc = unsafe { (self.lib.sd_bus_process)(self.raw, &mut sig_raw) };
+            if proc_rc < 0 {
+                anyhow::bail!("sd_bus_process failed (rc={proc_rc})");
+            }
+            if proc_rc == 0 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let wait_us = remaining.as_micros().min(100_000) as u64;
+                if wait_us == 0 {
+                    break;
+                }
+                let wait_rc = unsafe { (self.lib.sd_bus_wait)(self.raw, wait_us) };
+                if wait_rc < 0 {
+                    anyhow::bail!("sd_bus_wait failed (rc={wait_rc})");
+                }
+                continue;
+            }
+            let sig = PortalMsg {
+                raw: sig_raw,
+                lib: self.lib,
+            };
+            if sig.raw.is_null() {
+                continue;
+            }
+            if unsafe {
+                (self.lib.sd_bus_message_is_signal)(
+                    sig.raw,
+                    PORTAL_REQ_IFACE.as_ptr(),
+                    c"Response".as_ptr(),
+                )
+            } == 0
+            {
+                continue;
+            }
+            let path_ptr = unsafe { (self.lib.sd_bus_message_get_path)(sig.raw) };
+            if path_ptr.is_null()
+                || unsafe { CStr::from_ptr(path_ptr) }.to_str() != Ok(actual_path.as_str())
+            {
+                continue;
+            }
+            return Ok(Some(parse_portal_response(self.lib, sig.raw)?));
+        }
+        Ok(None)
+    }
+
+    fn open_pipewire_remote(&self, session_handle: &CStr) -> Result<c_int> {
+        let mut call_raw = null_mut();
+        let rc = unsafe {
+            (self.lib.sd_bus_message_new_method_call)(
+                self.raw,
+                &mut call_raw,
+                PORTAL_DEST.as_ptr(),
+                PORTAL_PATH.as_ptr(),
+                PORTAL_SC_IFACE.as_ptr(),
+                c"OpenPipeWireRemote".as_ptr(),
+            )
+        };
+        if rc < 0 || call_raw.is_null() {
+            anyhow::bail!("OpenPipeWireRemote new_method_call failed (rc={rc})");
+        }
+        let call = PortalMsg {
+            raw: call_raw,
+            lib: self.lib,
+        };
+        unsafe {
+            if (self.lib.sd_bus_message_append_basic)(
+                call.raw,
+                b'o' as c_char,
+                session_handle.as_ptr().cast(),
+            ) < 0
+            {
+                anyhow::bail!("OpenPipeWireRemote append session_handle failed");
+            }
+        }
+        append_portal_options(self.lib, call.raw, &[])?;
+        let mut reply_raw = null_mut();
+        let rc = unsafe {
+            (self.lib.sd_bus_call)(
+                self.raw,
+                call.raw,
+                PORTAL_CALL_TIMEOUT_USEC,
+                null_mut(),
+                &mut reply_raw,
+            )
+        };
+        if rc < 0 || reply_raw.is_null() {
+            anyhow::bail!("OpenPipeWireRemote call failed (rc={rc})");
+        }
+        let reply = PortalMsg {
+            raw: reply_raw,
+            lib: self.lib,
+        };
+        let mut borrowed_fd: c_int = -1;
+        if unsafe {
+            (self.lib.sd_bus_message_read_basic)(
+                reply.raw,
+                b'h' as c_char,
+                (&raw mut borrowed_fd).cast(),
+            )
+        } <= 0
+            || borrowed_fd < 0
+        {
+            anyhow::bail!("OpenPipeWireRemote returned invalid fd");
+        }
+        let dup_fd = unsafe { libc::dup(borrowed_fd) };
+        if dup_fd < 0 {
+            anyhow::bail!("dup(pw_fd) failed");
+        }
+        Ok(dup_fd)
+    }
+
+    fn rd_notify_pointer_motion(&self, session_handle: &CStr, dx: f64, dy: f64) -> Result<()> {
+        let mut call_raw = null_mut();
+        let rc = unsafe {
+            (self.lib.sd_bus_message_new_method_call)(
+                self.raw,
+                &mut call_raw,
+                PORTAL_DEST.as_ptr(),
+                PORTAL_PATH.as_ptr(),
+                PORTAL_RD_IFACE.as_ptr(),
+                c"NotifyPointerMotion".as_ptr(),
+            )
+        };
+        if rc < 0 || call_raw.is_null() {
+            anyhow::bail!("NotifyPointerMotion alloc failed");
+        }
+        let call = PortalMsg {
+            raw: call_raw,
+            lib: self.lib,
+        };
+        unsafe {
+            if (self.lib.sd_bus_message_append_basic)(
+                call.raw,
+                b'o' as c_char,
+                session_handle.as_ptr().cast(),
+            ) < 0
+            {
+                anyhow::bail!("append session_handle failed");
+            }
+        }
+        append_portal_options(self.lib, call.raw, &[])?;
+        unsafe {
+            if (self.lib.sd_bus_message_append_basic)(call.raw, b'd' as c_char, (&raw const dx).cast()) < 0
+                || (self.lib.sd_bus_message_append_basic)(
+                    call.raw,
+                    b'd' as c_char,
+                    (&raw const dy).cast(),
+                ) < 0
+            {
+                anyhow::bail!("append dx/dy failed");
+            }
+            let mut reply = null_mut();
+            let rc = (self.lib.sd_bus_call)(self.raw, call.raw, 500_000, null_mut(), &mut reply);
+            if !reply.is_null() {
+                drop(PortalMsg { raw: reply, lib: self.lib });
+            }
+            if rc < 0 {
+                anyhow::bail!("NotifyPointerMotion failed (rc={rc})");
+            }
+        }
+        Ok(())
+    }
+
+    fn rd_notify_pointer_motion_abs(
+        &self,
+        session_handle: &CStr,
+        stream: u32,
+        x: f64,
+        y: f64,
+    ) -> Result<()> {
+        let mut call_raw = null_mut();
+        let rc = unsafe {
+            (self.lib.sd_bus_message_new_method_call)(
+                self.raw,
+                &mut call_raw,
+                PORTAL_DEST.as_ptr(),
+                PORTAL_PATH.as_ptr(),
+                PORTAL_RD_IFACE.as_ptr(),
+                c"NotifyPointerMotionAbsolute".as_ptr(),
+            )
+        };
+        if rc < 0 || call_raw.is_null() {
+            anyhow::bail!("NotifyPointerMotionAbsolute alloc failed");
+        }
+        let call = PortalMsg {
+            raw: call_raw,
+            lib: self.lib,
+        };
+        unsafe {
+            if (self.lib.sd_bus_message_append_basic)(
+                call.raw,
+                b'o' as c_char,
+                session_handle.as_ptr().cast(),
+            ) < 0
+            {
+                anyhow::bail!("append session_handle failed");
+            }
+        }
+        append_portal_options(self.lib, call.raw, &[])?;
+        unsafe {
+            if (self.lib.sd_bus_message_append_basic)(
+                call.raw,
+                b'u' as c_char,
+                (&raw const stream).cast(),
+            ) < 0
+                || (self.lib.sd_bus_message_append_basic)(
+                    call.raw,
+                    b'd' as c_char,
+                    (&raw const x).cast(),
+                ) < 0
+                || (self.lib.sd_bus_message_append_basic)(
+                    call.raw,
+                    b'd' as c_char,
+                    (&raw const y).cast(),
+                ) < 0
+            {
+                anyhow::bail!("append abs motion args failed");
+            }
+            let mut reply = null_mut();
+            let rc = (self.lib.sd_bus_call)(self.raw, call.raw, 500_000, null_mut(), &mut reply);
+            if !reply.is_null() {
+                drop(PortalMsg { raw: reply, lib: self.lib });
+            }
+            if rc < 0 {
+                anyhow::bail!("NotifyPointerMotionAbsolute failed (rc={rc})");
+            }
+        }
+        Ok(())
+    }
+
+    fn rd_notify_pointer_button(
+        &self,
+        session_handle: &CStr,
+        button: i32,
+        state: u32,
+    ) -> Result<()> {
+        let mut call_raw = null_mut();
+        let rc = unsafe {
+            (self.lib.sd_bus_message_new_method_call)(
+                self.raw,
+                &mut call_raw,
+                PORTAL_DEST.as_ptr(),
+                PORTAL_PATH.as_ptr(),
+                PORTAL_RD_IFACE.as_ptr(),
+                c"NotifyPointerButton".as_ptr(),
+            )
+        };
+        if rc < 0 || call_raw.is_null() {
+            anyhow::bail!("NotifyPointerButton alloc failed");
+        }
+        let call = PortalMsg {
+            raw: call_raw,
+            lib: self.lib,
+        };
+        unsafe {
+            if (self.lib.sd_bus_message_append_basic)(
+                call.raw,
+                b'o' as c_char,
+                session_handle.as_ptr().cast(),
+            ) < 0
+            {
+                anyhow::bail!("append session_handle failed");
+            }
+        }
+        append_portal_options(self.lib, call.raw, &[])?;
+        unsafe {
+            if (self.lib.sd_bus_message_append_basic)(
+                call.raw,
+                b'i' as c_char,
+                (&raw const button).cast(),
+            ) < 0
+                || (self.lib.sd_bus_message_append_basic)(
+                    call.raw,
+                    b'u' as c_char,
+                    (&raw const state).cast(),
+                ) < 0
+            {
+                anyhow::bail!("append pointer button args failed");
+            }
+            let mut reply = null_mut();
+            let rc = (self.lib.sd_bus_call)(self.raw, call.raw, 500_000, null_mut(), &mut reply);
+            if !reply.is_null() {
+                drop(PortalMsg { raw: reply, lib: self.lib });
+            }
+            if rc < 0 {
+                anyhow::bail!("NotifyPointerButton failed (rc={rc})");
+            }
+        }
+        Ok(())
+    }
+
+    fn rd_notify_pointer_axis_discrete(
+        &self,
+        session_handle: &CStr,
+        axis: u32,
+        steps: i32,
+    ) -> Result<()> {
+        let mut call_raw = null_mut();
+        let rc = unsafe {
+            (self.lib.sd_bus_message_new_method_call)(
+                self.raw,
+                &mut call_raw,
+                PORTAL_DEST.as_ptr(),
+                PORTAL_PATH.as_ptr(),
+                PORTAL_RD_IFACE.as_ptr(),
+                c"NotifyPointerAxisDiscrete".as_ptr(),
+            )
+        };
+        if rc < 0 || call_raw.is_null() {
+            anyhow::bail!("NotifyPointerAxisDiscrete alloc failed");
+        }
+        let call = PortalMsg {
+            raw: call_raw,
+            lib: self.lib,
+        };
+        unsafe {
+            if (self.lib.sd_bus_message_append_basic)(
+                call.raw,
+                b'o' as c_char,
+                session_handle.as_ptr().cast(),
+            ) < 0
+            {
+                anyhow::bail!("append session_handle failed");
+            }
+        }
+        append_portal_options(self.lib, call.raw, &[])?;
+        unsafe {
+            if (self.lib.sd_bus_message_append_basic)(
+                call.raw,
+                b'u' as c_char,
+                (&raw const axis).cast(),
+            ) < 0
+                || (self.lib.sd_bus_message_append_basic)(
+                    call.raw,
+                    b'i' as c_char,
+                    (&raw const steps).cast(),
+                ) < 0
+            {
+                anyhow::bail!("append axis args failed");
+            }
+            let mut reply = null_mut();
+            let rc = (self.lib.sd_bus_call)(self.raw, call.raw, 500_000, null_mut(), &mut reply);
+            if !reply.is_null() {
+                drop(PortalMsg { raw: reply, lib: self.lib });
+            }
+            if rc < 0 {
+                anyhow::bail!("NotifyPointerAxisDiscrete failed (rc={rc})");
+            }
+        }
+        Ok(())
+    }
+
+    fn rd_notify_keyboard_keycode(
+        &self,
+        session_handle: &CStr,
+        keycode: i32,
+        state: u32,
+    ) -> Result<()> {
+        let mut call_raw = null_mut();
+        let rc = unsafe {
+            (self.lib.sd_bus_message_new_method_call)(
+                self.raw,
+                &mut call_raw,
+                PORTAL_DEST.as_ptr(),
+                PORTAL_PATH.as_ptr(),
+                PORTAL_RD_IFACE.as_ptr(),
+                c"NotifyKeyboardKeycode".as_ptr(),
+            )
+        };
+        if rc < 0 || call_raw.is_null() {
+            anyhow::bail!("NotifyKeyboardKeycode alloc failed");
+        }
+        let call = PortalMsg {
+            raw: call_raw,
+            lib: self.lib,
+        };
+        unsafe {
+            if (self.lib.sd_bus_message_append_basic)(
+                call.raw,
+                b'o' as c_char,
+                session_handle.as_ptr().cast(),
+            ) < 0
+            {
+                anyhow::bail!("append session_handle failed");
+            }
+        }
+        append_portal_options(self.lib, call.raw, &[])?;
+        unsafe {
+            if (self.lib.sd_bus_message_append_basic)(
+                call.raw,
+                b'i' as c_char,
+                (&raw const keycode).cast(),
+            ) < 0
+                || (self.lib.sd_bus_message_append_basic)(
+                    call.raw,
+                    b'u' as c_char,
+                    (&raw const state).cast(),
+                ) < 0
+            {
+                anyhow::bail!("append keycode args failed");
+            }
+            let mut reply = null_mut();
+            let rc = (self.lib.sd_bus_call)(self.raw, call.raw, 500_000, null_mut(), &mut reply);
+            if !reply.is_null() {
+                drop(PortalMsg { raw: reply, lib: self.lib });
+            }
+            if rc < 0 {
+                anyhow::bail!("NotifyKeyboardKeycode failed (rc={rc})");
+            }
+        }
+        Ok(())
+    }
+}
+
+struct WaylandPortalSession {
+    bus: PortalBus,
+    session_handle: CString,
+    stream_node_id: u32,
+    stream_size: [u32; 2],
+    pw_fd: c_int,
+    has_remote_desktop: bool,
+}
+
+impl Drop for WaylandPortalSession {
+    fn drop(&mut self) {
+        if self.pw_fd >= 0 {
+            unsafe {
+                libc::close(self.pw_fd);
+            }
+            self.pw_fd = -1;
+        }
+    }
+}
+
+static ACTIVE_WAYLAND_PORTAL: Mutex<Option<Arc<Mutex<WaylandPortalSession>>>> = Mutex::new(None);
+
+fn open_portal_combined(
+    bus: PortalBus,
+    draw_mouse: bool,
+    restore_token: Option<&str>,
+) -> std::result::Result<WaylandPortalSession, PortalBlockReason> {
+    let h1 = next_portal_token("rd_create");
+    let s1 = next_portal_token("rd_sess");
+    let resp1 = bus
+        .call_portal_request(
+            PORTAL_RD_IFACE,
+            c"CreateSession",
+            &h1,
+            Duration::from_secs(5),
+            |lib, msg| {
+                append_portal_options(
+                    lib,
+                    msg,
+                    &[
+                        ("handle_token", PortalVariant::Str(&h1)),
+                        ("session_handle_token", PortalVariant::Str(&s1)),
+                    ],
+                )
+            },
+        )
+        .map_err(|e| PortalBlockReason::Unavailable(e.to_string()))?
+        .ok_or(PortalBlockReason::ApprovalTimeout)?;
+    match resp1.code {
+        0 => {}
+        1 => return Err(PortalBlockReason::UserCancelled),
+        2 => return Err(PortalBlockReason::Inhibited),
+        other => {
+            return Err(PortalBlockReason::Unavailable(format!(
+                "RemoteDesktop.CreateSession code={other}"
+            )));
+        }
+    }
+    let session_handle_str = resp1
+        .session_handle
+        .ok_or_else(|| PortalBlockReason::Unavailable("missing session_handle".into()))?;
+    let session_handle = CString::new(session_handle_str.as_str())
+        .map_err(|e| PortalBlockReason::Unavailable(e.to_string()))?;
+
+    let h2 = next_portal_token("rd_dev");
+    let resp2 = bus
+        .call_portal_request(
+            PORTAL_RD_IFACE,
+            c"SelectDevices",
+            &h2,
+            Duration::from_secs(5),
+            |lib, msg| {
+                unsafe {
+                    if (lib.sd_bus_message_append_basic)(
+                        msg,
+                        b'o' as c_char,
+                        session_handle.as_ptr().cast(),
+                    ) < 0
+                    {
+                        anyhow::bail!("append session_handle failed");
+                    }
+                }
+                let mut opts = vec![
+                    ("handle_token", PortalVariant::Str(&h2)),
+                    ("types", PortalVariant::U32(3)), // keyboard | pointer
+                    ("persist_mode", PortalVariant::U32(2)),
+                ];
+                if let Some(tok) = restore_token {
+                    opts.push(("restore_token", PortalVariant::Str(tok)));
+                }
+                append_portal_options(lib, msg, &opts)
+            },
+        )
+        .map_err(|e| PortalBlockReason::Unavailable(e.to_string()))?
+        .ok_or(PortalBlockReason::ApprovalTimeout)?;
+    if resp2.code != 0 {
+        return Err(if resp2.code == 1 {
+            PortalBlockReason::UserCancelled
+        } else {
+            PortalBlockReason::Inhibited
+        });
+    }
+
+    let h3 = next_portal_token("sc_src");
+    let cursor_mode = if draw_mouse { 2 } else { 1 };
+    let resp3 = bus
+        .call_portal_request(
+            PORTAL_SC_IFACE,
+            c"SelectSources",
+            &h3,
+            Duration::from_secs(5),
+            |lib, msg| {
+                unsafe {
+                    if (lib.sd_bus_message_append_basic)(
+                        msg,
+                        b'o' as c_char,
+                        session_handle.as_ptr().cast(),
+                    ) < 0
+                    {
+                        anyhow::bail!("append session_handle failed");
+                    }
+                }
+                append_portal_options(
+                    lib,
+                    msg,
+                    &[
+                        ("handle_token", PortalVariant::Str(&h3)),
+                        ("types", PortalVariant::U32(1)), // monitor
+                        ("multiple", PortalVariant::Bool(false)),
+                        ("cursor_mode", PortalVariant::U32(cursor_mode)),
+                        ("persist_mode", PortalVariant::U32(2)),
+                    ],
+                )
+            },
+        )
+        .map_err(|e| PortalBlockReason::Unavailable(e.to_string()))?
+        .ok_or(PortalBlockReason::ApprovalTimeout)?;
+    if resp3.code != 0 {
+        return Err(if resp3.code == 1 {
+            PortalBlockReason::UserCancelled
+        } else {
+            PortalBlockReason::Inhibited
+        });
+    }
+
+    let h4 = next_portal_token("rd_start");
+    let resp4 = bus
+        .call_portal_request(
+            PORTAL_RD_IFACE,
+            c"Start",
+            &h4,
+            Duration::from_secs(15),
+            |lib, msg| {
+                unsafe {
+                    if (lib.sd_bus_message_append_basic)(
+                        msg,
+                        b'o' as c_char,
+                        session_handle.as_ptr().cast(),
+                    ) < 0
+                        || (lib.sd_bus_message_append_basic)(msg, b's' as c_char, c"".as_ptr().cast())
+                            < 0
+                    {
+                        anyhow::bail!("append RemoteDesktop.Start args failed");
+                    }
+                }
+                append_portal_options(lib, msg, &[("handle_token", PortalVariant::Str(&h4))])
+            },
+        )
+        .map_err(|e| PortalBlockReason::Unavailable(e.to_string()))?
+        .ok_or(PortalBlockReason::ApprovalTimeout)?;
+    match resp4.code {
+        0 => {}
+        1 => return Err(PortalBlockReason::UserCancelled),
+        2 => return Err(PortalBlockReason::Inhibited),
+        other => {
+            return Err(PortalBlockReason::Unavailable(format!(
+                "RemoteDesktop.Start code={other}"
+            )));
+        }
+    }
+    if let Some(tok) = resp4.restore_token.as_deref() {
+        save_portal_restore_token(tok);
+    }
+    let stream_node_id = resp4
+        .stream_node_id
+        .ok_or_else(|| PortalBlockReason::Unavailable("portal returned no PipeWire stream".into()))?;
+    let stream_size = resp4.stream_size.unwrap_or([1920, 1080]);
+    let pw_fd = bus
+        .open_pipewire_remote(&session_handle)
+        .map_err(|e| PortalBlockReason::Unavailable(e.to_string()))?;
+    let has_remote_desktop = resp4.devices.unwrap_or(3) != 0;
+    eprintln!(
+        "[piulink-linux] Wayland Portal 会话就绪 (RemoteDesktop={has_remote_desktop}, node_id={stream_node_id}, size={}x{}, restore_token={})",
+        stream_size[0],
+        stream_size[1],
+        resp4.restore_token.is_some()
+    );
+    Ok(WaylandPortalSession {
+        bus,
+        session_handle,
+        stream_node_id,
+        stream_size,
+        pw_fd,
+        has_remote_desktop,
+    })
+}
+
+fn open_portal_screencast_only(
+    bus: PortalBus,
+    draw_mouse: bool,
+    restore_token: Option<&str>,
+) -> std::result::Result<WaylandPortalSession, PortalBlockReason> {
+    let h1 = next_portal_token("sc_create");
+    let s1 = next_portal_token("sc_sess");
+    let resp1 = bus
+        .call_portal_request(
+            PORTAL_SC_IFACE,
+            c"CreateSession",
+            &h1,
+            Duration::from_secs(5),
+            |lib, msg| {
+                append_portal_options(
+                    lib,
+                    msg,
+                    &[
+                        ("handle_token", PortalVariant::Str(&h1)),
+                        ("session_handle_token", PortalVariant::Str(&s1)),
+                    ],
+                )
+            },
+        )
+        .map_err(|e| PortalBlockReason::Unavailable(e.to_string()))?
+        .ok_or(PortalBlockReason::ApprovalTimeout)?;
+    if resp1.code != 0 {
+        return Err(if resp1.code == 1 {
+            PortalBlockReason::UserCancelled
+        } else {
+            PortalBlockReason::Inhibited
+        });
+    }
+    let session_handle_str = resp1
+        .session_handle
+        .ok_or_else(|| PortalBlockReason::Unavailable("missing session_handle".into()))?;
+    let session_handle = CString::new(session_handle_str.as_str())
+        .map_err(|e| PortalBlockReason::Unavailable(e.to_string()))?;
+
+    let h2 = next_portal_token("sc_src");
+    let cursor_mode = if draw_mouse { 2 } else { 1 };
+    let resp2 = bus
+        .call_portal_request(
+            PORTAL_SC_IFACE,
+            c"SelectSources",
+            &h2,
+            Duration::from_secs(5),
+            |lib, msg| {
+                unsafe {
+                    if (lib.sd_bus_message_append_basic)(
+                        msg,
+                        b'o' as c_char,
+                        session_handle.as_ptr().cast(),
+                    ) < 0
+                    {
+                        anyhow::bail!("append session_handle failed");
+                    }
+                }
+                let mut opts = vec![
+                    ("handle_token", PortalVariant::Str(&h2)),
+                    ("types", PortalVariant::U32(1)),
+                    ("multiple", PortalVariant::Bool(false)),
+                    ("cursor_mode", PortalVariant::U32(cursor_mode)),
+                    ("persist_mode", PortalVariant::U32(2)),
+                ];
+                if let Some(tok) = restore_token {
+                    opts.push(("restore_token", PortalVariant::Str(tok)));
+                }
+                append_portal_options(lib, msg, &opts)
+            },
+        )
+        .map_err(|e| PortalBlockReason::Unavailable(e.to_string()))?
+        .ok_or(PortalBlockReason::ApprovalTimeout)?;
+    if resp2.code != 0 {
+        return Err(if resp2.code == 1 {
+            PortalBlockReason::UserCancelled
+        } else {
+            PortalBlockReason::Inhibited
+        });
+    }
+
+    let h3 = next_portal_token("sc_start");
+    let resp3 = bus
+        .call_portal_request(
+            PORTAL_SC_IFACE,
+            c"Start",
+            &h3,
+            Duration::from_secs(15),
+            |lib, msg| {
+                unsafe {
+                    if (lib.sd_bus_message_append_basic)(
+                        msg,
+                        b'o' as c_char,
+                        session_handle.as_ptr().cast(),
+                    ) < 0
+                        || (lib.sd_bus_message_append_basic)(msg, b's' as c_char, c"".as_ptr().cast())
+                            < 0
+                    {
+                        anyhow::bail!("append ScreenCast.Start args failed");
+                    }
+                }
+                append_portal_options(lib, msg, &[("handle_token", PortalVariant::Str(&h3))])
+            },
+        )
+        .map_err(|e| PortalBlockReason::Unavailable(e.to_string()))?
+        .ok_or(PortalBlockReason::ApprovalTimeout)?;
+    if resp3.code != 0 {
+        return Err(if resp3.code == 1 {
+            PortalBlockReason::UserCancelled
+        } else {
+            PortalBlockReason::Inhibited
+        });
+    }
+    if let Some(tok) = resp3.restore_token.as_deref() {
+        save_portal_restore_token(tok);
+    }
+    let stream_node_id = resp3
+        .stream_node_id
+        .ok_or_else(|| PortalBlockReason::Unavailable("portal returned no PipeWire stream".into()))?;
+    let stream_size = resp3.stream_size.unwrap_or([1920, 1080]);
+    let pw_fd = bus
+        .open_pipewire_remote(&session_handle)
+        .map_err(|e| PortalBlockReason::Unavailable(e.to_string()))?;
+    eprintln!(
+        "[piulink-linux] Wayland ScreenCast 会话就绪 (node_id={stream_node_id}, size={}x{})",
+        stream_size[0], stream_size[1]
+    );
+    Ok(WaylandPortalSession {
+        bus,
+        session_handle,
+        stream_node_id,
+        stream_size,
+        pw_fd,
+        has_remote_desktop: false,
+    })
+}
+
+fn open_wayland_portal_session(
+    draw_mouse: bool,
+) -> std::result::Result<Arc<Mutex<WaylandPortalSession>>, PortalBlockReason> {
+    if let Some(summary) = super::linux_unlock::locked_console_summary() {
+        return Err(PortalBlockReason::ScreenLocked(summary));
+    }
+    let restore_token = load_portal_restore_token();
+    let bus = PortalBus::open_user().map_err(|e| PortalBlockReason::Unavailable(e.to_string()))?;
+    let session = match open_portal_combined(bus, draw_mouse, restore_token.as_deref()) {
+        Ok(s) => s,
+        Err(PortalBlockReason::Unavailable(msg)) => {
+            eprintln!("[piulink-linux] RemoteDesktop 门户不可用（{msg}），尝试回退至 ScreenCast 门户");
+            let sc_bus =
+                PortalBus::open_user().map_err(|e| PortalBlockReason::Unavailable(e.to_string()))?;
+            open_portal_screencast_only(sc_bus, draw_mouse, restore_token.as_deref())?
+        }
+        Err(err) => return Err(err),
+    };
+    let shared = Arc::new(Mutex::new(session));
+    if let Ok(mut guard) = ACTIVE_WAYLAND_PORTAL.lock() {
+        *guard = Some(Arc::clone(&shared));
+    }
+    Ok(shared)
+}
+
+struct WaylandPortalInput {
+    session: Arc<Mutex<WaylandPortalSession>>,
+    video: [u32; 2],
+    error_streak: u32,
+    muted_until: Option<Instant>,
+    warned_error: bool,
+}
+
+impl WaylandPortalInput {
+    fn new(session: Arc<Mutex<WaylandPortalSession>>, video: [u32; 2]) -> Self {
+        Self {
+            session,
+            video,
+            error_streak: 0,
+            muted_until: None,
+            warned_error: false,
+        }
+    }
+
+    fn run_portal_op<F>(&mut self, op: F)
+    where
+        F: FnOnce(&WaylandPortalSession) -> Result<()>,
+    {
+        if self.muted_until.is_some_and(|until| Instant::now() < until) {
+            return;
+        }
+        let Ok(guard) = self.session.lock() else {
+            return;
+        };
+        match op(&guard) {
+            Ok(()) => {
+                self.error_streak = 0;
+            }
+            Err(err) => {
+                self.error_streak = self.error_streak.saturating_add(1);
+                if self.error_streak >= 3 {
+                    self.muted_until = Some(Instant::now() + Duration::from_secs(10));
+                    if !self.warned_error {
+                        self.warned_error = true;
+                        eprintln!(
+                            "[piulink-linux] Wayland RemoteDesktop 输入连续失败，已熔断 10 秒: {err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl InputSink for WaylandPortalInput {
+    fn mouse_move_rel(&mut self, dx: i16, dy: i16) {
+        self.run_portal_op(|s| {
+            s.bus
+                .rd_notify_pointer_motion(&s.session_handle, f64::from(dx), f64::from(dy))
+        });
+    }
+
+    fn mouse_move_abs(&mut self, x: i16, y: i16, ref_w: i16, ref_h: i16) {
+        if ref_w <= 0 || ref_h <= 0 {
+            return;
+        }
+        let video = self.video;
+        self.run_portal_op(|s| {
+            let scale = (f64::from(video[0]) / f64::from(s.stream_size[0].max(1)))
+                .min(f64::from(video[1]) / f64::from(s.stream_size[1].max(1)));
+            let abs_x = map_abs_axis(x, ref_w, s.stream_size[0].max(1), video[0], scale);
+            let abs_y = map_abs_axis(y, ref_h, s.stream_size[1].max(1), video[1], scale);
+            s.bus.rd_notify_pointer_motion_abs(
+                &s.session_handle,
+                s.stream_node_id,
+                f64::from(abs_x),
+                f64::from(abs_y),
+            )
+        });
+    }
+
+    fn mouse_button(&mut self, down: bool, button: u8) {
+        let ev_btn = button_to_evdev(button);
+        let state = u32::from(down);
+        self.run_portal_op(|s| {
+            s.bus
+                .rd_notify_pointer_button(&s.session_handle, ev_btn, state)
+        });
+    }
+
+    fn mouse_scroll(&mut self, clicks: i16) {
+        if clicks == 0 {
+            return;
+        }
+        let steps = -i32::from(clicks.clamp(-64, 64));
+        self.run_portal_op(|s| {
+            s.bus
+                .rd_notify_pointer_axis_discrete(&s.session_handle, 0, steps)
+        });
+    }
+
+    fn key_event(&mut self, vk_code: u16, down: bool) {
+        let Some(keycode) = vk_to_evdev_keycode(vk_code) else {
+            return;
+        };
+        let state = u32::from(down);
+        self.run_portal_op(|s| {
+            s.bus
+                .rd_notify_keyboard_keycode(&s.session_handle, keycode, state)
+        });
+    }
+}
+
+#[repr(C)]
+struct UinputInputId {
+    bustype: u16,
+    vendor: u16,
+    product: u16,
+    version: u16,
+}
+
+#[repr(C)]
+struct UinputSetup {
+    id: UinputInputId,
+    name: [c_char; 80],
+    ff_effects_max: u32,
+}
+
+#[repr(C)]
+struct LinuxInputEvent {
+    tv_sec: libc::time_t,
+    tv_usec: libc::suseconds_t,
+    type_: u16,
+    code: u16,
+    value: i32,
+}
+
+const UI_SET_EVBIT: libc::c_ulong = 0x4004_5564;
+const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565;
+const UI_SET_RELBIT: libc::c_ulong = 0x4004_5566;
+const UI_DEV_CREATE: libc::c_ulong = 0x5501;
+const UI_DEV_DESTROY: libc::c_ulong = 0x5502;
+const UI_DEV_SETUP: libc::c_ulong = 0x405c_5503;
+
+struct UinputSink {
+    fd: c_int,
+}
+
+impl UinputSink {
+    fn try_open() -> Option<Self> {
+        let fd = unsafe {
+            libc::open(
+                c"/dev/uinput".as_ptr(),
+                libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        unsafe {
+            let ok = libc::ioctl(fd, UI_SET_EVBIT as _, 0x01 as c_int) >= 0 // EV_KEY
+                && libc::ioctl(fd, UI_SET_EVBIT as _, 0x02 as c_int) >= 0 // EV_REL
+                && libc::ioctl(fd, UI_SET_RELBIT as _, 0x00 as c_int) >= 0 // REL_X
+                && libc::ioctl(fd, UI_SET_RELBIT as _, 0x01 as c_int) >= 0 // REL_Y
+                && libc::ioctl(fd, UI_SET_RELBIT as _, 0x08 as c_int) >= 0; // REL_WHEEL
+            if !ok {
+                libc::close(fd);
+                return None;
+            }
+            for btn in [0x110, 0x111, 0x112, 0x113, 0x114] {
+                let _ = libc::ioctl(fd, UI_SET_KEYBIT as _, btn as c_int);
+            }
+            for key in 1..=248 {
+                let _ = libc::ioctl(fd, UI_SET_KEYBIT as _, key as c_int);
+            }
+            let mut setup = UinputSetup {
+                id: UinputInputId {
+                    bustype: 0x06, // BUS_VIRTUAL
+                    vendor: 0x1234,
+                    product: 0x5678,
+                    version: 1,
+                },
+                name: [0; 80],
+                ff_effects_max: 0,
+            };
+            let label = b"PiuLink Virtual Input";
+            for (dst, &src) in setup.name.iter_mut().zip(label.iter()) {
+                *dst = src as c_char;
+            }
+            if libc::ioctl(fd, UI_DEV_SETUP as _, &setup) < 0
+                || libc::ioctl(fd, UI_DEV_CREATE as _) < 0
+            {
+                libc::close(fd);
+                return None;
+            }
+        }
+        eprintln!("[piulink-linux] 已启用 /dev/uinput 虚拟键鼠输入");
+        Some(Self { fd })
+    }
+
+    fn emit(&self, type_: u16, code: u16, value: i32) {
+        let ev = LinuxInputEvent {
+            tv_sec: 0,
+            tv_usec: 0,
+            type_,
+            code,
+            value,
+        };
+        let syn = LinuxInputEvent {
+            tv_sec: 0,
+            tv_usec: 0,
+            type_: 0,
+            code: 0,
+            value: 0,
+        };
+        unsafe {
+            let _ = libc::write(
+                self.fd,
+                (&raw const ev).cast(),
+                std::mem::size_of::<LinuxInputEvent>(),
+            );
+            let _ = libc::write(
+                self.fd,
+                (&raw const syn).cast(),
+                std::mem::size_of::<LinuxInputEvent>(),
+            );
+        }
+    }
+}
+
+impl Drop for UinputSink {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                let _ = libc::ioctl(self.fd, UI_DEV_DESTROY as _);
+                libc::close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
+
+impl InputSink for UinputSink {
+    fn mouse_move_rel(&mut self, dx: i16, dy: i16) {
+        if dx != 0 {
+            self.emit(0x02, 0x00, i32::from(dx));
+        }
+        if dy != 0 {
+            self.emit(0x02, 0x01, i32::from(dy));
+        }
+    }
+
+    fn mouse_move_abs(&mut self, _x: i16, _y: i16, _ref_w: i16, _ref_h: i16) {}
+
+    fn mouse_button(&mut self, down: bool, button: u8) {
+        self.emit(0x01, button_to_evdev(button) as u16, i32::from(down));
+    }
+
+    fn mouse_scroll(&mut self, clicks: i16) {
+        if clicks != 0 {
+            self.emit(0x02, 0x08, i32::from(clicks.clamp(-64, 64)));
+        }
+    }
+
+    fn key_event(&mut self, vk_code: u16, down: bool) {
+        if let Some(keycode) = vk_to_evdev_keycode(vk_code) {
+            self.emit(0x01, keycode as u16, i32::from(down));
+        }
+    }
+}
+
+fn gst_element_available(element: &str) -> bool {
+    find_in_path("gst-inspect-1.0")
+        .and_then(|bin| {
+            Command::new(bin)
+                .arg(element)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .ok()
+        })
+        .is_some_and(|st| st.success())
+}
+
+fn resolve_gstreamer_encoder_preference(codec: VideoCodec, preferred_enc: &str) -> String {
+    let trimmed = preferred_enc.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+        return trimmed.to_string();
+    }
+    static GST_VA_H264: OnceLock<bool> = OnceLock::new();
+    static GST_VA_H265: OnceLock<bool> = OnceLock::new();
+    match codec {
+        VideoCodec::H264 => {
+            if find_vaapi_render_device().is_some()
+                && *GST_VA_H264.get_or_init(|| gst_element_available("vah264enc"))
+            {
+                return "vah264enc".into();
+            }
+            "x264enc".into()
+        }
+        VideoCodec::Hevc => {
+            if find_vaapi_render_device().is_some()
+                && *GST_VA_H265.get_or_init(|| gst_element_available("vah265enc"))
+            {
+                return "vah265enc".into();
+            }
+            "x265enc".into()
+        }
+    }
+}
+
+fn build_gstreamer_pipewire_args(
+    req: &VideoCaptureRequest,
+    pw_fd: c_int,
+    node_id: u32,
+    preferred_enc: &str,
+) -> Vec<String> {
+    let fps = req.fps.max(1);
+    let gop = (fps / 2).max(15);
+    let bitrate = req.bitrate_kbps.max(500);
+    let enc_choice = resolve_gstreamer_encoder_preference(req.codec, preferred_enc);
+    let use_va = enc_choice.contains("vaapi") || enc_choice == "vah264enc" || enc_choice == "vah265enc";
+    let use_nv = enc_choice.contains("nvenc") || enc_choice == "nvh264enc" || enc_choice == "nvh265enc";
+    let pix_fmt = if use_va { "NV12" } else { "I420" };
+
+    let mut args = vec![
+        "-q".to_string(),
+        "pipewiresrc".into(),
+        format!("fd={pw_fd}"),
+        format!("path={node_id}"),
+        "do-timestamp=true".into(),
+        "keepalive-time=1000".into(),
+        "!".into(),
+        "videoconvert".into(),
+        "!".into(),
+        "videoscale".into(),
+        "!".into(),
+        format!(
+            "video/x-raw,format={pix_fmt},width={},height={},framerate={fps}/1",
+            req.width, req.height
+        ),
+        "!".into(),
+    ];
+
+    match req.codec {
+        VideoCodec::Hevc => {
+            if use_nv {
+                args.extend([
+                    "nvh265enc".into(),
+                    "preset=low-latency-hq".into(),
+                    "zerolatency=true".into(),
+                    format!("bitrate={bitrate}"),
+                    format!("gop-size={gop}"),
+                ]);
+            } else if use_va {
+                args.extend([
+                    "vah265enc".into(),
+                    format!("bitrate={bitrate}"),
+                    "rate-control=cbr".into(),
+                    format!("key-int-max={gop}"),
+                ]);
+            } else {
+                args.extend([
+                    "x265enc".into(),
+                    "tune=zerolatency".into(),
+                    "speed-preset=ultrafast".into(),
+                    format!("bitrate={bitrate}"),
+                    format!("key-int-max={gop}"),
+                ]);
+            }
+            args.extend([
+                "!".into(),
+                "h265parse".into(),
+                "config-interval=-1".into(),
+                "!".into(),
+                "video/x-h265,stream-format=byte-stream,alignment=au".into(),
+            ]);
+        }
+        VideoCodec::H264 => {
+            if use_nv {
+                args.extend([
+                    "nvh264enc".into(),
+                    "preset=low-latency-hq".into(),
+                    "zerolatency=true".into(),
+                    format!("bitrate={bitrate}"),
+                    format!("gop-size={gop}"),
+                ]);
+            } else if use_va {
+                args.extend([
+                    "vah264enc".into(),
+                    format!("bitrate={bitrate}"),
+                    "rate-control=cbr".into(),
+                    format!("key-int-max={gop}"),
+                ]);
+            } else {
+                args.extend([
+                    "x264enc".into(),
+                    "tune=zerolatency".into(),
+                    "speed-preset=ultrafast".into(),
+                    format!("bitrate={bitrate}"),
+                    format!("key-int-max={gop}"),
+                    "bframes=0".into(),
+                    "aud=true".into(),
+                    "byte-stream=true".into(),
+                ]);
+            }
+            args.extend([
+                "!".into(),
+                "h264parse".into(),
+                "config-interval=-1".into(),
+                "!".into(),
+                "video/x-h264,stream-format=byte-stream,alignment=au".into(),
+            ]);
+        }
+    }
+
+    args.extend(["!".into(), "fdsink".into(), "fd=1".into()]);
+    args
+}
+
+fn find_cjk_diagnostic_font() -> Option<String> {
+    static CJK_FONT: OnceLock<Option<String>> = OnceLock::new();
+    CJK_FONT
+        .get_or_init(|| {
+            if let Some(fc_list) = find_in_path("fc-list") {
+                if let Ok(out) = Command::new(fc_list)
+                    .args([":lang=zh", "-f", "%{file}\n"])
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    if out.status.success() {
+                        for line in String::from_utf8_lossy(&out.stdout).lines() {
+                            let path = line.trim();
+                            if !path.is_empty() && Path::new(path).is_file() {
+                                return Some(path.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            const CJK_CANDIDATES: [&str; 6] = [
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            ];
+            CJK_CANDIDATES
+                .into_iter()
+                .find(|p| Path::new(p).is_file())
+                .map(String::from)
+        })
+        .clone()
+}
+
+fn find_latin_diagnostic_font() -> Option<&'static str> {
+    const CANDIDATES: [&str; 3] = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    ];
+    CANDIDATES.into_iter().find(|p| Path::new(p).is_file())
+}
+
+fn escape_drawtext_value(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            ':' => out.push_str("\\:"),
+            '%' => out.push_str("\\%"),
+            '\r' | '\n' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn ffmpeg_has_drawtext(ffmpeg: &Path) -> bool {
+    static HAS_DRAWTEXT: OnceLock<bool> = OnceLock::new();
+    *HAS_DRAWTEXT.get_or_init(|| {
+        Command::new(ffmpeg)
+            .args(["-hide_banner", "-filters"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).contains(" drawtext ")
+            })
+    })
+}
+
+fn spawn_diagnostic_slate_annexb(
+    req: &VideoCaptureRequest,
+    ffmpeg: &str,
+    preferred_enc: &str,
+    title_zh: &str,
+    subtitle_zh: &str,
+    title_en: &str,
+    subtitle_en: &str,
+) -> Result<Child> {
+    let (encoder, muxer) = resolve_ffmpeg_encoder_choice(preferred_enc, req.codec, |codec| {
+        detect_ffmpeg_hw_encoder(Path::new(ffmpeg), codec)
+    })?;
+    let fps = req.fps.clamp(1, 30);
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay"]);
+    if encoder.ends_with("_vaapi") {
+        if let Some(vaapi_dev) = find_vaapi_render_device() {
+            cmd.args(["-vaapi_device", &vaapi_dev]);
+        }
+    }
+    cmd.args([
+        "-re",
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("color=c=#182438:s={}x{}:r={fps}", req.width, req.height),
+    ]);
+    let has_dt = ffmpeg_has_drawtext(Path::new(ffmpeg));
+    let base_vf = if has_dt {
+        if let Some(cjk_font) = find_cjk_diagnostic_font() {
+            let safe_title = escape_drawtext_value(title_zh);
+            let safe_sub = escape_drawtext_value(subtitle_zh);
+            let safe_font = escape_drawtext_value(&cjk_font);
+            format!(
+                "drawbox=x=0:y=0:w=iw:h=8:color=#3b82f6:t=fill,drawtext=fontfile='{safe_font}':text='{safe_title}':fontcolor=white:fontsize=38:x=(w-text_w)/2:y=(h-text_h)/2-30,drawtext=fontfile='{safe_font}':text='{safe_sub}':fontcolor=#cbd5e1:fontsize=22:x=(w-text_w)/2:y=(h-text_h)/2+26"
+            )
+        } else if let Some(latin_font) = find_latin_diagnostic_font() {
+            let safe_title = escape_drawtext_value(title_en);
+            let safe_sub = escape_drawtext_value(subtitle_en);
+            let safe_font = escape_drawtext_value(latin_font);
+            format!(
+                "drawbox=x=0:y=0:w=iw:h=8:color=#3b82f6:t=fill,drawtext=fontfile='{safe_font}':text='{safe_title}':fontcolor=white:fontsize=36:x=(w-text_w)/2:y=(h-text_h)/2-28,drawtext=fontfile='{safe_font}':text='{safe_sub}':fontcolor=#cbd5e1:fontsize=22:x=(w-text_w)/2:y=(h-text_h)/2+24"
+            )
+        } else {
+            "drawbox=x=0:y=0:w=iw:h=12:color=#3b82f6:t=fill,drawbox=x=iw/4:y=ih/2-4:w=iw/2:h=8:color=#64748b:t=fill".to_string()
+        }
+    } else {
+        "drawbox=x=0:y=0:w=iw:h=12:color=#3b82f6:t=fill,drawbox=x=iw/4:y=ih/2-4:w=iw/2:h=8:color=#64748b:t=fill".to_string()
+    };
+    if encoder.ends_with("_vaapi") {
+        cmd.args(["-vf", &format!("{base_vf},format=nv12,hwupload")]);
+    } else {
+        cmd.args(["-vf", &base_vf, "-pix_fmt", "yuv420p"]);
+    }
+    cmd.args(build_ffmpeg_encoder_args(
+        &encoder,
+        req.codec,
+        req.bitrate_kbps.min(4_000),
+        fps,
+    ));
+    cmd.args(["-f", muxer, "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    cmd.spawn()
+        .with_context(|| format!("failed to spawn Wayland diagnostic slate ({ffmpeg})"))
+}
+
 fn build_gstreamer_args(
     req: &VideoCaptureRequest,
     use_testsrc: bool,
@@ -1075,13 +3314,87 @@ impl HostPlatformBackend for LinuxHostBackend {
         let display = env::var("DISPLAY").unwrap_or_else(|_| ":0.0".into());
         let preferred_enc = env::var("PIULINK_ENCODER").unwrap_or_default();
         let capture_source = env::var("PIULINK_CAPTURE_SOURCE").unwrap_or_default();
+        let force_x11grab = capture_source.eq_ignore_ascii_case("x11grab");
         let use_pipewire = capture_source.eq_ignore_ascii_case("pipewire");
         let use_testsrc = capture_source.eq_ignore_ascii_case("testsrc")
             || (!use_pipewire
-                && !capture_source.eq_ignore_ascii_case("x11grab")
+                && !force_x11grab
+                && !is_wayland_session()
                 && env::var("DISPLAY").is_err()
                 && !can_open_x11_display(&display));
         let draw_mouse_bool = matches!(env::var("PIULINK_DRAW_MOUSE").as_deref(), Ok("1"));
+
+        // On Wayland (e.g. Ubuntu 26.10 / GNOME 51 where Xorg is removed and DISPLAY=:0 is
+        // rootless Xwayland), x11grab returns 100% black frames. Prefer xdg-desktop-portal
+        // (RemoteDesktop + ScreenCast with persist_mode=2) -> PipeWire -> GStreamer.
+        if !use_testsrc && !force_x11grab && (is_wayland_session() || use_pipewire) {
+            if let Some(gst) = find_in_path("gst-launch-1.0") {
+                match open_wayland_portal_session(draw_mouse_bool) {
+                    Ok(session_arc) => {
+                        let (inherited_fd, node_id) = {
+                            let guard = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            let dup_fd = unsafe { libc::dup(guard.pw_fd) };
+                            (dup_fd, guard.stream_node_id)
+                        };
+                        if inherited_fd >= 0 {
+                            let args = build_gstreamer_pipewire_args(
+                                req,
+                                inherited_fd,
+                                node_id,
+                                &preferred_enc,
+                            );
+                            let mut cmd = Command::new(&gst);
+                            cmd.args(&args)
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::inherit());
+                            let spawned = cmd.spawn();
+                            unsafe {
+                                libc::close(inherited_fd);
+                            }
+                            match spawned {
+                                Ok(child) => return Ok(child),
+                                Err(err) => {
+                                    eprintln!(
+                                        "[piulink-linux] GStreamer PipeWire 启动失败（{}）: {err}",
+                                        gst.display()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        eprintln!("[piulink-linux] {}", reason.chinese_log());
+                        let ffmpeg = explicit_ffmpeg.unwrap_or_else(resolve_media_helper);
+                        let (zh_title, zh_sub) = reason.slate_zh();
+                        let (en_title, en_sub) = reason.slate_en();
+                        return spawn_diagnostic_slate_annexb(
+                            req,
+                            &ffmpeg,
+                            &preferred_enc,
+                            zh_title,
+                            zh_sub,
+                            en_title,
+                            en_sub,
+                        );
+                    }
+                }
+            } else {
+                eprintln!(
+                    "[piulink-linux] Wayland 录屏需要 gst-launch-1.0 与 pipewiresrc，未检测到 GStreamer，正在输出诊断提示画面"
+                );
+                let ffmpeg = explicit_ffmpeg.unwrap_or_else(resolve_media_helper);
+                return spawn_diagnostic_slate_annexb(
+                    req,
+                    &ffmpeg,
+                    &preferred_enc,
+                    "缺少 Wayland 录屏组件",
+                    "请安装 gstreamer1.0-tools 与 gstreamer1.0-pipewire",
+                    "PiuLink Linux Wayland",
+                    "Missing gst-launch-1.0 / pipewiresrc for Wayland capture",
+                );
+            }
+        }
 
         if (use_pipewire || (explicit_ffmpeg.is_none() && find_in_path("ffmpeg").is_none()))
             && find_in_path("gst-launch-1.0").is_some()
@@ -1205,8 +3518,26 @@ impl HostPlatformBackend for LinuxHostBackend {
     }
 
     fn open_input_sink(&self, video: [u32; 2]) -> Box<dyn InputSink> {
+        let wayland = is_wayland_session();
+        if wayland {
+            if let Ok(guard) = ACTIVE_WAYLAND_PORTAL.lock() {
+                if let Some(session) = guard.as_ref() {
+                    let has_rd = session
+                        .lock()
+                        .map(|s| s.has_remote_desktop)
+                        .unwrap_or(false);
+                    if has_rd {
+                        eprintln!("[piulink-linux] 已启用 Wayland RemoteDesktop Portal 输入注入");
+                        return Box::new(WaylandPortalInput::new(Arc::clone(session), video));
+                    }
+                }
+            }
+            if let Some(uinput) = UinputSink::try_open() {
+                return Box::new(uinput);
+            }
+        }
         let display = env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
-        if let Some(direct) = DirectXTestInput::try_open(&display, video) {
+        if let Some(direct) = DirectXTestInput::try_open(&display, video, wayland) {
             return Box::new(direct);
         }
         Box::new(LinuxXdotoolInput::new(display, video))
@@ -1380,5 +3711,61 @@ mod tests {
         let (hevc, m2) =
             resolve_ffmpeg_encoder_choice("cpu", VideoCodec::Hevc, |_| unreachable!()).unwrap();
         assert_eq!((hevc.as_str(), m2), ("libx265", "hevc"));
+    }
+
+    #[test]
+    fn gstreamer_pipewire_args_include_fd_node_keepalive_and_correct_format() {
+        let req = VideoCaptureRequest {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 12_000,
+            codec: VideoCodec::H264,
+            display_id: None,
+        };
+        let va_args = build_gstreamer_pipewire_args(&req, 7, 42, "vah264enc");
+        assert!(va_args.iter().any(|a| a == "pipewiresrc"), "{va_args:?}");
+        assert!(va_args.iter().any(|a| a == "fd=7"), "{va_args:?}");
+        assert!(va_args.iter().any(|a| a == "path=42"), "{va_args:?}");
+        assert!(va_args.iter().any(|a| a == "keepalive-time=1000"), "{va_args:?}");
+        assert!(
+            va_args.iter().any(|a| a.contains("format=NV12")),
+            "{va_args:?}"
+        );
+        assert!(va_args.iter().any(|a| a == "vah264enc"), "{va_args:?}");
+
+        let sw_args = build_gstreamer_pipewire_args(&req, 9, 99, "x264enc");
+        assert!(sw_args.iter().any(|a| a == "fd=9"), "{sw_args:?}");
+        assert!(sw_args.iter().any(|a| a == "path=99"), "{sw_args:?}");
+        assert!(
+            sw_args.iter().any(|a| a.contains("format=I420")),
+            "{sw_args:?}"
+        );
+        assert!(sw_args.iter().any(|a| a == "x264enc"), "{sw_args:?}");
+    }
+
+    #[test]
+    fn evdev_keycode_and_button_mapping_cover_standard_inputs() {
+        assert_eq!(vk_to_evdev_keycode(0x1B), Some(1)); // ESC
+        assert_eq!(vk_to_evdev_keycode(0x0D), Some(28)); // ENTER
+        assert_eq!(vk_to_evdev_keycode(0x41), Some(30)); // A
+        assert_eq!(vk_to_evdev_keycode(0x20), Some(57)); // SPACE
+        assert_eq!(vk_to_evdev_keycode(0x70), Some(59)); // F1
+        assert_eq!(button_to_evdev(1), 0x110); // BTN_LEFT
+        assert_eq!(button_to_evdev(2), 0x112); // BTN_MIDDLE
+        assert_eq!(button_to_evdev(3), 0x111); // BTN_RIGHT
+    }
+
+    #[test]
+    fn portal_block_reason_produces_chinese_diagnostic_and_slate_subtitle() {
+        let locked = PortalBlockReason::ScreenLocked("会话 2 已锁屏".into());
+        assert!(locked.chinese_log().contains("Wayland 录屏受阻"));
+        assert!(locked.slate_zh().0.contains("已锁定"));
+        assert!(locked.slate_zh().1.contains("解锁"));
+        assert!(locked.slate_en().1.contains("Locked"));
+        assert!(PortalBlockReason::Inhibited.chinese_log().contains("gdm-greeter"));
+        assert!(PortalBlockReason::ApprovalTimeout.chinese_log().contains("授权超时"));
+        assert!(PortalBlockReason::ApprovalTimeout.slate_zh().1.contains("允许"));
+        assert_eq!(escape_drawtext_value("测试:100%'a\\b"), "测试\\:100\\%\\'a\\\\b");
     }
 }

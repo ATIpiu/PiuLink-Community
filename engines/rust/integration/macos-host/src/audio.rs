@@ -205,6 +205,7 @@ impl Audio {
                     };
                     let mut backoff = Duration::from_millis(250);
                     let mut surround_failures = 0u32;
+                    let mut consecutive_failures = 0u32;
                     let mut surround_fallback_silence = false;
                     while active() {
                         let started = Instant::now();
@@ -232,16 +233,24 @@ impl Audio {
                                         continue;
                                     }
                                 }
-                                eprintln!("Stream audio capture interrupted (retrying): {error:#}");
                                 if started.elapsed() >= Duration::from_secs(5) {
                                     backoff = Duration::from_millis(250);
                                     surround_failures = 0;
+                                    consecutive_failures = 0;
+                                }
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                if consecutive_failures <= 3 {
+                                    eprintln!("Stream audio capture interrupted (retrying): {error:#}");
+                                } else if consecutive_failures == 4 {
+                                    eprintln!(
+                                        "Stream audio capture repeatedly unavailable ({error:#}); suppressing further retry logs until recovery"
+                                    );
                                 }
                                 let wake_at = Instant::now() + backoff;
                                 while active() && Instant::now() < wake_at {
                                     thread::sleep(Duration::from_millis(40));
                                 }
-                                backoff = (backoff * 2).min(Duration::from_secs(2));
+                                backoff = (backoff * 2).min(Duration::from_secs(10));
                             }
                         }
                     }

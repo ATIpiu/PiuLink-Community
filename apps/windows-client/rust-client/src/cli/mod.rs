@@ -88,7 +88,8 @@ const HELP: &str = "PiuLink Client CLI for Windows
                                              Toggle or clear per-second stream trace logging
     piulink trace-log [--lines N] [--json]   Show recent per-second stream trace records
     piulink logs [--lines N] [--json]        Show recent local client diagnostic events
-    piulink version [--json]                 Show client CLI version and platform info
+    piulink version | --version | -V [--json]
+                                             Show client CLI version and platform info
     piulink skill <show|status|install>      Inspect or install the AI diagnostic skill
     piulink mcp                              Run built-in read-only diagnostic MCP server over stdio
 
@@ -320,7 +321,7 @@ fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
         ["upload-logs", options @ ..] => {
             return upload_logs(options, json_output);
         }
-        ["version"] => {
+        ["version"] | ["--version"] | ["-V"] => {
             version_cmd(json_output)?;
         }
         ["status"] => {

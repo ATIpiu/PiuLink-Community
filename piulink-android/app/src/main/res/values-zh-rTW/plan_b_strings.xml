@@ -4,7 +4,9 @@
     <string name="settings_filter_display">畫面</string>
     <string name="settings_filter_input">操控</string>
     <string name="settings_filter_audio">音訊</string>
+    <string name="settings_filter_appearance">外觀</string>
     <string name="settings_filter_connect">連線</string>
+    <string name="settings_audio_channels">聲道設定</string>
     <string name="settings_quick_more">更多</string>
     <string name="settings_quick_theme_auto">自動</string>
     <string name="settings_quick_bitrate_auto">自動碼率</string>

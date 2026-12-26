@@ -591,6 +591,7 @@ pub(super) struct State {
     pub(super) zoom_percent: Cell<u16>,
     pub(super) remote_scale_percent: Cell<u16>,
     pub(super) controls: Arc<Controls>,
+    pub(super) host_name: Option<String>,
     pub(super) chrome: RefCell<Option<std::rc::Rc<Chrome>>>,
     pub(super) show_toolbar: Cell<bool>,
     pub(super) show_guide: Cell<bool>,
@@ -946,6 +947,12 @@ pub(super) fn new_state(
         zoom_percent: Cell::new(100),
         remote_scale_percent: Cell::new(0),
         controls,
+        host_name: config
+            .host_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         chrome: RefCell::new(None),
         show_toolbar: Cell::new(false),
         show_guide: Cell::new(false),

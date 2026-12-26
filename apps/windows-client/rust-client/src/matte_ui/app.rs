@@ -155,9 +155,17 @@ pub(super) fn App() -> Element {
     let approval_pending = s.local_host.approval_id.is_some();
     let needs_check_attention =
         !s.error.is_empty() || (s.local_host.installed && !s.local_host.ready);
+    let check_btn_class = if needs_check_attention {
+        "v6-check-btn needs-review"
+    } else if !s.local_host.installed {
+        "v6-check-btn is-muted"
+    } else {
+        "v6-check-btn"
+    };
     drop(s);
 
     rsx! {
+        document::Title { "PiuLink" }
         style { "{*FULL_MATTE_CSS}" }
         div {
             id: "piulink-demo",
@@ -348,7 +356,7 @@ pub(super) fn App() -> Element {
                                 }
                                 button {
                                     r#type: "button",
-                                    class: if needs_check_attention { "v6-check-btn needs-review" } else { "v6-check-btn" },
+                                    class: "{check_btn_class}",
                                     "data-act": "nav-check",
                                     "aria-label": "设备自查",
                                     onclick: move |_| {
@@ -435,22 +443,26 @@ pub(super) fn App() -> Element {
                         }
                         HomeFooterBar { state }
                         div { class: "p-home-skill-hint",
-                            span { "遇到问题了？直接打开内置 AI 排障（优先复用本机 Codex / Claude / CC-Switch / 本地模型）或导出诊断 Skill" }
+                            span { "遇到问题？打开智能排障或导出诊断包" }
                             button {
                                 r#type: "button",
                                 class: "p-home-skill-link",
-                                title: "打开 PiuLink 内置本机 AI 排障助手",
+                                title: "打开 PiuLink 内置智能排障助手",
                                 onclick: move |_| open_ai_assist_drawer(state),
-                                "打开 AI 排障"
+                                "打开智能排障"
                             }
                             button {
                                 r#type: "button",
                                 class: "p-home-skill-link",
-                                title: "导出便携式 AI 诊断 Skill 包 (piulink-diagnose-skill.zip)",
+                                title: "导出便携式诊断包 (piulink-diagnose-skill.zip)",
                                 onclick: move |_| trigger_export_skill(state),
-                                "导出诊断 Skill"
+                                "导出诊断包"
                             }
                         }
+                    }
+
+                    if menu_open && !modal_open {
+                        ContextMenu { state }
                     }
 
                     if modal_open {
@@ -459,10 +471,6 @@ pub(super) fn App() -> Element {
 
                     if approval_pending {
                         HostApprovalModal { state }
-                    }
-
-                    if menu_open {
-                        ContextMenu { state }
                     }
 
                     if ai_drawer_open {

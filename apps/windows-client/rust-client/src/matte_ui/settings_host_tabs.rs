@@ -794,7 +794,7 @@ pub(super) fn render_host_files_service_sections(mut state: Signal<MatteUiState>
             div { class: "sec-card",
                 div { class: "v6-card-rows",
                     div { class: "v6-field-block",
-                        label { class: "p-form-field", "自定义收件目录 (file_inbox)" }
+                        label { class: "p-form-field", "自定义收件目录" }
                         div { class: "p-inline-actions", style: "margin-top: 0;",
                             input {
                                 class: "p-field",

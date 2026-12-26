@@ -64,6 +64,7 @@ After=graphical-session.target pipewire-pulse.service
 Type=simple
 ExecStartPre=-/usr/bin/piulink-linux-host repair-desktop
 ExecStart=/usr/bin/piulink-linux-host run
+KillMode=control-group
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
@@ -110,6 +111,9 @@ def build_via_rust_suite(bin_dir: Path, out_dir: Path, version: str, arch: str, 
     ]
     if licenses and licenses.is_dir():
         cmd.extend(["--licenses", str(licenses)])
+    icon_src = ROOT / "assets/brand/exports/google-play/piulink-google-play-512.png"
+    if icon_src.is_file():
+        cmd.extend(["--icon", str(icon_src)])
     subprocess.run(cmd, check=True)
     return True
 

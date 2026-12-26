@@ -104,6 +104,9 @@ struct LibSystemd {
     sd_session_get_seat: unsafe extern "C" fn(*const c_char, *mut *mut c_char) -> c_int,
     sd_session_get_service: unsafe extern "C" fn(*const c_char, *mut *mut c_char) -> c_int,
     sd_session_get_type: unsafe extern "C" fn(*const c_char, *mut *mut c_char) -> c_int,
+    sd_session_get_state: unsafe extern "C" fn(*const c_char, *mut *mut c_char) -> c_int,
+    sd_seat_get_active:
+        unsafe extern "C" fn(*const c_char, *mut *mut c_char, *mut u32) -> c_int,
 }
 
 unsafe impl Send for LibSystemd {}
@@ -164,6 +167,8 @@ fn libsystemd() -> Option<&'static LibSystemd> {
             sd_session_get_seat: sym!(c"sd_session_get_seat"),
             sd_session_get_service: sym!(c"sd_session_get_service"),
             sd_session_get_type: sym!(c"sd_session_get_type"),
+            sd_session_get_state: sym!(c"sd_session_get_state"),
+            sd_seat_get_active: sym!(c"sd_seat_get_active"),
         };
         std::mem::forget(guard);
         Some(lib)
@@ -426,6 +431,57 @@ struct GnomeConsole {
     username: String,
 }
 
+fn seat_active_session_is_greeter(lib: &'static LibSystemd, seat: &str) -> bool {
+    let Ok(seat_c) = CString::new(seat) else {
+        return false;
+    };
+    let mut active_raw = null_mut();
+    let mut active_uid: u32 = u32::MAX;
+    if unsafe { (lib.sd_seat_get_active)(seat_c.as_ptr(), &mut active_raw, &mut active_uid) } < 0
+        || active_raw.is_null()
+    {
+        return false;
+    }
+    let active_id = take_c_string(active_raw);
+    let Ok(active_c) = CString::new(active_id.as_str()) else {
+        return false;
+    };
+    let mut class_raw = null_mut();
+    let class = if unsafe { (lib.sd_session_get_class)(active_c.as_ptr(), &mut class_raw) } >= 0 {
+        take_c_string(class_raw)
+    } else {
+        String::new()
+    };
+    class == "greeter"
+}
+
+pub(crate) fn locked_console_summary() -> Option<String> {
+    if !is_screen_locked() {
+        return None;
+    }
+    if let Some(lib) = libsystemd() {
+        if let Some(id) = current_session_id(lib) {
+            if let Ok(id_c) = CString::new(id.as_str()) {
+                let active = unsafe { (lib.sd_session_is_active)(id_c.as_ptr()) } > 0;
+                let mut seat_raw = null_mut();
+                let seat = if unsafe { (lib.sd_session_get_seat)(id_c.as_ptr(), &mut seat_raw) } >= 0
+                {
+                    take_c_string(seat_raw)
+                } else {
+                    String::new()
+                };
+                if !active && !seat.is_empty() && seat_active_session_is_greeter(lib, &seat) {
+                    return Some(format!(
+                        "会话 {id} 已锁屏且 GDM 已切至登录界面 gdm-greeter（Active=no, LockedHint=yes）"
+                    ));
+                }
+                return Some(format!("会话 {id} 当前处于锁屏状态（LockedHint=yes）"));
+            }
+        }
+    }
+    Some("桌面当前处于锁屏状态".to_string())
+}
+
 fn detect_gnome_locked_console(lib: &'static LibSystemd) -> Option<GnomeConsole> {
     let uid = unsafe { getuid() };
     let euid = unsafe { geteuid() };
@@ -442,9 +498,7 @@ fn detect_gnome_locked_console(lib: &'static LibSystemd) -> Option<GnomeConsole>
     if unsafe { (lib.sd_session_get_uid)(id_c.as_ptr(), &mut owner) } < 0 || owner != uid {
         return None;
     }
-    if unsafe { (lib.sd_session_is_active)(id_c.as_ptr()) } <= 0
-        || unsafe { (lib.sd_session_is_remote)(id_c.as_ptr()) } != 0
-    {
+    if unsafe { (lib.sd_session_is_remote)(id_c.as_ptr()) } != 0 {
         return None;
     }
     let prop = |func: unsafe extern "C" fn(*const c_char, *mut *mut c_char) -> c_int| {
@@ -455,8 +509,23 @@ fn detect_gnome_locked_console(lib: &'static LibSystemd) -> Option<GnomeConsole>
             String::new()
         }
     };
+    let seat = prop(lib.sd_session_get_seat);
+    let is_active = unsafe { (lib.sd_session_is_active)(id_c.as_ptr()) } > 0;
+    if !is_active {
+        let state = prop(lib.sd_session_get_state);
+        if state == "online" && !seat.is_empty() && seat_active_session_is_greeter(lib, &seat) {
+            eprintln!(
+                "[piulink-linux] 检测到会话 {id} 已锁屏且 GDM 已切换至登录界面 gdm-greeter (Active=no, State=online)，继续尝试 GDM 重认证解锁"
+            );
+        } else {
+            eprintln!(
+                "[piulink-linux] 自动解锁跳过：会话 {id} 未处于活动控制台 (Active=no, State={state})"
+            );
+            return None;
+        }
+    }
     if prop(lib.sd_session_get_class) != "user"
-        || prop(lib.sd_session_get_seat).is_empty()
+        || seat.is_empty()
         || !prop(lib.sd_session_get_service).starts_with("gdm-")
     {
         return None;

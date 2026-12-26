@@ -193,7 +193,7 @@ pub(super) fn available_video_codecs(codec_modes: Option<u32>) -> Vec<&'static s
 pub(super) fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
     let (device_key, address) = {
         let st = state.read();
-        let Some(dev) = st.selected_device() else {
+        let Some(dev) = st.settings_target_device() else {
             return;
         };
         (dev.target().to_string(), dev.address.clone())
@@ -277,12 +277,89 @@ pub(super) fn spawn_probe_host_codecs_for(
     });
 }
 
+pub(super) fn local_machine_display_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "本机".to_string())
+}
+
+pub(super) fn is_local_machine_device(device: &crate::commands::Device) -> bool {
+    let addr = device.address.trim();
+    if !addr.is_empty() {
+        let host = addr
+            .strip_prefix('[')
+            .and_then(|s| s.split(']').next())
+            .unwrap_or_else(|| {
+                if addr.matches(':').count() == 1 {
+                    addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr)
+                } else {
+                    addr
+                }
+            });
+        if host.eq_ignore_ascii_case("localhost")
+            || host == "127.0.0.1"
+            || host == "::1"
+            || crate::devices::is_self_host_address(addr)
+        {
+            return true;
+        }
+    }
+    if let Ok(local_name) = std::env::var("COMPUTERNAME") {
+        let local_name = local_name.trim();
+        if !local_name.is_empty()
+            && device.name.trim().eq_ignore_ascii_case(local_name)
+            && (addr.is_empty() || crate::devices::is_self_host_address(addr))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn spawn_probe_devices_reachability(
+    state: Signal<MatteUiState>,
+    targets: Vec<(String, String)>,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let tx = state.read().tx.clone();
+    std::thread::spawn(move || {
+        for (target, address) in targets {
+            let trimmed = address.trim();
+            if trimmed.is_empty() || trimmed.contains("://") {
+                continue;
+            }
+            let tx_item = tx.clone();
+            let addr_owned = trimmed.to_owned();
+            std::thread::spawn(move || {
+                // P2P virtual tunnel addresses (127.x.y.z != 127.0.0.1) would otherwise
+                // connect to the local Host bound on 0.0.0.0:48989 and falsely report online.
+                let is_p2p_virtual_loopback = addr_owned
+                    .split(':')
+                    .next()
+                    .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok())
+                    .is_some_and(|ip| ip.octets()[0] == 127 && ip != std::net::Ipv4Addr::LOCALHOST);
+                let online = if is_p2p_virtual_loopback {
+                    false
+                } else {
+                    crate::native_session::probe_port(&addr_owned, Duration::from_millis(800))
+                        .is_ok()
+                };
+                let _ = tx_item.send(UiEvent::DeviceReachability { target, online });
+            });
+        }
+    });
+}
+
 pub(super) fn persist_draft_settings(mut state: Signal<MatteUiState>) {
     let (dev_id, stgs, disp, prev_entry) = {
         let mut st = state.write();
         let stgs = st.draft_settings.clone();
         let disp = st.draft_display.clone();
-        let id = st.selected_device().and_then(|d| d.id.clone());
+        let id = st.settings_target_device().and_then(|d| d.id.clone());
         let prev_entry = id.as_deref().and_then(|target_id| {
             st.devices
                 .iter()

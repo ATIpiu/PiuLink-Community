@@ -121,7 +121,7 @@ public final class PhoneHostPanel extends ScrollView {
         hostCard.addView(hostHead, matchWrap());
 
         TextView hostTitle = new TextView(activity);
-        hostTitle.setText("本机访问");
+        hostTitle.setText(R.string.nav_phone_host);
         hostTitle.setTextSize(17);
         hostTitle.setTypeface(Typeface.DEFAULT_BOLD);
         hostTitle.setTextColor(color(R.color.piulink_text_primary));

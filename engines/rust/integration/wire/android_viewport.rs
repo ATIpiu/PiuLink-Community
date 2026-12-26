@@ -1,6 +1,6 @@
 use std::{ffi::c_void, mem, ptr};
 
-const MAX_ZOOM: f32 = 6.0;
+const MAX_ZOOM: f32 = 16.0;
 
 #[repr(C)]
 struct Viewport {
@@ -170,8 +170,8 @@ impl Viewport {
         } else {
             self.manual_y
         };
-        self.manual_x = bound(base_x + dx, self.width * self.zoom, self.left, self.right);
-        self.manual_y = bound(base_y + dy, self.height * self.zoom, self.top, self.bottom);
+        self.manual_x = bound_free(base_x + dx, self.width * self.zoom, self.left, self.right);
+        self.manual_y = bound_free(base_y + dy, self.height * self.zoom, self.top, self.bottom);
         self.update();
     }
 
@@ -231,8 +231,13 @@ impl Viewport {
             self.scale = self.zoom;
             let w = self.width * self.scale;
             let h = self.height * self.scale;
-            self.x = bound(self.manual_x, w, self.left, self.right);
-            self.y = bound(self.manual_y, h, self.top, self.bottom);
+            if self.zoom > 1.0 {
+                self.x = bound_free(self.manual_x, w, self.left, self.right);
+                self.y = bound_free(self.manual_y, h, self.top, self.bottom);
+            } else {
+                self.x = bound(self.manual_x, w, self.left, self.right);
+                self.y = bound(self.manual_y, h, self.top, self.bottom);
+            }
         } else if self.keyboard && !self.caret_x.is_finite() {
             // With keep-zoom off, opening the keyboard resets the presentation to
             // a stable full-width view instead of silently preserving the previous
@@ -297,18 +302,15 @@ impl Viewport {
             self.center_caret = false;
         } else {
             self.scale = self.zoom;
-            self.manual_x = bound(
-                self.manual_x,
-                self.width * self.scale,
-                self.left,
-                self.right,
-            );
-            self.manual_y = bound(
-                self.manual_y,
-                self.height * self.scale,
-                self.top,
-                self.bottom,
-            );
+            let w = self.width * self.scale;
+            let h = self.height * self.scale;
+            if self.zoom > 1.0 {
+                self.manual_x = bound_free(self.manual_x, w, self.left, self.right);
+                self.manual_y = bound_free(self.manual_y, h, self.top, self.bottom);
+            } else {
+                self.manual_x = bound(self.manual_x, w, self.left, self.right);
+                self.manual_y = bound(self.manual_y, h, self.top, self.bottom);
+            }
             self.x = self.manual_x;
             self.y = self.manual_y;
         }
@@ -328,6 +330,17 @@ fn bound(offset: f32, size: f32, start: f32, end: f32) -> f32 {
         return (start + end - size) / 2.0;
     }
     (end - size).max(start.min(offset))
+}
+
+fn bound_free(offset: f32, size: f32, start: f32, end: f32) -> f32 {
+    let view_len = end - start;
+    let min_visible = (view_len * 0.25).min(size * 0.5);
+    let min_offset = start + min_visible - size;
+    let max_offset = end - min_visible;
+    if min_offset > max_offset {
+        return (start + end - size) / 2.0;
+    }
+    offset.clamp(min_offset, max_offset)
 }
 
 #[no_mangle]
@@ -491,9 +504,9 @@ mod tests {
         // B298: panning past an edge while keep_keyboard_zoom is active responds immediately on reverse drag.
         v.layout([1200., 800., 0., 0., 1200., 400.], true);
         v.pan(3000., 0.);
-        assert_eq!(0., v.x);
+        assert_eq!(900., v.x);
         v.pan(-10., 0.);
-        assert_eq!(-10., v.x);
+        assert_eq!(890., v.x);
     }
 
     #[test]
@@ -597,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn max_zoom_reaches_six_and_pins_finger_focal_point() {
+    fn max_zoom_reaches_sixteen_and_pins_finger_focal_point() {
         let mut v = Viewport::default();
         v.layout([1000., 600., 0., 0., 1000., 600.], false);
 
@@ -607,8 +620,9 @@ mod tests {
         assert!((anchor_x * v.scale + v.x - anchor_x).abs() < 0.01);
         assert!((anchor_y * v.scale + v.y - anchor_y).abs() < 0.01);
 
-        v.pinch(3.0, anchor_x, anchor_y);
+        v.pinch(8.0, anchor_x, anchor_y);
         assert!((v.scale - MAX_ZOOM).abs() < 0.0001);
+        assert!((v.scale - 16.0).abs() < 0.0001);
         assert!((anchor_x * v.scale + v.x - anchor_x).abs() < 0.01);
         assert!((anchor_y * v.scale + v.y - anchor_y).abs() < 0.01);
 
@@ -629,12 +643,49 @@ mod tests {
         assert!((content_x * v2.scale + v2.x - next_x).abs() < 0.01);
         assert!((content_y * v2.scale + v2.y - next_y).abs() < 0.01);
 
-        // Bounds remain clamped at 6x extremes.
-        v2.pinch(3.0, 20.0, 20.0);
-        assert!((v2.scale - 6.0).abs() < 0.0001);
-        v2.pan(5000.0, 5000.0);
-        assert_eq!((v2.x, v2.y), (0.0, 0.0));
+        // Bounds remain clamped at 16x extremes while allowing letterbox margin up to 75% of view.
+        v2.pinch(8.0, 20.0, 20.0);
+        assert!((v2.scale - 16.0).abs() < 0.0001);
+        v2.pan(99999.0, 99999.0);
+        assert_eq!((v2.x, v2.y), (1000.0 - 250.0, 600.0 - 150.0));
         v2.pan(-99999.0, -99999.0);
-        assert_eq!((v2.x, v2.y), (1000.0 - 6000.0, 600.0 - 3600.0));
+        assert_eq!((v2.x, v2.y), (250.0 - 16000.0, 150.0 - 9600.0));
+    }
+
+    #[test]
+    fn portrait_taskbar_pinch_preserves_black_bar_and_zooms_to_sixteen() {
+        let mut v = Viewport::default();
+        // Portrait phone 1080x2400 with centered 16:9 video 1080x608 (top=-896, bottom=1504).
+        v.layout([1080., 608., 0., -896., 1080., 1504.], false);
+        let anchor_x = 540.0f32;
+        let anchor_y = 580.0f32;
+
+        // Zoom to 2x, 5x, 12x, 16x directly at the bottom taskbar.
+        let targets = [2.0f32, 5.0, 12.0, 16.0];
+        let mut prev_scale = 1.0f32;
+        for target in targets {
+            v.pinch(target / prev_scale, anchor_x, anchor_y);
+            prev_scale = target;
+            assert!((v.scale - target).abs() < 0.001);
+            // The taskbar pixel under fingers stays pinned right at anchor_y (580).
+            assert!((anchor_y * v.scale + v.y - anchor_y).abs() < 0.05);
+            // Bottom black letterbox margin is preserved (not slammed to 1504).
+            let video_bottom = 608.0 * v.scale + v.y;
+            assert!(
+                video_bottom < 1504.0 - 450.0,
+                "at {}x expected preserved bottom black bar, got video_bottom={}",
+                target,
+                video_bottom
+            );
+        }
+        assert!((v.scale - 16.0).abs() < 0.001);
+
+        // User can also pan taskbar upward into mid-screen while preserving bottom black bar.
+        v.pan(0.0, -200.0);
+        assert!(608.0 * v.scale + v.y < 1504.0 - 650.0);
+
+        // Pinching back down to 1x resets cleanly to (0, 0).
+        v.pinch(1.0 / 16.0, anchor_x, anchor_y);
+        assert_eq!((v.scale, v.x, v.y), (1.0, 0.0, 0.0));
     }
 }

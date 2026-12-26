@@ -2941,11 +2941,15 @@ PerformanceOverlayView performanceOverlayView;
 
     private void rebuildBottomShortcuts() {
         if (bottomShortcutBar == null) return;
+        boolean darkBar = UiHelper.isDarkThemeResolved(this);
+        bottomShortcutBar.setBackgroundResource(darkBar
+                ? R.drawable.bg_bottom_shortcut_bar_dark
+                : R.drawable.bg_bottom_shortcut_bar);
         boolean twoRows = layoutPrefs.getBoolean(StreamLayout.TWO_ROWS, false);
         bottomShortcutBar.removeAllViews();
         bottomModifierChips.clear();
 
-        // Single sleek Pearl Mist frosted row: sticky modifiers | shortcuts | custom + controls.
+        // Single sleek row: sticky modifiers | shortcuts | custom + controls.
         android.widget.HorizontalScrollView chipScroll = new android.widget.HorizontalScrollView(this);
         chipScroll.setHorizontalScrollBarEnabled(false);
         chipScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -2965,7 +2969,7 @@ PerformanceOverlayView performanceOverlayView;
         controlRow.addView(capsBtn);
 
         View divider = new View(this);
-        divider.setBackgroundColor(0x1F0F172A);
+        divider.setBackgroundColor(darkBar ? 0x2EFFFFFF : 0x1F0F172A);
         LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
                 Math.max(1, dpToPixels(1)), dpToPixels(18));
         divLp.setMargins(dpToPixels(4), 0, dpToPixels(6), 0);
@@ -3001,7 +3005,7 @@ PerformanceOverlayView performanceOverlayView;
         }
 
         View endDivider = new View(this);
-        endDivider.setBackgroundColor(0x1F0F172A);
+        endDivider.setBackgroundColor(darkBar ? 0x2EFFFFFF : 0x1F0F172A);
         LinearLayout.LayoutParams endDivLp = new LinearLayout.LayoutParams(
                 Math.max(1, dpToPixels(1)), dpToPixels(18));
         endDivLp.setMargins(dpToPixels(4), 0, dpToPixels(6), 0);
@@ -3046,6 +3050,7 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     private android.widget.Button createBottomControlChip(String text, String desc) {
+        boolean darkBar = UiHelper.isDarkThemeResolved(this);
         android.widget.Button btn = new android.widget.Button(this);
         btn.setText(text);
         btn.setContentDescription(desc);
@@ -3053,7 +3058,7 @@ PerformanceOverlayView performanceOverlayView;
         btn.setTextSize(12f);
         btn.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         btn.setLetterSpacing(0f);
-        btn.setTextColor(0xFF1E293B);
+        btn.setTextColor(darkBar ? 0xFFE2E8F0 : 0xFF1E293B);
         btn.setSingleLine(true);
         btn.setMinWidth(0);
         btn.setMinimumWidth(0);
@@ -3064,7 +3069,9 @@ PerformanceOverlayView performanceOverlayView;
         btn.setStateListAnimator(null);
         btn.setElevation(0f);
         btn.setBackgroundTintList(null);
-        btn.setBackgroundResource(R.drawable.bg_bottom_shortcut_key);
+        btn.setBackgroundResource(darkBar
+                ? R.drawable.bg_bottom_shortcut_key_dark
+                : R.drawable.bg_bottom_shortcut_key);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, dpToPixels(30));
         lp.setMarginEnd(dpToPixels(5));
@@ -3084,12 +3091,13 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     private void refreshBottomModifierChips() {
+        int inactiveText = UiHelper.isDarkThemeResolved(this) ? 0xFFE2E8F0 : 0xFF1E293B;
         for (android.widget.Button chip : bottomModifierChips) {
             byte bit = (Byte) chip.getTag();
             boolean active = (bottomStickyModifiers & bit) != 0;
             chip.setSelected(active);
             chip.setBackgroundTintList(active ? android.content.res.ColorStateList.valueOf(0xFF2563EB) : null);
-            chip.setTextColor(active ? android.graphics.Color.WHITE : 0xFF1E293B);
+            chip.setTextColor(active ? android.graphics.Color.WHITE : inactiveText);
         }
     }
 
@@ -3276,7 +3284,8 @@ PerformanceOverlayView performanceOverlayView;
         key.setTextSize((twoRows ? StreamLayout.DOUBLE_FONT : StreamLayout.BAR_FONT).read(layoutPrefs));
         key.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         key.setLetterSpacing(0f);
-        key.setTextColor(0xFF1E293B);
+        boolean darkBar = UiHelper.isDarkThemeResolved(this);
+        key.setTextColor(darkBar ? 0xFFE2E8F0 : 0xFF1E293B);
         key.setSingleLine(true);
         key.setMinWidth(0);
         key.setMinimumWidth(0);
@@ -3287,7 +3296,9 @@ PerformanceOverlayView performanceOverlayView;
         key.setStateListAnimator(null);
         key.setElevation(0f);
         key.setBackgroundTintList(null);
-        key.setBackgroundResource(R.drawable.bg_bottom_shortcut_key);
+        key.setBackgroundResource(darkBar
+                ? R.drawable.bg_bottom_shortcut_key_dark
+                : R.drawable.bg_bottom_shortcut_key);
         key.setOnClickListener(v -> {
             sendTouchChord(configured.getKeyCode(), (byte) (configured.getModifiers() | bottomStickyModifiers));
             clearBottomStickyModifiers();
@@ -3580,7 +3591,7 @@ PerformanceOverlayView performanceOverlayView;
 
     private void installEdgeHandleDrag(View handle, boolean isRight, Runnable onClick) {
         if (handle == null) return;
-        int slop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
+        int slop = Math.max(android.view.ViewConfiguration.get(this).getScaledTouchSlop(), dpToPixels(14));
         handle.setOnTouchListener(new View.OnTouchListener() {
             float downRawY;
             int startTopMargin;
@@ -3703,12 +3714,13 @@ PerformanceOverlayView performanceOverlayView;
         int verticalMargin = clampPixels(Math.round(windowHeight * 0.02f),
                 dpToPixels(6), dpToPixels(24));
 
+        int bottomObstruction = computeEdgeControlBottomObstruction();
         FrameLayout.LayoutParams drawerParams = (FrameLayout.LayoutParams)
                 streamMenuPanel.getLayoutParams();
-        drawerParams.gravity = android.view.Gravity.LEFT | android.view.Gravity.CENTER_VERTICAL;
+        drawerParams.gravity = android.view.Gravity.LEFT | android.view.Gravity.TOP;
         drawerParams.width = drawerWidth;
         drawerParams.topMargin = drawerVerticalMargin;
-        drawerParams.bottomMargin = drawerVerticalMargin;
+        drawerParams.bottomMargin = drawerVerticalMargin + bottomObstruction;
         drawerParams.leftMargin = drawerMargin;
         drawerParams.rightMargin = 0;
         drawerParams.setMarginStart(drawerMargin);
@@ -7187,10 +7199,15 @@ private String hudModeKey(int mode) {
                 : new DecelerateInterpolator();
         if (open) {
             if (shortcutRailOpen) setShortcutRailOpen(false, false);
+            applyResponsiveStreamOverlayLayout();
+            if (performanceOverlayView != null) {
+                performanceOverlayView.setVisibility(View.GONE);
+            }
             updateStreamMenuSettingStates();
             refreshRightDock();
             streamMenuHandle.setVisibility(View.GONE);
             streamMenuPanel.setVisibility(View.VISIBLE);
+            streamMenuPanel.bringToFront();
             streamMenuPanel.setTranslationX(animate ? travel : restingOffset);
             streamMenuPanel.animate().translationX(restingOffset).setDuration(animate ? 220 : 0)
                     .setInterpolator(drawerEase).start();
@@ -7201,6 +7218,9 @@ private String hudModeKey(int mode) {
         }
 
         detachStreamDisplayControls();
+        if (performanceOverlayView != null && hudMode != HUD_MODE_OFF && !isHidingOverlays) {
+            performanceOverlayView.setVisibility(View.VISIBLE);
+        }
         if (streamMenuPanel.hasFocus()) streamView.requestFocus();
         if (animate && streamMenuPanel.getVisibility() == View.VISIBLE) {
             streamMenuPanel.animate().translationX(travel).setDuration(180)
@@ -7222,6 +7242,27 @@ private String hudModeKey(int mode) {
             }
         }
         updateStreamOverlayScrim();
+    }
+
+    private void showFirstTimeStreamOnboarding() {
+        if (television || layoutPrefs == null || isFinishing() || isDestroyed()) return;
+        if (layoutPrefs.getBoolean("stream_onboarding_seen", false)) return;
+        TextView banner = findViewById(R.id.streamOnboardingBanner);
+        if (banner == null) return;
+        layoutPrefs.edit().putBoolean("stream_onboarding_seen", true).apply();
+        Runnable dismiss = () -> {
+            if (banner.getVisibility() != View.VISIBLE) return;
+            banner.animate().alpha(0f).setDuration(180).withEndAction(() -> banner.setVisibility(View.GONE)).start();
+        };
+        banner.setOnClickListener(v -> {
+            banner.removeCallbacks(dismiss);
+            dismiss.run();
+        });
+        banner.setAlpha(0f);
+        banner.setVisibility(View.VISIBLE);
+        banner.bringToFront();
+        banner.animate().alpha(1f).setDuration(220).start();
+        banner.postDelayed(dismiss, 8000L);
     }
 
     /** Plan B non-blocking 2.2s top toast pill for live hot-apply feedback. */
@@ -8857,6 +8898,7 @@ private String hudModeKey(int mode) {
                 }
                 connected = true; syncKeyboardOwner();
                 attachStreamDisplayControls();
+                showFirstTimeStreamOnboarding();
                 final int syncGeneration = displaySwitchGeneration;
                 MonitorSelection.syncSavedSessionDisplay(Game.this,
                         getIntent().getStringExtra(EXTRA_PC_UUID),

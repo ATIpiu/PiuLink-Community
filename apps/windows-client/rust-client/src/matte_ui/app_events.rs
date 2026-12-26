@@ -96,11 +96,20 @@ pub(super) fn handle_ui_event(
                                 }
                             }
                         }
+                        UiEvent::DeviceReachability { target, online } => {
+                            state.write().device_online.insert(target, online);
+                        }
                         UiEvent::DevicesLoaded(res) => match res {
                             Ok(mut devices) => {
                                 let first_target = devices
-                                    .first()
+                                    .iter()
+                                    .find(|d| !is_local_machine_device(d))
+                                    .or_else(|| devices.first())
                                     .map(|d| (d.target().to_owned(), d.name.clone()));
+                                let probe_targets: Vec<(String, String)> = devices
+                                    .iter()
+                                    .map(|d| (d.target().to_owned(), d.address.clone()))
+                                    .collect();
                                 {
                                     let mut s = state.write();
                                     // Preserve any unsaved/discovered devices currently in the list.
@@ -149,6 +158,7 @@ pub(super) fn handle_ui_event(
                                 for (target, address) in placeholder_targets {
                                     spawn_probe_host_codecs_for(state, target, address);
                                 }
+                                spawn_probe_devices_reachability(state, probe_targets);
                                 if !*auto_receiver_attempted {
                                     *auto_receiver_attempted = true;
                                     if let Some((target, name)) = first_target {
@@ -888,13 +898,17 @@ pub(super) fn handle_ui_event(
                                 }
                             }
                             Err(err) => {
-                                let localized = {
+                                let (installed, localized) = {
                                     let mut st = state.write();
                                     let loc = localize_host_error(&err, current_ui_locale(&st));
-                                    st.local_host_error = loc.clone();
-                                    loc
+                                    if st.local_host.installed {
+                                        st.local_host_error = loc.clone();
+                                    }
+                                    (st.local_host.installed, loc)
                                 };
-                                announce(state, localized);
+                                if installed {
+                                    announce(state, localized);
+                                }
                             }
                         },
                         UiEvent::FileStatus(request, msg) => {

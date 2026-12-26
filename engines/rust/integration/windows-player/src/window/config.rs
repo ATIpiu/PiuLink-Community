@@ -44,6 +44,8 @@ pub(super) struct Config {
     pub(super) display_id: Option<String>,
     #[serde(default)]
     pub(super) remote_os: Option<String>,
+    #[serde(default)]
+    pub(super) host_name: Option<String>,
     pub(super) hdr: bool,
     #[serde(default)]
     pub(super) enable_yuv444: bool,

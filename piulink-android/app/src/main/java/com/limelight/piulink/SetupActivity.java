@@ -50,10 +50,35 @@ public final class SetupActivity extends ThemedActivity {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setBackgroundColor(ContextCompat.getColor(SetupActivity.this, R.color.piulink_background));
+
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        float density = dm.density > 0f ? dm.density : 1f;
+        float widthDp = dm.widthPixels / density;
+        boolean wide = widthDp >= 600f;
+
         LinearLayout body = new FormColumn(this, null);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(24), dp(26), dp(24), dp(20));
-        scroll.addView(body, new android.widget.FrameLayout.LayoutParams(-1, -2, android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL));
+        if (wide) {
+            body.setPadding(dp(32), dp(28), dp(32), dp(24));
+            android.graphics.drawable.GradientDrawable cardBg = new android.graphics.drawable.GradientDrawable();
+            cardBg.setCornerRadius(dp(20));
+            cardBg.setColor(ContextCompat.getColor(SetupActivity.this, R.color.piulink_surface));
+            cardBg.setStroke(Math.max(1, dp(1)), ContextCompat.getColor(SetupActivity.this, R.color.piulink_divider));
+            body.setBackground(cardBg);
+        } else {
+            body.setPadding(dp(24), dp(26), dp(24), dp(20));
+        }
+
+        android.widget.FrameLayout wrapper = new android.widget.FrameLayout(this);
+        wrapper.setPadding(wide ? dp(32) : 0, wide ? dp(24) : 0, wide ? dp(32) : 0, wide ? dp(24) : 0);
+        android.widget.FrameLayout.LayoutParams bodyLp = new android.widget.FrameLayout.LayoutParams(
+                wide ? Math.min(dp(560), dm.widthPixels - dp(64)) : android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                wide ? android.view.Gravity.CENTER : (android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL));
+        wrapper.addView(body, bodyLp);
+        scroll.addView(wrapper, new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
         text(body, getString(R.string.setup_progress, step + 1), 14);
         text(body, getString(new int[]{R.string.setup_pc_title, R.string.setup_ts_title,
                 R.string.setup_pair_title}[step]), 28);

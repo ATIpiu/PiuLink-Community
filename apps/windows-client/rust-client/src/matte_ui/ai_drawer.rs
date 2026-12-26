@@ -24,6 +24,7 @@ pub(super) const AI_DRAWER_CSS: &str = r#"
 .p-ai-mini-btn{height:30px;padding:0 9px;border-radius:8px;border:1px solid var(--line, rgba(20,26,38,0.14));background:var(--surface, #fff);color:var(--ink, #141a26);font-size:11.5px;cursor:pointer;white-space:nowrap}
 .p-ai-mini-btn:hover{border-color:#3568eb;color:#3568eb}
 .p-ai-ctx-strip{padding:7px 14px;font-size:11.5px;color:var(--muted, #5d677a);border-bottom:1px solid var(--line, rgba(20,26,38,0.06));display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.p-ai-ctx-path{max-width:100%;min-width:0;overflow-wrap:anywhere;word-break:break-all;font-family:Consolas,monospace;font-size:11px;opacity:0.88}
 .p-ai-auth-box{margin:14px;padding:14px;border-radius:12px;border:1px solid rgba(53,104,235,0.28);background:rgba(53,104,235,0.06);display:flex;flex-direction:column;gap:10px;font-size:12.5px;line-height:1.55}
 .p-ai-auth-box strong{font-size:13.5px}
 .p-ai-auth-box ul{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px}
@@ -342,7 +343,7 @@ pub(super) fn AiAssistDrawer(mut state: Signal<MatteUiState>) -> Element {
                 div { class: "p-ai-ctx-strip",
                     span { "{host_summary} · 活动串流 {active_streams}" }
                     if let Some(b) = &active_backend {
-                        span { title: "{b.subtitle}", "{b.subtitle}" }
+                        span { class: "p-ai-ctx-path", title: "{b.subtitle}", "{b.subtitle}" }
                     }
                 }
 

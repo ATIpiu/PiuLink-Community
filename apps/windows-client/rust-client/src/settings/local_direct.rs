@@ -85,7 +85,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
         Command::SetHostPref { name, value } => {
             match name.as_str() {
                 "autoStart" => {
-                    let silent = load_tray_prefs().silent_start;
+                    let silent = effective_silent_start();
                     sync_client_autostart(*value, silent)?;
                     update_host_prefs(|hp| hp.auto_start = *value)?;
                     if let Err(err) = piulink_host_core::service_control::set_service_start_type_with_fallback(
@@ -112,8 +112,8 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                     }
                 }
                 "silentStart" => {
-                    sync_client_silent_pref(*value)?;
                     update_host_prefs(|hp| hp.silent_start = *value)?;
+                    sync_client_silent_pref(*value)?;
                 }
                 "recoverWindows" => update_host_prefs(|hp| hp.recover_windows = *value)?,
                 "sessionGuardian" => update_host_prefs(|hp| hp.session_guardian = *value)?,
@@ -403,7 +403,7 @@ fn build_state() -> State {
         has_physical_display,
         display_ready,
         auto_start: host_prefs.auto_start && is_registry_autostart_enabled(),
-        silent_start: load_tray_prefs().silent_start,
+        silent_start: effective_silent_start(),
         recover_windows: host_prefs.recover_windows,
         exclusive_display: host_prefs.exclusive_display,
         smart_display: host_prefs.smart_display,
@@ -685,14 +685,42 @@ fn read_prelogin_invite() -> Option<PreloginInviteFile> {
     serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
 }
 
-fn load_tray_prefs() -> TrayPrefs {
-    let Some(path) = tray_prefs_path() else {
-        return TrayPrefs::default();
-    };
+fn load_tray_prefs_from(path: &std::path::Path) -> TrayPrefs {
     let Ok(raw) = fs::read_to_string(path) else {
         return TrayPrefs::default();
     };
     serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn load_tray_prefs() -> TrayPrefs {
+    let Some(path) = tray_prefs_path() else {
+        return TrayPrefs::default();
+    };
+    load_tray_prefs_from(&path)
+}
+
+/// Canonical single source of truth for `silentStart` across UI state, `autoStart` sync,
+/// and startup registry reconciliation:
+/// - Reads `host-prefs.json` whenever it exists on disk (respecting explicit `silentStart`
+///   without being overridden by a missing or stale `tray-prefs.json`).
+/// - Falls back to `tray-prefs.json` only when `host-prefs.json` does not exist.
+fn effective_silent_start_with(
+    host_cfg: &HostConfig,
+    tray_path: Option<&std::path::Path>,
+) -> bool {
+    if host_cfg.preferences_path().is_file() {
+        return host_cfg.load_preferences().silent_start;
+    }
+    tray_path
+        .map(load_tray_prefs_from)
+        .unwrap_or_default()
+        .silent_start
+}
+
+pub(super) fn effective_silent_start() -> bool {
+    let host_cfg = HostConfig::default();
+    let tray_path = tray_prefs_path();
+    effective_silent_start_with(&host_cfg, tray_path.as_deref())
 }
 
 fn save_tray_prefs(prefs: &TrayPrefs) -> Result<(), String> {
@@ -766,10 +794,6 @@ pub(super) fn sync_client_silent_pref(silent: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn current_client_silent_pref() -> bool {
-    load_tray_prefs().silent_start
-}
-
 /// Ensures the desktop client's `HKCU\...\Run\PiuLink` startup entry is registered
 /// on launch when `host-prefs.json` has `autoStart: true` (including fresh installs
 /// where the MSI did not write HKCU Run). Only writes when the entry is absent or
@@ -783,7 +807,7 @@ pub(crate) fn ensure_client_autostart_on_launch() {
     if !host_prefs.auto_start {
         return;
     }
-    let silent = load_tray_prefs().silent_start;
+    let silent = effective_silent_start();
     let Ok(desired_cmd) = client_autostart_command_line(silent) else {
         return;
     };
@@ -873,5 +897,48 @@ mod tests {
         assert!(apply_device_change(&path, &fp, DeviceAction::Remove).unwrap());
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn silent_start_defaults_match_and_effective_helper_prefers_host_prefs() {
+        use piulink_host_core::config::HostPreferences;
+
+        // Default values must agree across HostPreferences and TrayPrefs.
+        assert!(HostPreferences::default().silent_start);
+        assert!(TrayPrefs::default().silent_start);
+        assert_eq!(
+            HostPreferences::default().silent_start,
+            TrayPrefs::default().silent_start
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-silent-ssot-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let host_cfg = HostConfig::new(dir.join("RustHost"));
+        let tray_path = dir.join("Client").join("tray-prefs.json");
+
+        // 1. Neither file exists -> defaults to true.
+        assert!(effective_silent_start_with(&host_cfg, Some(&tray_path)));
+
+        // 2. Only tray-prefs.json exists with silent_start=false -> respects tray-prefs.
+        fs::create_dir_all(tray_path.parent().unwrap()).unwrap();
+        fs::write(&tray_path, r#"{"silent_start":false}"#).unwrap();
+        assert!(!effective_silent_start_with(&host_cfg, Some(&tray_path)));
+
+        // 3. host-prefs.json exists with silentStart=false while tray-prefs.json is absent ->
+        //    must respect host-prefs.json (false) instead of TrayPrefs::default() (true).
+        let _ = fs::remove_file(&tray_path);
+        fs::create_dir_all(&host_cfg.root_dir).unwrap();
+        fs::write(host_cfg.preferences_path(), r#"{"silentStart":false}"#).unwrap();
+        assert!(!effective_silent_start_with(&host_cfg, Some(&tray_path)));
+
+        // 4. host-prefs.json exists with silentStart=true -> returns true even if tray-prefs.json disagrees.
+        fs::write(&tray_path, r#"{"silent_start":false}"#).unwrap();
+        fs::write(host_cfg.preferences_path(), r#"{"silentStart":true}"#).unwrap();
+        assert!(effective_silent_start_with(&host_cfg, Some(&tray_path)));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

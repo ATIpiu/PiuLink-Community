@@ -183,7 +183,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             } else {
                 for h in list {
                     let action = match host_primary_action(h) {
-                        HostPrimaryAction::AuthorizeAndConnect => "authorize-connect",
+                        HostPrimaryAction::AuthorizeAndConnect => "pair",
                         HostPrimaryAction::FetchAppsOrConnect => "ready",
                     };
                     println!(
@@ -600,6 +600,19 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             print_json(&prefs)?;
         }
         ["local-host"] | ["local-host", "status"] => {
+            let mut status = local_host::inspect_local_host();
+            if let Some(inv) = status.invite_status.as_mut() {
+                if let Some(link) = inv.get("link").and_then(|v| v.as_str()).map(str::to_string) {
+                    let redacted = link
+                        .split_once('#')
+                        .map(|(base, _)| format!("{base}#<redacted>"))
+                        .unwrap_or(link);
+                    inv["link"] = serde_json::Value::String(redacted);
+                }
+            }
+            print_json(&status)?;
+        }
+        ["local-host", "status", "--show-secret"] => {
             print_json(&local_host::inspect_local_host())?;
         }
         ["local-host", "start"] => {

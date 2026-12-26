@@ -100,6 +100,7 @@ pub struct Chrome {
     body: HFONT,
     heading: HFONT,
     waiting: loading::Palette,
+    host_name: Option<String>,
 }
 
 impl Chrome {
@@ -130,7 +131,15 @@ impl Chrome {
             body: font(14, 400),
             heading: font(25, 700),
             waiting: loading::Palette::new(dark_appearance()),
+            host_name: None,
         }
+    }
+
+    pub fn with_host_name(mut self, host_name: Option<String>) -> Self {
+        self.host_name = host_name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self
     }
 
     pub fn viewport(&self, mut area: RECT, fullscreen: bool) -> RECT {
@@ -773,24 +782,31 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         );
         let controls = self.title_controls(area);
         if tabs_layout.show_brand_subtitle {
+            let subtitle = self.host_name.as_deref().unwrap_or("远程桌面");
+            let max_sub_right = if let Some(first_slot) = tabs_layout.slots.first() {
+                (first_slot.bounds.left - s(10)).max(s(124))
+            } else {
+                (controls.left - s(12)).max(s(124))
+            };
+            let sub_w = (max_sub_right - s(124)).clamp(s(68), s(260));
             if playing {
                 dot(dc, s(115), bottom / 2, s(3).max(2), EMERALD);
                 text(
                     dc,
-                    rect(s(124), 0, s(68), bottom),
+                    rect(s(124), 0, sub_w, bottom),
                     self.body,
-                    "远程桌面",
+                    subtitle,
                     MUTED,
-                    DT_LEFT,
+                    DT_LEFT | DT_END_ELLIPSIS,
                 );
             } else {
                 text(
                     dc,
-                    rect(s(113), 0, s(68), bottom),
+                    rect(s(113), 0, sub_w, bottom),
                     self.body,
-                    "远程桌面",
+                    subtitle,
                     MUTED,
-                    DT_LEFT,
+                    DT_LEFT | DT_END_ELLIPSIS,
                 );
             }
         }
@@ -1246,9 +1262,9 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
             bottom: panel.bottom,
         };
         let hint = if fullscreen {
-            "全屏模式 · 移至顶部居中呼出控制栏 · F11 退出全屏 · Ctrl+Alt+Esc 断开"
+            "全屏模式 · F11 退出全屏 · Ctrl+Alt+Shift+Z 释放鼠标 · 移至顶部居中打开串流控制"
         } else {
-            "全屏后移至顶部居中可呼出退出按钮，或按 F11 快速退出全屏"
+            "点击右上角「串流控制」调画质 · F11 全屏 · Ctrl+Alt+Shift+Z 释放鼠标"
         };
         text(dc, text_area, self.body, hint, FG, DT_LEFT);
         self.action(
@@ -2058,6 +2074,7 @@ mod tests {
                 body: null_mut(),
                 heading: null_mut(),
                 waiting: loading::Palette::new(false),
+                host_name: None,
             };
             let s = |value| scale(dpi, value);
             let area = rect(0, 0, s(330), s(370));
@@ -2108,6 +2125,7 @@ mod tests {
             body: null_mut(),
             heading: null_mut(),
             waiting: loading::Palette::new(true),
+            host_name: None,
         };
         let area = rect(0, 0, 1280, 720);
         let center = |b: RECT| ((b.left + b.right) / 2, (b.top + b.bottom) / 2);
@@ -2155,6 +2173,7 @@ mod tests {
             body: null_mut(),
             heading: null_mut(),
             waiting: loading::Palette::new(true),
+            host_name: None,
         };
         // Windowed 1280x780 at 150% DPI
         let area = rect(0, 0, 1280, 780);
@@ -2204,6 +2223,7 @@ mod tests {
             body: null_mut(),
             heading: null_mut(),
             waiting: loading::Palette::new(true),
+            host_name: None,
         };
         let viewport = rect(0, 40, 1280, 720);
         let panel = chrome.drop_hover_panel(viewport).expect("drop hover panel");
@@ -2240,6 +2260,7 @@ mod tests {
             body: null_mut(),
             heading: null_mut(),
             waiting: loading::Palette::new(true),
+            host_name: None,
         };
         let area = rect(0, 0, 1280, 720);
         let single = make_screens(&[("1. DELL U2723QE", true)]);
@@ -2301,6 +2322,7 @@ mod tests {
                 body: null_mut(),
                 heading: null_mut(),
                 waiting: loading::Palette::new(true),
+                host_name: None,
             };
             let s = |v| scale(dpi, v);
             let area = rect(0, 0, s(1280), s(720));
@@ -2382,6 +2404,7 @@ mod tests {
             body: null_mut(),
             heading: null_mut(),
             waiting: loading::Palette::new(true),
+            host_name: None,
         };
         let dual = make_screens(&[("1. DELL U2723QE", true), ("2. LG 27GP950", false)]);
 
@@ -2443,6 +2466,7 @@ mod tests {
             body: null_mut(),
             heading: null_mut(),
             waiting: loading::Palette::new(true),
+            host_name: None,
         };
         let area = rect(0, 0, 1920, 1080);
         let single_layout = chrome.fullscreen_layout(area, &[], None);
@@ -2531,6 +2555,7 @@ mod tests {
             body: null_mut(),
             heading: null_mut(),
             waiting: loading::Palette::new(true),
+            host_name: None,
         };
         let w = 900i32;
         let h = 60i32;
@@ -2614,6 +2639,7 @@ mod tests {
             body: null_mut(),
             heading: null_mut(),
             waiting: loading::Palette::new(true),
+            host_name: None,
         };
         let area = rect(0, 0, 1280, 720);
         let screens: Vec<DisplayItem> = Vec::new();
@@ -2705,6 +2731,7 @@ mod tests {
             body: null_mut(),
             heading: null_mut(),
             waiting: loading::Palette::new(true),
+            host_name: None,
         };
         let center = |r: RECT| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
         for screen_count in [5usize, 6, 8] {

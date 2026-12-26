@@ -1359,10 +1359,12 @@ pub fn virtual_display_status() -> VirtualDisplayStatus {
             pref.height,
             pref.fps
         )
+    } else if available && module_loaded {
+        "VKMS 内核虚拟屏驱动已加载，点击「创建虚拟屏」即可挂载超级屏。".to_string()
     } else if available {
-        "VKMS 内核虚拟屏驱动已就绪，点击「创建虚拟屏」即可挂载超级屏。".to_string()
+        "检测到 vkms 内核模块但尚未加载（加载内核模块需要 root/sudo 权限，可执行 sudo modprobe vkms 后启用超级屏）。".to_string()
     } else {
-        "当前内核未检测到 vkms 虚拟屏模块，可安装 linux-modules-extra 后启用。".to_string()
+        "当前内核未检测到 vkms 虚拟屏模块，可安装 linux-modules-extra 后使用 sudo modprobe vkms 启用。".to_string()
     };
     VirtualDisplayStatus {
         available,

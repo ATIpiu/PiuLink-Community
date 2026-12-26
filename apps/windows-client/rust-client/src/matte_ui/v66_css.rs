@@ -316,6 +316,9 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
 .v6-check-btn.needs-review {
     color: var(--v6-warn);
 }
+.v6-check-btn.is-muted .v6-check-dot {
+    background: #94a3b8;
+}
 
 #piulink-demo .v6-win-controls {
     display: flex;
@@ -330,6 +333,68 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
 @media (max-width: 1440px) {
     #piulink-demo .v6-topacts {
         padding-right: 116px;
+    }
+}
+@media (max-width: 1080px) {
+    #piulink-demo .v6-topinner {
+        width: 100%;
+        padding: 0 112px 0 14px;
+        gap: 8px;
+        box-sizing: border-box;
+    }
+    #piulink-demo .v6-mainnav {
+        position: static;
+        transform: none;
+        flex: 0 1 auto;
+        min-width: 0;
+        gap: 2px;
+    }
+    #piulink-demo .v6-mainnav .v6-navbtn {
+        padding: 0 11px;
+        font-size: 13px;
+        gap: 5px;
+    }
+    #piulink-demo .v6-mainnav .v6-navbtn.is-on::after {
+        left: 8px;
+        right: 8px;
+    }
+    #piulink-demo .v6-brand-btn {
+        font-size: 17px !important;
+        gap: 6px;
+        white-space: nowrap;
+        flex: none;
+    }
+    #piulink-demo .v6-brand-mark {
+        width: 24px;
+        height: 24px;
+    }
+    #piulink-demo .v6-topacts {
+        padding-right: 0;
+        gap: 6px;
+        flex: none;
+    }
+    #piulink-demo .v6-check-btn {
+        padding: 0 8px;
+        font-size: 12px;
+        gap: 5px;
+        white-space: nowrap;
+    }
+    #piulink-demo .v6-ai-btn {
+        padding: 0 8px;
+        font-size: 11.5px;
+        white-space: nowrap;
+    }
+}
+@media (max-width: 760px) {
+    #piulink-demo .v6-mainnav .v6-navbtn svg {
+        display: none;
+    }
+    #piulink-demo .v6-mainnav .v6-navbtn {
+        padding: 0 8px;
+        font-size: 12.5px;
+    }
+    #piulink-demo .v6-brand-btn span:last-child {
+        display: none;
     }
 }
 #piulink-demo .v6-win-controls .p-icon-button {
@@ -854,9 +919,9 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     flex: 1;
     min-width: 0;
     display: grid !important;
-    grid-template-columns: 30px minmax(0, 1fr);
+    grid-template-columns: 30px minmax(0, 1fr) auto;
     align-items: center;
-    gap: 9px;
+    gap: 8px;
     text-align: left;
     color: var(--v6-text) !important;
     cursor: pointer;
@@ -903,18 +968,28 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     text-overflow: ellipsis;
 }
 .v6-dev-status {
-    display: none;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 1px;
+    flex: none;
+    white-space: nowrap;
+    padding-right: 2px;
 }
 .v6-dev-status-top {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    font-size: 11.5px;
+    gap: 4px;
+    font-size: 11px;
     font-weight: 550;
-    color: var(--v6-live);
+    line-height: 1.2;
+    white-space: nowrap;
+    color: var(--v6-sub);
 }
 .v6-dev-status-sub {
-    font-size: 11px;
+    font-size: 10.5px;
+    line-height: 1.2;
+    white-space: nowrap;
     color: var(--v6-mute);
 }
 .v6-dev-actions {
@@ -1713,10 +1788,47 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     box-shadow: none !important;
 }
 #piulink-demo #p-context {
+    z-index: 40 !important;
     background: var(--v6-paper) !important;
     border: 1px solid var(--v6-line) !important;
     border-radius: 14px !important;
     box-shadow: 0 14px 40px rgba(14, 35, 65, .16) !important;
+}
+#piulink-demo #p-overlay {
+    z-index: 60 !important;
+}
+#piulink-demo .p-dot.offline {
+    background: #94a3b8 !important;
+    box-shadow: none !important;
+}
+#piulink-demo .p-local-badge {
+    display: inline-flex;
+    align-items: center;
+    margin-left: 8px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.3;
+    background: rgba(53, 104, 235, 0.14);
+    color: #3568eb;
+    vertical-align: middle;
+}
+#piulink-demo .p-hero-text .p-local-badge {
+    background: rgba(255, 255, 255, 0.2);
+    color: #ffffff;
+}
+#piulink-demo .p-bento-label-col {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+#piulink-demo .p-bento-label-col small {
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--v6-sub);
+    line-height: 1.35;
 }
 #piulink-demo .p-menu-item:hover {
     background: var(--v6-hover) !important;

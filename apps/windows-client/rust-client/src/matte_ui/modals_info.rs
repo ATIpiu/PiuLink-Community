@@ -277,6 +277,41 @@ pub(super) fn render_remove_confirm_modal(mut state: Signal<MatteUiState>) -> El
     }
 }
 
+pub(super) fn render_self_stream_confirm_modal(
+    mut state: Signal<MatteUiState>,
+    target: String,
+    name: String,
+) -> Element {
+    rsx! {
+        div { class: "p-modal-body",
+            div { class: "p-banner is-warning",
+                Icon { kind: IconKind::CircleAlert, size: 16 }
+                span { "「{name}」是当前正在使用的这台电脑（本机）。" }
+            }
+            p { class: "p-note", style: "margin-top: 10px;",
+                "连接本机可能会导致画面无限重叠（套娃）或端口冲突。如果你是想让其他设备控制本机，请在右侧开启「远程邀请」并在另一台设备上连接。"
+            }
+        }
+        div { class: "p-modal-foot",
+            button {
+                r#type: "button",
+                class: "p-btn p-secondary",
+                onclick: move |_| { state.write().navigate_back_home(); },
+                "取消"
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-primary",
+                onclick: move |_| {
+                    state.write().navigate_back_home();
+                    start_stream(state, target.clone(), "Desktop".to_string(), None, None);
+                },
+                "仍然连接本机"
+            }
+        }
+    }
+}
+
 pub(super) fn audio_exclude_paths() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
     if let Some(dir) = std::env::var_os("LOCALAPPDATA") {

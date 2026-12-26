@@ -340,7 +340,17 @@ impl Backend {
                 reconfigure_from,
                 reconfigure,
             } => {
-                let profile_id = target.parse().ok();
+                let profile_id: Option<uuid::Uuid> = target.parse().ok();
+                let device_label = devices::cli::hosts().ok().and_then(|list| {
+                    list.into_iter()
+                        .find(|d| {
+                            d.id.eq_ignore_ascii_case(target)
+                                || d.address.eq_ignore_ascii_case(target)
+                                || d.name.eq_ignore_ascii_case(target)
+                        })
+                        .map(|d| d.name)
+                        .filter(|n| !n.trim().is_empty())
+                });
                 let offer_history =
                     route_id.is_none() && profile_id.is_some() && reconfigure_from.is_none();
                 let resolve = || match route_id {
@@ -371,7 +381,7 @@ impl Backend {
                                 display: display.as_deref(),
                                 settings,
                                 privacy: *privacy,
-                                label: None,
+                                label: device_label.as_deref(),
                                 unlock_profile: profile_id,
                                 invite: route
                                     .tunnel

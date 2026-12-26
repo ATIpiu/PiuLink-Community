@@ -184,7 +184,7 @@ pub struct CompanionServer {
 fn bind_dual_stack_ipv6(port: u16) -> std::io::Result<TcpListener> {
     use std::os::unix::io::FromRawFd;
     unsafe {
-        let fd = libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0);
+        let fd = libc::socket(libc::AF_INET6, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }

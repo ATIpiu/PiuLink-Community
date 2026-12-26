@@ -137,8 +137,8 @@ public final class DeviceAccessFlow {
 
     public static String shortFingerprint(String fingerprint) {
         if (fingerprint == null) return "";
-        String clean = fingerprint.trim().toUpperCase(Locale.ROOT);
-        if (clean.length() <= 16) return clean;
+        String clean = fingerprint.trim().replaceAll("[^0-9A-Fa-f]", "").toUpperCase(Locale.ROOT);
+        if (clean.length() < 16) return clean;
         return clean.substring(0, 8) + " · " + clean.substring(8, 16);
     }
 

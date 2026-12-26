@@ -1170,7 +1170,7 @@ pub(super) fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element 
     let transfers = s.transfers.clone();
     let recv_port = s.receiver_port;
     let recv_requested = s.receiver_request.is_some();
-    let recv_dev = s.receiver_device.clone();
+    let local_name = local_machine_display_name();
     let picker_busy = s.file_picker_busy;
     drop(s);
 
@@ -1184,11 +1184,11 @@ pub(super) fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element 
                 span { class: if recv_port.is_some() { "p-dot online" } else { "p-dot" } }
                 span {
                     if let Some(port) = recv_port {
-                        "本机接收监听中 · 端口 {port} ({recv_dev})"
+                        "本机 ({local_name}) 接收监听中 · 端口 {port}"
                     } else if recv_requested {
-                        "正在开启本机文件接收 ({recv_dev})"
+                        "正在开启本机 ({local_name}) 文件接收…"
                     } else {
-                        "本机文件接收未启动"
+                        "本机 ({local_name}) 文件接收未启动"
                     }
                 }
                 if recv_requested {
@@ -1337,17 +1337,35 @@ pub(super) fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element 
 #[component]
 pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
-    let devices = s.devices.clone();
-    let dev = s.selected_device().cloned();
-    let target = dev.as_ref().map(|d| d.target().to_owned()).unwrap_or_default();
-    let dev_name = dev
+    let remote_devices: Vec<_> = s
+        .devices
+        .iter()
+        .filter(|d| !is_local_machine_device(d))
+        .cloned()
+        .collect();
+    let selected_remote = s
+        .selected_device()
+        .filter(|d| !is_local_machine_device(d))
+        .cloned()
+        .or_else(|| {
+            remote_devices
+                .iter()
+                .find(|d| s.device_online.get(d.target()) == Some(&true))
+                .cloned()
+        })
+        .or_else(|| remote_devices.first().cloned());
+    let target = selected_remote
+        .as_ref()
+        .map(|d| d.target().to_owned())
+        .unwrap_or_default();
+    let dev_name = selected_remote
         .as_ref()
         .map(|d| d.name.clone())
-        .unwrap_or_else(|| "选择设备".to_string());
+        .unwrap_or_else(|| "暂无可用远端设备".to_string());
     let transfers = s.transfers.clone();
     let recv_port = s.receiver_port;
     let recv_requested = s.receiver_request.is_some();
-    let recv_dev = s.receiver_device.clone();
+    let local_name = local_machine_display_name();
     let picker_busy = s.file_picker_busy;
     drop(s);
 
@@ -1388,7 +1406,7 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
                         h2 { "将文件发送到配对设备" }
                         p { class: "v6-drop-sub", "选择目标设备与本地文件，通过加密 TLS 通道发送到对方收件目录。" }
                         div { class: "v6-drop-controls",
-                            if !devices.is_empty() {
+                            if !remote_devices.is_empty() {
                                 select {
                                     class: "p-field v6-drop-select",
                                     "aria-label": "目标设备",
@@ -1406,7 +1424,7 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
                                         st.selected_id = next;
                                         st.sync_draft_from_selected();
                                     },
-                                    for d in devices.iter() {
+                                    for d in remote_devices.iter() {
                                         option {
                                             value: "{d.target()}",
                                             selected: d.target() == target,
@@ -1414,6 +1432,8 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
                                         }
                                     }
                                 }
+                            } else {
+                                span { class: "p-note", style: "margin: 0;", "暂无可用远端设备，请先在「我的设备」添加其他电脑。" }
                             }
                             button {
                                 r#type: "button",
@@ -1463,11 +1483,11 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
                             span { class: if recv_port.is_some() { "p-dot online" } else { "p-dot" } }
                             span { class: "v6-recv-text",
                                 if let Some(port) = recv_port {
-                                    "本机接收监听中 · 端口 {port} ({recv_dev})"
+                                    "本机 ({local_name}) 接收监听中 · 端口 {port}"
                                 } else if recv_requested {
-                                    "正在开启本机文件接收 ({recv_dev})"
+                                    "正在开启本机 ({local_name}) 文件接收…"
                                 } else {
-                                    "本机文件接收未启动"
+                                    "本机 ({local_name}) 文件接收未启动"
                                 }
                             }
                             if recv_requested {
@@ -1551,12 +1571,12 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
                 }
 
                 aside { class: "v6-surface v6-files-side",
-                    h3 { "可用设备" }
-                    if devices.is_empty() {
-                        p { class: "p-note", style: "margin: 8px 0 0;", "暂无已配对设备，请先在「我的设备」新建连接。" }
+                    h3 { "可用远端设备" }
+                    if remote_devices.is_empty() {
+                        p { class: "p-note", style: "margin: 8px 0 0;", "暂无可用远端设备，请先在「我的设备」新建连接（本机不会作为发送目标）。" }
                     } else {
                         div { class: "v6-side-devs",
-                            for d in devices {
+                            for d in remote_devices {
                                 {
                                     let t = d.target().to_owned();
                                     let is_sel = t == target;

@@ -435,11 +435,11 @@
               "additionalProperties": false,
               "properties": {
                 "autoStart": { "type": "boolean", "default": true },
-                "silentStart": { "type": "boolean", "default": false },
+                "silentStart": { "type": "boolean", "default": true },
                 "sessionGuardian": { "type": "boolean", "default": true },
-                "autoUnlockEnabled": { "type": "boolean", "default": true },
+                "autoUnlockEnabled": { "type": "boolean", "default": false },
                 "recoverWindows": { "type": "boolean", "default": true },
-                "language": { "type": "string", "default": "zh-CN" },
+                "language": { "type": "string", "default": "system" },
                 "linuxSuiteMode": { "type": "string", "enum": ["desktop", "niri", "headless"], "default": "desktop" }
               }
             },

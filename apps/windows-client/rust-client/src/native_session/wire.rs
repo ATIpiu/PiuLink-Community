@@ -49,7 +49,7 @@ impl Endpoint {
         }
         let addresses: Vec<SocketAddr> = (self.host.as_str(), self.port)
             .to_socket_addrs()
-            .map_err(io_error)?
+            .map_err(dns_or_io_error)?
             .collect();
         let mut last_error = "找不到此主机的网络地址。".to_owned();
         let total = addresses.len();
@@ -211,10 +211,38 @@ fn remaining(deadline: Instant) -> io::Result<std::time::Duration> {
     }
 }
 
+fn dns_or_io_error(error: io::Error) -> String {
+    match error.raw_os_error() {
+        Some(11001 | 11002 | 11003 | 11004) => {
+            return "无法解析主机地址，请检查 IP 或域名是否正确。".into();
+        }
+        _ => {}
+    }
+    let msg = error.to_string().to_ascii_lowercase();
+    if msg.contains("no such host")
+        || msg.contains("failed to lookup address")
+        || msg.contains("name or service not known")
+        || msg.contains("temporary failure in name resolution")
+        || msg.contains("getaddrinfo")
+        || matches!(error.kind(), io::ErrorKind::Other)
+        || format!("{}", error.kind()).contains("uncategorized")
+    {
+        return "无法解析主机地址，请检查 IP 或域名是否正确。".into();
+    }
+    io_error(error)
+}
+
 pub(super) fn io_error(error: io::Error) -> String {
+    if matches!(error.raw_os_error(), Some(11001 | 11002 | 11003 | 11004)) {
+        return "无法解析主机地址，请检查 IP 或域名是否正确。".into();
+    }
     match error.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "等待 Host 响应超时。".into(),
         io::ErrorKind::ConnectionRefused => "Host 拒绝了连接，请确认对方已开启 PiuLink。".into(),
+        io::ErrorKind::ConnectionReset => "Host 重置了连接，请稍后重试。".into(),
+        io::ErrorKind::ConnectionAborted => "连接已中断。".into(),
+        io::ErrorKind::AddrNotAvailable => "目标网络地址不可用，请检查 IP 或端口是否正确。".into(),
+        io::ErrorKind::PermissionDenied => "连接被系统或防火墙拦截，请检查防火墙放行规则。".into(),
         io::ErrorKind::UnexpectedEof => "Host 提前关闭了连接。".into(),
         io::ErrorKind::InvalidData => {
             let detail = error
@@ -237,7 +265,21 @@ pub(super) fn io_error(error: io::Error) -> String {
                 format!("无法连接 Host（TLS 握手或数据无效：{detail}）。")
             }
         }
-        _ => format!("无法连接 Host（{}）。", error.kind()),
+        kind => {
+            let kind_str = kind.to_string();
+            let raw_msg = error.to_string().to_ascii_lowercase();
+            if raw_msg.contains("no such host")
+                || raw_msg.contains("failed to lookup")
+                || raw_msg.contains("getaddrinfo")
+                || kind_str.contains("uncategorized")
+            {
+                "无法解析主机地址，请检查 IP 或域名是否正确。".into()
+            } else if raw_msg.contains("unreachable") {
+                "无法到达目标主机，请检查双方是否在同一网络或已开启公网直连。".into()
+            } else {
+                "无法连接 Host，请检查目标地址、端口及网络状态。".into()
+            }
+        }
     }
 }
 
@@ -542,5 +584,17 @@ mod tests {
             rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType),
         );
         assert!(io_error(corrupt_err).contains("不是有效的 TLS 数据"));
+
+        let dns_err = io::Error::from_raw_os_error(11001);
+        let msg = io_error(dns_err);
+        assert!(msg.contains("无法解析主机地址"), "got: {msg}");
+        assert!(!msg.to_ascii_lowercase().contains("uncategorized"), "got: {msg}");
+
+        let dns_other = dns_or_io_error(io::Error::new(
+            io::ErrorKind::Other,
+            "failed to lookup address information: No such host is known.",
+        ));
+        assert!(dns_other.contains("无法解析主机地址"), "got: {dns_other}");
+        assert!(!dns_other.to_ascii_lowercase().contains("uncategorized"), "got: {dns_other}");
     }
 }

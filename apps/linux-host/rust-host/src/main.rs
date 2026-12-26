@@ -304,16 +304,119 @@ fn print_value<T: serde::Serialize>(value: &T) -> Result<()> {
     Ok(())
 }
 
-fn detect_environment_probes(session_mode: &str) -> serde_json::Value {
-    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok().filter(|s| !s.is_empty());
-    let x11_display = std::env::var("DISPLAY").ok().filter(|s| !s.is_empty());
-    let niri_socket = std::env::var("NIRI_SOCKET").ok().filter(|s| !s.is_empty());
+fn probe_systemd_user_env_var(key: &str) -> Option<String> {
+    let out = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let prefix = format!("{key}=");
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(val) = line.strip_prefix(&prefix) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn probe_loginctl_graphical_session() -> (Option<String>, bool) {
+    let user = current_username();
+    let Ok(list) = Command::new("loginctl")
+        .args(["list-sessions", "--no-legend"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return (None, false);
+    };
+    if !list.status.success() {
+        return (None, false);
+    }
+    let mut detected_type: Option<String> = None;
+    let mut locked = false;
+    for line in String::from_utf8_lossy(&list.stdout).lines() {
+        let mut cols = line.split_whitespace();
+        let Some(sid) = cols.next() else { continue };
+        let _uid = cols.next();
+        let Some(sname) = cols.next() else { continue };
+        if sname != user {
+            continue;
+        }
+        let Ok(show) = Command::new("loginctl")
+            .args([
+                "show-session",
+                sid,
+                "-p",
+                "Class",
+                "-p",
+                "Type",
+                "-p",
+                "LockedHint",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !show.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&show.stdout);
+        let mut class = "";
+        let mut stype = "";
+        let mut is_locked = false;
+        for prop in text.lines() {
+            if let Some(v) = prop.strip_prefix("Class=") {
+                class = v.trim();
+            } else if let Some(v) = prop.strip_prefix("Type=") {
+                stype = v.trim();
+            } else if let Some(v) = prop.strip_prefix("LockedHint=") {
+                is_locked = v.trim().eq_ignore_ascii_case("yes");
+            }
+        }
+        if class == "user" && matches!(stype, "wayland" | "x11") {
+            detected_type = Some(stype.to_string());
+            locked = is_locked;
+            break;
+        }
+    }
+    (detected_type, locked)
+}
+
+fn detect_environment_probes(session_mode: &str, paths: &XdgPaths) -> serde_json::Value {
+    let wayland_display = std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| probe_systemd_user_env_var("WAYLAND_DISPLAY"));
+    let x11_display = std::env::var("DISPLAY")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| probe_systemd_user_env_var("DISPLAY"));
+    let niri_socket = std::env::var("NIRI_SOCKET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| probe_systemd_user_env_var("NIRI_SOCKET"));
+    let (loginctl_type, screen_locked) = probe_loginctl_graphical_session();
+    let is_wayland = wayland_display.is_some()
+        || loginctl_type.as_deref() == Some("wayland")
+        || std::env::var("XDG_SESSION_TYPE")
+            .ok()
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("wayland"));
     let capture_backend = if session_mode == "headless" {
         "headless"
     } else if session_mode == "niri" || niri_socket.is_some() {
         "niri"
-    } else if wayland_display.is_some() {
-        "wayland-xwayland"
+    } else if is_wayland {
+        "wayland-portal-pipewire"
     } else {
         "x11"
     };
@@ -321,11 +424,26 @@ fn detect_environment_probes(session_mode: &str) -> serde_json::Value {
         .write(true)
         .open("/dev/uinput")
         .is_ok();
-    let input_backend = if uinput_writable {
+    let input_backend = if is_wayland {
+        if uinput_writable {
+            "wayland-portal+uinput"
+        } else {
+            "wayland-portal"
+        }
+    } else if uinput_writable {
         "xtest+uinput"
     } else {
         "xtest"
     };
+    let input_hint: Option<&'static str> = if uinput_writable {
+        None
+    } else {
+        Some("当前用户暂无 /dev/uinput 写权限；Wayland 下将优先通过 RemoteDesktop 门户注入键鼠，如需回退或锁屏输入可将当前用户加入 input 组（sudo usermod -aG input $USER 并重新登录）。")
+    };
+    let portal_token_path = paths.state_dir.join("wayland-portal-restore-token");
+    let portal_token_exists = std::fs::read_to_string(&portal_token_path)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
     let pipewire_available = Path::new("/usr/lib/x86_64-linux-gnu/libpipewire-0.3.so.0").exists()
         || Path::new("/usr/lib/aarch64-linux-gnu/libpipewire-0.3.so.0").exists()
         || find_binary_in_path("pw-record").is_some()
@@ -340,9 +458,13 @@ fn detect_environment_probes(session_mode: &str) -> serde_json::Value {
 
     serde_json::json!({
         "sessionMode": session_mode,
+        "sessionType": loginctl_type.unwrap_or_else(|| if is_wayland { "wayland".to_string() } else { "x11".to_string() }),
         "captureBackend": capture_backend,
         "inputBackend": input_backend,
         "inputDeviceWritable": uinput_writable,
+        "inputHint": input_hint,
+        "screenLocked": screen_locked,
+        "waylandPortalTokenExists": portal_token_exists,
         "waylandDisplay": wayland_display,
         "x11Display": x11_display,
         "pipewireAvailable": pipewire_available,
@@ -357,6 +479,56 @@ fn detect_environment_probes(session_mode: &str) -> serde_json::Value {
     })
 }
 
+fn stop_stream_host_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                // Terminate the entire process group (stream-host + any ffmpeg/gst-launch children)
+                // so no descendant holds onto TCP 48989/48984 after stop/restart.
+                libc::kill(-pid, libc::SIGTERM);
+                libc::kill(pid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                    Err(_) => break,
+                }
+            }
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn is_tcp_port_free(port: u16) -> bool {
+    if port == 0 {
+        return true;
+    }
+    std::net::TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).is_ok()
+        || std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
+}
+
+fn wait_for_tcp_port_available(http_port: u16, timeout: Duration) {
+    let https_port = http_port.saturating_sub(5);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if is_tcp_port_free(http_port) && is_tcp_port_free(https_port) {
+            return;
+        }
+        if Instant::now() >= deadline || shutdown_requested() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn spawn_stream_host(
     stream_host_bin: &Path,
     paths: &XdgPaths,
@@ -364,6 +536,7 @@ fn spawn_stream_host(
     host_name: &str,
     session_mode: &str,
 ) -> Result<Child> {
+    wait_for_tcp_port_available(http_port, Duration::from_secs(4));
     let profile_dir = paths.sunshine_dir.clone();
     std::fs::create_dir_all(&profile_dir)
         .with_context(|| format!("create stream-host profile dir {}", profile_dir.display()))?;
@@ -371,6 +544,11 @@ fn spawn_stream_host(
     let _ = write_atomic_private(&active_port_file, format!("{http_port}\n").as_bytes());
 
     let mut cmd = Command::new(stream_host_bin);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     cmd.args([
         profile_dir.to_string_lossy().as_ref(),
         &http_port.to_string(),
@@ -409,30 +587,45 @@ struct ManagedStreamHost {
     host_name: String,
     session_mode: String,
     child: Child,
+    started_at: Instant,
+    startup_retries: u32,
 }
 
 impl ManagedStreamHost {
     fn restart_for_revocation(&mut self) -> bool {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        match spawn_stream_host(
-            &self.bin,
-            &self.paths,
-            self.http_port,
-            &self.host_name,
-            &self.session_mode,
-        ) {
-            Ok(next_child) => {
-                self.child = next_child;
-                true
-            }
-            Err(err) => {
-                append_host_log(&format!(
-                    "failed to respawn piulink-stream-host after revocation disconnect: {err}"
-                ));
-                false
+        stop_stream_host_child(&mut self.child);
+        std::thread::sleep(Duration::from_millis(150));
+        for attempt in 1..=3 {
+            match spawn_stream_host(
+                &self.bin,
+                &self.paths,
+                self.http_port,
+                &self.host_name,
+                &self.session_mode,
+            ) {
+                Ok(mut next_child) => {
+                    std::thread::sleep(Duration::from_millis(150));
+                    if let Ok(Some(status)) = next_child.try_wait() {
+                        append_host_log(&format!(
+                            "piulink-stream-host exited immediately after revocation restart (attempt {attempt}/3, {status}); retrying"
+                        ));
+                        std::thread::sleep(Duration::from_millis(300 * attempt));
+                        continue;
+                    }
+                    self.child = next_child;
+                    self.started_at = Instant::now();
+                    self.startup_retries = 0;
+                    return true;
+                }
+                Err(err) => {
+                    append_host_log(&format!(
+                        "failed to respawn piulink-stream-host after revocation disconnect (attempt {attempt}/3): {err}"
+                    ));
+                    std::thread::sleep(Duration::from_millis(300 * attempt));
+                }
             }
         }
+        false
     }
 }
 
@@ -492,8 +685,7 @@ fn serve_loop(
         StartupRetryOutcome::Stopped => {
             if let Ok(mut guard) = stream_host_cell.lock() {
                 if let Some(mut sh) = guard.take() {
-                    let _ = sh.child.kill();
-                    let _ = sh.child.wait();
+                    stop_stream_host_child(&mut sh.child);
                 }
             }
             return Ok(());
@@ -501,8 +693,7 @@ fn serve_loop(
         StartupRetryOutcome::Exhausted(err) => {
             if let Ok(mut guard) = stream_host_cell.lock() {
                 if let Some(mut sh) = guard.take() {
-                    let _ = sh.child.kill();
-                    let _ = sh.child.wait();
+                    stop_stream_host_child(&mut sh.child);
                 }
             }
             return Err(err);
@@ -590,10 +781,42 @@ fn serve_loop(
         if let Ok(mut guard) = stream_host_cell.lock() {
             if let Some(sh) = guard.as_mut() {
                 if let Ok(Some(status)) = sh.child.try_wait() {
-                    exit_err = Some(anyhow::anyhow!(
-                        "piulink-stream-host exited unexpectedly with {status}"
-                    ));
-                    break;
+                    if !shutdown_requested()
+                        && sh.started_at.elapsed() < Duration::from_secs(5)
+                        && sh.startup_retries < 3
+                    {
+                        sh.startup_retries += 1;
+                        let backoff = Duration::from_secs(u64::from(sh.startup_retries));
+                        append_host_log(&format!(
+                            "piulink-stream-host exited early ({status}); waiting {:?} before retry {}/3",
+                            backoff, sh.startup_retries
+                        ));
+                        std::thread::sleep(backoff);
+                        if !shutdown_requested() {
+                            match spawn_stream_host(
+                                &sh.bin,
+                                &sh.paths,
+                                sh.http_port,
+                                &sh.host_name,
+                                &sh.session_mode,
+                            ) {
+                                Ok(next_child) => {
+                                    sh.child = next_child;
+                                    sh.started_at = Instant::now();
+                                    continue;
+                                }
+                                Err(err) => {
+                                    exit_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        exit_err = Some(anyhow::anyhow!(
+                            "piulink-stream-host exited unexpectedly with {status}"
+                        ));
+                        break;
+                    }
                 }
             }
         }
@@ -644,14 +867,16 @@ fn serve_loop(
         }
         std::thread::sleep(sleep_step);
     }
-    direct_runner.stop();
-    server.stop();
+    // Stop stream-host first so TCP 48989/48984 are released immediately on SIGTERM.
     if let Ok(mut guard) = stream_host_cell.lock() {
         if let Some(mut sh) = guard.take() {
-            let _ = sh.child.kill();
-            let _ = sh.child.wait();
+            stop_stream_host_child(&mut sh.child);
         }
     }
+    server.stop();
+    direct_runner.stop();
+    let journal = DisplayRestoreJournal::new(paths.display_journal_file());
+    let _ = journal.clear();
     if let Some(err) = exit_err {
         return Err(err);
     }
@@ -806,7 +1031,7 @@ pub(crate) fn build_status_json(
     let journal = DisplayRestoreJournal::new(paths.display_journal_file());
     let invite = InviteManager::status(store);
     let session_mode = read_session_mode(&paths.config_dir);
-    let env_probes = detect_environment_probes(&session_mode);
+    let env_probes = detect_environment_probes(&session_mode, paths);
     let data = store.data();
     serde_json::json!({
         "version": VERSION,
@@ -839,14 +1064,28 @@ pub(crate) fn build_doctor_json(
     let displays = detect_displays_or_fallback();
     let sunshine_cfg = sunshine.read_config().unwrap_or_default();
     let session_mode = read_session_mode(&paths.config_dir);
-    let env_probes = detect_environment_probes(&session_mode);
+    let env_probes = detect_environment_probes(&session_mode, paths);
     let tailscale_up = std::path::Path::new("/sys/class/net/tailscale0/operstate").exists();
+    let locked = env_probes["screenLocked"].as_bool().unwrap_or(false);
+    let portal_token = env_probes["waylandPortalTokenExists"]
+        .as_bool()
+        .unwrap_or(false);
+    let uinput_ok = env_probes["inputDeviceWritable"].as_bool().unwrap_or(false);
+    let capture_backend = env_probes["captureBackend"].as_str().unwrap_or("x11");
+    let summary = format!(
+        "捕获后端={capture_backend}，锁屏={}，Wayland持久令牌={}，/dev/uinput可写={}",
+        if locked { "是（需先解锁）" } else { "否" },
+        if portal_token { "已保存" } else { "未授权" },
+        if uinput_ok { "是" } else { "否" }
+    );
     serde_json::json!({
         "host": current_hostname(),
         "platform": "linux",
         "version": VERSION,
         "fingerprint": store.host_fingerprint(),
         "sessionMode": session_mode,
+        "sessionType": env_probes["sessionType"],
+        "summary": summary,
         "companionPort": companion_port,
         "httpPort": store.data().active_http_port(),
         "configuredPort": store.data().configured_http_port(),
@@ -857,6 +1096,9 @@ pub(crate) fn build_doctor_json(
         "captureBackend": env_probes["captureBackend"],
         "inputBackend": env_probes["inputBackend"],
         "inputDeviceWritable": env_probes["inputDeviceWritable"],
+        "inputHint": env_probes["inputHint"],
+        "screenLocked": locked,
+        "waylandPortalTokenExists": portal_token,
         "waylandDisplay": env_probes["waylandDisplay"],
         "x11Display": env_probes["x11Display"],
         "pipewireAvailable": env_probes["pipewireAvailable"],
@@ -865,6 +1107,7 @@ pub(crate) fn build_doctor_json(
         "gstreamerAvailable": env_probes["gstreamerAvailable"],
         "streamHostAvailable": env_probes["streamHostAvailable"],
         "streamHostBinary": env_probes["streamHostBinary"],
+        "virtualDisplay": env_probes["virtualDisplay"],
         "tailscale": tailscale_up,
         "ssh": {
             "username": current_username(),
@@ -1003,6 +1246,8 @@ fn run() -> Result<()> {
                     host_name,
                     session_mode,
                     child,
+                    started_at: Instant::now(),
+                    startup_retries: 0,
                 })
             } else {
                 eprintln!(

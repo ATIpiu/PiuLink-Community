@@ -1017,3 +1017,34 @@ fn corrupt_primary_without_bak_is_archived_before_overwrite_and_migration_edge_c
     assert!(report.warnings.iter().any(|w| w.contains("bitrateKbps")));
 }
 
+#[test]
+fn host_and_client_service_defaults_match_schema_json() {
+    let host_svc = HostServiceSettings::default();
+    let client_global = ClientGlobalSettings::default();
+    let schema: serde_json::Value = serde_json::from_str(SCHEMA_V2_JSON).unwrap();
+    let svc_props = &schema["$defs"]["HostNamespace"]["properties"]["global"]["properties"]
+        ["service"]["properties"];
+    let client_props = &schema["$defs"]["ClientGlobalSettings"]["properties"];
+
+    // silentStart unified to true across Host, Client, and JSON Schema
+    assert!(host_svc.silent_start);
+    assert!(client_global.tray_silent_start);
+    assert_eq!(svc_props["silentStart"]["default"], json!(true));
+    assert_eq!(client_props["traySilentStart"]["default"], json!(true));
+
+    // language unified to "system" across Host, Client, and JSON Schema
+    assert_eq!(host_svc.language, "system");
+    assert_eq!(client_global.language, "system");
+    assert_eq!(svc_props["language"]["default"], json!("system"));
+    assert_eq!(client_props["language"]["default"], json!("system"));
+
+    // autoUnlockEnabled defaults off (opt-in) across Host and JSON Schema
+    assert!(!host_svc.auto_unlock_enabled);
+    assert_eq!(svc_props["autoUnlockEnabled"]["default"], json!(false));
+
+    // Deserializing empty JSON object produces identical defaults
+    let deserialized_svc: HostServiceSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(deserialized_svc, host_svc);
+}
+
+

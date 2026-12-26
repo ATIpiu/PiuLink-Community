@@ -279,10 +279,19 @@ impl AppleAppController {
                 self.state.host_settings.active_stream_count = 0;
                 DispatchResult::ok(action, "已断开当前串流会话。")
             }
-            "host-invite-copy" | "host-console" | "host-trusted-refresh" => {
+            "host-invite-copy" | "host-copy-address" | "host-console" | "host-trusted-refresh" => {
                 let mut res = DispatchResult::ok(action, format!("已执行 {action}。"));
                 if action == "host-invite-copy" {
                     self.state.toast = Some("已复制邀请链接".into());
+                } else if action == "host-copy-address" {
+                    let addr = self
+                        .state
+                        .host_settings
+                        .addresses
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| format!("127.0.0.1:{}", self.state.host_settings.port));
+                    self.state.toast = Some(format!("已复制本机地址：{addr}"));
                 } else if action == "host-console" {
                     let https_port = self.state.host_settings.port.saturating_sub(5);
                     let url = format!("https://127.0.0.1:{https_port}/");

@@ -4,7 +4,9 @@
     <string name="settings_filter_display">Display</string>
     <string name="settings_filter_input">Controls</string>
     <string name="settings_filter_audio">Audio</string>
+    <string name="settings_filter_appearance">Appearance</string>
     <string name="settings_filter_connect">Connect</string>
+    <string name="settings_audio_channels">Audio Channels</string>
     <string name="settings_quick_more">More</string>
     <string name="settings_quick_theme_auto">Auto</string>
     <string name="settings_quick_bitrate_auto">Auto</string>

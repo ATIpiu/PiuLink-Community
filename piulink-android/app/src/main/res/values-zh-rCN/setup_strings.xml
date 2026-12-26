@@ -2,11 +2,11 @@
     <string name="setup_progress">连接你的电脑 · %1$d / 3</string>
     <string name="setup_guide_title">连接电脑指南</string>
     <string name="setup_pc_title">先准备好电脑</string>
-    <string name="setup_pc_body">在 Windows、macOS 或 Linux 电脑上打开 PiuLink，查看右侧「接收连接」卡片。手机与电脑接入同一 Wi-Fi 时，列表会自动发现电脑。</string>
+    <string name="setup_pc_body">在 Windows、macOS 或 Linux 电脑上打开 PiuLink，查看右侧「接收连接」卡片。手机/平板与电脑接入同一 Wi-Fi 时，列表会自动发现电脑。</string>
     <string name="setup_pc_ready">异地跨网连接</string>
     <string name="setup_lan_discover">查找同一 Wi-Fi 下的电脑</string>
     <string name="setup_ts_title">异地也能原生直连</string>
-    <string name="setup_ts_body">在电脑端 PiuLink 的「接收连接」中生成邀请二维码或复制邀请链接。\n\n在手机上直接扫码或粘贴邀请链接，即可通过原生 P2P 跨网直连，无需额外安装第三方组网软件。</string>
+    <string name="setup_ts_body">在电脑端 PiuLink 的「接收连接」中生成邀请二维码或复制邀请链接。\n\n在手机/平板上直接扫码或粘贴邀请链接，即可通过原生 P2P 跨网直连，无需额外安装第三方组网软件。</string>
     <string name="setup_ts_installed">原生 P2P 邀请直连已就绪，扫码或粘贴电脑端邀请链接即可跨网连接。</string>
     <string name="setup_ts_missing">无需安装第三方工具，直接使用电脑端邀请二维码或链接即可跨网连接。</string>
     <string name="setup_ts_install">扫码或粘贴邀请链接</string>

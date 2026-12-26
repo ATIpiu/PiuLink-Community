@@ -122,7 +122,7 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
         )
     });
     let s = state.read();
-    let dev = s.selected_device().cloned();
+    let dev = s.settings_target_device().cloned();
     let privacy_device = dev.as_ref().map(|d| d.target().to_owned());
     let privacy_enabled = privacy_device.is_some() && s.privacy_target == privacy_device;
     let dev_codec_modes = dev
@@ -417,7 +417,7 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
                         label { class: "p-setting-row",
                             span {
                                 "窗口模式"
-                                small { "快捷键：Ctrl+Alt+Shift+Q 断开 · X 全屏 · Z 释放鼠标 · S 性能统计" }
+                                small { "快捷键：Ctrl+Alt+Shift+Q 断开 · +X 全屏 · +Z 释放鼠标 · +S 性能统计" }
                             }
                             select {
                                 class: "p-field",
@@ -681,7 +681,7 @@ pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
     let mut new_sc_vk = use_signal(|| 0x53u8);
     let mut new_sc_err = use_signal(String::new);
     let s = state.read();
-    let dev = s.selected_device().cloned();
+    let dev = s.settings_target_device().cloned();
     let gamepad_modes = dev
         .as_ref()
         .and_then(|d| s.host_gamepad_modes.get(d.target()))
@@ -705,7 +705,10 @@ pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
                 div { class: "sec-card",
                     div { class: "v6-card-rows",
                         label { class: "p-setting-row",
-                            span { "桌面绝对鼠标" }
+                            span {
+                                "桌面绝对鼠标"
+                                small { "鼠标指哪点哪，适合日常办公；玩 3D 游戏时建议关闭" }
+                            }
                             input {
                                 class: "p-switch",
                                 r#type: "checkbox",
@@ -747,7 +750,7 @@ pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
                         label { class: "p-setting-row",
                             span {
                                 "文本剪贴板同步"
-                                small { "内置 4 层防回环保护（序列号、内容指纹、感知哈希与空读去抖）" }
+                                small { "复制的文字自动在两台电脑间同步" }
                             }
                             input {
                                 class: "p-switch",
@@ -777,7 +780,7 @@ pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
                         label { class: "p-setting-row",
                             span {
                                 "虚拟文件跨屏延迟拖拽"
-                                small { "通过 OLE / NSPasteboard 按需 8 MiB 滑动窗口流式拉取远程文件" }
+                                small { "支持直接跨窗口拖拽远程文件，按需传输更省流量" }
                             }
                             input {
                                 class: "p-switch",
@@ -1101,15 +1104,41 @@ pub(super) fn render_client_ports_and_rendezvous(mut state: Signal<MatteUiState>
     let custom_port_enabled = s.custom_port_enabled;
     let custom_port_input = s.custom_port_input.clone();
     let custom_port_error = s.custom_port_error.clone();
+    let adv_open = s.advanced_network_open;
     drop(s);
 
     rsx! {
         section { class: "sec-row",
             div { class: "sec-meta",
-                h2 { "连接端口与打洞服务" }
-                p { "一般无需修改；自定义扫描端口或配置私有打洞节点列表时使用。" }
+                h2 { "高级网络设置" }
+                p { "默认已配置官方打洞节点与标准端口，一般用户无需修改。" }
             }
             div { class: "sec-card",
+                div { class: "v6-card-rows",
+                    button {
+                        r#type: "button",
+                        class: "p-setting-row",
+                        style: "width: 100%; background: transparent; border: none; text-align: left; cursor: pointer;",
+                        "aria-expanded": adv_open,
+                        "data-act": "toggle-advanced-network",
+                        onclick: move |_| {
+                            let mut st = state.write();
+                            st.advanced_network_open = !st.advanced_network_open;
+                        },
+                        span {
+                            "高级网络设置（自定义端口与打洞服务器）"
+                            small {
+                                if adv_open {
+                                    "点击收起高级网络配置"
+                                } else {
+                                    "默认折叠 · 仅在需要自定义端口或私有打洞节点时展开"
+                                }
+                            }
+                        }
+                        span { class: "p-badge", if adv_open { "收起" } else { "展开" } }
+                    }
+                }
+                if adv_open {
                 div { class: "v6-card-rows",
                     label { class: "p-setting-row",
                         span {
@@ -1191,6 +1220,7 @@ pub(super) fn render_client_ports_and_rendezvous(mut state: Signal<MatteUiState>
                     }
                 }
                 { render_rendezvous_servers_section(state) }
+                }
             }
         }
     }

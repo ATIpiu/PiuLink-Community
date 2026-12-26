@@ -452,7 +452,9 @@ pub fn render_systemd_user_unit(exec_bin: &Path) -> String {
          \n\
          [Service]\n\
          Type=simple\n\
+         ExecStartPre=-\"{escaped}\" repair-desktop\n\
          ExecStart=\"{escaped}\" run\n\
+         KillMode=control-group\n\
          Restart=on-failure\n\
          RestartSec=3\n\
          TimeoutStopSec=15\n\

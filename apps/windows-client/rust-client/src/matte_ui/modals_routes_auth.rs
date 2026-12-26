@@ -16,6 +16,21 @@ use super::types::*;
 pub(super) fn render_discovered_modal(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
     let found = s.discovered.clone();
+    let existing_addrs: Vec<String> = s
+        .devices
+        .iter()
+        .map(|d| d.address.trim().to_ascii_lowercase())
+        .filter(|a| !a.is_empty())
+        .collect();
+    let existing_hosts: Vec<String> = s
+        .devices
+        .iter()
+        .filter_map(|d| {
+            crate::devices::Endpoint::parse_persisted(&d.address)
+                .ok()
+                .map(|ep| ep.host.to_ascii_lowercase())
+        })
+        .collect();
     let busy = s.busy;
     drop(s);
 
@@ -33,20 +48,35 @@ pub(super) fn render_discovered_modal(mut state: Signal<MatteUiState>) -> Elemen
                     {
                         let name = dev.name.clone();
                         let addr = dev.address.clone();
+                        let addr_lower = addr.trim().to_ascii_lowercase();
+                        let host_lower = crate::devices::Endpoint::parse_persisted(&addr)
+                            .ok()
+                            .map(|ep| ep.host.to_ascii_lowercase());
+                        let already_added = existing_addrs.iter().any(|a| a == &addr_lower)
+                            || host_lower
+                                .as_deref()
+                                .is_some_and(|h| existing_hosts.iter().any(|eh| eh == h));
                         rsx! {
                             button {
                                 r#type: "button",
                                 class: "p-list-item",
-                                disabled: busy,
+                                disabled: busy || already_added,
                                 onclick: move |_| {
                                     spawn_action(state, Action::Save(name.clone(), addr.clone()), "正在保存发现的电脑…");
                                 },
                                 Icon { kind: IconKind::Monitor, size: 17 }
                                 span {
-                                    strong { "{dev.name}" }
+                                    strong {
+                                        "{dev.name}"
+                                        if already_added {
+                                            span { class: "p-badge", style: "margin-left: 6px;", "已添加" }
+                                        }
+                                    }
                                     small { "{dev.address}" }
                                 }
-                                Icon { kind: IconKind::ArrowRight, size: 16 }
+                                if !already_added {
+                                    Icon { kind: IconKind::ArrowRight, size: 16 }
+                                }
                             }
                         }
                     }

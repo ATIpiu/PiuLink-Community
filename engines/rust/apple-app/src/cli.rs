@@ -941,6 +941,32 @@ fn run_inner(raw_args: &[String]) -> Result<u8, (u8, String)> {
             }
             Ok(if reachable { 0 } else { 2 })
         }
+        "discover" => {
+            #[cfg(target_os = "macos")]
+            let hosts = crate::mac_runtime::discover_lan_hosts_with_port(
+                crate::mac_runtime::load_custom_port(),
+            );
+            #[cfg(not(target_os = "macos"))]
+            let hosts: Vec<crate::state::DiscoveredHost> = Vec::new();
+            let payload = json!({
+                "ok": true,
+                "count": hosts.len(),
+                "hosts": hosts,
+            });
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| (1, e.to_string()))?
+                );
+            } else if hosts.is_empty() {
+                println!("No LAN hosts discovered.");
+            } else {
+                for h in &hosts {
+                    println!("{}\t{}", h.name, h.address);
+                }
+            }
+            Ok(0)
+        }
         "status" => {
             if args.len() > 1 {
                 return Err((64, "Usage: piulink-mac --cli status [--json]".into()));

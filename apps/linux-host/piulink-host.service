@@ -7,6 +7,7 @@ After=graphical-session.target pipewire-pulse.service
 Type=simple
 ExecStartPre=-%h/.local/bin/piulink-linux-host repair-desktop
 ExecStart=%h/.local/bin/piulink-linux-host run
+KillMode=control-group
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15

@@ -160,7 +160,9 @@ unsafe fn wndproc_inner(
             return DefWindowProcW(window, message, wparam, lparam);
         }
         WM_DPICHANGED => {
-            state.chrome.replace(Some(std::rc::Rc::new(Chrome::new(window))));
+            state.chrome.replace(Some(std::rc::Rc::new(
+                Chrome::new(window).with_host_name(state.host_name.clone()),
+            )));
             state.reset_surface_retry();
             let suggested = (lparam as *const RECT).as_ref().copied();
             if let Some(next) = target_rect_for_dpi_change(

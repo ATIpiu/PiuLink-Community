@@ -155,6 +155,9 @@ pub(super) struct MatteUiState {
     pub(super) draft_display: Option<String>,
     pub(super) draft_dirty: bool,
     pub(super) draft_scope_device_id: Option<String>,
+    pub(super) settings_use_global_default: bool,
+    pub(super) advanced_network_open: bool,
+    pub(super) device_online: std::collections::HashMap<String, bool>,
     pub(super) privacy_target: Option<String>,
     pub(super) host_codec_modes: std::collections::HashMap<String, u32>,
     pub(super) host_gamepad_modes: std::collections::HashMap<String, Vec<&'static str>>,
@@ -457,6 +460,9 @@ impl MatteUiState {
             draft_display: None,
             draft_dirty: false,
             draft_scope_device_id: None,
+            settings_use_global_default: false,
+            advanced_network_open: false,
+            device_online: std::collections::HashMap::new(),
             privacy_target: None,
             host_codec_modes: std::collections::HashMap::new(),
             host_gamepad_modes: std::collections::HashMap::new(),
@@ -513,9 +519,17 @@ impl MatteUiState {
             .or_else(|| self.devices.first())
     }
 
+    pub(super) fn settings_target_device(&self) -> Option<&Device> {
+        if self.settings_use_global_default {
+            None
+        } else {
+            self.selected_device()
+        }
+    }
+
     pub(super) fn sync_draft_from_selected(&mut self) {
         self.sync_active_stream_displays();
-        if let Some(d) = self.selected_device().cloned() {
+        if let Some(d) = self.settings_target_device().cloned() {
             self.draft_scope_device_id = d.id.clone();
             self.draft_settings = d
                 .stream_settings
@@ -530,7 +544,7 @@ impl MatteUiState {
     }
 
     pub(super) fn sync_draft_if_clean_or_device_changed(&mut self) {
-        let current_id = self.selected_device().and_then(|d| d.id.clone());
+        let current_id = self.settings_target_device().and_then(|d| d.id.clone());
         if !self.draft_dirty || self.draft_scope_device_id != current_id {
             self.sync_draft_from_selected();
         }
@@ -577,6 +591,7 @@ impl MatteUiState {
             | ModalKind::UnlockCredential
             | ModalKind::HostPassword
             | ModalKind::RemoveDeviceConfirm
+            | ModalKind::SelfStreamConfirm { .. }
             | ModalKind::AuthPrompt
             | ModalKind::DeviceRoutes
             | ModalKind::HistoryRoutes { .. } => 2,
@@ -615,9 +630,18 @@ impl MatteUiState {
     }
 
     pub(super) fn navigate_to_modal(&mut self, next: ModalKind) {
+        self.menu_open = false;
         self.settings_menu_open = false;
         if self.modal == next {
             return;
+        }
+        if next == ModalKind::NewConnection && self.modal != ModalKind::Discovered {
+            self.new_invite_input.clear();
+            self.new_addr_input.clear();
+            self.new_manual_port.clear();
+            self.new_name_input.clear();
+            self.new_addr_error.clear();
+            self.new_advanced_open = false;
         }
         if self.modal == ModalKind::DeviceRoutes {
             self.cancel_route_op();

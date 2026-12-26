@@ -235,7 +235,8 @@ public class AddComputerManually extends ThemedActivity {
                     dismissProgress();
                     dismissApprovalDialog();
                     new com.limelight.utils.TouchDialog(this).setTitle(R.string.device_host_identity)
-                        .setMessage(getString(R.string.device_verify_host, first.fingerprint.substring(0,16)))
+                        .setMessage(getString(R.string.device_verify_host,
+                                com.limelight.piulink.access.DeviceAccessFlow.shortFingerprint(first.fingerprint)))
                         .setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.device_match, (dlg, w) -> {
                             if (!address.equals(parseRawUserInputToUri(hostText.getText().toString()))) return;
                             confirmedPin = first.fingerprint;

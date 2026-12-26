@@ -55,6 +55,7 @@ pub(crate) struct NegotiatedLaunch<'a> {
     pub lease_id: &'a str,
     pub display_id: &'a str,
     pub remote_os: Option<String>,
+    pub host_name: Option<String>,
     pub exclusive_display: bool,
 }
 
@@ -292,6 +293,7 @@ pub(super) fn negotiate_with_permit<'a>(
             status.gfe_version.as_deref(),
             status.app_version.as_deref(),
         ),
+        host_name: (!label.trim().is_empty()).then(|| label.trim().to_owned()),
         exclusive_display: lease.exclusive,
     })
 }

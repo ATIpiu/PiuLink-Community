@@ -717,6 +717,7 @@ fn bind_portable_tcp(bind_ip: Option<IpAddr>, port: u16) -> io::Result<TcpListen
             socket2::Type::STREAM,
             Some(socket2::Protocol::TCP),
         )?;
+        socket.set_reuse_address(true)?;
         socket.set_only_v6(false)?;
         socket.bind(&v6_addr.into())?;
         socket.listen(4096)?;

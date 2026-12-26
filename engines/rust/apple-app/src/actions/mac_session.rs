@@ -362,12 +362,17 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已提交访问验证。")
             }
             "discover" => {
+                let from_modal = self.state.modal.is_some();
                 #[cfg(target_os = "macos")]
                 if self.mac_rt.is_some() {
                     self.state.discovered =
                         crate::mac_runtime::discover_lan_hosts_with_port(self.state.custom_port);
                 }
-                self.state.modal = Some("discovered".into());
+                self.state.modal = if from_modal || self.state.discovered.is_empty() {
+                    Some("discovered".into())
+                } else {
+                    None
+                };
                 self.state.status = if self.state.discovered.is_empty() {
                     "已完成局域网扫描，未发现附近主机。".into()
                 } else {

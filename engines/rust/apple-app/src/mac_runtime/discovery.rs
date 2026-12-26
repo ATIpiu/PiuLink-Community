@@ -85,8 +85,8 @@ fn fetch_serverinfo_with_timeout(
 ) -> Option<ServerInfo> {
     let addr = SocketAddr::new(ip, port);
     let mut stream = TcpStream::connect_timeout(&addr, connect_timeout).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
     let host_hdr = match ip {
         IpAddr::V4(v4) => format!("{v4}:{port}"),
         IpAddr::V6(v6) => format!("[{v6}]:{port}"),
@@ -106,11 +106,16 @@ fn fetch_serverinfo_with_timeout(
 }
 
 fn fetch_serverinfo(ip: IpAddr, port: u16) -> Option<ServerInfo> {
-    fetch_serverinfo_with_timeout(ip, port, Duration::from_millis(700))
+    fetch_serverinfo_with_timeout(ip, port, Duration::from_millis(1200))
 }
 
 fn run_dns_sd_bounded(args: &[&str], budget: Duration) -> String {
-    let Ok(mut child) = Command::new("dns-sd")
+    let bin = if std::path::Path::new("/usr/bin/dns-sd").exists() {
+        "/usr/bin/dns-sd"
+    } else {
+        "dns-sd"
+    };
+    let Ok(mut child) = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -119,14 +124,18 @@ fn run_dns_sd_bounded(args: &[&str], budget: Duration) -> String {
     else {
         return String::new();
     };
+    let stdout = child.stdout.take();
+    let reader = thread::spawn(move || {
+        let mut out = String::new();
+        if let Some(mut s) = stdout {
+            let _ = s.read_to_string(&mut out);
+        }
+        out
+    });
     thread::sleep(budget);
     let _ = child.kill();
-    let mut out = String::new();
-    if let Some(mut s) = child.stdout.take() {
-        let _ = s.read_to_string(&mut out);
-    }
     let _ = child.wait();
-    out
+    reader.join().unwrap_or_default()
 }
 
 pub fn local_host_uniqueid() -> Option<String> {
@@ -213,6 +222,10 @@ pub fn is_self_host_address(raw_target: &str) -> bool {
     local_all_interface_ips().contains(&ip)
 }
 
+fn is_ipv6_link_local(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80)
+}
+
 fn resolve_mdns_host_ips(host_clean: &str, port: u16) -> Vec<IpAddr> {
     let mut ips: Vec<IpAddr> = Vec::new();
     if let Ok(ip) = host_clean.parse::<IpAddr>() {
@@ -223,23 +236,25 @@ fn resolve_mdns_host_ips(host_clean: &str, port: u16) -> Vec<IpAddr> {
         let mut sorted: Vec<SocketAddr> = addrs.collect();
         sorted.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
         for sa in sorted {
-            if !ips.contains(&sa.ip()) {
-                ips.push(sa.ip());
+            let ip = sa.ip();
+            if !is_ipv6_link_local(ip) && !ips.contains(&ip) {
+                ips.push(ip);
             }
         }
     }
-    if ips.is_empty() {
+    if !ips.iter().any(IpAddr::is_ipv4) {
         let host_dot = if host_clean.ends_with('.') {
             host_clean.to_owned()
         } else {
             format!("{host_clean}.")
         };
-        let out = run_dns_sd_bounded(&["-G", "v4v6", &host_dot], Duration::from_millis(550));
+        let out = run_dns_sd_bounded(&["-G", "v4v6", &host_dot], Duration::from_millis(750));
         for ip in parse_dns_sd_addr_ips(&out) {
-            if !ips.contains(&ip) {
+            if !is_ipv6_link_local(ip) && !ips.contains(&ip) {
                 ips.push(ip);
             }
         }
+        ips.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
     }
     ips
 }
@@ -288,12 +303,21 @@ pub fn discover_lan_hosts_with_port(custom_port: Option<u16>) -> Vec<DiscoveredH
                         ports_to_try.push(cp);
                     }
                 }
+                let mut verified = false;
+                let mut first_candidate_ep: Option<String> = None;
                 'ip_loop: for ip in ips {
                     if ip.is_loopback()
                         || self_ips_clone.contains(&ip)
+                        || is_ipv6_link_local(ip)
                         || matches!(ip, IpAddr::V4(v4) if is_clash_tun_ipv4(v4) || v4.is_link_local())
                     {
                         continue;
+                    }
+                    if first_candidate_ep.is_none() {
+                        first_candidate_ep = Some(match ip {
+                            IpAddr::V4(v4) => format!("{v4}:{srv_port}"),
+                            IpAddr::V6(v6) => format!("[{v6}]:{srv_port}"),
+                        });
                     }
                     for &port in &ports_to_try {
                         if let Some(info) = fetch_serverinfo(ip, port) {
@@ -302,8 +326,26 @@ pub fn discover_lan_hosts_with_port(custom_port: Option<u16>) -> Vec<DiscoveredH
                                 IpAddr::V6(v6) => format!("[{v6}]:{port}"),
                             };
                             results.push((instance.clone(), ep, info));
+                            verified = true;
                             break 'ip_loop;
                         }
+                    }
+                }
+                if !verified {
+                    if let Some(ep) = first_candidate_ep {
+                        results.push((
+                            instance.clone(),
+                            ep,
+                            ServerInfo {
+                                hostname: instance.clone(),
+                                uniqueid: String::new(),
+                                https_port: None,
+                                external_port: Some(srv_port),
+                                companion_port: None,
+                                device_access: None,
+                                mac: None,
+                            },
+                        ));
                     }
                 }
             }

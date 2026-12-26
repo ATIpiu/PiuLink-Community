@@ -1,5 +1,5 @@
 use super::awdl::{awdl_flag_path, spawn_awdl_toggle};
-use super::host_ipc::{append_disk_log, handle_host_stdout_line, CaptureDisplayJson};
+use super::host_ipc::{append_disk_log, handle_host_stdout_line, redact_log_line, CaptureDisplayJson};
 use super::paths::{
     current_app_install_check, file_inbox_dir, home_dir, host_profile_dir, local_machine_name,
     local_rfc1918_ipv4s, resolved_app_bundle_path_for_launch_agent, run_bounded_cmd,
@@ -414,6 +414,22 @@ impl MacRuntime {
                 out.trim().to_owned()
             };
         }
+        if let Ok(out) = run_bounded_cmd(&self.paths.host_bin, &["--gamepad-status"], Duration::from_secs(3)) {
+            let authorized = serde_json::from_str::<serde_json::Value>(out.trim())
+                .ok()
+                .and_then(|v| v.get("authorized").and_then(serde_json::Value::as_bool))
+                .unwrap_or(false);
+            state.host_settings.gamepad_authorized = authorized;
+            state.host_settings.gamepad_status = if authorized {
+                "已获 Apple 虚拟 HID 授权（支持虚拟手柄）".into()
+            } else {
+                "未获 Apple 虚拟 HID 授权（本地签名版本不支持虚拟手柄，键鼠控制不受影响）".into()
+            };
+        } else {
+            state.host_settings.gamepad_authorized = false;
+            state.host_settings.gamepad_status =
+                "未获 Apple 虚拟 HID 授权（本地签名版本不支持虚拟手柄，键鼠控制不受影响）".into();
+        }
         self.refresh_diagnostics_summary(state);
     }
 
@@ -540,7 +556,7 @@ impl MacRuntime {
                     if g.logs.len() >= 400 {
                         g.logs.remove(0);
                     }
-                    g.logs.push(line);
+                    g.logs.push(redact_log_line(&line));
                     g.dirty = true;
                 }
             });
@@ -665,9 +681,11 @@ impl MacRuntime {
     }
 
     pub fn has_auto_start(&self) -> bool {
-        home_dir()
-            .join("Library/LaunchAgents/labs.atipiu.piulink.mac.plist")
-            .is_file()
+        let plist_path = home_dir().join("Library/LaunchAgents/labs.atipiu.piulink.mac.plist");
+        let Ok(content) = fs::read_to_string(&plist_path) else {
+            return false;
+        };
+        launch_agent_plist_target_valid(&content)
     }
 
     pub fn set_auto_start(&self, enabled: bool) -> Result<(), String> {
@@ -683,7 +701,26 @@ impl MacRuntime {
             .filter(|s| !s.is_empty());
         let domain = uid.as_deref().map(|u| format!("gui/{u}"));
         if enabled {
-            let bundle_path = resolved_app_bundle_path_for_launch_agent();
+            let (has_install_issue, _, _) = current_app_install_check();
+            let canonical_bundle = Path::new("/Applications/PiuLink.app");
+            let bundle_path = if has_install_issue {
+                if canonical_bundle.join("Contents/MacOS/piulink-mac").exists() {
+                    "/Applications/PiuLink.app".to_owned()
+                } else {
+                    return Err(
+                        "当前 PiuLink 未安装在「应用程序（/Applications）」目录或正处于临时沙盒路径，无法开启登录自动就绪。请先将 PiuLink.app 移入 /Applications 后重新打开再开启。"
+                            .into(),
+                    );
+                }
+            } else {
+                resolved_app_bundle_path_for_launch_agent()
+            };
+            if bundle_path.contains("/AppTranslocation/") || !Path::new(&bundle_path).exists() {
+                return Err(
+                    "未找到有效的 /Applications/PiuLink.app 安装路径，请先将应用移入「应用程序（/Applications）」后再开启登录自动就绪。"
+                        .into(),
+                );
+            }
             let plist = build_launch_agent_plist(&bundle_path);
             fs::write(&plist_path, plist).map_err(|e| format!("写入开机自启配置失败：{e}"))?;
             if let Some(ref dom) = domain {
@@ -864,7 +901,7 @@ fn redact_bearer_tokens(input: &str) -> String {
 }
 
 fn redact_kv_secrets(input: &str) -> String {
-    const KEYS: &[&[u8]] = &[b"password", b"permit"];
+    const KEYS: &[&[u8]] = &[b"password", b"permit", b"secret", b"token"];
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -1025,6 +1062,51 @@ fn redact_ipv4_addresses(input: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+fn parse_launch_agent_program_args(plist: &str) -> Vec<String> {
+    let Some((_, after_key)) = plist.split_once("<key>ProgramArguments</key>") else {
+        return Vec::new();
+    };
+    let Some((_, after_array)) = after_key.split_once("<array>") else {
+        return Vec::new();
+    };
+    let Some((array_body, _)) = after_array.split_once("</array>") else {
+        return Vec::new();
+    };
+    let mut args = Vec::new();
+    let mut rest = array_body;
+    while let Some((_, after_open)) = rest.split_once("<string>") {
+        let Some((val, tail)) = after_open.split_once("</string>") else {
+            break;
+        };
+        let unescaped = val
+            .trim()
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'");
+        args.push(unescaped);
+        rest = tail;
+    }
+    args
+}
+
+fn launch_agent_plist_target_valid(plist: &str) -> bool {
+    let args = parse_launch_agent_program_args(plist);
+    if args.is_empty() || args.iter().any(|a| a.contains("/AppTranslocation/")) {
+        return false;
+    }
+    if args.first().map(String::as_str) == Some("/usr/bin/open") {
+        let Some(target) = args.iter().skip(1).find(|a| !a.starts_with('-')) else {
+            return false;
+        };
+        let path = Path::new(target);
+        path.exists() && path.join("Contents/MacOS/piulink-mac").exists()
+    } else {
+        Path::new(&args[0]).exists()
+    }
 }
 
 fn build_launch_agent_plist(bundle_path: &str) -> String {

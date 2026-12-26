@@ -20,7 +20,14 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let tab = s.settings_tab;
     let tab_gen = s.tab_transition_gen;
     let exe_path = s.exe_path.clone();
-    let dev = s.selected_device().cloned();
+    let dev = s.settings_target_device().cloned();
+    let all_devices = s.devices.clone();
+    let use_global = s.settings_use_global_default;
+    let switcher_val = if use_global || dev.is_none() {
+        "__global__".to_string()
+    } else {
+        dev.as_ref().map(|d| d.target().to_owned()).unwrap_or_else(|| "__global__".to_string())
+    };
     let dev_id = dev.as_ref().and_then(|d| d.id.clone()).unwrap_or_default();
     let privacy_device = dev.as_ref().map(|d| d.target().to_owned());
     let privacy_enabled = privacy_device.is_some() && s.privacy_target == privacy_device;
@@ -296,6 +303,61 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
 
     rsx! {
         div { class: "p-modal-body",
+                if matches!(tab, SettingsTab::Stream | SettingsTab::Input) {
+                    div {
+                        class: "v6-surface",
+                        style: "display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; margin-bottom: 14px; flex-wrap: wrap;",
+                        div { style: "display: flex; flex-direction: column; gap: 2px;",
+                            strong { style: "font-size: 13.5px;", "当前配置对象" }
+                            small { class: "p-note", style: "margin: 0;", "可直接在全局默认与任意已添加设备之间切换，无需离开设置页。" }
+                        }
+                        select {
+                            class: "p-field",
+                            style: "min-width: 240px;",
+                            "aria-label": "切换配置设备",
+                            "data-act": "remote-settings-device-switcher",
+                            value: "{switcher_val}",
+                            onchange: move |e| {
+                                let next = e.value();
+                                if next == "__global__" {
+                                    let mut st = state.write();
+                                    st.settings_use_global_default = true;
+                                    st.sync_draft_from_selected();
+                                } else {
+                                    {
+                                        let mut st = state.write();
+                                        st.settings_use_global_default = false;
+                                        st.selected_id = next;
+                                        st.sync_draft_from_selected();
+                                    }
+                                    spawn_probe_host_codecs(state);
+                                }
+                            },
+                            option {
+                                value: "__global__",
+                                selected: switcher_val == "__global__",
+                                "全局默认设置（新设备与未单独配置的设备）"
+                            }
+                            for item in all_devices.iter() {
+                                {
+                                    let t = item.target().to_owned();
+                                    let label = if item.address.trim().is_empty() {
+                                        item.name.clone()
+                                    } else {
+                                        format!("{} ({})", item.name, item.address)
+                                    };
+                                    rsx! {
+                                        option {
+                                            value: "{t}",
+                                            selected: switcher_val == t,
+                                            "{label}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 div {
                     key: "settings-tab-{tab_gen}",
                     class: "pl-tab-panel",
@@ -519,7 +581,7 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                         section { class: "sec-row",
                             div { class: "sec-meta",
                                 h2 { "客户端运行日志" }
-                                p { "查看或复制最近一次串流与连接诊断记录，或一键导出 AI 诊断 Skill 包。" }
+                                p { "查看或复制最近一次串流与连接诊断记录，或一键导出诊断包。" }
                             }
                             div { class: "sec-card",
                                 div { class: "v6-card-pad",
@@ -585,7 +647,7 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                             disabled: skill_export_busy,
                                             onclick: move |_| trigger_export_skill(state),
                                             Icon { kind: IconKind::ArrowDownToLine, size: 15 }
-                                            span { if skill_export_busy { "正在导出诊断 Skill…" } else { "导出 AI 诊断 Skill" } }
+                                            span { if skill_export_busy { "正在导出诊断包…" } else { "导出诊断包" } }
                                         }
                                     }
                                     pre { class: "p-log-box",

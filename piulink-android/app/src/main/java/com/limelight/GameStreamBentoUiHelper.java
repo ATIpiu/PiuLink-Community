@@ -201,12 +201,13 @@ final class GameStreamBentoUiHelper {
         return toggle;
     }
 
-    /** Compact 2-column Bento feature toggle tile with status dot, optional "?" help, title & subtitle. */
+    /** Compact Bento feature toggle tile with explicit ON/OFF status badge, aligned "?" help, title & subtitle. */
     static final class BentoFeatureTile {
         final LinearLayout root;
         private final View dot;
         private final TextView titleView;
         private final TextView subtitleView;
+        private final TextView stateBadge;
         private final float density;
         private final boolean insetStyle;
         private boolean active;
@@ -218,40 +219,44 @@ final class GameStreamBentoUiHelper {
             this.insetStyle = insetStyle;
 
             root = new LinearLayout(game);
-            root.setOrientation(LinearLayout.VERTICAL);
-            root.setPadding(game.dpToPixels(11), game.dpToPixels(10), game.dpToPixels(11), game.dpToPixels(10));
+            root.setOrientation(LinearLayout.HORIZONTAL);
+            root.setGravity(Gravity.CENTER_VERTICAL);
+            root.setPadding(game.dpToPixels(12), game.dpToPixels(10), game.dpToPixels(12), game.dpToPixels(10));
             root.setClickable(true);
             root.setFocusable(true);
             root.setFocusableInTouchMode(false);
             FluidMotion.installPressSpring(root, 0.96f);
             root.setOnClickListener(clickListener);
 
-            LinearLayout topRow = new LinearLayout(game);
-            topRow.setOrientation(LinearLayout.HORIZONTAL);
-            topRow.setGravity(Gravity.CENTER_VERTICAL);
-
             dot = new View(game);
-            topRow.addView(dot, new LinearLayout.LayoutParams(game.dpToPixels(8), game.dpToPixels(8)));
+            LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(game.dpToPixels(8), game.dpToPixels(8));
+            dotLp.setMarginEnd(game.dpToPixels(8));
+            root.addView(dot, dotLp);
 
-            View spacer = new View(game);
-            topRow.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+            LinearLayout textCol = new LinearLayout(game);
+            textCol.setOrientation(LinearLayout.VERTICAL);
 
-            if (helpTopic != null) {
-                TextView badge = StreamHelpPopover.createBadge(game, helpTopic);
-                topRow.addView(badge, new LinearLayout.LayoutParams(game.dpToPixels(18), game.dpToPixels(18)));
-            }
-            LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            topLp.bottomMargin = game.dpToPixels(7);
-            root.addView(topRow, topLp);
+            LinearLayout titleRow = new LinearLayout(game);
+            titleRow.setOrientation(LinearLayout.HORIZONTAL);
+            titleRow.setGravity(Gravity.CENTER_VERTICAL);
 
             titleView = new TextView(game);
             titleView.setText(title);
             titleView.setSingleLine(true);
             titleView.setEllipsize(TextUtils.TruncateAt.END);
-            titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
             titleView.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-            root.addView(titleView, new LinearLayout.LayoutParams(
+            titleRow.addView(titleView, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+            if (helpTopic != null) {
+                TextView badge = StreamHelpPopover.createBadge(game, helpTopic);
+                LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+                        game.dpToPixels(19), game.dpToPixels(19));
+                badgeLp.setMarginStart(game.dpToPixels(6));
+                titleRow.addView(badge, badgeLp);
+            }
+            textCol.addView(titleRow, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
             subtitleView = new TextView(game);
@@ -262,7 +267,20 @@ final class GameStreamBentoUiHelper {
             LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             subLp.topMargin = game.dpToPixels(2);
-            root.addView(subtitleView, subLp);
+            textCol.addView(subtitleView, subLp);
+
+            root.addView(textCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            stateBadge = new TextView(game);
+            stateBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            stateBadge.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            stateBadge.setGravity(Gravity.CENTER);
+            stateBadge.setIncludeFontPadding(false);
+            stateBadge.setPadding(game.dpToPixels(9), game.dpToPixels(4), game.dpToPixels(9), game.dpToPixels(4));
+            LinearLayout.LayoutParams stateLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            stateLp.setMarginStart(game.dpToPixels(8));
+            root.addView(stateBadge, stateLp);
 
             setActive(initialActive);
         }
@@ -275,50 +293,59 @@ final class GameStreamBentoUiHelper {
             this.active = active;
             root.setSelected(active);
             GradientDrawable bg = new GradientDrawable();
-            bg.setCornerRadius((insetStyle ? 12f : 15f) * density);
+            bg.setCornerRadius((insetStyle ? 12f : 14f) * density);
             GradientDrawable dotBg = new GradientDrawable();
             dotBg.setShape(GradientDrawable.OVAL);
+            GradientDrawable pillBg = new GradientDrawable();
+            pillBg.setCornerRadius(999f * density);
             if (active) {
                 bg.setColor(0x298EC5D0);
                 bg.setStroke(Math.max(1, Math.round(density)), 0x7A8EC5D0);
                 dotBg.setColor(0xFF8EC5D0);
                 titleView.setTextColor(0xFFFFFFFF);
                 subtitleView.setTextColor(0xFF9AB3B7);
+                pillBg.setColor(0xFF8EC5D0);
+                stateBadge.setText("已开启");
+                stateBadge.setTextColor(0xFF0B1C20);
             } else {
-                bg.setColor(insetStyle ? 0x8F081013 : 0x0CFFFFFF);
-                bg.setStroke(Math.max(1, Math.round(density)), 0x15FFFFFF);
-                dotBg.setColor(0x40FFFFFF);
+                bg.setColor(insetStyle ? 0x8F081013 : 0x14FFFFFF);
+                bg.setStroke(Math.max(1, Math.round(density)), 0x1FFFFFFF);
+                dotBg.setColor(0x4DFFFFFF);
                 titleView.setTextColor(0xF2EDF5F3);
                 subtitleView.setTextColor(0xFF8EA7AB);
+                pillBg.setColor(0x22FFFFFF);
+                stateBadge.setText("已关闭");
+                stateBadge.setTextColor(0xFF9AB3B7);
             }
             root.setBackground(bg);
             dot.setBackground(dotBg);
+            stateBadge.setBackground(pillBg);
         }
     }
 
     static LinearLayout addFeatureTilePair(Game game, LinearLayout parent,
                                            BentoFeatureTile left, BentoFeatureTile right,
                                            int horizontalPaddingDp, int topMarginDp, int bottomMarginDp) {
-        LinearLayout row = new LinearLayout(game);
-        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout column = new LinearLayout(game);
+        column.setOrientation(LinearLayout.VERTICAL);
         int gap = game.dpToPixels(8);
 
         LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        if (right != null) leftLp.setMarginEnd(gap);
-        row.addView(left.root, leftLp);
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        if (right != null) leftLp.bottomMargin = gap;
+        column.addView(left.root, leftLp);
 
         if (right != null) {
-            row.addView(right.root, new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            column.addView(right.root, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         }
 
-        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rowLp.setMargins(game.dpToPixels(horizontalPaddingDp), game.dpToPixels(topMarginDp),
+        colLp.setMargins(game.dpToPixels(horizontalPaddingDp), game.dpToPixels(topMarginDp),
                 game.dpToPixels(horizontalPaddingDp), game.dpToPixels(bottomMarginDp));
-        parent.addView(row, rowLp);
-        return row;
+        parent.addView(column, colLp);
+        return column;
     }
 
     /** Compact positive toggle chip (lit = ON/visible, dim = OFF/hidden). */

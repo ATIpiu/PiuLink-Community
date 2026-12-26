@@ -548,3 +548,11 @@ fn doctor_report_redacts_paths_and_cli_accepts_leading_json_flag() {
         );
     }
 }
+
+#[test]
+fn version_flags_short_and_long_succeed() {
+    let cancel = AtomicBool::new(false);
+    assert_eq!(execute(&["--version".into()], &cancel).unwrap(), 0);
+    assert_eq!(execute(&["-V".into()], &cancel).unwrap(), 0);
+    assert_eq!(execute(&["--version".into(), "--json".into()], &cancel).unwrap(), 0);
+}

@@ -254,7 +254,7 @@ def build_pure_rust_receiver(bundle, version, arch, bundle_id, cargo_output, ide
         f"{bundle_id}.stream",
         "PiuLink Stream",
         version,
-        "12.0",
+        "13.0",
         CFBundleIconFile=ICON_NAME,
     )
     linked = subprocess.check_output(["otool", "-L", str(executable)], text=True)
@@ -613,7 +613,7 @@ def main():
                 plist_extras["NSAudioCaptureUsageDescription"] = (
                     "Capture system audio from the default playback device for streaming."
                 )
-            app_info(bundle, "piulink-mac" if args.pure_rust else "PiuLink.Mac", bundle_id, "PiuLink", version, "12.0", **plist_extras)
+            app_info(bundle, "piulink-mac" if args.pure_rust else "PiuLink.Mac", bundle_id, "PiuLink", version, "13.0", **plist_extras)
             if args.provisioning_profile is not None:
                 shutil.copy2(args.provisioning_profile.resolve(strict=True),
                              bundle / "Contents/embedded.provisionprofile")

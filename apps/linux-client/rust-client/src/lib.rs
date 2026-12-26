@@ -459,8 +459,10 @@ pub enum HostPrimaryAction {
 /// before attempting to fetch its remote app list.
 pub fn host_primary_action(record: &ComputerRecord) -> HostPrimaryAction {
     match record.pair_state {
-        PairState::Paired => HostPrimaryAction::FetchAppsOrConnect,
-        PairState::NotPaired => HostPrimaryAction::AuthorizeAndConnect,
+        PairState::Paired if require_pinned_host_fp(record).is_ok() => {
+            HostPrimaryAction::FetchAppsOrConnect
+        }
+        PairState::Paired | PairState::NotPaired => HostPrimaryAction::AuthorizeAndConnect,
     }
 }
 
@@ -759,6 +761,16 @@ mod tests {
             HostPrimaryAction::AuthorizeAndConnect
         );
         assert!(guard_app_list_fetch(&reloaded).is_err());
+
+        // Even if pair_state is Marked Paired, missing server_cert_pem must still require pairing.
+        let mut missing_cert = reloaded.clone();
+        missing_cert.pair_state = PairState::Paired;
+        missing_cert.server_cert_pem = None;
+        assert_eq!(
+            host_primary_action(&missing_cert),
+            HostPrimaryAction::AuthorizeAndConnect
+        );
+        assert!(guard_app_list_fetch(&missing_cert).is_err());
 
         let _ = fs::remove_dir_all(&paths.data_dir);
     }

@@ -41,8 +41,8 @@ fn default_ping_timeout_ms() -> u32 {
     20_000
 }
 
-fn default_zh_cn() -> String {
-    "zh-CN".to_string()
+fn default_system() -> String {
+    "system".to_string()
 }
 
 fn default_auto_string() -> String {
@@ -279,15 +279,15 @@ pub enum EntropyCoder {
 pub struct HostServiceSettings {
     #[serde(default = "default_true")]
     pub auto_start: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub silent_start: bool,
     #[serde(default = "default_true")]
     pub session_guardian: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_unlock_enabled: bool,
     #[serde(default = "default_true")]
     pub recover_windows: bool,
-    #[serde(default = "default_zh_cn")]
+    #[serde(default = "default_system")]
     pub language: String,
     #[serde(default)]
     pub linux_suite_mode: LinuxSuiteMode,
@@ -297,11 +297,11 @@ impl Default for HostServiceSettings {
     fn default() -> Self {
         Self {
             auto_start: true,
-            silent_start: false,
+            silent_start: true,
             session_guardian: true,
-            auto_unlock_enabled: true,
+            auto_unlock_enabled: false,
             recover_windows: true,
-            language: default_zh_cn(),
+            language: default_system(),
             linux_suite_mode: LinuxSuiteMode::Desktop,
         }
     }

@@ -719,6 +719,7 @@ pub struct HostSettingsState {
     pub microphone_status: String,
     pub open_ssh_status: String,
     pub auto_start: bool,
+    #[serde(default = "default_true")]
     pub silent_start: bool,
     pub allow_public_direct: bool,
     pub public_direct: bool,
@@ -766,6 +767,10 @@ pub struct HostSettingsState {
     pub app_install_warning: Option<String>,
     #[serde(default)]
     pub app_bundle_path: String,
+    #[serde(default)]
+    pub gamepad_authorized: bool,
+    #[serde(default)]
+    pub gamepad_status: String,
 }
 
 fn default_true() -> bool {
@@ -792,7 +797,7 @@ impl Default for HostSettingsState {
             microphone_status: "就绪".into(),
             open_ssh_status: "已就绪".into(),
             auto_start: false,
-            silent_start: false,
+            silent_start: true,
             allow_public_direct: true,
             public_direct: true,
             session_guardian: true,
@@ -827,6 +832,8 @@ impl Default for HostSettingsState {
             app_translocated: false,
             app_install_warning: None,
             app_bundle_path: String::new(),
+            gamepad_authorized: false,
+            gamepad_status: String::new(),
         }
     }
 }

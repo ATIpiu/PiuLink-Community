@@ -69,7 +69,7 @@ const FINISH_FOR_RECONNECT: usize = 2;
 const GUIDE_HIDE: usize = 3;
 const AUTO_FIT_DEBOUNCE: usize = 4;
 const AUTO_FIT_DEBOUNCE_MS: u32 = 300;
-const GUIDE_DURATION_MS: u32 = 6000;
+const GUIDE_DURATION_MS: u32 = 9000;
 const MOUSE_LEAVE: u32 = 0x02a3;
 
 #[link(name = "imm32")]
@@ -177,10 +177,17 @@ pub fn run() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
         let (width, height) = initial_size(config.width, config.height);
+        let window_title = config
+            .host_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| format!("PiuLink · {name}"))
+            .unwrap_or_else(|| "PiuLink 串流".to_string());
         let window = CreateWindowExW(
             WS_EX_APPWINDOW,
             class_name.as_ptr(),
-            wide("PiuLink 串流").as_ptr(),
+            wide(&window_title).as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -204,7 +211,9 @@ pub fn run() -> io::Result<()> {
         } else {
             None
         };
-        state.chrome.replace(Some(std::rc::Rc::new(Chrome::new(window))));
+        state.chrome.replace(Some(std::rc::Rc::new(
+            Chrome::new(window).with_host_name(state.host_name.clone()),
+        )));
         SetWindowLongPtrW(window, GWLP_USERDATA, (&*state as *const state::State) as isize);
         if let Some(drop_rx) =
             drop_target::register_drop_target(window, DROP_EVENT, state.controls.virtual_file_drag)

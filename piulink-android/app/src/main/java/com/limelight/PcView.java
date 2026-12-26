@@ -1990,7 +1990,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                     new TouchDialog(PcView.this)
                             .setTitle(R.string.device_host_identity)
                             .setMessage(getString(R.string.device_verify_host,
-                                    first.fingerprint.substring(0, Math.min(16, first.fingerprint.length()))))
+                                    com.limelight.piulink.access.DeviceAccessFlow.shortFingerprint(first.fingerprint)))
                             .setNegativeButton(android.R.string.cancel, (d, w) -> {
                                 if (sessionId != accessSessionId) return;
                                 cancelMatteDeviceAccess();

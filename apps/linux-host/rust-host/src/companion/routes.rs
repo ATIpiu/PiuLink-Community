@@ -342,6 +342,12 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
 
                     let filter_ref = peer_filter.as_deref();
                     let lease_released = revoke_display_lease(leases, filter_ref);
+                    if lease_released || filter_ref.is_none() {
+                        if let Some(ref journal_path) = snapshot.display_journal_path {
+                            let journal = DisplayRestoreJournal::new(journal_path.clone());
+                            let _ = journal.clear();
+                        }
+                    }
                     let mic_disconnected =
                         super::sessions::disconnect_sessions(SessionKind::Microphone, filter_ref);
                     if let Some(ref mic_path) = snapshot.microphone_state_path {
@@ -694,14 +700,24 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                     let now = Instant::now();
                     match val.get("action").and_then(|v| v.as_str()) {
                         Some("release") | Some("abort") => {
-                            released = Some(release_display_lease(
+                            let did_release = release_display_lease(
                                 leases,
                                 caller,
                                 req_lease_id,
                                 req_generation,
                                 req_request_id,
                                 now,
-                            ));
+                            );
+                            if did_release || leases.lock().map(|g| g.is_none()).unwrap_or(false) {
+                                if let Ok(guard) = state.read() {
+                                    if let Some(ref journal_path) = guard.display_journal_path {
+                                        let journal =
+                                            DisplayRestoreJournal::new(journal_path.clone());
+                                        let _ = journal.clear();
+                                    }
+                                }
+                            }
+                            released = Some(did_release);
                         }
                         Some("keepalive") | Some("renew") => {
                             renewed = Some(renew_display_lease(

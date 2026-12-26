@@ -212,6 +212,7 @@ pub(super) enum ModalKind {
     HostPassword,
     About,
     RemoveDeviceConfirm,
+    SelfStreamConfirm { target: String, name: String },
     HostInviteQr,
 }
 
@@ -290,6 +291,10 @@ pub(super) enum RouteOpResult {
 pub(super) enum UiEvent {
     OpenHostAccess,
     DevicesLoaded(Result<Vec<Device>, String>),
+    DeviceReachability {
+        target: String,
+        online: bool,
+    },
     RefreshSelectedDraft {
         target: String,
     },

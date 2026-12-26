@@ -43,7 +43,7 @@ pub(crate) fn write_text_atomic(path: &std::path::Path, body: &str) -> std::io::
     write_res
 }
 
-pub(crate) use network::{is_local_approval_route, magic_packet, DirectInviteError, Invite};
+pub(crate) use network::{is_local_approval_route, is_self_host_address, magic_packet, DirectInviteError, Invite};
 use repository::Repository;
 
 pub(crate) const DEFAULT_PORT: u16 = 48_989;

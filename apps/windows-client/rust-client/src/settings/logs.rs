@@ -260,6 +260,8 @@ pub(super) fn recent() -> Result<String, String> {
     let directory = directory()?;
     let mut limited = LOG_LIMIT;
     let mut sections = Vec::new();
+    // `files()` returns newest files first; keep newest file and newest lines at the top
+    // so the user immediately sees the latest events without scrolling past old logs.
     for (_, _, path) in files(&directory)? {
         if limited == 0 {
             break;
@@ -267,12 +269,17 @@ pub(super) fn recent() -> Result<String, String> {
         let (tail, consumed) = tail(&path, limited)?;
         limited = limited.saturating_sub(consumed);
         let heading = path.file_name().unwrap_or_default().to_string_lossy();
-        sections.push(format!(
-            "{heading}\r\n{}",
-            tail.replace("\r\n", "\n").replace('\n', "\r\n")
-        ));
+        let mut lines: Vec<&str> = tail
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        lines.reverse();
+        if lines.is_empty() {
+            sections.push(heading.into_owned());
+        } else {
+            sections.push(format!("{heading}\r\n{}", lines.join("\r\n")));
+        }
     }
-    sections.reverse();
     Ok(sections.join("\r\n\r\n"))
 }
 

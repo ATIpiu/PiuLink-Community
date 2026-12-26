@@ -449,7 +449,7 @@ pub(crate) fn set_local_host_pref(
         |summary| {
             match name {
                 "autoStart" => {
-                    let silent = super::local_direct::current_client_silent_pref();
+                    let silent = super::local_direct::effective_silent_start();
                     super::local_direct::sync_client_autostart(value, silent)?;
                     summary.auto_start =
                         value && super::local_direct::is_registry_autostart_enabled();

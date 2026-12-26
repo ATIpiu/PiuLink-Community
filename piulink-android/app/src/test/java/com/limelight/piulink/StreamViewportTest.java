@@ -149,7 +149,7 @@ public class StreamViewportTest {
         assertEquals(0f,v.y,0f);
     }
 
-    @Test public void maxZoomReachesSixAndPinsFingerFocalPoint() {
+    @Test public void maxZoomReachesSixteenAndPinsFingerFocalPoint() {
         StreamViewport v = new StreamViewport();
         v.layout(1000, 600, 0, 0, 1000, 600, false);
 
@@ -161,10 +161,10 @@ public class StreamViewportTest {
         assertEquals(anchorX, anchorX * v.scale + v.x, 0.01f);
         assertEquals(anchorY, anchorY * v.scale + v.y, 0.01f);
 
-        // Pinch further up to MAX_ZOOM (6.0f) and verify clamping & focal stability.
-        v.pinch(3.0f, anchorX, anchorY);
+        // Pinch further up to MAX_ZOOM (16.0f) and verify clamping & focal stability.
+        v.pinch(8.0f, anchorX, anchorY);
         assertEquals(StreamViewport.MAX_ZOOM, v.scale, 0.0001f);
-        assertEquals(6f, v.scale, 0.0001f);
+        assertEquals(16f, v.scale, 0.0001f);
         assertEquals(anchorX, anchorX * v.scale + v.x, 0.01f);
         assertEquals(anchorY, anchorY * v.scale + v.y, 0.01f);
 
@@ -201,21 +201,52 @@ public class StreamViewportTest {
         assertEquals(nextMidX, contentX * v.scale + v.x, 0.01f);
         assertEquals(nextMidY, contentY * v.scale + v.y, 0.01f);
 
-        // Zoom near top-left corner and pan past edge: bounds must stay cleanly clamped.
-        v.pinch(3.0f, 20f, 20f);
-        assertEquals(6.0f, v.scale, 0.0001f);
-        v.pan(5000f, 5000f);
-        assertEquals(0f, v.x, 0.0001f);
-        assertEquals(0f, v.y, 0.0001f);
+        // Zoom near top-left corner and pan past edge: bounds stay clamped with 25% min visible.
+        v.pinch(8.0f, 20f, 20f);
+        assertEquals(16.0f, v.scale, 0.0001f);
+        v.pan(99999f, 99999f);
+        assertEquals(1000f - 250f, v.x, 0.0001f);
+        assertEquals(600f - 150f, v.y, 0.0001f);
 
-        // Pan to bottom-right extreme: clamped to right - width * scale, bottom - height * scale.
+        // Pan to bottom-right extreme: clamped to start + minVisible - size.
         v.pan(-99999f, -99999f);
-        assertEquals(1000f - 1000f * 6.0f, v.x, 0.0001f);
-        assertEquals(600f - 600f * 6.0f, v.y, 0.0001f);
+        assertEquals(250f - 1000f * 16.0f, v.x, 0.0001f);
+        assertEquals(150f - 600f * 16.0f, v.y, 0.0001f);
 
         // Zooming back to 1x resets pan cleanly to origin.
-        v.pinch(0.1f, 500f, 300f);
+        v.pinch(0.05f, 500f, 300f);
         assertEquals(1.0f, v.scale, 0.0001f);
+        assertEquals(0f, v.x, 0.0001f);
+        assertEquals(0f, v.y, 0.0001f);
+    }
+
+    @Test public void portraitTaskbarPinchPreservesBlackBarAndZoomsToSixteen() {
+        StreamViewport v = new StreamViewport();
+        // Portrait phone 1080x2400 with centered 16:9 video 1080x608 (top=-896, bottom=1504).
+        v.layout(1080f, 608f, 0f, -896f, 1080f, 1504f, false);
+        float anchorX = 540f;
+        float anchorY = 580f;
+
+        float[] targets = {2f, 5f, 12f, 16f};
+        float prevScale = 1f;
+        for (float target : targets) {
+            v.pinch(target / prevScale, anchorX, anchorY);
+            prevScale = target;
+            assertEquals(target, v.scale, 0.001f);
+            assertEquals(anchorY, anchorY * v.scale + v.y, 0.05f);
+            float videoBottom = 608f * v.scale + v.y;
+            assertTrue("expected preserved bottom black bar at " + target + "x, got " + videoBottom,
+                    videoBottom < 1504f - 450f);
+        }
+        assertEquals(16f, v.scale, 0.001f);
+
+        // Panning taskbar upward into mid-screen keeps bottom black bar preserved.
+        v.pan(0f, -200f);
+        assertTrue(608f * v.scale + v.y < 1504f - 650f);
+
+        // Pinching back down to 1x cleanly resets (x, y) to (0, 0).
+        v.pinch(1f / 16f, anchorX, anchorY);
+        assertEquals(1f, v.scale, 0.0001f);
         assertEquals(0f, v.x, 0.0001f);
         assertEquals(0f, v.y, 0.0001f);
     }

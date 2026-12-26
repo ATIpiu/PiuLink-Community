@@ -213,56 +213,219 @@ impl MacRuntime {
     }
 }
 
-const MAX_DISK_LOG_BYTES: u64 = 2 * 1024 * 1024;
-const KEEP_DISK_LOG_BYTES: u64 = MAX_DISK_LOG_BYTES / 2;
+const MAX_DISK_LOG_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_DISK_LOG_BACKUPS: usize = 3;
 static DISK_LOG_LOCK: Mutex<()> = Mutex::new(());
 
-fn truncate_disk_log_keep_tail(path: &std::path::Path) {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = fs::File::open(path) else {
+pub(super) fn redact_log_line(input: &str) -> String {
+    let s = redact_log_kv_secrets(input);
+    let s = redact_log_join_keys(&s);
+    redact_log_bearer(&s)
+}
+
+fn redact_log_kv_secrets(input: &str) -> String {
+    const KEYS: &[&[u8]] = &[
+        b"invitationsecret",
+        b"refreshtoken",
+        b"accesstoken",
+        b"authtoken",
+        b"joinkey",
+        b"password",
+        b"secret",
+        b"permit",
+        b"token",
+    ];
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut matched_len = None;
+        for key in KEYS {
+            if i + key.len() <= bytes.len() && bytes[i..i + key.len()].eq_ignore_ascii_case(key) {
+                let prev_is_ident = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+                let is_has_flag = (i >= 3 && bytes[i - 3..i].eq_ignore_ascii_case(b"has"))
+                    || (i >= 4 && bytes[i - 4..i].eq_ignore_ascii_case(b"has_"));
+                if !prev_is_ident && !is_has_flag {
+                    matched_len = Some(key.len());
+                    break;
+                }
+            }
+        }
+        if let Some(klen) = matched_len {
+            let mut j = i + klen;
+            if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                j += 1;
+            }
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
+                j += 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    let quote = bytes[j];
+                    j += 1;
+                    out.push_str(&input[i..j]);
+                    let val_start = j;
+                    while j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == quote {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if j > val_start {
+                        out.push_str("<redacted>");
+                    }
+                    if j < bytes.len() && bytes[j] == quote {
+                        out.push(quote as char);
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                } else if j < bytes.len()
+                    && !matches!(bytes[j], b'\n' | b'\r' | b'}' | b']' | b',' | b';' | b')')
+                {
+                    // Skip JSON booleans/null like `"secret":null`
+                    let rem = &input[j..];
+                    if rem.starts_with("null") || rem.starts_with("true") || rem.starts_with("false") {
+                        out.push_str(&input[i..j]);
+                        i = j;
+                        continue;
+                    }
+                    out.push_str(&input[i..j]);
+                    let val_start = j;
+                    while j < bytes.len() {
+                        let ch = input[j..].chars().next().unwrap();
+                        if ch.is_whitespace()
+                            || matches!(ch, '}' | ']' | ',' | ';' | ')' | '"' | '\'' | '&')
+                        {
+                            break;
+                        }
+                        j += ch.len_utf8();
+                    }
+                    if j > val_start {
+                        out.push_str("<redacted>");
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_log_join_keys(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 5 <= bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b"join#") {
+            out.push_str(&input[i..i + 5]);
+            i += 5;
+            let start = i;
+            while i < bytes.len() {
+                let ch = input[i..].chars().next().unwrap();
+                if ch.is_whitespace()
+                    || matches!(ch, '"' | '\'' | ')' | ']' | '>' | ',' | ';')
+                {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            if i > start {
+                out.push_str("<redacted>");
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_log_bearer(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if prev_ok
+            && i + 7 <= bytes.len()
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+            && matches!(bytes[i + 6], b' ' | b'\t')
+        {
+            out.push_str(&input[i..i + 6]);
+            i += 6;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() {
+                let ch = input[i..].chars().next().unwrap();
+                if ch.is_whitespace()
+                    || matches!(ch, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            if i > start {
+                out.push_str("<redacted>");
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn rotate_disk_log(path: &std::path::Path) {
+    let Ok(meta) = fs::metadata(path) else {
         return;
     };
-    let Ok(len) = f.metadata().map(|m| m.len()) else {
+    if meta.len() < MAX_DISK_LOG_BYTES {
         return;
+    }
+    let backup_path = |idx: usize| -> std::path::PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".{idx}"));
+        std::path::PathBuf::from(name)
     };
-    if len <= MAX_DISK_LOG_BYTES {
-        return;
+    let oldest = backup_path(MAX_DISK_LOG_BACKUPS);
+    let _ = fs::remove_file(&oldest);
+    for idx in (1..MAX_DISK_LOG_BACKUPS).rev() {
+        let src = backup_path(idx);
+        let dst = backup_path(idx + 1);
+        if src.exists() {
+            let _ = fs::rename(&src, &dst);
+        }
     }
-    let start = len.saturating_sub(KEEP_DISK_LOG_BYTES);
-    if f.seek(SeekFrom::Start(start)).is_err() {
-        return;
-    }
-    let mut tail = Vec::with_capacity((len - start) as usize);
-    if f.read_to_end(&mut tail).is_err() {
-        return;
-    }
-    // Start at the next newline boundary; if none exists, skip any leading UTF-8 continuation bytes.
-    let mut offset = match tail.iter().position(|&b| b == b'\n') {
-        Some(pos) if pos + 1 < tail.len() => pos + 1,
-        _ => 0,
-    };
-    while offset < tail.len() && (tail[offset] & 0xC0) == 0x80 {
-        offset += 1;
-    }
-    let slice = &tail[offset..];
-    let tmp = path.with_extension("log.tmp");
-    if fs::write(&tmp, slice).is_ok() {
-        let _ = fs::rename(&tmp, path);
-    }
+    let _ = fs::rename(path, backup_path(1));
 }
 
 pub(super) fn append_disk_log(file_name: &str, line: &str) {
+    let sanitized = redact_log_line(line);
     let _guard = DISK_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = home_dir().join("Library/Logs/PiuLink");
     let _ = fs::create_dir_all(&dir);
     let path = dir.join(file_name);
-    if let Ok(meta) = fs::metadata(&path) {
-        if meta.len() > MAX_DISK_LOG_BYTES {
-            truncate_disk_log_keep_tail(&path);
-        }
-    }
+    rotate_disk_log(&path);
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{line}");
+        let _ = writeln!(f, "{sanitized}");
     }
 }
 
@@ -362,7 +525,7 @@ pub(super) fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &st
     if g.logs.len() >= 400 {
         g.logs.remove(0);
     }
-    g.logs.push(line.to_owned());
+    g.logs.push(redact_log_line(line));
 }
 
 #[cfg(test)]
@@ -399,5 +562,20 @@ mod tests {
         handle_host_stdout_line(&shared, "Super screen isolate: true");
         let g = shared.lock().unwrap();
         assert_eq!(g.super_screen_isolate, Some(true));
+    }
+
+    #[test]
+    fn redact_log_line_masks_p2p_secret_and_tokens() {
+        let raw = r#"Invite reply 123 {"addresses":["192.168.1.46"],"invitation":{"id":"abc","mode":"p2p","secret":"CA138ACA3A422188A99CCE0BDEC570F3"},"hasPassword":true,"ok":true}"#;
+        let out = redact_log_line(raw);
+        assert!(!out.contains("CA138ACA3A422188A99CCE0BDEC570F3"));
+        assert!(out.contains(r#""secret":"<redacted>""#));
+        assert!(out.contains(r#""hasPassword":true"#));
+        let url = "invite https://example.com/join#SUPERSECRET123 Bearer tok_999";
+        let out2 = redact_log_line(url);
+        assert!(!out2.contains("SUPERSECRET123"));
+        assert!(!out2.contains("tok_999"));
+        assert!(out2.contains("join#<redacted>"));
+        assert!(out2.contains("Bearer <redacted>"));
     }
 }

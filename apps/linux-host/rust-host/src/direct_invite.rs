@@ -729,26 +729,39 @@ pub fn publish_presence(
 /// incoming P2P punch offers.
 pub struct DirectInviteRunner {
     stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl DirectInviteRunner {
     pub fn spawn(paths: XdgPaths, direct_exe: PathBuf) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let done_bg = done.clone();
         let handle = thread::Builder::new()
             .name("piulink-linux-direct-invite".to_string())
             .spawn(move || {
                 run_poll_loop(paths, direct_exe, stop_bg);
+                done_bg.store(true, Ordering::Release);
             })
             .ok();
-        Self { stop, handle }
+        Self { stop, done, handle }
     }
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        let deadline = Instant::now() + Duration::from_millis(350);
+        while !self.done.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if self.done.load(Ordering::Acquire) {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        } else {
+            // Do not block process shutdown on an in-flight 25s long-poll HTTP request.
+            let _ = self.handle.take();
         }
     }
 }
@@ -951,9 +964,9 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
         }
         running.clear();
     };
-    for (_, mut worker) in workers.drain() {
-        worker.join();
-    }
+    // Detach workers on shutdown so an in-flight `Prefer: wait=25` HTTP long-poll
+    // never stalls SIGTERM shutdown past systemd's TimeoutStopSec.
+    workers.clear();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1216,6 +1229,8 @@ fn run_server_worker(
     }
 }
 
+static MISSING_DIRECT_LOGGED: AtomicBool = AtomicBool::new(false);
+
 #[allow(clippy::too_many_arguments)]
 fn serve_offer(
     pending: PendingOffer,
@@ -1237,6 +1252,17 @@ fn serve_offer(
     {
         return;
     }
+
+    if !direct_exe.exists() {
+        if !MISSING_DIRECT_LOGGED.swap(true, Ordering::AcqRel) {
+            eprintln!(
+                "P2P direct sidecar not installed at {}; skipping P2P hole-punching until installed.",
+                direct_exe.display()
+            );
+        }
+        return;
+    }
+    MISSING_DIRECT_LOGGED.store(false, Ordering::Release);
 
     let verified_exe = match verify_trusted_direct_binary(direct_exe) {
         Ok(p) => p,
