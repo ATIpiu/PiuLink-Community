@@ -267,6 +267,54 @@ static int fail(const char *message) {
     return 1;
 }
 
+static BOOL activate_matching_mode(CGDirectDisplayID display, Geometry target, unsigned fps, BOOL hidpi) {
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, NULL);
+    if (modes == NULL) return NO;
+    CGDisplayModeRef best = NULL;
+    int best_rank = 100;
+    double best_fps_diff = 1e9;
+    for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (!CGDisplayModeIsUsableForDesktopGUI(m)) continue;
+        size_t w = CGDisplayModeGetWidth(m);
+        size_t h = CGDisplayModeGetHeight(m);
+        size_t pw = CGDisplayModeGetPixelWidth(m);
+        size_t ph = CGDisplayModeGetPixelHeight(m);
+        int rank = 100;
+        if (hidpi) {
+            if (w == target.width && h == target.height &&
+                pw == (size_t)target.width * 2 && ph == (size_t)target.height * 2) {
+                rank = 0;
+            } else if (w == target.width && h == target.height) {
+                rank = 1;
+            }
+        } else {
+            if (w == target.width && h == target.height &&
+                pw == target.width && ph == target.height) {
+                rank = 0;
+            } else if (pw == target.width && ph == target.height) {
+                rank = 1;
+            } else if (w == target.width && h == target.height) {
+                rank = 2;
+            }
+        }
+        if (rank >= 100) continue;
+        double refresh = CGDisplayModeGetRefreshRate(m);
+        double diff = (fps == 0 || refresh <= 0.01) ? 0.0 : fabs(refresh - (double)fps);
+        if (best == NULL || rank < best_rank || (rank == best_rank && diff < best_fps_diff)) {
+            best = m;
+            best_rank = rank;
+            best_fps_diff = diff;
+        }
+    }
+    BOOL ok = NO;
+    if (best != NULL) {
+        ok = (CGDisplaySetDisplayMode(display, best, NULL) == kCGErrorSuccess);
+    }
+    CFRelease(modes);
+    return ok;
+}
+
 static BOOL display_geometry_matches(CGDirectDisplayID display, Geometry target,
                                      size_t *out_w, size_t *out_h,
                                      size_t *out_pw, size_t *out_ph) {
@@ -504,12 +552,23 @@ static void handle_resize_command(id<PreviewDisplay> display, CGDirectDisplayID 
     BOOL matched = NO;
     size_t actual_w = 0, actual_h = 0;
     Geometry target = {.width = width, .height = height};
+    unsigned activate_attempts = 0;
     for (unsigned attempt = 0; attempt < 40; ++attempt) {
         if (CGDisplayIsOnline(display_id) == 1 && CGDisplayIsActive(display_id) == 1) {
             if (display_geometry_matches(display_id, target, &actual_w, &actual_h, NULL, NULL) ||
                 (hidpi && actual_w == (size_t)width * 2 && actual_h == (size_t)height * 2)) {
                 matched = YES;
                 break;
+            }
+            if (activate_attempts < 5 && (attempt == 0 || attempt % 5 == 0)) {
+                if (activate_matching_mode(display_id, target, fps, hidpi != 0)) {
+                    activate_attempts++;
+                    if (display_geometry_matches(display_id, target, &actual_w, &actual_h, NULL, NULL) ||
+                        (hidpi && actual_w == (size_t)width * 2 && actual_h == (size_t)height * 2)) {
+                        matched = YES;
+                        break;
+                    }
+                }
             }
         }
         const struct timespec delay = {.tv_sec = 0, .tv_nsec = 15000000};
@@ -624,6 +683,7 @@ static int run(int argc, const char **argv) {
     BOOL last_active = NO;
     BOOL last_mirror = NO;
     size_t last_w = 0, last_h = 0, last_pw = 0, last_ph = 0;
+    unsigned activate_attempts = 0;
     for (unsigned attempt = 0; attempt < 100; ++attempt) {
         @autoreleasepool {
             if (!host_pipe_open()) return 0;
@@ -632,6 +692,16 @@ static int run(int argc, const char **argv) {
             last_active = (CGDisplayIsActive(id) == 1);
             last_mirror = (CGDisplayIsInMirrorSet(id) == 1);
             BOOL geometry_ok = display_geometry_matches(id, initial, &last_w, &last_h, &last_pw, &last_ph);
+            // macOS WindowServer may initially activate a synthesized lower-resolution
+            // mode (e.g. 1920x1080) even when 3840x2160 is registered and usable;
+            // explicitly switch the display to the requested mode when online & active.
+            if (last_online && last_active && !geometry_ok &&
+                activate_attempts < 5 && (attempt == 0 || attempt % 5 == 0)) {
+                if (activate_matching_mode(id, initial, fps, NO)) {
+                    activate_attempts++;
+                    geometry_ok = display_geometry_matches(id, initial, &last_w, &last_h, &last_pw, &last_ph);
+                }
+            }
             if (last_online && last_active && geometry_ok) {
                 if (multi && !check_from_observer(id, initial, fps)) {
                     return fail("The system could not verify the current and alternate virtual display modes.");

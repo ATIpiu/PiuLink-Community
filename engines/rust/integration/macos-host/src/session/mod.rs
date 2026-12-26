@@ -567,7 +567,7 @@ impl Sessions {
             }
         }
         if !self.headless
-            && pinned_display.is_none()
+            && (pinned_display.is_none() || (vd_churned && self.display.is_none()))
             && (vd_churned || !self.display_available(display))
         {
             let resolved = resolve_fallback_display(
@@ -588,7 +588,9 @@ impl Sessions {
         }
         if !self.headless {
             let _ = display_power::wake_and_wait_active(display, Duration::from_millis(1500));
-            if pinned_display.is_none() && !self.display_available(display) {
+            if (pinned_display.is_none() || (vd_churned && self.display.is_none()))
+                && !self.display_available(display)
+            {
                 let resolved = resolve_fallback_display(
                     display,
                     false,
