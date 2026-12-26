@@ -2004,27 +2004,31 @@ pub fn is_in_multi_display_bar_hot_zone(
     if px < 0 || py < 0 {
         return false;
     }
+    let Some(layout) =
+        compute_multi_display_bar_layout(width, height, fullscreen, show_guide, displays, None)
+    else {
+        return is_in_floating_bar_hot_zone(
+            width,
+            height,
+            px,
+            py,
+            currently_shown,
+            fullscreen,
+            show_guide,
+        );
+    };
     if !fullscreen {
         let y = py as usize;
         if y < DOCKED_TOP_BAR_HEIGHT {
             return true;
         }
         if show_guide {
-            if let Some(layout) =
-                compute_multi_display_bar_layout(width, height, false, true, displays, None)
-            {
-                if let Some(g) = layout.guide {
-                    return g.contains(px, py);
-                }
+            if let Some(g) = layout.guide {
+                return g.contains(px, py);
             }
         }
         return false;
     }
-    let Some(layout) =
-        compute_multi_display_bar_layout(width, height, true, show_guide, displays, None)
-    else {
-        return false;
-    };
     let x = px as usize;
     let y = py as usize;
     if currently_shown {
@@ -2056,14 +2060,16 @@ pub fn hit_test_multi_display_bar(
     if !effective_show_bar && !show_guide {
         return None;
     }
-    let layout = compute_multi_display_bar_layout(
+    let Some(layout) = compute_multi_display_bar_layout(
         width,
         height,
         fullscreen,
         show_guide,
         displays,
         pending_display,
-    )?;
+    ) else {
+        return hit_test_floating_bar(width, height, px, py, fullscreen, show_bar, show_guide);
+    };
     if effective_show_bar {
         for tab in &layout.tabs {
             if tab.rect.contains(px, py) {
@@ -2811,6 +2817,66 @@ mod tests {
                 1280, 756, zoom_center.0, zoom_center.1, false, false, false, &displays, None
             ),
             Some(FloatingBarAction::CycleZoom)
+        );
+    }
+
+    #[test]
+    fn narrow_multi_display_bar_falls_back_to_floating_bar_hit_test_and_hot_zone() {
+        let displays: Vec<crate::ipc::DisplayTabInfo> = (0..6)
+            .map(|i| crate::ipc::DisplayTabInfo {
+                index: i,
+                title: format!("DP-{i}"),
+                primary: i == 0,
+                current: i == 0,
+                is_virtual: false,
+                width: Some(1920),
+                height: Some(1080),
+            })
+            .collect();
+
+        // At width=360 with 6 displays, per_tab < 28 -> multi-display docked layout returns None
+        // and draw_multi_display_bar_overlay falls back to draw_floating_bar_overlay.
+        assert!(compute_multi_display_bar_layout(360, 400, false, true, &displays, None).is_none());
+
+        let fallback = compute_floating_bar_layout(360, 400, false, true)
+            .expect("floating bar layout should fit at 360x400");
+        let center = |r: OverlayRect| ((r.x + r.w / 2) as i32, (r.y + r.h / 2) as i32);
+
+        let (fx, fy) = center(fallback.fullscreen_btn);
+        assert_eq!(
+            hit_test_multi_display_bar(360, 400, fx, fy, false, true, true, &displays, None),
+            Some(FloatingBarAction::ToggleFullscreen)
+        );
+        let (zx, zy) = center(fallback.zoom_btn);
+        assert_eq!(
+            hit_test_multi_display_bar(360, 400, zx, zy, false, true, true, &displays, None),
+            Some(FloatingBarAction::CycleZoom)
+        );
+        let (hx, hy) = center(fallback.hud_btn);
+        assert_eq!(
+            hit_test_multi_display_bar(360, 400, hx, hy, false, true, true, &displays, None),
+            Some(FloatingBarAction::ToggleHud)
+        );
+        let (dx, dy) = center(fallback.disconnect_btn);
+        assert_eq!(
+            hit_test_multi_display_bar(360, 400, dx, dy, false, true, true, &displays, None),
+            Some(FloatingBarAction::Disconnect)
+        );
+        let (ox, oy) = center(fallback.dismiss_btn.unwrap());
+        assert_eq!(
+            hit_test_multi_display_bar(360, 400, ox, oy, false, true, true, &displays, None),
+            Some(FloatingBarAction::DismissGuide)
+        );
+        // When the fallback floating bar is hidden (show_bar = false), buttons are not hit-tested.
+        assert_eq!(
+            hit_test_multi_display_bar(360, 400, zx, zy, false, false, false, &displays, None),
+            None
+        );
+
+        // Hot-zone detection also aligns with floating bar fallback.
+        assert_eq!(
+            is_in_multi_display_bar_hot_zone(360, 400, zx, zy, true, false, false, &displays),
+            is_in_floating_bar_hot_zone(360, 400, zx, zy, true, false, false)
         );
     }
 

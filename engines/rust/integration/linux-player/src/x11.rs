@@ -9,6 +9,7 @@ use crate::yuv::{
     normalize_pointer_to_zoomed_viewport, VideoViewportRect, ViewportZoom, ZoomedViewportRect,
 };
 use serde::Serialize;
+use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::ptr::{null, null_mut};
 
@@ -501,6 +502,7 @@ pub struct X11Window {
     has_focus: bool,
     view_only: bool,
     suppress_next_warp: bool,
+    consumed_hotkey_keycodes: HashSet<u32>,
 }
 
 impl X11Window {
@@ -639,6 +641,7 @@ impl X11Window {
             has_focus: true,
             view_only: false,
             suppress_next_warp: false,
+            consumed_hotkey_keycodes: HashSet::new(),
         };
         if fullscreen {
             win.set_fullscreen(true);
@@ -1048,6 +1051,7 @@ impl X11Window {
                 }
                 FOCUS_OUT => {
                     self.has_focus = false;
+                    self.consumed_hotkey_keycodes.clear();
                     self.ungrab_keyboard();
                     if self.auto_relative_grab {
                         self.auto_relative_grab = false;
@@ -1060,22 +1064,14 @@ impl X11Window {
                     let ke = unsafe { &mut *(&mut raw as *mut XEventRaw as *mut XKeyEvent) };
                     let keysym = unsafe { (self.api.x_lookup_keysym)(ke, 0) } as u32;
                     let modifiers = x11_state_to_modifiers(ke.state);
-                    if ev_type == KEY_PRESS {
-                        if let Some(hotkey) = detect_hotkey(keysym, modifiers) {
-                            out.push(WindowEvent::Hotkey(hotkey));
-                            continue;
-                        }
-                    }
-                    if let Some(vk) = x11_keysym_to_vk(keysym) {
-                        out.push(WindowEvent::Key {
-                            vk_moonlight: encode_moonlight_key(vk),
-                            action: if ev_type == KEY_PRESS {
-                                KEY_ACTION_DOWN
-                            } else {
-                                KEY_ACTION_UP
-                            },
-                            modifiers,
-                        });
+                    if let Some(event) = process_x11_key_event(
+                        ev_type == KEY_PRESS,
+                        ke.keycode,
+                        keysym,
+                        modifiers,
+                        &mut self.consumed_hotkey_keycodes,
+                    ) {
+                        out.push(event);
                     }
                 }
                 BUTTON_PRESS | BUTTON_RELEASE => {
@@ -1513,9 +1509,85 @@ pub fn should_grab_system_keys(capture_system_keys: bool, fullscreen: bool, has_
     capture_system_keys && fullscreen && has_focus
 }
 
+/// Classifies an X11 `KeyPress`/`KeyRelease` event, tracking consumed local hotkey keycodes so
+/// their paired `KeyRelease` is swallowed instead of leaking an unpaired `KEY_ACTION_UP` to the
+/// remote host (even if modifiers were released first).
+pub fn process_x11_key_event(
+    is_press: bool,
+    keycode: u32,
+    keysym: u32,
+    modifiers: u8,
+    consumed_hotkey_keycodes: &mut HashSet<u32>,
+) -> Option<WindowEvent> {
+    if is_press {
+        if let Some(hotkey) = detect_hotkey(keysym, modifiers) {
+            consumed_hotkey_keycodes.insert(keycode);
+            return Some(WindowEvent::Hotkey(hotkey));
+        }
+        consumed_hotkey_keycodes.remove(&keycode);
+    } else if consumed_hotkey_keycodes.remove(&keycode) {
+        return None;
+    }
+    let vk = x11_keysym_to_vk(keysym)?;
+    Some(WindowEvent::Key {
+        vk_moonlight: encode_moonlight_key(vk),
+        action: if is_press {
+            KEY_ACTION_DOWN
+        } else {
+            KEY_ACTION_UP
+        },
+        modifiers,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keymap::{MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_SHIFT};
+
+    #[test]
+    fn consumed_local_zoom_hotkey_swallows_paired_key_release() {
+        let chord = MODIFIER_CTRL | MODIFIER_ALT | MODIFIER_SHIFT;
+        let mut consumed = HashSet::new();
+
+        // Ctrl+Alt+Shift+= (ZoomIn): press emits Hotkey, release is swallowed even if Shift released first.
+        match process_x11_key_event(true, 21, b'+' as u32, chord, &mut consumed) {
+            Some(WindowEvent::Hotkey(PlayerHotkey::ZoomIn)) => {}
+            other => panic!("expected ZoomIn hotkey, got {other:?}"),
+        }
+        assert!(consumed.contains(&21));
+        assert!(process_x11_key_event(false, 21, b'=' as u32, 0, &mut consumed).is_none());
+        assert!(!consumed.contains(&21));
+
+        // Ctrl+Alt+Shift+- (ZoomOut) and Ctrl+Alt+Shift+0 (ZoomReset) also swallow their releases.
+        match process_x11_key_event(true, 20, b'-' as u32, chord, &mut consumed) {
+            Some(WindowEvent::Hotkey(PlayerHotkey::ZoomOut)) => {}
+            other => panic!("expected ZoomOut hotkey, got {other:?}"),
+        }
+        assert!(process_x11_key_event(false, 20, b'-' as u32, chord, &mut consumed).is_none());
+
+        match process_x11_key_event(true, 19, b'0' as u32, chord, &mut consumed) {
+            Some(WindowEvent::Hotkey(PlayerHotkey::ZoomReset)) => {}
+            other => panic!("expected ZoomReset hotkey, got {other:?}"),
+        }
+        assert!(process_x11_key_event(false, 19, b')' as u32, 0, &mut consumed).is_none());
+
+        // Subsequent normal press/release of the same keycode forwards both DOWN and UP normally.
+        match process_x11_key_event(true, 21, b'=' as u32, 0, &mut consumed) {
+            Some(WindowEvent::Key {
+                action: KEY_ACTION_DOWN,
+                ..
+            }) => {}
+            other => panic!("expected normal Key DOWN, got {other:?}"),
+        }
+        match process_x11_key_event(false, 21, b'=' as u32, 0, &mut consumed) {
+            Some(WindowEvent::Key {
+                action: KEY_ACTION_UP,
+                ..
+            }) => {}
+            other => panic!("expected normal Key UP, got {other:?}"),
+        }
+    }
 
     #[test]
     fn should_grab_system_keys_requires_all_conditions() {

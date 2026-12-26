@@ -156,6 +156,35 @@ fn build_set_displays_ipc_payload(
     payload
 }
 
+fn build_select_display_error_ipc_payload(display_index: i32, detail: &str) -> Value {
+    json!({
+        "protocolVersion": 1,
+        "error": "control_failed",
+        "command": "selectDisplay",
+        "displayIndex": display_index,
+        "detail": detail,
+    })
+}
+
+fn next_display_select_seq(
+    seq_map: &Mutex<HashMap<String, u64>>,
+    session_id: &str,
+) -> u64 {
+    let mut guard = seq_map.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(session_id.to_string()).or_insert(0);
+    *entry = entry.wrapping_add(1);
+    *entry
+}
+
+fn is_latest_display_select_seq(
+    seq_map: &Mutex<HashMap<String, u64>>,
+    session_id: &str,
+    seq: u64,
+) -> bool {
+    let guard = seq_map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(session_id).copied() == Some(seq)
+}
+
 fn push_remote_displays_snapshot_async(
     players: Arc<PlayerManager>,
     session_id: String,
@@ -474,7 +503,10 @@ pub fn start_ipc_server_with_options(
 
     let display_paths = paths.clone();
     let display_players = Arc::clone(&players);
+    let display_select_seq: Arc<Mutex<HashMap<String, u64>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     players.set_display_select_handler(Arc::new(move |ev| {
+        let my_seq = next_display_select_seq(&display_select_seq, &ev.session_id);
         let Ok(reg) = load_registry(&display_paths) else {
             return;
         };
@@ -520,6 +552,9 @@ pub fn start_ipc_server_with_options(
             Duration::from_secs(8),
         ) {
             Ok(selected_device_id) => {
+                if !is_latest_display_select_seq(&display_select_seq, &ev.session_id, my_seq) {
+                    return;
+                }
                 push_remote_displays_snapshot_async(
                     Arc::clone(&display_players),
                     ev.session_id.clone(),
@@ -536,15 +571,14 @@ pub fn start_ipc_server_with_options(
                     "display-select[{}] idx={} failed: {err}",
                     ev.session_id, ev.display_index
                 ));
-                let _ = display_players.send_stream_ipc_command(
-                    Some(&ev.session_id),
-                    &json!({
-                        "protocolVersion": 1,
-                        "error": "control_failed",
-                        "command": "selectDisplay",
-                        "detail": "host declined display switch",
-                    }),
+                if !is_latest_display_select_seq(&display_select_seq, &ev.session_id, my_seq) {
+                    return;
+                }
+                let payload = build_select_display_error_ipc_payload(
+                    ev.display_index,
+                    "host declined display switch",
                 );
+                let _ = display_players.send_stream_ipc_command(Some(&ev.session_id), &payload);
             }
         }
     }));
@@ -3224,5 +3258,27 @@ mod tests {
         let sw_displays = switch_payload["displays"].as_array().unwrap();
         assert_eq!(sw_displays[0]["current"], json!(true));
         assert_eq!(sw_displays[1]["current"], json!(false));
+    }
+
+    #[test]
+    fn select_display_error_payload_binds_target_index_and_tracks_latest_seq() {
+        let err_payload =
+            build_select_display_error_ipc_payload(2, "host declined display switch");
+        assert_eq!(err_payload["protocolVersion"], json!(1));
+        assert_eq!(err_payload["error"], json!("control_failed"));
+        assert_eq!(err_payload["command"], json!("selectDisplay"));
+        assert_eq!(err_payload["displayIndex"], json!(2));
+        assert_eq!(err_payload["detail"], json!("host declined display switch"));
+
+        let seqs: Mutex<HashMap<String, u64>> = Mutex::new(HashMap::new());
+        let first = next_display_select_seq(&seqs, "sess-1");
+        assert!(is_latest_display_select_seq(&seqs, "sess-1", first));
+        let second = next_display_select_seq(&seqs, "sess-1");
+        assert!(!is_latest_display_select_seq(&seqs, "sess-1", first));
+        assert!(is_latest_display_select_seq(&seqs, "sess-1", second));
+        // Independent session does not supersede sess-1.
+        let other = next_display_select_seq(&seqs, "sess-2");
+        assert!(is_latest_display_select_seq(&seqs, "sess-1", second));
+        assert!(is_latest_display_select_seq(&seqs, "sess-2", other));
     }
 }

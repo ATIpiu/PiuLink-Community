@@ -126,6 +126,10 @@ pub struct ControlMessage {
     pub displays: Option<Vec<DisplayTabInfo>>,
     #[serde(default)]
     pub applied_display_index: Option<i32>,
+    #[serde(default, alias = "targetDisplayIndex")]
+    pub display_index: Option<i32>,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -136,7 +140,12 @@ pub enum IpcCommand {
         displays: Vec<DisplayTabInfo>,
         applied_display_index: Option<i32>,
     },
-    ControlFailed { command: String, detail: String },
+    ControlFailed {
+        command: String,
+        detail: String,
+        display_index: Option<i32>,
+        request_id: Option<String>,
+    },
     SetPrivacyScreen { enabled: bool },
     SetLockOnDisconnect { enabled: bool },
     SendKeyChord { vk: u16, modifiers: u8 },
@@ -169,6 +178,8 @@ pub fn parse_control_line(line: &[u8]) -> Option<IpcCommand> {
         return Some(IpcCommand::ControlFailed {
             command: cmd,
             detail: msg.detail.unwrap_or_default(),
+            display_index: msg.display_index,
+            request_id: msg.request_id.filter(|s| !s.trim().is_empty()),
         });
     }
     match msg.command.as_str() {
@@ -181,6 +192,8 @@ pub fn parse_control_line(line: &[u8]) -> Option<IpcCommand> {
         "control_failed" | "controlFailed" => Some(IpcCommand::ControlFailed {
             command: "selectDisplay".to_string(),
             detail: msg.detail.unwrap_or_default(),
+            display_index: msg.display_index,
+            request_id: msg.request_id.filter(|s| !s.trim().is_empty()),
         }),
         "setPrivacyScreen" => Some(IpcCommand::SetPrivacyScreen {
             enabled: msg.enabled.unwrap_or(msg.value != 0),
@@ -557,11 +570,13 @@ mod tests {
 
         assert_eq!(
             parse_control_line(
-                br#"{"protocolVersion":1,"error":"control_failed","command":"selectDisplay","detail":"Companion timeout"}"#
+                br#"{"protocolVersion":1,"error":"control_failed","command":"selectDisplay","displayIndex":1,"requestId":"req-7","detail":"Companion timeout"}"#
             ),
             Some(IpcCommand::ControlFailed {
                 command: "selectDisplay".to_string(),
                 detail: "Companion timeout".to_string(),
+                display_index: Some(1),
+                request_id: Some("req-7".to_string()),
             })
         );
         assert_eq!(
@@ -569,6 +584,8 @@ mod tests {
             Some(IpcCommand::ControlFailed {
                 command: "selectDisplay".to_string(),
                 detail: "denied".to_string(),
+                display_index: None,
+                request_id: None,
             })
         );
 
