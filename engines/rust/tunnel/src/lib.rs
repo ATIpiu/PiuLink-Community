@@ -45,7 +45,7 @@ const COMPANION_PORT: u16 = 48011;
 pub const DEFAULT_TCP_PORTS: [u16; 4] = [48984, 48989, 49010, 48011];
 pub const DEFAULT_UDP_PORTS: [u16; 4] = [48998, 48999, 49000, 49010];
 
-const QUIC_QUEUE: usize = 512;
+const QUIC_QUEUE: usize = 2048;
 const MEDIA_IN_QUEUE: usize = 2048;
 const PRIORITY_OUT_QUEUE: usize = 256;
 // 2K/4K keyframes + 20% FEC can burst 300-600 shards; 2048 absorbs bursts on

@@ -353,6 +353,8 @@ fn transport_config(idle_timeout: Duration) -> Result<quinn::TransportConfig, St
     let keep_alive = Duration::from_secs(4).min((idle_timeout / 3).max(Duration::from_millis(1)));
     let mut transport = quinn::TransportConfig::default();
     transport
+        .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))
+        .mtu_discovery_config(None)
         .max_idle_timeout(Some(
             idle_timeout
                 .try_into()
@@ -361,6 +363,8 @@ fn transport_config(idle_timeout: Duration) -> Result<quinn::TransportConfig, St
         .keep_alive_interval(Some(keep_alive))
         .datagram_receive_buffer_size(None)
         .receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024))
+        .stream_receive_window(quinn::VarInt::from_u32(4 * 1024 * 1024))
+        .send_window(4 * 1024 * 1024)
         .max_concurrent_bidi_streams(64u32.into())
         .max_concurrent_uni_streams(0u32.into());
     Ok(transport)

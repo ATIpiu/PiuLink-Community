@@ -145,6 +145,10 @@ fn direction(key: &Hkdf<Sha256>, tag: &[u8]) -> (Aes256Gcm, [u8; 4]) {
 }
 
 impl Sender {
+    pub fn counters(&self) -> Arc<Counters> {
+        self.counters.clone()
+    }
+
     pub fn enqueue(&self, queue: &tokio::sync::mpsc::Sender<Vec<u8>>, port: u16, data: &[u8]) {
         if !self.allowed.contains(&port) || data.len() > MAX_DATAGRAM {
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);

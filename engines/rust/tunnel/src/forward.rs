@@ -6,7 +6,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -21,6 +21,9 @@ const STREAM_ERROR: VarInt = VarInt::from_u32(0x5049);
 const MAX_ACTIVE_STREAMS: usize = 64;
 const MAX_EPHEMERAL_PORT_ATTEMPTS: usize = 64;
 const TCP_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+const RELIABLE_UDP_HEADER: [u8; 5] = [b'P', b'U', 1, 0, 0];
+const RELIABLE_UDP_ACK: u8 = 0x01;
+const RELIABLE_VIDEO_QUEUE: usize = 192;
 
 fn is_video_udp_port(udp_ports: &[u16], port: u16) -> bool {
     udp_ports.first().copied() == Some(port)
@@ -230,27 +233,29 @@ pub async fn start_forwarders(
                     tcp_streams.clone(),
                 ));
             }
+            let mut allowed = HashSet::new();
+            let mut reverse_remap = HashMap::new();
             if reverse_transfer {
-                let mut allowed = HashSet::new();
                 allowed.insert(FILE_TRANSFER_PORT);
                 let target_override = if cfg.reverse_file_target_port != 0 {
                     cfg.reverse_file_target_port
                 } else {
                     DESKTOP_FILE_RECEIVE_PORT
                 };
-                tokio::spawn(accept_remote_tcp(
-                    connection.clone(),
-                    forward_ip,
-                    allowed,
-                    [(FILE_TRANSFER_PORT, target_override)]
-                        .into_iter()
-                        .collect(),
-                    limit.clone(),
-                    tcp_streams.clone(),
-                ));
+                reverse_remap.insert(FILE_TRANSFER_PORT, target_override);
             }
-
             let sender = Arc::new(sender);
+            let counters = sender.counters();
+            tokio::spawn(accept_remote_streams(
+                connection.clone(),
+                forward_ip,
+                allowed,
+                reverse_remap,
+                Some((udp_proxies.clone(), counters)),
+                limit.clone(),
+                tcp_streams.clone(),
+            ));
+
             for (&port, proxy) in &udp_proxies {
                 let out = if is_video_udp_port(&cfg.udp_ports, port) {
                     video_out.clone()
@@ -294,11 +299,12 @@ pub async fn start_forwarders(
             }
 
             let allowed: HashSet<u16> = cfg.tcp_ports.iter().copied().collect();
-            tokio::spawn(accept_remote_tcp(
+            tokio::spawn(accept_remote_streams(
                 connection.clone(),
                 forward_ip,
                 allowed,
                 cfg.host_tcp_mappings().collect(),
+                None,
                 limit.clone(),
                 tcp_streams.clone(),
             ));
@@ -328,17 +334,33 @@ pub async fn start_forwarders(
             }
 
             let sender = Arc::new(sender);
+            let reliable_active = Arc::new(AtomicBool::new(false));
+            let (reliable_tx, reliable_rx) =
+                mpsc::channel::<(u16, Vec<u8>)>(RELIABLE_VIDEO_QUEUE);
+            tokio::spawn(drive_reliable_video_stream(
+                connection.clone(),
+                reliable_active.clone(),
+                reliable_rx,
+                sender.counters(),
+            ));
             for (&port, sock) in &host_udp {
-                let out = if is_video_udp_port(&cfg.udp_ports, port) {
+                let is_video = is_video_udp_port(&cfg.udp_ports, port);
+                let out = if is_video {
                     video_out.clone()
                 } else {
                     priority_out.clone()
+                };
+                let reliable = if is_video {
+                    Some((reliable_active.clone(), reliable_tx.clone()))
+                } else {
+                    None
                 };
                 tokio::spawn(read_host_udp(
                     port,
                     sock.clone(),
                     sender.clone(),
                     out,
+                    reliable,
                 ));
             }
             tokio::spawn(write_host_udp(
@@ -425,11 +447,12 @@ async fn accept_local_tcp(
     }
 }
 
-async fn accept_remote_tcp(
+async fn accept_remote_streams(
     connection: Connection,
     forward_ip: IpAddr,
     allowed: HashSet<u16>,
     remap: HashMap<u16, u16>,
+    udp_sink: Option<(HashMap<u16, Arc<SourceUdpProxy>>, Arc<raw::Counters>)>,
     limit: Arc<Semaphore>,
     tcp_streams: Arc<AtomicU64>,
 ) {
@@ -442,32 +465,146 @@ async fn accept_remote_tcp(
         };
         let allowed = allowed.clone();
         let remap = remap.clone();
+        let udp_sink = udp_sink.clone();
         let streams = tcp_streams.clone();
         tokio::spawn(async move {
             let _admission = admission;
             let mut header = [0u8; 5];
             let observed =
                 tokio::time::timeout(TCP_SETUP_TIMEOUT, recv.read_exact(&mut header)).await;
-            if matches!(observed, Ok(Ok(()))) && header[..3] == [b'P', b'T', 1] {
-                let requested = u16::from_be_bytes([header[3], header[4]]);
-                if allowed.contains(&requested) {
-                    let actual_port = remap.get(&requested).copied().unwrap_or(requested);
-                    if let Ok(Ok(tcp)) = tokio::time::timeout(
-                        TCP_SETUP_TIMEOUT,
-                        TcpStream::connect((forward_ip, actual_port)),
-                    )
-                    .await
-                    {
-                        let _ = tcp.set_nodelay(true);
-                        streams.fetch_add(1, Ordering::Relaxed);
-                        let _ = proxy_tcp(tcp, send, recv).await;
-                        return;
+            if matches!(observed, Ok(Ok(()))) {
+                if header == RELIABLE_UDP_HEADER {
+                    if let Some((proxies, counters)) = udp_sink {
+                        if send.write_all(&[RELIABLE_UDP_ACK]).await.is_ok() {
+                            let _ = receive_reliable_udp(recv, proxies, counters).await;
+                            return;
+                        }
+                    }
+                } else if header[..3] == [b'P', b'T', 1] {
+                    let requested = u16::from_be_bytes([header[3], header[4]]);
+                    if allowed.contains(&requested) {
+                        let actual_port = remap.get(&requested).copied().unwrap_or(requested);
+                        if let Ok(Ok(tcp)) = tokio::time::timeout(
+                            TCP_SETUP_TIMEOUT,
+                            TcpStream::connect((forward_ip, actual_port)),
+                        )
+                        .await
+                        {
+                            let _ = tcp.set_nodelay(true);
+                            streams.fetch_add(1, Ordering::Relaxed);
+                            let _ = proxy_tcp(tcp, send, recv).await;
+                            return;
+                        }
                     }
                 }
             }
             let _ = send.reset(STREAM_ERROR);
             let _ = recv.stop(STREAM_ERROR);
         });
+    }
+}
+
+async fn drive_reliable_video_stream(
+    connection: Connection,
+    active: Arc<AtomicBool>,
+    mut rx: mpsc::Receiver<(u16, Vec<u8>)>,
+    counters: Arc<raw::Counters>,
+) {
+    let Ok(Ok((mut send, mut recv))) =
+        tokio::time::timeout(TCP_SETUP_TIMEOUT, connection.open_bi()).await
+    else {
+        return;
+    };
+    if tokio::time::timeout(TCP_SETUP_TIMEOUT, send.write_all(&RELIABLE_UDP_HEADER))
+        .await
+        .is_err()
+    {
+        let _ = send.reset(STREAM_ERROR);
+        return;
+    }
+    let mut ack = [0u8; 1];
+    let acked = matches!(
+        tokio::time::timeout(Duration::from_secs(3), recv.read_exact(&mut ack)).await,
+        Ok(Ok(())) if ack[0] == RELIABLE_UDP_ACK
+    );
+    if !acked {
+        let _ = send.reset(STREAM_ERROR);
+        let _ = recv.stop(STREAM_ERROR);
+        return;
+    }
+    active.store(true, Ordering::Release);
+    let mut batch = Vec::with_capacity(32 * 1024);
+    while let Some((first_port, first_payload)) = rx.recv().await {
+        batch.clear();
+        let mut batch_packets = 0u64;
+        let mut batch_bytes = 0u64;
+        let mut item = Some((first_port, first_payload));
+        while let Some((port, payload)) = item {
+            if let Ok(len) = u16::try_from(payload.len()) {
+                batch.extend_from_slice(&port.to_be_bytes());
+                batch.extend_from_slice(&len.to_be_bytes());
+                batch.extend_from_slice(&payload);
+                batch_packets += 1;
+                batch_bytes += payload.len() as u64;
+            } else {
+                counters.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            if batch.len() >= 16 * 1024 {
+                break;
+            }
+            item = rx.try_recv().ok();
+        }
+        if !batch.is_empty() {
+            if send.write_all(&batch).await.is_err() {
+                break;
+            }
+            counters
+                .packets_sent
+                .fetch_add(batch_packets, Ordering::Relaxed);
+            counters.bytes_sent.fetch_add(batch_bytes, Ordering::Relaxed);
+        }
+    }
+    active.store(false, Ordering::Release);
+    let _ = send.reset(STREAM_ERROR);
+}
+
+async fn receive_reliable_udp(
+    mut recv: RecvStream,
+    proxies: HashMap<u16, Arc<SourceUdpProxy>>,
+    counters: Arc<raw::Counters>,
+) -> io::Result<()> {
+    let mut meta = [0u8; 4];
+    let mut payload = vec![0u8; 2048];
+    loop {
+        if recv.read_exact(&mut meta).await.is_err() {
+            return Ok(());
+        }
+        let port = u16::from_be_bytes([meta[0], meta[1]]);
+        let len = u16::from_be_bytes([meta[2], meta[3]]) as usize;
+        if payload.len() < len {
+            payload.resize(len, 0);
+        }
+        if recv.read_exact(&mut payload[..len]).await.is_err() {
+            return Ok(());
+        }
+        counters.packets_recv.fetch_add(1, Ordering::Relaxed);
+        counters.bytes_recv.fetch_add(len as u64, Ordering::Relaxed);
+        if let Some(proxy) = proxies.get(&port) {
+            let client = proxy.client.lock().ok().and_then(|v| *v);
+            if let Some(dest) = client {
+                if let Err(err) = proxy.socket.send_to(&payload[..len], dest).await {
+                    let is_refused = err.kind() == io::ErrorKind::ConnectionRefused
+                        || err.raw_os_error() == Some(10061);
+                    if is_refused {
+                        if let Ok(mut guard) = proxy.client.lock() {
+                            if *guard == Some(dest) {
+                                *guard = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -578,6 +715,7 @@ async fn read_host_udp(
     sock: Arc<UdpSocket>,
     sender: Arc<raw::Sender>,
     raw_out: mpsc::Sender<Vec<u8>>,
+    reliable: Option<(Arc<AtomicBool>, mpsc::Sender<(u16, Vec<u8>)>)>,
 ) {
     let mut packet = vec![0u8; 65535];
     loop {
@@ -592,6 +730,15 @@ async fn read_host_udp(
                 crate::net_iface::UdpRecvErrorClass::Fatal => break,
             },
         };
+        if let Some((ref active, ref tx)) = reliable {
+            if active.load(Ordering::Acquire) {
+                if tx.send((port, packet[..len].to_vec())).await.is_err() {
+                    active.store(false, Ordering::Release);
+                    sender.enqueue(&raw_out, port, &packet[..len]);
+                }
+                continue;
+            }
+        }
         sender.enqueue(&raw_out, port, &packet[..len]);
     }
 }

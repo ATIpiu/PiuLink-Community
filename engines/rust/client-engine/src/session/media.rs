@@ -601,7 +601,7 @@ pub(super) fn run_video_loop(
                         .pending_frame_number()
                         .map(|num| (num, Instant::now()));
                 } else if since.elapsed()
-                    >= Duration::from_millis(if needs_idr { 350 } else { 120 })
+                    >= Duration::from_millis(if needs_idr { 350 } else { 240 })
                 {
                     if receiver.expire_pending() {
                         stats.expired_frames += 1;
