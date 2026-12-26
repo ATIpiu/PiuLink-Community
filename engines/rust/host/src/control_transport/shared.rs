@@ -44,6 +44,8 @@ pub(crate) enum Incoming {
 struct IncomingQueue<T> {
     channel: T,
     aborted: Arc<AtomicBool>,
+    #[cfg(windows)]
+    wake: Arc<Mutex<Option<crate::windows_timer::WakeEvent>>>,
 }
 
 fn incoming_queue(
@@ -54,19 +56,34 @@ fn incoming_queue(
 ) {
     let (sender, receiver) = mpsc::sync_channel(capacity);
     let aborted = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    let wake = Arc::new(Mutex::new(None));
     (
         IncomingQueue {
             channel: sender,
             aborted: aborted.clone(),
+            #[cfg(windows)]
+            wake: wake.clone(),
         },
         IncomingQueue {
             channel: receiver,
             aborted,
+            #[cfg(windows)]
+            wake,
         },
     )
 }
 
 impl IncomingQueue<SyncSender<Incoming>> {
+    #[cfg(windows)]
+    fn signal_wake(&self) {
+        if let Ok(guard) = self.wake.lock() {
+            if let Some(wake) = guard.as_ref() {
+                wake.signal();
+            }
+        }
+    }
+
     fn try_send(&self, event: Incoming) -> bool {
         if self.aborted.load(Ordering::Acquire) {
             return false;
@@ -75,15 +92,25 @@ impl IncomingQueue<SyncSender<Incoming>> {
         if matches!(sent, Err(TrySendError::Full(_))) {
             self.aborted.store(true, Ordering::Release);
         }
+        #[cfg(windows)]
+        self.signal_wake();
         sent.is_ok()
     }
 
     fn abort(&self) {
         self.aborted.store(true, Ordering::Release);
+        #[cfg(windows)]
+        self.signal_wake();
     }
 }
 
 impl IncomingQueue<Receiver<Incoming>> {
+    #[cfg(windows)]
+    fn set_wake(&self, wake: Option<crate::windows_timer::WakeEvent>) {
+        if let Ok(mut slot) = self.wake.lock() {
+            *slot = wake;
+        }
+    }
     fn poll(&self) -> Option<Incoming> {
         if self.aborted.load(Ordering::Acquire) {
             return Some(Incoming::Aborted);
@@ -242,6 +269,11 @@ impl Endpoint {
 
     pub(crate) fn poll(&self) -> Option<Incoming> {
         self.events.poll()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_wake(&self, wake: Option<crate::windows_timer::WakeEvent>) {
+        self.events.set_wake(wake);
     }
 
     pub(crate) fn is_aborted(&self) -> bool {

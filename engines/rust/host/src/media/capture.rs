@@ -485,8 +485,8 @@ impl Capture {
         } = source
         {
             ensure!(
-                matches!(m.encoder, Backend::Nvenc | Backend::AmdVce),
-                "native capture requires NVENC or AMF"
+                matches!(m.encoder, Backend::Nvenc | Backend::AmdVce | Backend::QuickSync),
+                "native capture requires NVENC, AMF, or QuickSync"
             );
             let helper = executable.with_file_name("piulink-dxgi-sdr.exe");
             let shared = if let EncoderInput::Shared(registry) = input {
@@ -505,10 +505,10 @@ impl Capture {
                 Codec::Av1 => "2",
             };
             let mut args = vec![
-                if m.encoder == Backend::AmdVce {
-                    "--amf".to_owned()
-                } else {
-                    "--nvenc".to_owned()
+                match m.encoder {
+                    Backend::AmdVce => "--amf".to_owned(),
+                    Backend::QuickSync => "--qsv".to_owned(),
+                    _ => "--nvenc".to_owned(),
                 },
                 (*method).to_owned(),
                 index.to_string(),
@@ -546,6 +546,7 @@ impl Capture {
                 shared.as_ref().map(|s| s.publisher.token()),
                 (m.encoder == Backend::Nvenc).then_some(m.encoder_options.nvenc),
                 (m.encoder == Backend::AmdVce).then_some(m.encoder_options.amf),
+                (m.encoder == Backend::QuickSync).then_some(m.encoder_options),
             )?;
             let mut capture = Self::launch_child(child, m, source, None, cursor_visible, secure_desktop)?;
             capture.shared = shared;
@@ -947,6 +948,8 @@ impl Refresh {
         match next.frames.try_recv() {
             Ok(au) if au.key => {
                 next.frames.set_retain_keyframe(false);
+                #[cfg(windows)]
+                next.frames.set_wake(active.frames.wake());
                 next.first = Some(au);
                 std::mem::swap(active, next);
             }

@@ -899,6 +899,33 @@ fn nvenc_main10_and_444_keep_ffmpeg_fallbacks_after_native_sources() {
     assert!(matches!(ordered[1], DesktopSource::GraphicsCapture { .. }));
     assert!(matches!(ordered[2], DesktopSource::Native { method: "scrgb-pq", .. }));
     assert!(matches!(ordered[3], DesktopSource::Duplication { .. }));
+
+    // QuickSync 4:2:0 prioritizes native zero-copy GPU capture ahead of raw FFmpeg fallback.
+    let qsv_420 = order_capture_sources(
+        &[&wgc, &ddx, &gdi],
+        Backend::QuickSync,
+        false,
+        false,
+        false,
+        &native_wgc,
+        &native_ddx,
+    );
+    assert!(matches!(qsv_420[0], DesktopSource::Native { method: "wgc-hdr", .. }));
+    assert!(matches!(qsv_420[1], DesktopSource::GraphicsCapture { .. }));
+    assert!(matches!(qsv_420[2], DesktopSource::Native { method: "scrgb-pq", .. }));
+    assert!(matches!(qsv_420[3], DesktopSource::Duplication { .. }));
+
+    // QuickSync 4:4:4 falls back to raw capture since native QSV is NV12/P010.
+    let qsv_444 = order_capture_sources(
+        &[&wgc, &ddx, &gdi],
+        Backend::QuickSync,
+        false,
+        true,
+        false,
+        &native_wgc,
+        &native_ddx,
+    );
+    assert!(qsv_444.iter().all(|s| !matches!(s, DesktopSource::Native { .. })));
 }
 
 #[test]

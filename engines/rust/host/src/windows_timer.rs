@@ -2,15 +2,41 @@ use std::{
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::WAIT_OBJECT_0,
     System::Threading::{
-        CreateWaitableTimerExW, SetWaitableTimer, WaitForMultipleObjects, WaitForSingleObject,
-        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
+        CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
+        WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
     },
 };
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct WakeEvent(Arc<OwnedHandle>);
+
+#[allow(dead_code)]
+impl WakeEvent {
+    pub fn open() -> io::Result<Self> {
+        let handle = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(Arc::new(unsafe { OwnedHandle::from_raw_handle(handle) })))
+    }
+
+    pub fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.0.as_raw_handle());
+        }
+    }
+
+    pub fn handle(&self) -> &OwnedHandle {
+        &self.0
+    }
+}
 
 #[link(name = "winmm")]
 extern "system" {
@@ -131,5 +157,27 @@ mod tests {
             .wait_until(started + Duration::from_millis(2))
             .unwrap();
         assert!((Duration::from_millis(1)..Duration::from_millis(500)).contains(&started.elapsed()));
+    }
+
+    #[test]
+    fn wake_event_interrupts_timer_wait_immediately() {
+        let timer = Timer::open().unwrap();
+        let wake = WakeEvent::open().unwrap();
+        let signaler = wake.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            signaler.signal();
+        });
+        let started = Instant::now();
+        let woken = timer
+            .event_before(wake.handle(), started + Duration::from_millis(500))
+            .unwrap();
+        handle.join().unwrap();
+        assert!(woken, "expected WakeEvent to interrupt timer wait");
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "WakeEvent took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

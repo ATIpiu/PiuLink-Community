@@ -121,6 +121,7 @@ impl DesktopSource {
                 None,
                 None,
                 None,
+                None,
             )
             .context("starting Rust desktop capture")?,
         );
@@ -360,6 +361,7 @@ pub(super) fn spawn_dxgi_sdr_helper(
     feed_token: Option<&str>,
     nvenc_options: Option<crate::engine_config::NvencOptions>,
     amf_options: Option<crate::engine_config::AmfOptions>,
+    qsv_options: Option<crate::engine_config::EncoderOptions>,
 ) -> Result<CaptureChild> {
     if secure_desktop
         && feed_token.is_none()
@@ -405,6 +407,17 @@ pub(super) fn spawn_dxgi_sdr_helper(
                 owned_env.push(("PIULINK_CAPTURE_AMF_MAX_AU_SIZE", max_au.to_string()));
             }
         }
+        if let Some(opts) = qsv_options {
+            if let Some(preset) = opts.qsv_preset {
+                owned_env.push(("PIULINK_CAPTURE_QSV_PRESET", preset.to_owned()));
+            }
+            if let Some(low_power) = opts.qsv_low_power {
+                owned_env.push(("PIULINK_CAPTURE_QSV_LOW_POWER", if low_power { "1" } else { "0" }.to_owned()));
+            }
+            if let Some(cavlc) = opts.qsv_cavlc {
+                owned_env.push(("PIULINK_CAPTURE_QSV_CAVLC", if cavlc { "1" } else { "0" }.to_owned()));
+            }
+        }
         let borrowed: Vec<(&str, &str)> =
             owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         return Ok(CaptureChild::Brokered(
@@ -432,6 +445,9 @@ pub(super) fn spawn_dxgi_sdr_helper(
     }
     if let Some(opts) = amf_options {
         crate::codec::configure_amf_worker(&mut command, opts);
+    }
+    if let Some(opts) = qsv_options {
+        crate::codec::configure_qsv_worker(&mut command, opts);
     }
     Ok(CaptureChild::Local(command.spawn()?))
 }
@@ -470,7 +486,9 @@ pub(super) fn order_capture_sources<'a>(
 ) -> Vec<&'a DesktopSource> {
     let mut ordered = Vec::new();
     for source in sources {
-        if encoder == Backend::Nvenc || (encoder == Backend::AmdVce && !chroma444) {
+        if encoder == Backend::Nvenc
+            || (matches!(encoder, Backend::AmdVce | Backend::QuickSync) && !chroma444)
+        {
             match source {
                 DesktopSource::GraphicsCapture { .. } => ordered.push(native_wgc),
                 DesktopSource::Duplication { .. } => ordered.push(native_duplication),

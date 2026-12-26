@@ -607,6 +607,24 @@ pub(crate) fn configure_amf_worker(command: &mut Command, options: crate::engine
     }
 }
 
+pub(crate) fn configure_qsv_worker(command: &mut Command, options: crate::engine_config::EncoderOptions) {
+    if let Some(preset) = options.qsv_preset {
+        command.env("PIULINK_CAPTURE_QSV_PRESET", preset);
+    } else {
+        command.env_remove("PIULINK_CAPTURE_QSV_PRESET");
+    }
+    if let Some(low_power) = options.qsv_low_power {
+        command.env("PIULINK_CAPTURE_QSV_LOW_POWER", if low_power { "1" } else { "0" });
+    } else {
+        command.env_remove("PIULINK_CAPTURE_QSV_LOW_POWER");
+    }
+    if let Some(cavlc) = options.qsv_cavlc {
+        command.env("PIULINK_CAPTURE_QSV_CAVLC", if cavlc { "1" } else { "0" });
+    } else {
+        command.env_remove("PIULINK_CAPTURE_QSV_CAVLC");
+    }
+}
+
 pub(crate) fn configure_nvenc_worker(command: &mut Command, options: crate::engine_config::NvencOptions) {
     const PRESET: &str = "PIULINK_CAPTURE_NVENC_PRESET";
     if let Some(preset) = options.preset {
@@ -641,13 +659,14 @@ fn probe_backend(
     let vendor = VendorFrames::for_backend(backend).filter(|input| adapter_present(input.vendor()));
     let amf_version = if backend == Backend::AmdVce { amf_runtime_version() } else { None };
     let native = |args: &[&str]| {
-        matches!(backend, Backend::Nvenc | Backend::AmdVce)
+        matches!(backend, Backend::Nvenc | Backend::AmdVce | Backend::QuickSync)
             && crate::media::encoder_path().is_ok_and(|path| {
                 let mut command = Command::new(path.with_file_name("piulink-dxgi-sdr.exe"));
-                if backend == Backend::Nvenc {
-                    configure_nvenc_worker(&mut command, options.nvenc);
-                } else {
-                    configure_amf_worker(&mut command, options.amf);
+                match backend {
+                    Backend::Nvenc => configure_nvenc_worker(&mut command, options.nvenc),
+                    Backend::AmdVce => configure_amf_worker(&mut command, options.amf),
+                    Backend::QuickSync => configure_qsv_worker(&mut command, options),
+                    _ => {}
                 }
                 run_probe(command.args(args).stdout(Stdio::null()))
             })
@@ -666,6 +685,14 @@ fn probe_backend(
                 native(&["--probe-amf-main10", id])
             } else {
                 native(&["--probe-amf-encoder", id])
+            }
+        } else if backend == Backend::QuickSync {
+            if chroma444 {
+                false
+            } else if main10 {
+                native(&["--probe-qsv-main10", id])
+            } else {
+                native(&["--probe-qsv-encoder", id])
             }
         } else if chroma444 {
             native(&["--probe-444", id, if main10 { "10" } else { "8" }])

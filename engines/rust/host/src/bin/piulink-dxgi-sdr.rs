@@ -45,6 +45,9 @@ mod gpu_feed;
 #[path = "../dxgi_sdr/amf.rs"]
 mod amf;
 #[cfg(windows)]
+#[path = "../dxgi_sdr/qsv.rs"]
+mod qsv;
+#[cfg(windows)]
 #[path = "../dxgi_sdr/nvenc.rs"]
 mod nvenc;
 #[cfg(windows)]
@@ -96,6 +99,12 @@ fn run() -> Result<()> {
         if flag == "--probe-amf-main10" {
             return native_stream::probe_amf_main10(codec.parse()?);
         }
+        if flag == "--probe-qsv-encoder" {
+            return native_stream::probe_qsv_encoder(codec.parse()?);
+        }
+        if flag == "--probe-qsv-main10" {
+            return native_stream::probe_qsv_main10(codec.parse()?);
+        }
     }
     if let [flag, codec, depth] = args.as_slice() {
         if flag == "--probe-444" {
@@ -103,10 +112,13 @@ fn run() -> Result<()> {
         }
     }
     if args.first().is_some_and(|s| s == "--nvenc") {
-        return native_stream::stream_with_backend(&args[1..], false);
+        return native_stream::stream_with_backend(&args[1..], native_stream::NativeBackend::Nvenc);
     }
     if args.first().is_some_and(|s| s == "--amf") {
-        return native_stream::stream_with_backend(&args[1..], true);
+        return native_stream::stream_with_backend(&args[1..], native_stream::NativeBackend::Amf);
+    }
+    if args.first().is_some_and(|s| s == "--qsv") {
+        return native_stream::stream_with_backend(&args[1..], native_stream::NativeBackend::Qsv);
     }
     if let [flag, source, index, monitor] = args.as_slice() {
         if flag == "--publish-capture" {

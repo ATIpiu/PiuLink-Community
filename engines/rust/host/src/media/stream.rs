@@ -312,6 +312,8 @@ pub fn stream(
     let mut last_sent_cursor_shape: Option<u32> = None;
     let epoch = Instant::now();
     let loop_timer = crate::network_send::Timer::open()?;
+    let loop_wake = crate::windows_timer::WakeEvent::open()?;
+    control.set_wake(Some(loop_wake.clone()));
     let sender = Sender {
         source: local_ip,
         timer: crate::network_send::Timer::open()?,
@@ -543,6 +545,7 @@ pub fn stream(
                     )?,
                 };
                 input.select_target(target)?;
+                started.frames.set_wake(Some(loop_wake.clone()));
                 capture = Some(started);
                 capture_generation = display_generation;
                 if audio_route.is_none() {
@@ -641,6 +644,7 @@ pub fn stream(
                     secure_switch.reset();
                     stall_idr_requested = false;
                     stall_restart_requested = false;
+                    next.frames.set_wake(Some(loop_wake.clone()));
                     *capture = next;
                     if !matches!(capture.source, DesktopSource::Gdi { .. }) {
                         gdi_fallback_since = None;
@@ -891,8 +895,18 @@ pub fn stream(
                 }
             }
         }
-        loop_timer
-            .wait_until(Instant::now() + Duration::from_micros(500))?;
+        // Event-driven wait: wakes immediately on any incoming video frame or
+        // control/input packet via loop_wake (zero added latency), and caps
+        // background polling to 8 ms when idle instead of spinning at 2000 Hz.
+        let sleep_budget = if !connected
+            || dest.is_none()
+            || capture.as_ref().is_some_and(|c| c.first.is_some())
+        {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_millis(8)
+        };
+        let _ = loop_timer.event_before(loop_wake.handle(), Instant::now() + sleep_budget)?;
     }
     if connected && stop.load(Ordering::Acquire) {
         // GameStream's graceful termination reason is big endian inside the control record.

@@ -24,6 +24,9 @@ const ALLOWED_ENV_KEYS: &[&str] = &[
     "PIULINK_CAPTURE_AMF_VBAQ",
     "PIULINK_CAPTURE_AMF_ENFORCE_HRD",
     "PIULINK_CAPTURE_AMF_MAX_AU_SIZE",
+    "PIULINK_CAPTURE_QSV_PRESET",
+    "PIULINK_CAPTURE_QSV_LOW_POWER",
+    "PIULINK_CAPTURE_QSV_CAVLC",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +66,7 @@ pub(crate) fn validate_request(req: &CaptureSpawnRequest) -> bool {
     let first = req.args[0].as_str();
     let allowed_head = first == "--nvenc"
         || first == "--amf"
+        || first == "--qsv"
         || first == "--gdi"
         || (!first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()));
     if !allowed_head {
@@ -120,6 +124,17 @@ mod tests {
             ..valid.clone()
         };
         assert!(validate_request(&amf));
+
+        let qsv = CaptureSpawnRequest {
+            args: vec!["--qsv".into(), "ddx".into(), "0".into()],
+            env: vec![
+                ("PIULINK_CAPTURE_QSV_PRESET".into(), "veryfast".into()),
+                ("PIULINK_CAPTURE_QSV_LOW_POWER".into(), "1".into()),
+                ("PIULINK_CAPTURE_QSV_CAVLC".into(), "0".into()),
+            ],
+            ..valid.clone()
+        };
+        assert!(validate_request(&qsv));
 
         let gdi = CaptureSpawnRequest {
             args: vec![

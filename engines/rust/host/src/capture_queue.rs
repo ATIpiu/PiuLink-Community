@@ -57,6 +57,8 @@ struct Shared {
     capacity: usize,
     queue: Mutex<Queue>,
     available: Condvar,
+    #[cfg(windows)]
+    wake: Mutex<Option<crate::windows_timer::WakeEvent>>,
 }
 
 pub(crate) struct Producer(Arc<Shared>);
@@ -77,8 +79,21 @@ pub(crate) fn channel(capacity: usize) -> (Producer, Receiver) {
             receiver_open: true,
         }),
         available: Condvar::new(),
+        #[cfg(windows)]
+        wake: Mutex::new(None),
     });
     (Producer(Arc::clone(&shared)), Receiver(shared))
+}
+
+impl Shared {
+    #[cfg(windows)]
+    fn signal_wake(&self) {
+        if let Ok(guard) = self.wake.lock() {
+            if let Some(wake) = guard.as_ref() {
+                wake.signal();
+            }
+        }
+    }
 }
 
 impl Producer {
@@ -123,7 +138,10 @@ impl Producer {
         queue.waiting_for_key = false;
         queue.request_key = false;
         queue.frames.push_back(frame);
+        drop(queue);
         self.0.available.notify_one();
+        #[cfg(windows)]
+        self.0.signal_wake();
         true
     }
 }
@@ -138,10 +156,24 @@ impl Drop for Producer {
         queue.producer_open = false;
         drop(queue);
         self.0.available.notify_one();
+        #[cfg(windows)]
+        self.0.signal_wake();
     }
 }
 
 impl Receiver {
+    #[cfg(windows)]
+    pub(crate) fn set_wake(&self, wake: Option<crate::windows_timer::WakeEvent>) {
+        if let Ok(mut slot) = self.0.wake.lock() {
+            *slot = wake;
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn wake(&self) -> Option<crate::windows_timer::WakeEvent> {
+        self.0.wake.lock().ok().and_then(|slot| slot.clone())
+    }
+
     pub(crate) fn try_recv(&self) -> Result<EncodedFrame, TryRecvError> {
         self.0.queue.lock().unwrap().pop()
     }
