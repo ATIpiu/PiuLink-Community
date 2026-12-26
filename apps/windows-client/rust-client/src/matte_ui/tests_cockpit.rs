@@ -130,7 +130,6 @@ use super::tests_helpers::*;
             "bento-service-toggle",
             "bento-vdd-isolation",
             "bento-static-10hz",
-            "bento-default-display",
             "bento-encoder-auto",
             "bento-encoder-nvenc",
             "bento-encoder-quicksync",
@@ -151,6 +150,10 @@ use super::tests_helpers::*;
                 "missing Bento interactive control data-act={act}"
             );
         }
+        assert!(
+            !collector.has_data_act("bento-default-display"),
+            "Bento overview must not duplicate the default-display selector"
+        );
 
         // Verify HostPassword modal and Client scope in-window render cleanly without panic
         let (mut ms, _rx) = populated_state();
@@ -236,8 +239,8 @@ use super::tests_helpers::*;
             .map(|(_, id)| *id)
             .collect();
         assert!(
-            change_ids.len() >= 8,
-            "expected >= 8 change listeners (toggles + dropdowns) in Bento Cockpit, found {}",
+            change_ids.len() >= 7,
+            "expected >= 7 change listeners (toggles + controls) in Bento Cockpit, found {}",
             change_ids.len()
         );
 

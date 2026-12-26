@@ -967,7 +967,7 @@ pub(super) fn HomeFooterBar(mut state: Signal<MatteUiState>) -> Element {
                 }
                 button {
                     r#type: "button",
-                    class: "p-community-pill is-accent",
+                    class: "p-community-pill",
                     onclick: move |_| {
                         let mut st = state.write();
                         st.menu_open = false;
