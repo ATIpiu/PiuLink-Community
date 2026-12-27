@@ -401,7 +401,16 @@ function Start-LinuxSuiteJob([string]$StageDir, [string]$LinuxVersion, [string]$
         }
         try {
             $remoteTgz = "/tmp/piulink-linux-sync-$runId.tar.gz"
-            $remoteWorkDir = "$($remoteDir.TrimEnd('/'))/build-$runId"
+            $remoteHome = (& ssh -o BatchMode=yes $remoteHost 'printf %s "$HOME"').Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($remoteHome)) { throw 'Failed to resolve remote HOME directory.' }
+            $resolvedRemoteDir = if ($remoteDir -eq '~') {
+                $remoteHome
+            } elseif ($remoteDir.StartsWith('~/')) {
+                "$remoteHome/$($remoteDir.Substring(2))"
+            } else {
+                $remoteDir
+            }
+            $remoteWorkDir = "$($resolvedRemoteDir.TrimEnd('/'))/build-$runId"
             & scp -q $syncTgz "${remoteHost}:$remoteTgz"
             if ($LASTEXITCODE -ne 0) { throw 'scp Linux source archive failed.' }
 

@@ -579,6 +579,24 @@ enum GdmOutcome {
     Unavailable,
 }
 
+fn activate_and_retry_unlock_session(session_id: &str) {
+    let _ = Command::new("/usr/bin/loginctl")
+        .args(["activate", session_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn try_loginctl_unlock_session(session_id: &str) {
+    let _ = Command::new("/usr/bin/loginctl")
+        .args(["unlock-session", session_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 fn gdm_reauthenticate(
     lib: &'static LibSystemd,
     console: &GnomeConsole,
@@ -804,9 +822,21 @@ fn gdm_reauthenticate(
                     break;
                 }
                 let unlock_deadline = Instant::now() + Duration::from_secs(5);
+                let mut activated = false;
+                let mut retried_unlock = false;
+                let start = Instant::now();
                 while Instant::now() < unlock_deadline {
                     if !is_screen_locked() {
                         return GdmOutcome::Accepted;
+                    }
+                    // When GDM switched to gdm-greeter (Active=no), LockedHint often stays `yes`
+                    // until the user's graphical session is activated first and then unlocked.
+                    if !activated && start.elapsed() >= Duration::from_millis(400) {
+                        activated = true;
+                        activate_and_retry_unlock_session(&console.session_id);
+                    } else if activated && !retried_unlock && start.elapsed() >= Duration::from_millis(1000) {
+                        retried_unlock = true;
+                        try_loginctl_unlock_session(&console.session_id);
                     }
                     thread::sleep(Duration::from_millis(100));
                 }

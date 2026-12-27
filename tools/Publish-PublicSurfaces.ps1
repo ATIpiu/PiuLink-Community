@@ -68,6 +68,7 @@ function Deploy-VpsDelta([string]$DistDir, [string]$HostName, [string]$Slug) {
     $hasHelp = Test-Path -LiteralPath (Join-Path $DistDir 'help') -PathType Container
     $hasSitemap = Test-Path -LiteralPath (Join-Path $DistDir 'sitemap.xml') -PathType Leaf
     $hasAnnouncements = Test-Path -LiteralPath (Join-Path $DistDir 'announcements.json') -PathType Leaf
+    $hasAssistSh = Test-Path -LiteralPath (Join-Path $DistDir 'assist.sh') -PathType Leaf
     if ($hasHelp) {
         $includeItems += 'help'
     }
@@ -76,6 +77,9 @@ function Deploy-VpsDelta([string]$DistDir, [string]$HostName, [string]$Slug) {
     }
     if ($hasAnnouncements) {
         $includeItems += 'announcements.json'
+    }
+    if ($hasAssistSh) {
+        $includeItems += 'assist.sh'
     }
     $removeTargets = @('"$rel/piulink/assets"', '"$rel/piulink/index.html"')
     if ($hasHelp) {
@@ -86,6 +90,9 @@ function Deploy-VpsDelta([string]$DistDir, [string]$HostName, [string]$Slug) {
     }
     if ($hasAnnouncements) {
         $removeTargets += '"$rel/piulink/announcements.json"'
+    }
+    if ($hasAssistSh) {
+        $removeTargets += '"$rel/piulink/assist.sh"'
     }
     $removeCmd = "rm -rf -- $($removeTargets -join ' ')"
     $deltaTgz = Join-Path ([IO.Path]::GetTempPath()) "piulink-delta-$Slug.tgz"
@@ -112,6 +119,7 @@ chmod -R a+rX "`$rel/piulink/assets"
 chmod 644 "`$rel/piulink/index.html"
 [ -f "`$rel/piulink/sitemap.xml" ] && chmod 644 "`$rel/piulink/sitemap.xml"
 [ -f "`$rel/piulink/announcements.json" ] && chmod 644 "`$rel/piulink/announcements.json"
+[ -f "`$rel/piulink/assist.sh" ] && chmod 644 "`$rel/piulink/assist.sh"
 ln -sfn "`$rel" /var/www/atipiu-blog/current_tmp
 mv -Tf /var/www/atipiu-blog/current_tmp /var/www/atipiu-blog/current
 rm -f -- "`$remote_tgz"
