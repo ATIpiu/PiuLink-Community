@@ -161,7 +161,7 @@ export const platforms = [
         id: "linux-assist",
         title: "远程诊断助手",
         role: "assist",
-        description: "独立临时远程排障工具（静态编译免依赖 · TLS 1.3 · 零驻留）。解压后在终端运行即可协助排查故障，按 Ctrl+C 退出即清理，不安装后台服务。",
+        description: "独立临时远程排障工具（静态编译免依赖 · TLS 1.3 · 零驻留）。推荐直接终端执行一行命令：`curl -fsSL https://blog.atipiu.org/piulink/assist.sh | sh`（需排查系统服务时改用 `| sudo sh`），按 Ctrl+C 退出即清理。",
         version: "0.1.0",
         arch: "x64",
         format: "TAR.GZ",
