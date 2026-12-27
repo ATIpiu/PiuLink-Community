@@ -53,8 +53,8 @@ BIN="$(find "$TMPDIR_ASSIST" -maxdepth 3 -type f -name 'PiuLink-RemoteAssist' | 
 [ -n "$BIN" ] || err "压缩包中未找到 PiuLink-RemoteAssist 可执行文件。"
 chmod 755 "$BIN"
 
-# When piped via `curl | sh`, stdin is the script pipe; attach /dev/tty for interactive prompts.
-if [ ! -t 0 ] && [ -r /dev/tty ]; then
+# When piped via `curl | sh`, stdin is the script pipe; attach /dev/tty when a controlling terminal exists.
+if [ ! -t 0 ] && (exec < /dev/tty) 2>/dev/null; then
   "$BIN" "$@" < /dev/tty
 else
   "$BIN" "$@"
