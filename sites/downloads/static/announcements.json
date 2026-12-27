@@ -2,17 +2,17 @@
   "version": 1,
   "items": [
     {
-      "id": "release-0.7.12",
-      "title": "PiuLink v0.7.12 已发布（Intel QSV 纹理回退、macOS 图标修正、全端稳定性与体验打磨）",
-      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.12：Intel QSV 对齐纹理不支持 D3D11_BIND_DECODER 时自动回退；修正 macOS 应用图标标准圆角外框与留白；Windows 完善虚拟显示器、剪贴板、界面弹窗与 VERSIONINFO 元数据嵌入；Linux 补齐 PipeWire/GStreamer 依赖推荐并优化 Wayland 与 Companion 路由；Android 客户端按主线基线移除本机被控端入口并新增本地 IP 缓存与体验优化。iOS、HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
+      "id": "release-0.7.13",
+      "title": "PiuLink v0.7.13 已发布（Linux 锁屏 DRM/KMS 零拷贝直连解锁、一行远程协助脚本、多端直连邀请与权限打磨）",
+      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.13：Linux 锁屏或登录界面自动切换为零拷贝 DRM/KMS + VA-API 硬件采集，配合 /dev/uinput 绝对光标与键盘注入可直接操作锁屏并不断流进入桌面；官网上线 Linux 远程诊断助手一行命令脚本 assist.sh；三端同步完善直连邀请、设备访问权限管理与界面交互。iOS、HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.7.12 Released: QSV Fallback, macOS Icon Fix & Stability Polish",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.12: adds D3D11_BIND_DECODER fallback for aligned NV12/P010 textures on Intel QSV; frames the macOS app icon with a standard rounded rect and margin; improves Windows virtual displays, clipboard, UI modals, and VERSIONINFO embedding; adds PipeWire/GStreamer recommends on Linux and refines Wayland and Companion routing; removes Android Host from main per baseline and adds local IP caching. iOS, HarmonyOS, and macOS x64 are not rebuilt in this minor release."
+          "title": "PiuLink v0.7.13 Released: Linux KMS Lock-Screen Control, assist.sh & Access Polish",
+          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.13: Linux automatically falls back to zero-copy DRM/KMS + VA-API capture on lock screen / gdm-greeter with /dev/uinput absolute pointer and keyboard support so you can unlock seamlessly without disconnecting; adds one-line Linux remote assist launcher assist.sh; refines direct-invite, device access authority, and Matte UI across desktop platforms. iOS, HarmonyOS, and macOS x64 are not rebuilt in this minor release."
         },
         "zh-TW": {
-          "title": "PiuLink v0.7.12 已發布（Intel QSV 紋理回退、macOS 圖示修正、全端穩定性與體驗打磨）",
-          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.12：Intel QSV 對齊紋理不支援 D3D11_BIND_DECODER 時自動回退；修正 macOS 應用圖示標準圓角外框與留白；Windows 完善虛擬顯示器、剪貼簿、介面彈窗與 VERSIONINFO 中繼資料嵌入；Linux 補齊 PipeWire/GStreamer 依賴推薦並優化 Wayland 與 Companion 路由；Android 客戶端依主線基線移除本機被控端入口並新增本機 IP 快取與體驗優化。iOS、HarmonyOS 與 macOS x64 本次小版本暫未重新建置。"
+          "title": "PiuLink v0.7.13 已發布（Linux 鎖屏 DRM/KMS 零拷貝直連解鎖、一行遠端協助腳本、多端直連邀請與權限打磨）",
+          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.13：Linux 鎖屏或登入介面自動切換為零拷貝 DRM/KMS + VA-API 硬體擷取，配合 /dev/uinput 絕對游標與鍵盤注入可直接操作鎖屏並不斷流進入桌面；官網上線 Linux 遠端診斷助手一行指令腳本 assist.sh；三端同步完善直連邀請、裝置存取權限管理與介面互動。iOS、HarmonyOS 與 macOS x64 本次小版本暫未重新建置。"
         }
       }
     }
