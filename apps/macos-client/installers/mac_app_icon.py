@@ -1,11 +1,11 @@
-"""Package the existing PiuLink light icon for macOS."""
+"""Package the macOS-framed PiuLink light icon into an .icns bundle."""
 
 from pathlib import Path
 import subprocess
 import tempfile
 
 
-SOURCE = Path(__file__).resolve().parents[2] / "ios-client" / "PiuLink.png"
+SOURCE = Path(__file__).resolve().parents[1] / "PiuLink.png"
 ICON_NAME = "PiuLink.icns"
 
 
