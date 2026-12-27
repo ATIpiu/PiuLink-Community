@@ -3,16 +3,16 @@
   "items": [
     {
       "id": "release-0.7.13",
-      "title": "PiuLink v0.7.13 已发布（Linux 锁屏 DRM/KMS 零拷贝直连解锁、一行远程协助脚本、多端直连邀请与权限打磨）",
-      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）与 Linux（amd64）已更新至 0.7.13：Linux 锁屏或登录界面自动切换为零拷贝 DRM/KMS + VA-API 硬件采集，配合 /dev/uinput 绝对光标与键盘注入可直接操作锁屏并不断流进入桌面；官网上线 Linux 远程诊断助手一行命令脚本 assist.sh；三端同步完善直连邀请、设备访问权限管理与界面交互。iOS、HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
+      "title": "PiuLink v0.7.13 已发布（Linux 锁屏 DRM/KMS 零拷贝直连解锁、一行远程协助脚本、多端直连邀请与 iOS 同步更新）",
+      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.7.13：Linux 锁屏或登录界面自动切换为零拷贝 DRM/KMS + VA-API 硬件采集，配合 /dev/uinput 绝对光标与键盘注入可直接操作锁屏并不断流进入桌面；官网上线 Linux 远程诊断助手一行命令脚本 assist.sh；三端同步完善直连邀请、设备访问权限管理与界面交互；iOS 同步补发 0.7.13。HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.7.13 Released: Linux KMS Lock-Screen Control, assist.sh & Access Polish",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), and Linux (amd64) are updated to 0.7.13: Linux automatically falls back to zero-copy DRM/KMS + VA-API capture on lock screen / gdm-greeter with /dev/uinput absolute pointer and keyboard support so you can unlock seamlessly without disconnecting; adds one-line Linux remote assist launcher assist.sh; refines direct-invite, device access authority, and Matte UI across desktop platforms. iOS, HarmonyOS, and macOS x64 are not rebuilt in this minor release."
+          "title": "PiuLink v0.7.13 Released: Linux KMS Lock-Screen Control, assist.sh & iOS Updated",
+          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.7.13: Linux automatically falls back to zero-copy DRM/KMS + VA-API capture on lock screen / gdm-greeter with /dev/uinput absolute pointer and keyboard support so you can unlock seamlessly without disconnecting; adds one-line Linux remote assist launcher assist.sh; refines direct-invite, device access authority, and Matte UI across desktop platforms; iOS updated to 0.7.13. HarmonyOS and macOS x64 are not rebuilt in this minor release."
         },
         "zh-TW": {
-          "title": "PiuLink v0.7.13 已發布（Linux 鎖屏 DRM/KMS 零拷貝直連解鎖、一行遠端協助腳本、多端直連邀請與權限打磨）",
-          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）與 Linux（amd64）已更新至 0.7.13：Linux 鎖屏或登入介面自動切換為零拷貝 DRM/KMS + VA-API 硬體擷取，配合 /dev/uinput 絕對游標與鍵盤注入可直接操作鎖屏並不斷流進入桌面；官網上線 Linux 遠端診斷助手一行指令腳本 assist.sh；三端同步完善直連邀請、裝置存取權限管理與介面互動。iOS、HarmonyOS 與 macOS x64 本次小版本暫未重新建置。"
+          "title": "PiuLink v0.7.13 已發布（Linux 鎖屏 DRM/KMS 零拷貝直連解鎖、一行遠端協助腳本、多端直連邀請與 iOS 同步更新）",
+          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.7.13：Linux 鎖屏或登入介面自動切換為零拷貝 DRM/KMS + VA-API 硬體擷取，配合 /dev/uinput 絕對游標與鍵盤注入可直接操作鎖屏並不斷流進入桌面；官網上線 Linux 遠端診斷助手一行指令腳本 assist.sh；三端同步完善直連邀請、裝置存取權限管理與介面互動；iOS 同步補發 0.7.13。HarmonyOS 與 macOS x64 本次小版本暫未重新建置。"
         }
       }
     }

@@ -28,16 +28,26 @@ def main():
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
         checkout = Path(temp) / "src"
-        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
 
         def git(*args):
             subprocess.run(["git", "-C", str(checkout), *args], check=True)
 
-        git("config", "core.autocrlf", "false")
-        git("remote", "add", "origin", UPSTREAM)
-        git("fetch", "--depth=1", "origin", REVISION)
-        git("checkout", "--detach", REVISION)
-        git("submodule", "update", "--init", "--recursive", "--depth", "1")
+        cache_env = os.environ.get("PIULINK_IOS_UPSTREAM_CACHE", "").strip()
+        default_cache = Path.home() / ".cache" / "piulink-ios-upstream" / REVISION
+        cache_dir = Path(cache_env).expanduser() if cache_env else default_cache
+        if cache_dir.is_dir() and (cache_dir / ".git").exists():
+            shutil.copytree(cache_dir, checkout, symlinks=True)
+            git("config", "core.autocrlf", "false")
+            git("reset", "--hard", REVISION)
+            git("clean", "-fdx")
+            git("submodule", "foreach", "--recursive", "git reset --hard && git clean -fdx")
+        else:
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            git("config", "core.autocrlf", "false")
+            git("remote", "add", "origin", UPSTREAM)
+            git("fetch", "--depth=1", "origin", REVISION)
+            git("checkout", "--detach", REVISION)
+            git("submodule", "update", "--init", "--recursive", "--depth", "1")
         def apply_patch(name, *options):
             patch = Path(temp) / (name + ".patch")
             patch.write_bytes((sources / patch.name).read_bytes().replace(b"\r\n", b"\n"))

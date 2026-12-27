@@ -63,8 +63,13 @@ pwsh ./tools/Bump-Version.ps1 -Version X.Y.Z
    python3 apps/macos-client/installers/build-bundle.py ~/piulink-build/out-mac --runtime osx-arm64
    ```
    完成后用 `scp` 拉回 `PiuLink-Mac-X.Y.Z-osx-arm64-unsigned.zip` 并按统一命名归集。如本机 Mac 暂不可用或需额外交叉构建 `x64`，再按需回退到 GitHub Actions `macos-preview.yml`。
-3. **iOS（优先本地构建，未接机时可跳过或按需走远端）**：
-   待本地 iOS 构建设备接入后同样优先在本地编译打包，减少远端 `ios-preview.yml` 队列等待与不稳定失败；若当期版本明确跳过 iOS，则在公告中说明即可。
+3. **iOS（本机 M4 Mac mini 本地构建，纳入常规发版）**：
+   M4 Mac mini（`ssh mac`，已装 Xcode 16.4 + iOS 18.5 SDK + `aarch64-apple-ios` / `aarch64-apple-ios-sim` / `x86_64-apple-ios` Rust 目标）直接本地编译并校验无签名 arm64 IPA（不依赖远端 `ios-preview.yml`）：
+   ```bash
+   cd ~/piulink-build
+   bash apps/ios-client/build-local-ipa.sh ~/piulink-build/out-ios
+   ```
+   完成后用 `scp` 拉回 `PiuLink-iOS-X.Y.Z-arm64-unsigned.ipa`，按统一命名 `PiuLink-vX.Y.Z-ios-arm64-unsigned.ipa` 归集并随同版本发布至 GitHub Release、更新索引、官网与夸克网盘。如本机 Mac 暂不可用，再按需回退到 GitHub Actions `ios-preview.yml`。
 4. **HarmonyOS 与远程诊断助手**：
    - 归集最新验证的 HarmonyOS `.hap`；
    - 如远程协助助手有更新，归集 `../piulink-support/assist/client-rust/target/release/piulink-remote-assist.exe`。
