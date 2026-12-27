@@ -201,10 +201,17 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
          "#piulink-app .p-status.pending{color:var(--warn)!important}"
          "#piulink-app .p-target-pill.is-running,#piulink-app .p-launcher-tag,#piulink-app .p-app-chip.is-running{background:var(--mint)!important;color:var(--live)!important;border-color:transparent!important}"
          "#piulink-app .p-list-item.is-danger{background:var(--rose)!important;color:var(--red)!important}"
-         "@media(min-width:720px){#piulink-app #p-topbar,#piulink-app #p-home-scroll{padding-left:max(24px,env(safe-area-inset-left,0px))!important;padding-right:max(24px,env(safe-area-inset-right,0px))!important}"
+         "@media(min-width:720px){#piulink-app #p-topbar,#piulink-app #p-home-scroll{padding-left:max(24px,max(var(--safe-left,0px),env(safe-area-inset-left,0px)))!important;padding-right:max(24px,max(var(--safe-right,0px),env(safe-area-inset-right,0px)))!important}"
          "#piulink-app #p-modal{max-width:540px!important;width:min(540px,calc(100vw - 32px))!important}}"
          "#piulink-app #p-toast{background:rgba(21,32,57,.95)!important;border:1px solid rgba(255,255,255,.10)!important;"
-         "border-radius:12px!important;color:#ffffff!important;box-shadow:0 8px 26px rgba(16,25,49,.18)!important}";
+         "border-radius:12px!important;color:#ffffff!important;box-shadow:0 8px 26px rgba(16,25,49,.18)!important}"
+         "#piulink-app #p-window{padding-top:max(var(--safe-top,0px),env(safe-area-inset-top,0px))!important;"
+         "padding-bottom:max(var(--safe-bottom,0px),env(safe-area-inset-bottom,0px))!important;"
+         "padding-left:max(var(--safe-left,0px),env(safe-area-inset-left,0px))!important;"
+         "padding-right:max(var(--safe-right,0px),env(safe-area-inset-right,0px))!important}"
+         "#piulink-app #p-home-scroll{margin-bottom:0!important;padding-bottom:24px!important}"
+         "#piulink-app .p-scroll-cue{white-space:nowrap!important;max-width:calc(100vw - 32px)!important;"
+         "bottom:max(12px,calc(max(var(--safe-bottom,0px),env(safe-area-inset-bottom,0px)) + 4px))!important}";
     NSString *v66Script = [NSString stringWithFormat:
         @"(()=>{if(document.getElementById('pl-ios-v66-theme'))return;"
          "const s=document.createElement('style');s.id='pl-ios-v66-theme';s.textContent=%@;"
@@ -346,11 +353,19 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 }
 
 - (void)applyInsets {
+    UIEdgeInsets effective = _insets;
+    if (UIEdgeInsetsEqualToEdgeInsets(effective, UIEdgeInsetsZero)) {
+        UIEdgeInsets fallback = self.safeAreaInsets;
+        if (UIEdgeInsetsEqualToEdgeInsets(fallback, UIEdgeInsetsZero) && self.window) {
+            fallback = self.window.safeAreaInsets;
+        }
+        effective = fallback;
+    }
     [self callPage:@"window.onInsetsChanged(top, bottom); "
                    "document.documentElement.style.setProperty('--safe-left', left + 'px'); "
                    "document.documentElement.style.setProperty('--safe-right', right + 'px');" arguments:@{
-        @"top": @(MAX(0, _insets.top)), @"bottom": @(MAX(0, _insets.bottom)),
-        @"left": @(MAX(0, _insets.left)), @"right": @(MAX(0, _insets.right))}];
+        @"top": @(MAX(0, effective.top)), @"bottom": @(MAX(0, effective.bottom)),
+        @"left": @(MAX(0, effective.left)), @"right": @(MAX(0, effective.right))}];
 }
 
 - (void)updateSafeArea:(UIEdgeInsets)insets {

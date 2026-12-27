@@ -808,4 +808,51 @@ use super::tests_helpers::*;
         assert!(!is_local_machine_device(&remote_p2p_tunnel));
         assert!(!is_local_machine_device(&remote_p2p_tunnel_port));
         assert!(!crate::devices::is_self_host_address("127.141.72.134"));
+        assert!(!crate::devices::matches_self_host_address("127.141.72.134"));
+        assert!(!crate::devices::matches_self_host_address("127.141.72.134:48989"));
+    }
+
+    #[test]
+    fn local_hostname_detection_and_p2p_virtual_loopback_exclusion() {
+        let local_name = std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .expect("COMPUTERNAME should be set on Windows");
+
+        assert!(crate::devices::matches_self_host_address(&local_name));
+        assert!(crate::devices::matches_self_host_address(
+            &local_name.to_ascii_lowercase()
+        ));
+        assert!(crate::devices::matches_self_host_address(&format!(
+            "{local_name}.local"
+        )));
+        assert!(crate::devices::matches_self_host_address(&format!(
+            "{}.LOCAL:48989",
+            local_name.to_ascii_lowercase()
+        )));
+        assert!(!crate::devices::matches_self_host_address(&format!(
+            "{local_name}-remote"
+        )));
+
+        let by_hostname = Device {
+            name: "Other".to_string(),
+            address: format!("{local_name}:48989"),
+            ..Device::default()
+        };
+        let by_mdns = Device {
+            name: "Other".to_string(),
+            address: format!("{}.local", local_name.to_ascii_lowercase()),
+            ..Device::default()
+        };
+        let p2p_loopback_same_name = Device {
+            name: local_name,
+            address: "127.141.72.134:48989".to_string(),
+            ..Device::default()
+        };
+        assert!(is_local_machine_device(&by_hostname));
+        assert!(is_local_machine_device(&by_mdns));
+        assert!(!is_local_machine_device(&p2p_loopback_same_name));
+        assert!(!crate::devices::matches_self_host_address("127.141.72.134"));
+        assert!(!crate::devices::is_self_host_address("127.141.72.134"));
     }

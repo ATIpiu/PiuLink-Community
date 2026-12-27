@@ -84,10 +84,10 @@ pub(super) fn handle_ui_event(
                                     entry.stream_settings = Some(stgs);
                                 }
                             }
-                            let is_selected = s.selected_device().is_some_and(|d| {
+                            let is_settings_target = s.settings_target_device().is_some_and(|d| {
                                 d.target() == target || d.id.as_deref() == Some(device_id.as_str())
                             });
-                            if is_selected && !s.draft_dirty {
+                            if is_settings_target && !s.draft_dirty {
                                 if let Some(dm) = display_mode {
                                     s.draft_settings.display_mode = dm;
                                 }
@@ -101,11 +101,15 @@ pub(super) fn handle_ui_event(
                         }
                         UiEvent::DevicesLoaded(res) => match res {
                             Ok(mut devices) => {
-                                let first_target = devices
+                                let preferred_device = devices
                                     .iter()
                                     .find(|d| !is_local_machine_device(d))
-                                    .or_else(|| devices.first())
+                                    .or_else(|| devices.first());
+                                let first_target = preferred_device
                                     .map(|d| (d.target().to_owned(), d.name.clone()));
+                                let fallback_selected_id = preferred_device
+                                    .map(|d| d.target().to_owned())
+                                    .unwrap_or_default();
                                 let probe_targets: Vec<(String, String)> = devices
                                     .iter()
                                     .map(|d| (d.target().to_owned(), d.address.clone()))
@@ -124,11 +128,14 @@ pub(super) fn handle_ui_event(
                                     if s.selected_id.is_empty()
                                         || !s.devices.iter().any(|d| d.target() == s.selected_id)
                                     {
-                                        s.selected_id = s
-                                            .devices
-                                            .first()
-                                            .map(|d| d.target().to_owned())
-                                            .unwrap_or_default();
+                                        s.selected_id = if !fallback_selected_id.is_empty() {
+                                            fallback_selected_id
+                                        } else {
+                                            s.devices
+                                                .first()
+                                                .map(|d| d.target().to_owned())
+                                                .unwrap_or_default()
+                                        };
                                     }
                                     s.sync_draft_if_clean_or_device_changed();
                                 }
@@ -215,12 +222,15 @@ pub(super) fn handle_ui_event(
                                             && s.selected_id != *t
                                         {
                                             s.selected_id = t.clone();
+                                            s.settings_use_global_default = false;
                                             s.sync_draft_from_selected();
                                         }
                                     }
                                     if target.as_ref().is_some_and(|t| s.selected_id == *t)
                                         && s.can_reconfigure_active_stream()
                                     {
+                                        s.settings_use_global_default = false;
+                                        s.sync_draft_from_selected();
                                         s.draft_settings.video_codec = next_codec.clone();
                                         true
                                     } else {
@@ -239,6 +249,40 @@ pub(super) fn handle_ui_event(
                                         format!("当前无法切换编解码器至 {next_codec}，请稍后再试。"),
                                     );
                                 }
+                            } else if pending.prompt.kind == "open_unlock_screen" {
+                                if let Some(reply) = pending.reply.take() {
+                                    let _ = reply.send(Answer {
+                                        id: pending.prompt.id,
+                                        decision: "accept",
+                                        password: None,
+                                        sequence: None,
+                                        text: None,
+                                        applied: true,
+                                    });
+                                }
+                                {
+                                    let mut s = state.write();
+                                    let target = s
+                                        .live_streams
+                                        .iter()
+                                        .find(|e| e.serial == serial)
+                                        .map(|e| e.dest.target.clone())
+                                        .or_else(|| {
+                                            s.selected_device().map(|d| d.target().to_owned())
+                                        });
+                                    if let Some(ref t) = target {
+                                        if s.devices.iter().any(|d| d.target() == t) {
+                                            s.selected_id = t.clone();
+                                            s.sync_draft_from_selected();
+                                        }
+                                    }
+                                    s.menu_open = false;
+                                    clear_host_passwords(&mut s);
+                                    s.edit_error.clear();
+                                    s.navigate_to_modal(ModalKind::UnlockCredential);
+                                }
+                                #[cfg(windows)]
+                                crate::tray::show_main_window(false);
                             } else if pending.prompt.kind == "open_file_transfer" {
                                 if let Some(reply) = pending.reply.take() {
                                     let _ = reply.send(Answer {
@@ -533,6 +577,20 @@ pub(super) fn handle_ui_event(
                                     Ok(Reply::Discovered(found)) => {
                                         s.discovered = found;
                                         s.navigate_to_modal(ModalKind::Discovered);
+                                    }
+                                    Ok(Reply::RemoteUnlock(status)) => {
+                                        clear_host_passwords(&mut s);
+                                        s.edit_error.clear();
+                                        s.navigate_back_home();
+                                        refresh_devices = true;
+                                        let msg = match status.as_str() {
+                                            "started" => "已发送解锁指令，正在解锁远程桌面…",
+                                            "already_unlocked" => "远程桌面当前未锁屏",
+                                            "cooldown" => "操作过于频繁，请 10 秒后重试",
+                                            "unavailable" => "当前主机会话暂不支持远程解锁，请到电脑前解锁",
+                                            _ => "已发送解锁指令",
+                                        };
+                                        toast_msg = Some(msg.to_string());
                                     }
                                     Ok(Reply::Saved(device)) => {
                                         let target = device.target().to_owned();
@@ -1067,6 +1125,9 @@ pub(super) fn handle_ui_event(
                                 let is_selected = s
                                     .selected_device()
                                     .is_some_and(|d| d.target() == device_key);
+                                let is_settings_target = s
+                                    .settings_target_device()
+                                    .is_some_and(|d| d.target() == device_key);
                                 if let Some(list) = displays {
                                     s.host_displays.insert(device_key.clone(), list.clone());
                                     let primary_mode = list
@@ -1089,7 +1150,7 @@ pub(super) fn handle_ui_event(
                                             .find(|d| d.target() == device_key)
                                             .is_some_and(|d| d.stream_settings.is_none());
                                         if needs_init {
-                                            if is_selected {
+                                            if is_settings_target {
                                                 s.draft_settings.resolution = res.clone();
                                                 if s.draft_display.is_none() {
                                                     s.draft_display = Some(disp_id.clone());
@@ -1114,11 +1175,28 @@ pub(super) fn handle_ui_event(
                                 }
                                 if let Some(modes) = codec_modes {
                                     s.host_codec_modes.insert(device_key.clone(), modes);
-                                    if is_selected {
-                                        let allowed = available_video_codecs(Some(modes));
+                                    let allowed = available_video_codecs(Some(modes));
+                                    if is_settings_target {
                                         if !allowed.contains(&s.draft_settings.video_codec.as_str()) {
                                             s.draft_settings.video_codec = "auto".to_string();
                                             should_persist = true;
+                                        }
+                                    } else if let Some(entry) = s
+                                        .devices
+                                        .iter_mut()
+                                        .find(|d| d.target() == device_key)
+                                    {
+                                        if let Some(ref mut stgs) = entry.stream_settings {
+                                            if !allowed.contains(&stgs.video_codec.as_str()) {
+                                                stgs.video_codec = "auto".to_string();
+                                                if let Some(id) = entry.id.clone() {
+                                                    init_configure_job = Some((
+                                                        id,
+                                                        stgs.clone(),
+                                                        entry.display_id.clone(),
+                                                    ));
+                                                }
+                                            }
                                         }
                                     }
                                 }

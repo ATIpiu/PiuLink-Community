@@ -413,7 +413,26 @@ pub(crate) fn trigger(credential: Zeroizing<String>) -> &'static str {
         .spawn(move || {
             let _guard = ActiveGuard;
             // Bind the credential to the verified GDM authentication transaction.
-            let _ = gdm_reauthenticate(lib, &console, &credential);
+            match gdm_reauthenticate(lib, &console, &credential) {
+                GdmOutcome::Accepted => {
+                    eprintln!(
+                        "[piulink-linux] GDM 重认证解锁成功 (session={})",
+                        console.session_id
+                    );
+                }
+                GdmOutcome::Rejected => {
+                    eprintln!(
+                        "[piulink-linux] GDM 重认证解锁被拒绝：密码不正确 (session={})",
+                        console.session_id
+                    );
+                }
+                GdmOutcome::Unavailable => {
+                    eprintln!(
+                        "[piulink-linux] GDM 重认证解锁不可用或超时 (session={})",
+                        console.session_id
+                    );
+                }
+            }
         })
         .is_err()
     {

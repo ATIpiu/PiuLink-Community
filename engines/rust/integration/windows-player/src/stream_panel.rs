@@ -141,6 +141,7 @@ pub enum PanelItem {
     SystemKeys,
     Microphone,
     FileTransfer,
+    UnlockScreen,
     QualityMenu,
     BackToMain,
     DisplayToken(i32),
@@ -221,6 +222,10 @@ impl PanelItem {
             Self::Microphone => MenuAction { kind: 9, value: 0 },
             Self::FileTransfer => MenuAction {
                 kind: stream_bar::OPEN_FILE_TRANSFER,
+                value: 0,
+            },
+            Self::UnlockScreen => MenuAction {
+                kind: stream_bar::OPEN_UNLOCK_SCREEN,
                 value: 0,
             },
             Self::QualityMenu => MenuAction {
@@ -470,13 +475,15 @@ impl PanelLayout {
         let mut section_labels = Vec::new();
         let t_gap = s(8);
         let t_w = (inner_w - t_gap) / 2;
-        let t_h = s(28);
+        let t_h = s(26);
+        let t_row_gap = s(4);
         let mut tool_items = vec![
             PanelItem::BorderlessWindow,
             PanelItem::ViewOnly,
             PanelItem::LockOnDisconnect,
             PanelItem::SystemKeys,
             PanelItem::FileTransfer,
+            PanelItem::UnlockScreen,
         ];
         if snap.desktop_mouse {
             tool_items.push(PanelItem::LocalCursor);
@@ -493,10 +500,15 @@ impl PanelLayout {
             let col = (idx % 2) as i32;
             slots.push(HitSlot {
                 item,
-                bounds: rect(pad + col * (t_w + t_gap), y + row * (t_h + s(5)), t_w, t_h),
+                bounds: rect(
+                    pad + col * (t_w + t_gap),
+                    y + row * (t_h + t_row_gap),
+                    t_w,
+                    t_h,
+                ),
             });
         }
-        y += rows * (t_h + s(5)) + s(6);
+        y += rows * (t_h + t_row_gap) + s(6);
 
         // Row 5a: macOS Remote Display Scale (`显示更多空间` ↔ `较大文字` HiDPI logical scaling)
         if snap.is_macos_host && snap.live_display {
@@ -1721,6 +1733,9 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
             }
             PanelItem::FileTransfer => {
                 paint_action_pill(dc, state, r, "文件传输", is_hover);
+            }
+            PanelItem::UnlockScreen => {
+                paint_action_pill(dc, state, r, "解锁屏幕", is_hover);
             }
             PanelItem::QualityMenu => {
                 paint_action_pill(dc, state, r, "更多画质/切屏 ▾", is_hover);

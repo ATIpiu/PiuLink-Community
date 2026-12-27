@@ -63,7 +63,12 @@ if (Test-Path -LiteralPath $resolvedOutput) {
 New-Item -ItemType Directory -Path $resolvedOutput | Out-Null
 foreach ($artifact in $artifacts.GetEnumerator()) {
     $built = Join-Path $rustStage "$rustTarget\$cargoProfile\$($artifact.Key)"
-    Copy-Item -LiteralPath $built -Destination (Join-Path $resolvedOutput $artifact.Value)
+    $dest = Join-Path $resolvedOutput $artifact.Value
+    Copy-Item -LiteralPath $built -Destination $dest
+    $fileVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($dest).FileVersion
+    if ([string]::IsNullOrWhiteSpace($fileVersion) -or $fileVersion -eq '0.0.0.0') {
+        Write-Warning "Built executable $($artifact.Value) has empty or 0.0.0.0 FileVersion ('$fileVersion'). Ensure rc.exe is available so Windows VERSIONINFO is embedded."
+    }
 }
 Copy-Item -LiteralPath (Join-Path $repoRoot 'assets\brand\exports\windows\piulink-host.ico') `
     -Destination (Join-Path $resolvedOutput 'PiuLink.ico')

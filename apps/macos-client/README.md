@@ -80,7 +80,7 @@ Mac Host 同时监听 IPv4 和 IPv6。另一台 Mac 可以通过「我的设备 
 
 ## 将这台 Mac 作为 Client
 
-1. macOS 12 或更新版本。选择 `osx-arm64`（Apple Silicon）或 `osx-x64`（Intel）整合包。
+1. macOS 13 或更新版本。选择 `osx-arm64`（Apple Silicon）或 `osx-x64`（Intel）整合包。
 2. 整合包内置纯 Rust `PiuLinkStream.app`（VideoToolbox 硬解 + CoreAudio 音频 + Cocoa 渲染），开箱即用，无需外部 Qt / FFmpeg 依赖。
 3. 解压，将 `PiuLink.app` 拖入「应用程序」。打开「我的设备」，粘贴 Host 复制的直连邀请链接，或填写局域网 IP、Tailscale 地址。新主机默认使用 TCP `48989`，旧主机可通过原有记录或明确填写 `地址:47989` 连接。在「我的设备」可单独编辑设备备注。保存后回到「连接」选择电脑和应用。
 4. 首次 IP 直连时，与电脑主人核对主机首页的标识。核对后可输入连接密码，或点击「请求主机授权」，由电脑主人在 Host 的「远程连接请求」中确认。只有选择信任的设备可以在后续连接时免密。

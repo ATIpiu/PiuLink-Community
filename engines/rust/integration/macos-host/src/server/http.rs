@@ -530,8 +530,12 @@ impl Host {
     pub(super) fn server_info(&self, local: HostAddress, remote: HostAddress, paired: bool) -> String {
         let app = self.sessions.current_application().unwrap_or(0);
         let codecs = self.sessions.codecs();
-        let mac = enrollment_transport::wake_mac(local, remote)
-            .or_else(enrollment_transport::primary_wake_mac);
+        let mac = if paired {
+            enrollment_transport::wake_mac(local, remote)
+                .or_else(enrollment_transport::primary_wake_mac)
+        } else {
+            None
+        };
         let state = if app == 0 {
             "SUNSHINE_SERVER_FREE"
         } else {

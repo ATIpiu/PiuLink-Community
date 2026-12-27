@@ -100,6 +100,9 @@ pub(super) fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
                 let was_settings = current_modal == ModalKind::Settings;
                 {
                     let mut st = state.write();
+                    if matches!(current_modal, ModalKind::NewConnection | ModalKind::Discovered) && st.busy {
+                        st.cancel_active_work();
+                    }
                     if matches!(
                         st.modal,
                         ModalKind::Settings
@@ -139,6 +142,9 @@ pub(super) fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
                                 let was_settings = current_modal == ModalKind::Settings;
                                 {
                                     let mut st = state.write();
+                                    if matches!(current_modal, ModalKind::NewConnection | ModalKind::Discovered) && st.busy {
+                                        st.cancel_active_work();
+                                    }
                                     if matches!(
                                         st.modal,
                                         ModalKind::Settings
@@ -286,9 +292,12 @@ pub(super) fn ModalBody(mut state: Signal<MatteUiState>, modal: ModalKind) -> El
         ModalKind::HostPassword => render_host_password_modal(state),
         ModalKind::About => render_about_modal(state),
         ModalKind::RemoveDeviceConfirm => render_remove_confirm_modal(state),
-        ModalKind::SelfStreamConfirm { target, name } => {
-            render_self_stream_confirm_modal(state, target, name)
-        }
+        ModalKind::SelfStreamConfirm {
+            target,
+            name,
+            app_name,
+            app_id,
+        } => render_self_stream_confirm_modal(state, target, name, app_name, app_id),
         ModalKind::HostInviteQr => render_host_invite_qr_modal(state),
         ModalKind::Settings | ModalKind::None => rsx! {},
     }
@@ -567,7 +576,9 @@ pub(super) fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> El
                         )
                     };
                     let combined = match cur_tab {
-                        NewConnTab::Invite => invite_raw,
+                        NewConnTab::Invite => {
+                            extract_invite_url(&invite_raw).unwrap_or(invite_raw)
+                        }
                         NewConnTab::Manual => combine_host_and_port(&addr_raw, &port_raw),
                     };
                     if combined.is_empty() || combined.contains(['\r', '\n']) {
@@ -820,4 +831,69 @@ pub(super) fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> El
         }
     }
 }
+
+pub(super) fn extract_invite_url(raw: &str) -> Option<String> {
+    let mut rest = raw;
+    loop {
+        let next_https = rest.find("https://");
+        let next_http = rest.find("http://");
+        let start = match (next_https, next_http) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        let candidate = &rest[start..];
+        let end = candidate
+            .find(|c: char| c.is_whitespace() || !c.is_ascii())
+            .unwrap_or(candidate.len());
+        let token = candidate[..end].trim_end_matches(['\'', '"', ')', ']', '>', ',', ';']);
+        if token.contains("/piulink/join#") {
+            return Some(token.to_string());
+        }
+        let advance = start + if end > 0 { end } else { 1 };
+        if advance >= rest.len() {
+            return None;
+        }
+        rest = &rest[advance..];
+    }
+}
+
+#[cfg(test)]
+mod invite_extract_tests {
+    use super::extract_invite_url;
+
+    #[test]
+    fn extracts_invite_from_wechat_multiline_message() {
+        let msg = "我邀请你远程连接我的电脑\n点击链接：https://blog.atipiu.org/piulink/join#v1.abc_DEF-123\n打开 PiuLink 粘贴即可连接";
+        assert_eq!(
+            extract_invite_url(msg).as_deref(),
+            Some("https://blog.atipiu.org/piulink/join#v1.abc_DEF-123")
+        );
+    }
+
+    #[test]
+    fn stops_at_adjacent_non_ascii_and_supports_http() {
+        let msg = "链接http://192.168.1.30:48989/piulink/join#tok123请尽快使用";
+        assert_eq!(
+            extract_invite_url(msg).as_deref(),
+            Some("http://192.168.1.30:48989/piulink/join#tok123")
+        );
+    }
+
+    #[test]
+    fn skips_unrelated_url_before_invite() {
+        let msg = "下载客户端 https://blog.atipiu.org/piulink/ 然后粘贴 https://relay.example.com/piulink/join#xyz789";
+        assert_eq!(
+            extract_invite_url(msg).as_deref(),
+            Some("https://relay.example.com/piulink/join#xyz789")
+        );
+    }
+
+    #[test]
+    fn returns_none_without_join_fragment() {
+        assert_eq!(extract_invite_url("https://blog.atipiu.org/piulink/"), None);
+    }
+}
+
 

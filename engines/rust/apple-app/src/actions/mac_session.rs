@@ -5,6 +5,47 @@ use crate::state::{
 };
 use serde_json::Value;
 
+const SELF_CONNECT_ERROR_MSG: &str =
+    "这是当前这台 Mac 本机，不能自己连接自己；如需远程控制本机，请在另一台设备上使用「远程邀请」连接。";
+
+fn is_loopback_target(raw_target: &str) -> bool {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        return false;
+    }
+    let host_part = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if trimmed.matches(':').count() == 1 {
+        trimmed.rsplit_once(':').map(|(h, _)| h).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let host_no_zone = host_part.split('%').next().unwrap_or(host_part);
+    if host_no_zone.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host_no_zone
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+fn should_block_self_connect(target: &str) -> bool {
+    if std::env::var("PIULINK_ALLOW_SELF_CONNECT").as_deref() == Ok("1") {
+        return false;
+    }
+    if is_loopback_target(target) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if crate::mac_runtime::is_self_host_address(target) {
+        return true;
+    }
+    false
+}
+
 impl AppleAppController {
     pub(super) fn try_dispatch_mac_session(
         &mut self,
@@ -23,22 +64,22 @@ impl AppleAppController {
                 let Some(dev_clone) = self.selected_device_mut().cloned() else {
                     return Some(DispatchResult::err(action, "请先选择要连接的设备。"));
                 };
+                let check_target = dev_clone
+                    .routes
+                    .iter()
+                    .find(|r| r.active)
+                    .map(|r| r.address.as_str())
+                    .unwrap_or(dev_clone.address.as_str());
+                if should_block_self_connect(check_target) {
+                    let msg = SELF_CONNECT_ERROR_MSG.to_owned();
+                    self.state.form_error = Some(msg.clone());
+                    self.state.status = msg.clone();
+                    return Some(DispatchResult::err(action, msg));
+                }
                 #[cfg(target_os = "macos")]
                 let effective_stream = self.effective_stream_for(&dev_clone.id);
                 #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
-                    let check_target = dev_clone
-                        .routes
-                        .iter()
-                        .find(|r| r.active)
-                        .map(|r| r.address.as_str())
-                        .unwrap_or(dev_clone.address.as_str());
-                    if crate::mac_runtime::is_self_host_address(check_target) {
-                        let msg = "不能连接本机作为远程主机。".to_owned();
-                        self.state.form_error = Some(msg.clone());
-                        self.state.status = msg.clone();
-                        return Some(DispatchResult::err(action, msg));
-                    }
                     let permit: Option<String> = match rt.authorize_stream_host(&dev_clone, None, false) {
                         Ok(auth) => match auth.status.as_str() {
                             "Authorized" => auth.launch_permit,
@@ -1143,6 +1184,7 @@ impl AppleAppController {
                                         self.state.updates.status = Some(err.clone());
                                         self.state.status = err.clone();
                                         self.state.toast = Some(err.clone());
+                                        res.ok = false;
                                         res.message = err;
                                     }
                                 }
@@ -1192,6 +1234,7 @@ impl AppleAppController {
                                     self.state.updates.status = Some(err.clone());
                                     self.state.status = err.clone();
                                     self.state.toast = Some(err.clone());
+                                    res.ok = false;
                                     res.message = err;
                                 }
                             }
@@ -1245,6 +1288,12 @@ impl AppleAppController {
                             }
                         }
                     }
+                } else if action == "choose-update-base" {
+                    let msg = "当前版本暂不支持手动选择旧安装包进行增量更新。".to_owned();
+                    self.state.updates.error = Some(msg.clone());
+                    self.state.status = msg.clone();
+                    self.state.toast = Some(msg.clone());
+                    return Some(DispatchResult::err(action, msg));
                 } else if action == "open-website" {
                     let url = "https://blog.atipiu.org/piulink/";
                     self.state.last_external_url = Some(url.into());
@@ -1589,6 +1638,49 @@ mod drop_tests {
         );
         assert!(ok.ok);
         assert!(ok.message.contains("已复制"));
+    }
+
+    #[test]
+    fn self_connect_guard_blocks_loopback_targets_with_novice_guidance() {
+        assert!(is_loopback_target("localhost"));
+        assert!(is_loopback_target("localhost:48989"));
+        assert!(is_loopback_target("127.0.0.1"));
+        assert!(is_loopback_target("127.0.0.1:48989"));
+        assert!(is_loopback_target("::1"));
+        assert!(is_loopback_target("[::1]:48989"));
+        assert!(!is_loopback_target("192.168.1.88:48989"));
+        assert!(!is_loopback_target("https://blog.atipiu.org/piulink/"));
+
+        if std::env::var("PIULINK_ALLOW_SELF_CONNECT").as_deref() != Ok("1") {
+            let mut controller = AppleAppController::new(false);
+            controller.state.devices.push(crate::state::DeviceEntry {
+                id: "self-loopback".into(),
+                name: "This Mac".into(),
+                host_name: "This Mac".into(),
+                remark: String::new(),
+                address: "127.0.0.1:48989".into(),
+                favorite: false,
+                paired: false,
+                recent: true,
+                authorization_required: false,
+                invite: false,
+                can_disconnect_p2p: false,
+                mac_address: None,
+                invite_link: None,
+                access_marker: false,
+                preferred_route_id: None,
+                routes: Vec::new(),
+                history: Vec::new(),
+                apps: vec!["Desktop".into()],
+                stream_override: None,
+            });
+            controller.state.selected_device_id = Some("self-loopback".into());
+            let res = controller
+                .try_dispatch_mac_session("connect", &serde_json::json!({ "app": "Desktop" }))
+                .expect("handled");
+            assert!(!res.ok);
+            assert!(res.message.contains("远程邀请"));
+        }
     }
 
     #[test]

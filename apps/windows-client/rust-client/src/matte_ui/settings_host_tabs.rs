@@ -18,6 +18,7 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
     let audio_exclude_input = s.host_audio_exclude_input.clone();
     let engine_cfg = s.host_engine_cfg.clone();
     let busy = s.local_host_busy;
+    let public_rev = s.public_toggle_rev;
     drop(s);
     rsx! {
         div { class: "sec-list",
@@ -33,14 +34,17 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                             "开机自动就绪"
                             small { "登录 Windows 后自动在后台准备被控服务" }
                         }
-                        input {
-                            class: "p-switch",
-                            r#type: "checkbox",
-                            disabled: busy,
-                            checked: host.auto_start,
-                            onchange: move |e| {
-                                spawn_host_pref(state, "autoStart", e.checked(), "已更新开机自启设置");
-                            },
+                        for _k in [format!("auto-start-{public_rev}-{}", host.auto_start)] {
+                            input {
+                                key: "{_k}",
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                disabled: busy,
+                                checked: host.auto_start,
+                                onchange: move |e| {
+                                    spawn_host_pref(state, "autoStart", e.checked(), "已更新开机自启设置");
+                                },
+                            }
                         }
                     }
                     label { class: "p-setting-row",
@@ -48,14 +52,17 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                             "静默驻留托盘"
                             small { "启动时不自动弹出被控端窗口" }
                         }
-                        input {
-                            class: "p-switch",
-                            r#type: "checkbox",
-                            disabled: busy,
-                            checked: host.silent_start,
-                            onchange: move |e| {
-                                spawn_host_pref(state, "silentStart", e.checked(), "已更新静默托盘设置");
-                            },
+                        for _k in [format!("silent-start-{public_rev}-{}", host.silent_start)] {
+                            input {
+                                key: "{_k}",
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                disabled: busy,
+                                checked: host.silent_start,
+                                onchange: move |e| {
+                                    spawn_host_pref(state, "silentStart", e.checked(), "已更新静默托盘设置");
+                                },
+                            }
                         }
                     }
                     label { class: "p-setting-row",

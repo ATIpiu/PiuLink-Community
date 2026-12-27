@@ -114,6 +114,8 @@ fn display_refresher_updates_inventory_dynamically() {
                 width: 1920,
                 height: 1080,
             },
+            scale_percent: None,
+            transform: None,
             modes: vec![DisplayMode {
                 width: 1920,
                 height: 1080,
@@ -736,6 +738,8 @@ fn display_select_consumes_smart_super_screen_with_backward_compatibility() {
             width: 1920,
             height: 1080,
         },
+        scale_percent: None,
+        transform: None,
         modes: vec![DisplayMode {
             width: 1920,
             height: 1080,

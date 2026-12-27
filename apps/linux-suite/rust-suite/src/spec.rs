@@ -41,7 +41,7 @@ pub const FORBIDDEN_LEGACY_ARTIFACTS: &[&str] = &[
 
 pub const DEFAULT_MIN_GLIBC_VERSION: &str = "2.31";
 pub const DEB_DEPENDS: &str = "libc6 (>= 2.31)";
-pub const DEB_RECOMMENDS: &str = "libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, libavcodec62 | libavcodec61 | libavcodec60 | libavcodec-extra, libpipewire-0.3-0t64 | libpipewire-0.3-0, libpulse0, pulseaudio-utils, libx11-6, libxtst6, libva2, fonts-noto-cjk | fonts-wqy-microhei";
+pub const DEB_RECOMMENDS: &str = "libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, libavcodec62 | libavcodec61 | libavcodec60 | libavcodec-extra, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, libpipewire-0.3-0t64 | libpipewire-0.3-0, libpulse0, pulseaudio-utils, libx11-6, libxtst6, libva2, fonts-noto-cjk | fonts-wqy-microhei";
 pub const REQUIRED_DEB_RECOMMENDS: &[&str] = &["pulseaudio-utils"];
 
 pub const FALLBACK_COPYRIGHT: &str = "\

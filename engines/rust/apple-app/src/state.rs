@@ -252,20 +252,20 @@ pub struct UpdateReleaseInfo {
     pub sha256: String,
 }
 
+fn parse_u64_strict(part: &str) -> Option<u64> {
+    let n = part.parse::<u64>().ok()?;
+    (n.to_string() == part).then_some(n)
+}
+
 fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
-    let clean = raw
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .split(['-', '+'])
-        .next()?
-        .trim();
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
     if clean.is_empty() {
         return None;
     }
     let mut parts = clean.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let major = parse_u64_strict(parts.next()?)?;
+    let minor = parse_u64_strict(parts.next()?)?;
+    let patch = parse_u64_strict(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -920,6 +920,39 @@ pub fn format_spec(rules: &[KeyMappingRule]) -> String {
         .join(",")
 }
 
+/// Checks whether a remote host is macOS, preferring explicit `remote_os` metadata
+/// when available and falling back to hostname/display-name heuristics otherwise.
+pub fn is_likely_macos_host_with_os(
+    remote_os: Option<&str>,
+    host_name: &str,
+    display_name: &str,
+) -> bool {
+    if let Some(os) = remote_os.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = os.to_ascii_lowercase();
+        if lower.contains("macos")
+            || lower.contains("darwin")
+            || lower.contains("osx")
+            || lower.contains("os x")
+            || lower == "mac"
+        {
+            return true;
+        }
+        if lower.contains("win")
+            || lower.contains("linux")
+            || lower.contains("ubuntu")
+            || lower.contains("debian")
+            || lower.contains("fedora")
+            || lower.contains("arch")
+            || lower.contains("android")
+            || lower.contains("ios")
+            || lower.contains("harmony")
+        {
+            return false;
+        }
+    }
+    is_likely_macos_host(host_name, display_name)
+}
+
 /// Heuristic for whether a remote host is macOS so `AutoCrossOs` on macOS client
 /// automatically activates Command<->Ctrl swap when connecting to Windows/Linux hosts.
 pub fn is_likely_macos_host(host_name: &str, display_name: &str) -> bool {
@@ -1393,6 +1426,11 @@ mod invite_pin_tests {
         assert!(!is_newer_semver("0.7.9", "0.7.9"));
         assert!(!is_newer_semver("0.7.3", "0.7.9"));
         assert!(!is_newer_semver("0.7.9", ""));
+        // Strict 3-part major.minor.patch matching tunnel/src/updates.rs.
+        assert!(!is_newer_semver("0.8", "0.7.9"));
+        assert!(!is_newer_semver("0.8.0-beta.1", "0.7.9"));
+        assert!(!is_newer_semver("0.08.0", "0.7.9"));
+        assert!(!is_newer_semver("0.8.0.1", "0.7.9"));
 
         assert_eq!(parse_direct_update_check_json("null\n", "0.7.9").unwrap(), None);
         assert_eq!(parse_direct_update_check_json("", "0.7.9").unwrap(), None);
@@ -1471,6 +1509,10 @@ Timestamp     A/R    Flags if Hostname                               Address    
         assert!(!is_likely_macos_host("atipiu-home", "Linux Box"));
         assert!(is_likely_macos_host("Mac-mini.local", "Mac mini"));
         assert!(is_likely_macos_host("Alice-MacBook-Pro", "Work"));
+        assert!(!super::is_likely_macos_host_with_os(Some("windows"), "Mac-mini.local", "Mac mini"));
+        assert!(!super::is_likely_macos_host_with_os(Some("Linux"), "MacBook-Pro", "Work"));
+        assert!(super::is_likely_macos_host_with_os(Some("macOS 15.3"), "WIN-DESKTOP", "Office PC"));
+        assert!(super::is_likely_macos_host_with_os(None, "Mac-mini.local", "Mac mini"));
 
         // AutoCrossOs against Windows/Linux (cross_macos = true) + CapsLock -> Ctrl(L)
         let rules = resolve_effective_rules(

@@ -281,7 +281,11 @@ pub(super) fn render_self_stream_confirm_modal(
     mut state: Signal<MatteUiState>,
     target: String,
     name: String,
+    app_name: Option<String>,
+    app_id: Option<u32>,
 ) -> Element {
+    let resolved_app = app_name.unwrap_or_else(|| "Desktop".to_string());
+    let allow_self = crate::devices::self_connect_allowed();
     rsx! {
         div { class: "p-modal-body",
             div { class: "p-banner is-warning",
@@ -293,20 +297,29 @@ pub(super) fn render_self_stream_confirm_modal(
             }
         }
         div { class: "p-modal-foot",
-            button {
-                r#type: "button",
-                class: "p-btn p-secondary",
-                onclick: move |_| { state.write().navigate_back_home(); },
-                "取消"
-            }
-            button {
-                r#type: "button",
-                class: "p-btn p-primary",
-                onclick: move |_| {
-                    state.write().navigate_back_home();
-                    start_stream(state, target.clone(), "Desktop".to_string(), None, None);
-                },
-                "仍然连接本机"
+            if allow_self {
+                button {
+                    r#type: "button",
+                    class: "p-btn p-secondary",
+                    onclick: move |_| { state.write().navigate_back_home(); },
+                    "取消"
+                }
+                button {
+                    r#type: "button",
+                    class: "p-btn p-primary",
+                    onclick: move |_| {
+                        state.write().navigate_back_home();
+                        start_stream(state, target.clone(), resolved_app.clone(), app_id, None);
+                    },
+                    "仍然连接本机"
+                }
+            } else {
+                button {
+                    r#type: "button",
+                    class: "p-btn p-primary",
+                    onclick: move |_| { state.write().navigate_back_home(); },
+                    "知道了"
+                }
             }
         }
     }

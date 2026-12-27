@@ -924,9 +924,20 @@ impl MatteUiState {
         }
     }
 
+    pub(super) fn displays_for_settings_target(&self) -> &[Display] {
+        if self.settings_use_global_default {
+            &[]
+        } else {
+            self.displays_for_selected()
+        }
+    }
+
     pub(super) fn begin_reconfigure_save(
         &mut self,
     ) -> Option<(String, StreamSettings, Option<String>, Arc<AtomicBool>)> {
+        if self.settings_use_global_default || self.settings_target_device().is_none() {
+            return None;
+        }
         if !self.can_reconfigure_active_stream() {
             return None;
         }

@@ -1917,8 +1917,12 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     .sec-row {
         gap: 12px;
     }
-    .v6-check-btn span {
+    .v6-check-btn span:not(.v6-check-dot) {
         display: none;
+    }
+    .v6-check-btn {
+        padding: 0 9px;
+        gap: 0;
     }
 }
 

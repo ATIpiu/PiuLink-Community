@@ -7,8 +7,8 @@
       "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.7.11：桌面三端新增任意硬件按键自定义映射（支持任意键单向/双向互换及跨 macOS 自动互换 Ctrl ↔ Command 预设）；新增 QUIC BBR 可靠视频通道与公网 UDP QoS 缓解策略；Linux 原生接入 xdg-desktop-portal 与 PipeWire 根治 Wayland 黑屏与无响应；Android 双指缩放放宽至 16x 并保留黑边留白；Windows 与 macOS 统一 silentStart 默认值并全面打磨新手体验与 macOS 首页紧凑二维码布局；iOS 同步补发 0.7.11。HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.7.11 Released (Desktop Arbitrary Key Remapping, QUIC BBR WAN QoS, Native Linux Wayland, Android 16x Free-Margin Zoom, iOS Updated)",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.7.11: Windows, macOS, and Linux add full arbitrary hardware key remapping (any key to any key, one-way or two-way swap, plus automatic cross-macOS Ctrl <-> Command presets); adds QUIC BBR reliable video transport and WAN UDP QoS relief; Linux adds native xdg-desktop-portal + PipeWire capture and input; Android expands pinch-to-zoom to 16x while preserving black letterbox margins; Windows and macOS unify silentStart defaults and polish novice UX and compact macOS Home QR layout; iOS is updated to 0.7.11. HarmonyOS and macOS x64 are not rebuilt in this minor release."
+          "title": "PiuLink v0.7.11 Released: Key Remapping, QUIC BBR, Linux Wayland & 16x Zoom",
+          "body": "Windows (x64), Android, macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.7.11: desktop adds arbitrary key remapping (one-way/two-way swap and cross-macOS Ctrl <-> Command presets); adds QUIC BBR transport and WAN UDP QoS relief; Linux adds native xdg-desktop-portal + PipeWire capture and input; Android expands pinch-to-zoom to 16x with preserved margins; Windows and macOS unify silentStart defaults and polish UX and compact macOS Home QR layout. HarmonyOS and macOS x64 are not rebuilt in this minor release."
         },
         "zh-TW": {
           "title": "PiuLink v0.7.11 已發布（全桌面任意鍵自訂映射、QUIC BBR 抗限速、Linux Wayland 原生擷取與輸入、Android 16x 自由保留黑邊縮放、iOS 同步更新）",

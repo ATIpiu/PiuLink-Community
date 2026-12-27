@@ -408,6 +408,7 @@ pub(super) fn apply_windows_mode_if_requested(
                     &target.windows_name,
                     width,
                     height,
+                    req.refresh_rate,
                 );
             }
         }
@@ -422,15 +423,20 @@ pub(super) fn apply_windows_mode_if_requested(
             Err(err) if target.is_virtual => {
                 // Virtual displays (e.g. MttVDD) only load `vdd_settings.xml` on PnP restart,
                 // so a client-requested resolution/refresh rate may not be exposed yet.
-                // Fall back to the closest active supported mode (or keep current mode) so
+                // Re-enumerate live modes first (in case the refresh added new modes), then
+                // fall back to the closest active supported mode (or keep current mode) so
                 // phone/PC connections are never blocked by an unsupported virtual mode.
-                let modes: Vec<(u32, u32, u32)> = if !target.modes.is_empty() {
-                    target.modes.iter().map(|m| (m.width, m.height, m.fps)).collect()
-                } else {
-                    capture_desktop_mode(&target.windows_name)
-                        .map(|s| s.modes)
-                        .unwrap_or_default()
-                };
+                let modes: Vec<(u32, u32, u32)> = capture_desktop_mode(&target.windows_name)
+                    .ok()
+                    .map(|s| s.modes)
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| {
+                        target
+                            .modes
+                            .iter()
+                            .map(|m| (m.width, m.height, m.fps))
+                            .collect()
+                    });
                 if let Some((fb_w, fb_h, fb_fps)) =
                     select_closest_virtual_fallback_mode(&modes, width, height, req.refresh_rate)
                 {

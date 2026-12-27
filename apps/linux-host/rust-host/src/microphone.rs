@@ -634,9 +634,24 @@ impl LinuxMicrophoneOutput {
     pub fn open(manager: &MicrophoneManager) -> Result<Self> {
         use std::time::{Duration, Instant};
 
+        struct ModuleCleanupGuard {
+            ids: Vec<String>,
+            armed: bool,
+        }
+        impl Drop for ModuleCleanupGuard {
+            fn drop(&mut self) {
+                if self.armed && !self.ids.is_empty() {
+                    unload_modules_reverse(&self.ids);
+                }
+            }
+        }
+
         let init_deadline = Instant::now() + Duration::from_secs(5);
         let status = manager.probe_live_status()?;
-        let mut loaded_module_ids = Vec::new();
+        let mut module_guard = ModuleCleanupGuard {
+            ids: Vec::new(),
+            armed: true,
+        };
         if !status.supported {
             // Sweep any orphaned PiuLink virtual audio modules before loading fresh ones.
             let _ = sweep_orphaned_audio_modules();
@@ -647,16 +662,8 @@ impl LinuxMicrophoneOutput {
                         .max(Duration::from_millis(100));
                     let arg_refs: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
                     let action = cmd.args.join(" ");
-                    let res = run_pactl_with_timeout(&arg_refs, remaining, &action);
-                    let (status, out, stderr) = match res {
-                        Ok(tuple) => tuple,
-                        Err(err) => {
-                            unload_modules_reverse(&loaded_module_ids);
-                            return Err(err);
-                        }
-                    };
+                    let (status, out, stderr) = run_pactl_with_timeout(&arg_refs, remaining, &action)?;
                     if !status.success() {
-                        unload_modules_reverse(&loaded_module_ids);
                         let stderr = stderr.trim().to_string();
                         if is_daemon_unreachable_stderr(&stderr) {
                             return Err(classify_pactl_failure(
@@ -680,13 +687,12 @@ impl LinuxMicrophoneOutput {
                     }
                     if cmd.args.first().map(String::as_str) == Some("load-module") {
                         if let Some(id) = parse_loaded_module_id(&out) {
-                            loaded_module_ids.push(id);
+                            module_guard.ids.push(id);
                         }
                     }
                 }
             }
             if !manager.probe_live_status()?.supported {
-                unload_modules_reverse(&loaded_module_ids);
                 bail!(
                     "Failed to create PulseAudio/PipeWire virtual microphone source '{}': source is still unavailable after setup.",
                     manager.state().source_name
@@ -696,13 +702,9 @@ impl LinuxMicrophoneOutput {
 
         let pacat = manager.plan_pacat_command();
         let (child, stdin) =
-            match spawn_and_verify_pacat(&pacat.program, &pacat.args, Duration::from_millis(25)) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    unload_modules_reverse(&loaded_module_ids);
-                    return Err(err);
-                }
-            };
+            spawn_and_verify_pacat(&pacat.program, &pacat.args, Duration::from_millis(25))?;
+        module_guard.armed = false;
+        let loaded_module_ids = std::mem::take(&mut module_guard.ids);
         Ok(Self {
             child,
             stdin: Some(stdin),

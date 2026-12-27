@@ -12,8 +12,6 @@
     <string name="add_host">Add a host</string>
     <string name="app_running">Running</string>
     <string name="settings_label">Settings</string>
-    <string name="nav_phone_host">Phone Host</string>
-    <string name="phone_host_accessibility_desc">Allows paired PiuLink controllers to inject touch, mouse, and keyboard input on this Android device.</string>
     <string name="view_logs_title">View logs</string>
     <string name="view_logs_summary">Review connection and streaming diagnostics stored on this device</string>
     <string name="scan_from_gallery">Choose from gallery</string>
@@ -708,5 +706,19 @@
     <string name="key_interceptor_enable_failed">System shortcut interception could not be enabled. Please re-enable PiuLink in Accessibility settings.</string>
     <string name="keyboard_custom_shortcuts_corrupt">Custom keyboard shortcuts were corrupted and reset to defaults.</string>
     <string name="display_targets_load_failed">Failed to load host display list: %1$s</string>
+    <string name="settings_row_system_shortcuts_accessibility">Forward system shortcuts (Accessibility)</string>
+    <string name="settings_row_system_shortcuts_subtitle">Send Alt+Tab, Alt+K, Win, and system shortcuts directly to your PC</string>
+    <string name="accessibility_status_enabled">Enabled</string>
+    <string name="accessibility_status_need_system">Enable in Accessibility</string>
+    <string name="accessibility_status_disabled">Off</string>
+    <string name="accessibility_guide_title">Enable System Shortcut Forwarding</string>
+    <string name="accessibility_guide_steps">Follow these 2 steps to send Alt+Tab, Alt+K, Win, and other system shortcuts directly to your PC:\n\n1. Tap "Open Accessibility" -> go to "Downloaded apps / Installed services" -> find PiuLink and turn it on.\n\n2. If Android 13+ blocks it with "Restricted setting": tap "Open App Info" -> tap ⋮ in the top-right -> "Allow restricted settings", then return to Accessibility.</string>
+    <string name="accessibility_btn_open_settings">Open Accessibility</string>
+    <string name="accessibility_btn_open_app_info">Open App Info</string>
+    <string name="accessibility_btn_close">Close</string>
+    <string name="accessibility_btn_got_it">Got it</string>
+    <string name="alt_switch_accessibility_title">Keep Alt shortcuts inside the stream</string>
+    <string name="alt_switch_accessibility_message">Did an Alt shortcut just switch away from the stream? Enable "System Shortcut Interception (Accessibility)" so Alt+Tab / Alt+K go straight to your PC instead of leaving this app.\n\n1. Tap "Open Accessibility" -> go to "Downloaded apps / Installed services" -> find PiuLink and turn it on.\n\n2. If Android 13+ shows "Restricted setting": tap "Open App Info" -> tap ⋮ in the top-right -> "Allow restricted settings", then return to Accessibility.</string>
+    <string name="compact_ime_hide_keyboard">Hide Keyboard</string>
 </resources>
 

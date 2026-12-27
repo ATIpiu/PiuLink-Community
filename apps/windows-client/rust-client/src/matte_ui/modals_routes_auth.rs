@@ -512,16 +512,16 @@ pub(super) fn render_unlock_credential_modal(mut state: Signal<MatteUiState>) ->
         div { class: "p-modal-body",
             p { class: "p-note", style: "margin-top: 0;",
                 if has_saved {
-                    "已为此设备在本机加密保存 Windows 锁屏 PIN 或登录密码。发起远控时若检测到电脑处于锁屏状态，将自动输入并回车解锁；电脑未锁屏时不会发送任何按键。"
+                    "已为此设备在本机加密保存锁屏密码或 PIN（支持 Windows / Linux / macOS）。发起远控遇到锁屏时将自动解锁；未锁屏时不会发送按键。你也可以在下方重新输入并点击「立即解锁」。"
                 } else {
-                    "保存此电脑的 Windows 锁屏 PIN 或登录密码后，远控遇到锁屏将自动唤醒并输入密码回车解锁。密码仅使用当前系统用户 DPAPI 加密存储在本地，不会上传到远端电脑。"
+                    "输入这台电脑的系统登录密码或 PIN（支持 Windows / Linux / macOS）即可远程解锁当前锁屏桌面；点击「保存并解锁」会将密码使用当前系统用户 DPAPI 加密存储在本地，后续远控自动解锁。"
                 }
             }
-            label { class: "p-form-field", "Windows 锁屏 PIN 或密码" }
+            label { class: "p-form-field", "系统登录密码或 PIN" }
             input {
                 r#type: "password",
                 class: "p-field",
-                placeholder: if has_saved { "输入新密码以更新（当前已保存）" } else { "输入 Windows 锁屏 PIN 或密码" },
+                placeholder: if has_saved { "输入密码以立即解锁或更新（当前已保存）" } else { "输入远程电脑的系统登录密码或 PIN" },
                 value: "{unlock_val}",
                 oninput: move |e| {
                     let mut st = state.write();
@@ -565,6 +565,44 @@ pub(super) fn render_unlock_credential_modal(mut state: Signal<MatteUiState>) ->
                     "清除密码"
                 }
             }
+            {
+                let target_now = target.clone();
+                let use_saved_only = has_saved && unlock_val.is_empty();
+                rsx! {
+                    button {
+                        r#type: "button",
+                        class: if use_saved_only { "p-btn p-primary" } else { "p-btn p-ghost" },
+                        disabled: busy || target_now.is_empty() || (unlock_val.is_empty() && !has_saved),
+                        onclick: move |_| {
+                            let cred = {
+                                let mut st = state.write();
+                                let val = Zeroizing::new(st.edit_unlock_input.clone());
+                                clear_host_passwords(&mut st);
+                                val
+                            };
+                            if cred.is_empty() && !has_saved {
+                                state.write().edit_error = "请输入系统登录密码或 PIN。".to_string();
+                                return;
+                            }
+                            let status = if cred.is_empty() {
+                                "正在使用已保存密码解锁远程桌面…"
+                            } else {
+                                "正在发送解锁指令…"
+                            };
+                            spawn_action(
+                                state,
+                                Action::UnlockRemote {
+                                    id: target_now.clone(),
+                                    credential: cred,
+                                    save: false,
+                                },
+                                status,
+                            );
+                        },
+                        if use_saved_only { "使用已保存密码解锁" } else { "仅立即解锁" }
+                    }
+                }
+            }
             button {
                 r#type: "button",
                 class: "p-btn p-primary",
@@ -577,19 +615,20 @@ pub(super) fn render_unlock_credential_modal(mut state: Signal<MatteUiState>) ->
                         val
                     };
                     if cred.is_empty() {
-                        state.write().edit_error = "请输入 Windows 锁屏 PIN 或密码。".to_string();
+                        state.write().edit_error = "请输入系统登录密码或 PIN。".to_string();
                         return;
                     }
                     spawn_action(
                         state,
-                        Action::SetUnlockCredential {
+                        Action::UnlockRemote {
                             id: target.clone(),
-                            credential: Some(cred),
+                            credential: cred,
+                            save: true,
                         },
-                        "正在保存解锁密码…",
+                        "正在保存并解锁远程桌面…",
                     );
                 },
-                "保存密码"
+                "保存并解锁"
             }
         }
     }

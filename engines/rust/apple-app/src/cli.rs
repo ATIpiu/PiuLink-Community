@@ -1,6 +1,7 @@
 use crate::state::AppleAppState;
 use serde::Serialize;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -19,7 +20,7 @@ PiuLink macOS Stateless CLI (Pure Rust)
   piulink-mac --cli port [--json]
   piulink-mac --cli set-port <1029-65514|default> [--json]
   piulink-mac --cli probe <host[:port]> [--json]
-  piulink-mac --cli logs [--lines <n>] [--level <all|warn|error>] [--json]
+  piulink-mac --cli logs [--lines <n>] [--level <all|warn|error>] [--json]  (max <n> entries per log file)
   piulink-mac --cli skill <show|status|install> [--agent claude|codex|cursor|gemini|agents|all] [--path <dir>] [--json]
   piulink-mac --cli mcp
   piulink-mac --cli version [--json]
@@ -487,43 +488,56 @@ fn read_mac_log_entries(
     custom_dir: Option<&Path>,
     max_lines: usize,
     level_filter: &str,
-) -> (Option<PathBuf>, Vec<serde_json::Value>) {
+) -> (Option<PathBuf>, Vec<serde_json::Value>, Vec<serde_json::Value>) {
     let dir = custom_dir
         .map(Path::to_path_buf)
         .or_else(|| user_home_dir().map(|h| h.join("Library").join("Logs").join("PiuLink")));
     let Some(log_dir) = dir else {
-        return (None, Vec::new());
+        return (None, Vec::new(), Vec::new());
     };
     let mut entries = Vec::new();
+    let mut read_errors = Vec::new();
     for file_name in ["host.log", "player.log", "app.log"] {
         let path = log_dir.join(file_name);
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                read_errors.push(json!({
+                    "source": file_name,
+                    "error": sanitize_cli_log_line(&err.to_string()),
+                }));
+                continue;
+            }
         };
-        let matching: Vec<serde_json::Value> = raw
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .filter_map(|line| {
-                let clean = sanitize_cli_log_line(line.trim());
-                let lvl = classify_log_level(&clean);
-                let keep = match level_filter {
-                    "error" => lvl == "error",
-                    "warn" | "warning" => lvl == "error" || lvl == "warn",
-                    _ => true,
-                };
-                keep.then(|| {
-                    json!({
-                        "source": file_name,
-                        "level": lvl,
-                        "line": clean,
-                    })
-                })
-            })
-            .collect();
-        let start = matching.len().saturating_sub(max_lines);
-        entries.extend_from_slice(&matching[start..]);
+        let mut tail: VecDeque<serde_json::Value> = VecDeque::with_capacity(max_lines.min(1024));
+        for raw_line in bytes.split(|&b| b == b'\n') {
+            let decoded = String::from_utf8_lossy(raw_line);
+            let trimmed = decoded.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let clean = sanitize_cli_log_line(trimmed);
+            let lvl = classify_log_level(&clean);
+            let keep = match level_filter {
+                "error" => lvl == "error",
+                "warn" | "warning" => lvl == "error" || lvl == "warn",
+                _ => true,
+            };
+            if keep && max_lines > 0 {
+                if tail.len() == max_lines {
+                    tail.pop_front();
+                }
+                tail.push_back(json!({
+                    "source": file_name,
+                    "level": lvl,
+                    "line": clean,
+                }));
+            }
+        }
+        entries.extend(tail);
     }
-    (Some(log_dir), entries)
+    (Some(log_dir), entries, read_errors)
 }
 
 fn strict_exit_code(overall: &str, strict: bool) -> u8 {
@@ -630,7 +644,7 @@ pub(crate) fn build_doctor_json() -> (&'static str, serde_json::Value) {
     let hs = &state.host_settings;
     let ports = derived_ports_for(hs.port);
     let (overall, findings) = evaluate_mac_findings(&state, http_listening, companion_listening);
-    let (_, warn_logs) = read_mac_log_entries(None, 25, "warn");
+    let (_, warn_logs, _) = read_mac_log_entries(None, 25, "warn");
     let payload = json!({
         "name": "piulink-mac",
         "version": VERSION,
@@ -667,11 +681,14 @@ pub(crate) fn build_logs_json(
     lines: usize,
     level: &str,
 ) -> serde_json::Value {
-    let (dir, entries) = read_mac_log_entries(log_dir_override, lines, level);
+    let (dir, entries, read_errors) = read_mac_log_entries(log_dir_override, lines, level);
     json!({
         "logDir": dir.as_ref().map(|d| sanitize_cli_log_line(&d.display().to_string())),
+        "linesPerSource": lines,
+        "linesScope": "per-source",
         "count": entries.len(),
         "entries": entries,
+        "readErrors": read_errors,
     })
 }
 
@@ -1058,32 +1075,46 @@ fn run_inner(raw_args: &[String]) -> Result<u8, (u8, String)> {
             if !args.is_empty() {
                 return Err((
                     64,
-                    "Usage: piulink-mac --cli logs [--lines <n>] [--level <all|warn|error>] [--json]"
+                    "Usage: piulink-mac --cli logs [--lines <n> (per source)] [--level <all|warn|error>] [--json]"
                         .into(),
                 ));
             }
             let payload = build_logs_json(log_dir_override.as_deref(), lines, &level);
+            let has_read_errors = payload["readErrors"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty());
             if as_json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&payload).map_err(|e| (1, e.to_string()))?
                 );
-            } else if payload["entries"]
-                .as_array()
-                .is_none_or(|items| items.is_empty())
-            {
-                println!("No matching macOS log entries found (level={level}).");
-            } else if let Some(entries) = payload["entries"].as_array() {
-                for item in entries {
-                    println!(
-                        "[{}][{}] {}",
-                        item["source"].as_str().unwrap_or("log"),
-                        item["level"].as_str().unwrap_or("info"),
-                        item["line"].as_str().unwrap_or("")
-                    );
+            } else {
+                if let Some(errs) = payload["readErrors"].as_array() {
+                    for err in errs {
+                        eprintln!(
+                            "[{}][read-error] {}",
+                            err["source"].as_str().unwrap_or("log"),
+                            err["error"].as_str().unwrap_or("unknown error")
+                        );
+                    }
+                }
+                if payload["entries"]
+                    .as_array()
+                    .is_none_or(|items| items.is_empty())
+                {
+                    println!("No matching macOS log entries found (level={level}).");
+                } else if let Some(entries) = payload["entries"].as_array() {
+                    for item in entries {
+                        println!(
+                            "[{}][{}] {}",
+                            item["source"].as_str().unwrap_or("log"),
+                            item["level"].as_str().unwrap_or("info"),
+                            item["line"].as_str().unwrap_or("")
+                        );
+                    }
                 }
             }
-            Ok(0)
+            Ok(if has_read_errors { 1 } else { 0 })
         }
         "skill" => {
             args.remove(0);
@@ -1214,7 +1245,8 @@ mod tests {
             "INFO started at /Users/alice/Library/Logs\nERROR failed token=secret123\n",
         )
         .unwrap();
-        let (_, entries) = read_mac_log_entries(Some(&log_dir), 10, "warn");
+        let (_, entries, read_errors) = read_mac_log_entries(Some(&log_dir), 10, "warn");
+        assert!(read_errors.is_empty());
         assert_eq!(entries.len(), 1);
         let line = entries[0]["line"].as_str().unwrap();
         assert!(!line.contains("secret123"));
@@ -1233,13 +1265,26 @@ mod tests {
             "路径 /Users/<USER>/Desktop"
         );
 
+        // Invalid UTF-8 bytes must be decoded lossily instead of dropping the entire file.
+        let mut mixed_bytes = b"ERROR invalid \xff\xfe bytes here\nINFO after bad utf8\n".to_vec();
+        mixed_bytes.extend_from_slice(b"WARN tail warning\n");
+        fs::write(log_dir.join("player.log"), &mixed_bytes).unwrap();
+        let (_, player_entries, player_errs) = read_mac_log_entries(Some(&log_dir), 5, "warn");
+        assert!(player_errs.is_empty());
+        let player_only: Vec<_> = player_entries
+            .iter()
+            .filter(|e| e["source"].as_str() == Some("player.log"))
+            .collect();
+        assert_eq!(player_only.len(), 2);
+        let _ = fs::remove_file(log_dir.join("player.log"));
+
         // --level filtering must happen BEFORE --lines tail truncation.
         let mut many_lines = String::from("ERROR early crash before info flood\n");
         for idx in 0..20 {
             many_lines.push_str(&format!("INFO heartbeat {idx}\n"));
         }
         fs::write(log_dir.join("host.log"), &many_lines).unwrap();
-        let (_, err_entries) = read_mac_log_entries(Some(&log_dir), 5, "error");
+        let (_, err_entries, _) = read_mac_log_entries(Some(&log_dir), 5, "error");
         assert_eq!(err_entries.len(), 1);
         assert!(err_entries[0]["line"]
             .as_str()

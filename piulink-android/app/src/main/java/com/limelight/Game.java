@@ -169,6 +169,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private final GameHudController hudController = new GameHudController(this);
     private VirtualController virtualController;
     private boolean keyboardInterceptorWarningShown;
+    private static final String PREF_ALT_SWITCH_ACCESSIBILITY_HINT_SHOWN = "alt_switch_accessibility_hint_shown";
+    private static final long ALT_SWITCH_WINDOW_MS = 2500L;
+    private long lastAltShortcutUptimeMs = 0L;
+    private boolean pendingAltSwitchAccessibilityHint = false;
 
     PreferenceConfiguration prefConfig;
     int initialPrefWidth;
@@ -231,6 +235,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private long lastAbsTouchDownTime = 0;
     private float lastAbsTouchUpX, lastAbsTouchUpY;
     private float lastAbsTouchDownX, lastAbsTouchDownY;
+    private boolean ignoringLetterboxGesture;
     private final StreamViewport viewport = new StreamViewport();
     private long lastLocalViewportMotion;
     private float captureFractionX = 1f, captureFractionY = 1f;
@@ -1314,7 +1319,7 @@ PerformanceOverlayView performanceOverlayView;
                     virtualKeyOverlay.setHiddenForSystem(false);
                 }
 
-                if (hudMode != HUD_MODE_OFF && performanceOverlayView.hasRows()) {
+                if (hudMode != HUD_MODE_OFF && !streamMenuOpen && performanceOverlayView.hasRows()) {
                     performanceOverlayView.setVisibility(View.VISIBLE);
                     updatePerformanceOverlayGeometry();
                 }
@@ -1428,6 +1433,7 @@ PerformanceOverlayView performanceOverlayView;
     @Override
     public void onUserLeaveHint() {
         super.onUserLeaveHint();
+        maybeArmAltSwitchAccessibilityHint();
 
         if (prefConfig.enablePip && connected && !leavingStream && !micPermissionPending && suppressPipRefCount == 0 &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1954,14 +1960,76 @@ PerformanceOverlayView performanceOverlayView;
             Toast.makeText(this, "键盘拦截已开启，但系统无障碍服务未运行，请在系统无障碍设置中重新开启。", Toast.LENGTH_SHORT).show();
         }
 
+        if (pendingAltSwitchAccessibilityHint) {
+            pendingAltSwitchAccessibilityHint = false;
+            lastAltShortcutUptimeMs = 0L;
+            SharedPreferences defaultPrefs = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
+            if (!television
+                    && !defaultPrefs.getBoolean(PREF_ALT_SWITCH_ACCESSIBILITY_HINT_SHOWN, false)
+                    && !KeyInterceptorService.isServiceRunning) {
+                showAltSwitchAccessibilityHintDialog(defaultPrefs);
+            }
+        }
+
         // Enable key filtering when stream begins
         if (prefConfig.keyboardInterceptor && KeyInterceptorService.instance != null) {
             syncKeyboardOwner();
         }
     }
 
+    private void noteAltShortcutKeyIfNeeded(int keyCode, KeyEvent event) {
+        if (television || event == null || prefConfig == null) return;
+        if (prefConfig.keyboardInterceptor && KeyInterceptorService.isServiceRunning) return;
+        if (keyCode == KeyEvent.KEYCODE_ALT_LEFT
+                || keyCode == KeyEvent.KEYCODE_ALT_RIGHT
+                || event.isAltPressed()) {
+            lastAltShortcutUptimeMs = SystemClock.uptimeMillis();
+        }
+    }
+
+    private void maybeArmAltSwitchAccessibilityHint() {
+        if (television || leavingStream || isFinishing() || prefConfig == null) return;
+        if (prefConfig.keyboardInterceptor && KeyInterceptorService.isServiceRunning) return;
+        if (lastAltShortcutUptimeMs > 0L
+                && (SystemClock.uptimeMillis() - lastAltShortcutUptimeMs) <= ALT_SWITCH_WINDOW_MS) {
+            pendingAltSwitchAccessibilityHint = true;
+        }
+    }
+
+    private void showAltSwitchAccessibilityHintDialog(SharedPreferences defaultPrefs) {
+        defaultPrefs.edit().putBoolean(PREF_ALT_SWITCH_ACCESSIBILITY_HINT_SHOWN, true).apply();
+        new com.limelight.utils.TouchDialog(this)
+                .setTitle(R.string.alt_switch_accessibility_title)
+                .setMessage(R.string.alt_switch_accessibility_message)
+                .setPositiveButton(R.string.accessibility_btn_open_settings, (d, w) -> {
+                    defaultPrefs.edit().putBoolean("checkbox_keyboard_interceptor", true).apply();
+                    if (prefConfig != null) {
+                        prefConfig.keyboardInterceptor = true;
+                    }
+                    try {
+                        startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                    } catch (Exception e) {
+                        Toast.makeText(this, R.string.accessibility_settings_unavailable,
+                                Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNeutralButton(R.string.accessibility_btn_open_app_info, (d, w) -> {
+                    try {
+                        Intent intent = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                android.net.Uri.fromParts("package", getPackageName(), null));
+                        startActivity(intent);
+                    } catch (Exception e) {
+                        Toast.makeText(this, R.string.accessibility_settings_unavailable,
+                                Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton(R.string.accessibility_btn_got_it, null)
+                .show();
+    }
+
     @Override
     protected void onPause() {
+        maybeArmAltSwitchAccessibilityHint();
         activityResumed = false;
         hidePcKeyboard();
         updateInputHints();
@@ -2432,6 +2500,7 @@ PerformanceOverlayView performanceOverlayView;
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         int keyCode = event.getKeyCode();
+        noteAltShortcutKeyIfNeeded(keyCode, event);
         if (handleTvMenuKey(event)) return true;
         if (television && dispatchTvStreamKey(event)) return true;
         // Some Android TV controller mappings expose the physical east button by its Linux
@@ -2569,6 +2638,7 @@ PerformanceOverlayView performanceOverlayView;
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         // A consumed accessibility event never reaches this callback. Events delivered here
         // belong to the Activity, including when filtering was refused or disconnected.
+        noteAltShortcutKeyIfNeeded(keyCode, event);
         return handleKeyDown(event) || super.onKeyDown(keyCode, event);
     }
 
@@ -3226,10 +3296,104 @@ PerformanceOverlayView performanceOverlayView;
 
     private boolean bottomShortcutsEnabled;
     private int currentKeyboardBarLift;
+    private boolean compactLandscapeImeActive;
+    private TextView compactImeHideKeyboardPill;
+
+    private void hideKeyboard() {
+        if (pcKeyboardVisible()) {
+            hidePcKeyboard();
+            return;
+        }
+        InputMethodManager inputManager =
+                (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (inputManager != null && streamView != null) {
+            inputManager.hideSoftInputFromWindow(streamView.getWindowToken(), 0);
+        }
+        if (streamView != null) {
+            streamView.setTextInputEnabled(false);
+        }
+    }
+
+    private void updateCompactImeHideKeyboardPill(boolean show) {
+        if (!show) {
+            if (compactImeHideKeyboardPill != null) {
+                compactImeHideKeyboardPill.setVisibility(View.GONE);
+            }
+            return;
+        }
+        View contentView = getWindow().getDecorView().findViewById(android.R.id.content);
+        if (!(contentView instanceof FrameLayout)) {
+            return;
+        }
+        FrameLayout content = (FrameLayout) contentView;
+        if (compactImeHideKeyboardPill == null) {
+            TextView pill = new TextView(this);
+            pill.setText(R.string.compact_ime_hide_keyboard);
+            pill.setTextSize(12f);
+            pill.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+            pill.setTextColor(0xFFFFFFFF);
+            pill.setGravity(android.view.Gravity.CENTER);
+            pill.setPadding(dpToPixels(12), dpToPixels(5), dpToPixels(12), dpToPixels(5));
+            android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+            bg.setColor(0xCC0F172A);
+            bg.setCornerRadius(dpToPixels(999));
+            bg.setStroke(Math.max(1, dpToPixels(1)), 0x38FFFFFF);
+            pill.setBackground(bg);
+            pill.setElevation(dpToPixels(8));
+            pill.setOnClickListener(v -> hideKeyboard());
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.TOP | android.view.Gravity.END);
+            content.addView(pill, lp);
+            compactImeHideKeyboardPill = pill;
+        }
+        int topInset = 0;
+        int rightInset = 0;
+        if (keyboardLayoutRoot != null) {
+            android.view.WindowInsets insets = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    ? keyboardLayoutRoot.getRootWindowInsets()
+                    : null;
+            if (insets != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    android.graphics.Insets sys = insets.getInsets(
+                            android.view.WindowInsets.Type.statusBars()
+                                    | android.view.WindowInsets.Type.displayCutout());
+                    topInset = sys.top;
+                    rightInset = sys.right;
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    topInset = insets.getStableInsetTop();
+                    rightInset = insets.getStableInsetRight();
+                    android.view.DisplayCutout cutout = insets.getDisplayCutout();
+                    if (cutout != null) {
+                        topInset = Math.max(topInset, cutout.getSafeInsetTop());
+                        rightInset = Math.max(rightInset, cutout.getSafeInsetRight());
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    topInset = insets.getStableInsetTop();
+                    rightInset = insets.getStableInsetRight();
+                }
+            }
+        }
+        ViewGroup.LayoutParams rawLp = compactImeHideKeyboardPill.getLayoutParams();
+        if (rawLp instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) rawLp;
+            int desiredTop = topInset + dpToPixels(8);
+            int desiredEnd = rightInset + dpToPixels(10);
+            if (lp.topMargin != desiredTop || lp.getMarginEnd() != desiredEnd) {
+                lp.topMargin = desiredTop;
+                lp.setMarginEnd(desiredEnd);
+                compactImeHideKeyboardPill.setLayoutParams(lp);
+            }
+        }
+        compactImeHideKeyboardPill.setVisibility(View.VISIBLE);
+    }
 
     private void updateBottomShortcuts() {
         if (bottomShortcutBar != null) {
-            boolean suppressedByKeyboard = layoutPrefs.getBoolean(StreamLayout.HIDE_BAR, false) && (softwareKeyboardVisible || pcKeyboardVisible());
+            boolean suppressedByKeyboard = (compactLandscapeImeActive
+                    || layoutPrefs.getBoolean(StreamLayout.HIDE_BAR, false))
+                    && (softwareKeyboardVisible || pcKeyboardVisible());
             boolean barActive = bottomShortcutsEnabled && !isHidingOverlays && !suppressedByKeyboard;
             boolean barVisible = barActive && !bottomShortcutCollapsed;
             int nextVisibility = barVisible ? View.VISIBLE : View.GONE;
@@ -3378,14 +3542,25 @@ PerformanceOverlayView performanceOverlayView;
         int[] origin = new int[2];
         parent.getLocationOnScreen(origin);
         int left = -streamView.getLeft(), top = -streamView.getTop();
-        int bottom = parent.getHeight() + top;
-        if (nowVisible) {
-            bottom = Math.min(bottom, visibleFrame.bottom - origin[1] + top);
-        }
-        int keyboardHeight = nowVisible ? Math.max(0, origin[1] + parent.getHeight() - visibleFrame.bottom) : 0;
         View rootColumn = parent.getParent() instanceof View ? (View) parent.getParent() : parent;
         int[] rootOrigin = new int[2];
         rootColumn.getLocationOnScreen(rootOrigin);
+        int bottom = parent.getHeight() + top;
+        if (nowVisible) {
+            int maxBottom = Math.max(parent.getHeight(), rootColumn.getHeight()) + top;
+            bottom = Math.min(maxBottom, visibleFrame.bottom - origin[1] + top);
+        }
+        int visibleHeight = Math.max(0, bottom - top);
+        float density = getResources().getDisplayMetrics().density;
+        boolean nextCompactLandscapeIme = nowVisible
+                && !pcKeyboardVisible()
+                && rootColumn.getWidth() > rootColumn.getHeight()
+                && (visibleHeight < Math.round(240f * density)
+                        || visibleHeight < rootColumn.getHeight() * 0.48f);
+        boolean compactChanged = nextCompactLandscapeIme != compactLandscapeImeActive;
+        compactLandscapeImeActive = nextCompactLandscapeIme;
+        updateCompactImeHideKeyboardPill(compactLandscapeImeActive);
+        int keyboardHeight = nowVisible ? Math.max(0, origin[1] + parent.getHeight() - visibleFrame.bottom) : 0;
         int barLift = nowVisible ? Math.max(0, rootOrigin[1] + rootColumn.getHeight() - visibleFrame.bottom) : 0;
         if (pcKeyboardVisible()) {
             keyboardHeight = Math.max(keyboardHeight, pcKeyboard.getHeight());
@@ -3396,13 +3571,13 @@ PerformanceOverlayView performanceOverlayView;
         currentKeyboardBarLift = barLift;
         if (bottomShortcutBar != null) {
             bottomShortcutBar.setTranslationY(-barLift);
-            if (changed) {
+            if (changed || compactChanged) {
                 applyTouchLayout(rootColumn.getWidth(), rootColumn.getHeight());
             } else if (liftChanged) {
                 repositionEdgeControlsForObstruction(rootColumn.getHeight());
             }
             updateBottomShortcuts();
-        } else if (changed || liftChanged) {
+        } else if (changed || liftChanged || compactChanged) {
             repositionEdgeControlsForObstruction(rootColumn.getHeight());
         }
         viewport.layout(streamView.getWidth(), streamView.getHeight(), left, top,
@@ -3996,6 +4171,7 @@ PerformanceOverlayView performanceOverlayView;
                 spinner.dismiss();
                 spinner = null;
             }
+            showFirstTimeStreamOnboarding();
         });
     }
 
@@ -4466,13 +4642,12 @@ PerformanceOverlayView performanceOverlayView;
                 gestureMultiTouchActive = false;
                 twoFingerScrollTracking = false;
                 twoFingerScrollShown = false;
-                if (event.getPointerCount() == 1 && isFingerPointer(event, 0)) {
+                if (event.getPointerCount() == 1 && isFingerPointer(event, 0)
+                        && prefConfig.touchscreenTrackpad) {
                     gestureDownX = event.getX(0);
                     gestureDownY = event.getY(0);
                     gestureHintHandler.postDelayed(gestureLongPressRunnable,
-                            prefConfig.touchscreenTrackpad
-                                    ? TRACKPAD_DRAG_HINT_DELAY_MS
-                                    : DIRECT_LONG_PRESS_HINT_DELAY_MS);
+                            TRACKPAD_DRAG_HINT_DELAY_MS);
                 }
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
@@ -4526,7 +4701,8 @@ PerformanceOverlayView performanceOverlayView;
 
     private void onGestureLongPress() {
         if (!gestureFingerDown || gestureMultiTouchActive || isHidingOverlays
-                || streamMenuOpen || shortcutRailOpen) return;
+                || streamMenuOpen || shortcutRailOpen
+                || prefConfig == null || !prefConfig.touchscreenTrackpad) return;
         gestureLongPressTriggered = true;
         showGestureHint(GESTURE_HINT_DRAG);
     }
@@ -4563,6 +4739,7 @@ PerformanceOverlayView performanceOverlayView;
 
     private void showGestureHint(int mode) {
         if (gestureHintView == null || isHidingOverlays || streamMenuOpen || shortcutRailOpen) return;
+        if (mode == GESTURE_HINT_DRAG && (prefConfig == null || !prefConfig.touchscreenTrackpad)) return;
         gestureHintHandler.removeCallbacks(gestureHintHideRunnable);
         gestureHintMode = mode;
         gestureHintView.animate().cancel();
@@ -5281,9 +5458,12 @@ PerformanceOverlayView performanceOverlayView;
             if (pinchSpan > 0 && span > 0) {
                 float anchorX = directPan ? pinchMidX : mx;
                 float anchorY = directPan ? pinchMidY : my;
-                viewport.pinch(span / pinchSpan, anchorX, anchorY);
-            }
-            if (directPan && viewport.isZoomed()) {
+                if (directPan) {
+                    viewport.pinchAndPan(span / pinchSpan, anchorX, anchorY, mx - pinchMidX, my - pinchMidY);
+                } else {
+                    viewport.pinch(span / pinchSpan, anchorX, anchorY);
+                }
+            } else if (directPan && viewport.isZoomed()) {
                 viewport.pan(mx - pinchMidX, my - pinchMidY);
             }
             applyViewport();
@@ -7248,9 +7428,12 @@ private String hudModeKey(int mode) {
         if (television || layoutPrefs == null || isFinishing() || isDestroyed()) return;
         if (layoutPrefs.getBoolean("stream_onboarding_seen", false)) return;
         TextView banner = findViewById(R.id.streamOnboardingBanner);
-        if (banner == null) return;
-        layoutPrefs.edit().putBoolean("stream_onboarding_seen", true).apply();
+        if (banner == null || banner.getVisibility() == View.VISIBLE) return;
+        banner.setText((prefConfig != null && prefConfig.touchscreenTrackpad)
+                ? "拖动移动光标 · 双指轻点 = 右键 · 双指滚动"
+                : "单指点击/拖动 · 单指长按 = 右键 · 双指捏合缩放");
         Runnable dismiss = () -> {
+            layoutPrefs.edit().putBoolean("stream_onboarding_seen", true).apply();
             if (banner.getVisibility() != View.VISIBLE) return;
             banner.animate().alpha(0f).setDuration(180).withEndAction(() -> banner.setVisibility(View.GONE)).start();
         };
@@ -8094,6 +8277,40 @@ private String hudModeKey(int mode) {
                 int eventX = (int)(event.getX(actionIndex) + xOffset);
                 int eventY = (int)(event.getY(actionIndex) + yOffset);
 
+                // In direct touch mode, ignore a new single-finger gesture starting in the
+                // letterbox margin outside streamView's rendered video bounds, consuming its
+                // subsequent MOVE/UP/CANCEL events so they cannot trigger a phantom click.
+                // Drags that started inside and multi-touch gestures continue unaffected.
+                int actionMasked = event.getActionMasked();
+                if (actionMasked == MotionEvent.ACTION_DOWN) {
+                    ignoringLetterboxGesture = false;
+                    if (!prefConfig.touchscreenTrackpad
+                            && event.getPointerCount() == 1
+                            && streamView != null
+                            && streamView.getWidth() > 0 && streamView.getHeight() > 0) {
+                        float boundW = (view == streamView)
+                                ? streamView.getWidth()
+                                : streamView.getWidth() * streamView.getScaleX();
+                        float boundH = (view == streamView)
+                                ? streamView.getHeight()
+                                : streamView.getHeight() * streamView.getScaleY();
+                        if (eventX < 0 || eventY < 0 || eventX >= boundW || eventY >= boundH) {
+                            ignoringLetterboxGesture = true;
+                            return true;
+                        }
+                    }
+                } else if (ignoringLetterboxGesture) {
+                    if (actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+                        ignoringLetterboxGesture = false;
+                    } else if (actionMasked == MotionEvent.ACTION_MOVE) {
+                        return true;
+                    } else if (actionMasked == MotionEvent.ACTION_UP
+                            || actionMasked == MotionEvent.ACTION_CANCEL) {
+                        ignoringLetterboxGesture = false;
+                        return true;
+                    }
+                }
+
                 if (!prefConfig.touchscreenTrackpad && prefConfig.nativeMultiTouch && trySendTouchEvent(view, event)) {
                     // If this host supports touch events and native multi-touch is enabled,
                     // send it directly as a touch event.
@@ -8253,10 +8470,36 @@ private String hudModeKey(int mode) {
         return handleMotionEvent(view, event);
     }
 
+    private boolean isOutsideDirectTouchStreamBounds(View view, MotionEvent event) {
+        if (prefConfig == null || prefConfig.touchscreenTrackpad
+                || event.getPointerCount() != 1
+                || streamView == null
+                || streamView.getWidth() <= 0 || streamView.getHeight() <= 0) {
+            return false;
+        }
+        float xOffset = (view != streamView) ? -streamView.getX() : 0f;
+        float yOffset = (view != streamView) ? -streamView.getY() : 0f;
+        int actionIndex = event.getActionIndex();
+        float eventX = event.getX(actionIndex) + xOffset;
+        float eventY = event.getY(actionIndex) + yOffset;
+        float boundW = (view == streamView)
+                ? streamView.getWidth()
+                : streamView.getWidth() * streamView.getScaleX();
+        float boundH = (view == streamView)
+                ? streamView.getHeight()
+                : streamView.getHeight() * streamView.getScaleY();
+        return eventX < 0f || eventY < 0f || eventX >= boundW || eventY >= boundH;
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouch(View view, MotionEvent event) {
-        updateGestureHint(event);
+        int touchActionMasked = event.getActionMasked();
+        if (touchActionMasked == MotionEvent.ACTION_UP
+                || touchActionMasked == MotionEvent.ACTION_CANCEL
+                || !isOutsideDirectTouchStreamBounds(view, event)) {
+            updateGestureHint(event);
+        }
         if (event.getAction() == MotionEvent.ACTION_DOWN) {
             // Tell the OS not to buffer input events for us
             //
@@ -8898,7 +9141,6 @@ private String hudModeKey(int mode) {
                 }
                 connected = true; syncKeyboardOwner();
                 attachStreamDisplayControls();
-                showFirstTimeStreamOnboarding();
                 final int syncGeneration = displaySwitchGeneration;
                 MonitorSelection.syncSavedSessionDisplay(Game.this,
                         getIntent().getStringExtra(EXTRA_PC_UUID),
@@ -8916,6 +9158,7 @@ private String hudModeKey(int mode) {
                         spinner.dismiss();
                         spinner = null;
                     }
+                    showFirstTimeStreamOnboarding();
                 }
                 if (spinner != null && !firstVideoFrameRendered)
                     spinner.setMessage(getString(R.string.connection_waiting_first_frame));
@@ -9252,7 +9495,7 @@ public void onPerfUpdate(final PerformanceOverlayData data) {
                 if (!touchStats.isEmpty()) footers.add(touchStats);
             }
             performanceOverlayView.setRows(rows, footers);
-            if (hudMode != HUD_MODE_OFF && !isHidingOverlays) {
+            if (hudMode != HUD_MODE_OFF && !isHidingOverlays && !streamMenuOpen) {
                 performanceOverlayView.setVisibility(View.VISIBLE);
                 updatePerformanceOverlayGeometry();
             }

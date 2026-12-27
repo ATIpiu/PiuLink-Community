@@ -67,11 +67,20 @@ impl AppleAppController {
             "minimize" | "maximize" | "quit" => {
                 DispatchResult::ok(action, format!("已执行窗口动作 {action}。"))
             }
-            "about" | "history" | "new" | "apps" | "displays" | "routes" | "edit-address"
+            "about" | "history" | "new" | "apps" | "routes" | "edit-address"
             | "remark" => {
                 self.state.menu = None;
                 self.state.modal = Some(action.to_owned());
                 DispatchResult::ok(action, format!("已打开 {action}。"))
+            }
+            "displays" => {
+                self.state.menu = None;
+                self.state.modal = Some("displays".into());
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() && self.selected_device().is_some() {
+                    let _ = self.try_dispatch_mac_session("refresh-displays", payload);
+                }
+                DispatchResult::ok(action, "已打开 displays。")
             }
             "back-routes" => {
                 self.state.modal = Some("routes".into());

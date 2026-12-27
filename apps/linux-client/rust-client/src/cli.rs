@@ -1,7 +1,7 @@
 //! Shared CLI dispatcher for `piulink-linux` and `piulink-linux-client`.
 
 use anyhow::{bail, Result};
-use piulink_client_app::key_mapping::{parse_spec, KeyMapPreset};
+use piulink_client_app::key_mapping::{parse_key_mapping_spec_strict, KeyMapPreset};
 use piulink_client_app::{
     parse_mac_address, send_wol, AudioConfigPref, FramePacingPref, StreamPrefs, VideoCodecPref,
     DEFAULT_WOL_PORT,
@@ -345,12 +345,17 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                     }
                     "--key-map" => {
                         i += 1;
-                        cli_key_map = Some(next_arg(rest, i, "--key-map")?.to_string());
+                        let raw = next_arg(rest, i, "--key-map")?;
+                        parse_key_mapping_spec_strict(raw)
+                            .map_err(|e| anyhow::anyhow!("Invalid --key-map: {e}"))?;
+                        cli_key_map = Some(raw.to_string());
                     }
                     "--key-map-preset" => {
                         i += 1;
-                        cli_key_map_preset =
-                            Some(KeyMapPreset::parse(next_arg(rest, i, "--key-map-preset")?));
+                        cli_key_map_preset = Some(
+                            KeyMapPreset::parse_strict(next_arg(rest, i, "--key-map-preset")?)
+                                .map_err(|e| anyhow::anyhow!("Invalid --key-map-preset: {e}"))?,
+                        );
                     }
                     "--password-stdin" => {
                         password_from_stdin = true;
@@ -625,13 +630,18 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                     }
                     "--key-map-preset" => {
                         i += 1;
-                        key_map_preset_update =
-                            Some(KeyMapPreset::parse(next_arg(rest, i, "--key-map-preset")?));
+                        key_map_preset_update = Some(
+                            KeyMapPreset::parse_strict(next_arg(rest, i, "--key-map-preset")?)
+                                .map_err(|e| anyhow::anyhow!("Invalid --key-map-preset: {e}"))?,
+                        );
                         ui_dirty = true;
                     }
                     "--key-map" => {
                         i += 1;
-                        key_map_rules_update = Some(parse_spec(next_arg(rest, i, "--key-map")?));
+                        key_map_rules_update = Some(
+                            parse_key_mapping_spec_strict(next_arg(rest, i, "--key-map")?)
+                                .map_err(|e| anyhow::anyhow!("Invalid --key-map: {e}"))?,
+                        );
                         ui_dirty = true;
                     }
                     flag => bail!("Unknown prefs set option: {flag}"),
@@ -815,12 +825,17 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                     }
                     "--key-map" => {
                         i += 1;
-                        cli_key_map = Some(next_arg(rest, i, "--key-map")?.to_string());
+                        let raw = next_arg(rest, i, "--key-map")?;
+                        parse_key_mapping_spec_strict(raw)
+                            .map_err(|e| anyhow::anyhow!("Invalid --key-map: {e}"))?;
+                        cli_key_map = Some(raw.to_string());
                     }
                     "--key-map-preset" => {
                         i += 1;
-                        cli_key_map_preset =
-                            Some(KeyMapPreset::parse(next_arg(rest, i, "--key-map-preset")?));
+                        cli_key_map_preset = Some(
+                            KeyMapPreset::parse_strict(next_arg(rest, i, "--key-map-preset")?)
+                                .map_err(|e| anyhow::anyhow!("Invalid --key-map-preset: {e}"))?,
+                        );
                     }
                     flag => bail!("Unknown p2p-stream option: {flag}"),
                 }
@@ -1237,5 +1252,50 @@ mod tests {
         assert!(msg.contains("HTTP mTLS"), "missing HTTP mTLS context: {msg}");
         assert!(msg.contains("certificate fingerprint mismatch"), "swallowed HTTP mTLS error: {msg}");
         assert!(msg.contains("connection reset by peer"), "missing fallback error: {msg}");
+    }
+
+    #[test]
+    fn cli_rejects_invalid_key_map_preset_and_spec_loudly() {
+        for cmd in [
+            vec![
+                "prefs".to_string(),
+                "set".to_string(),
+                "--key-map-preset".to_string(),
+                "swpa".to_string(),
+            ],
+            vec![
+                "launch".to_string(),
+                "host-1".to_string(),
+                "1".to_string(),
+                "--key-map-preset".to_string(),
+                "auto_typo".to_string(),
+            ],
+            vec![
+                "launch".to_string(),
+                "host-1".to_string(),
+                "1".to_string(),
+                "--key-map".to_string(),
+                "not_a_rule".to_string(),
+            ],
+            vec![
+                "p2p-stream".to_string(),
+                "https://atipiu.org:8443/piulink/join#test".to_string(),
+                "--key-map-preset".to_string(),
+                "invalid_preset".to_string(),
+            ],
+            vec![
+                "p2p-stream".to_string(),
+                "https://atipiu.org:8443/piulink/join#test".to_string(),
+                "--key-map".to_string(),
+                "999=1".to_string(),
+            ],
+        ] {
+            let err = run_cli("piulink-linux", &cmd, false).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Invalid --key-map"),
+                "expected strict key-map error for {cmd:?}, got: {msg}"
+            );
+        }
     }
 }

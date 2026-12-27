@@ -11,7 +11,7 @@ use crate::client_companion::{
     LiveStreamIpcSender,
 };
 use crate::state::{
-    extract_invite_host_pin_and_id, format_spec, is_likely_macos_host, resolve_effective_rules,
+    extract_invite_host_pin_and_id, format_spec, resolve_effective_rules,
     DeviceEntry, KeyMapPreset, LiveTelemetry, StreamSettingsState,
 };
 use serde_json::{json, Value};
@@ -262,7 +262,22 @@ impl MacRuntime {
             .output()
             .map_err(|e| format!("下载更新失败：{e}"))?;
         if !out.status.success() {
-            return Err("准备安装包失败。".into());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let detail = stderr.trim();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let fallback = stdout.trim();
+            let hint = if !detail.is_empty() {
+                detail
+            } else if !fallback.is_empty() {
+                fallback
+            } else {
+                ""
+            };
+            return Err(if hint.is_empty() {
+                format!("准备安装包失败（退出码 {}）。", out.status)
+            } else {
+                format!("准备安装包失败：{hint}")
+            });
         }
         let val: Value = serde_json::from_slice(&out.stdout)
             .map_err(|e| format!("解析下载结果失败：{e}"))?;
@@ -700,7 +715,7 @@ impl MacRuntime {
 
         let is_fixed_bitrate =
             stream.bitrate_mode == "fixed" || stream.bitrate_mode == "manual";
-        let cross_non_macos = !is_likely_macos_host(&device.host_name, &device.name);
+        let cross_non_macos = !crate::state::is_likely_macos_host_with_os(None, &device.host_name, &device.name);
         let effective_key_rules = resolve_effective_rules(
             KeyMapPreset::parse(&stream.key_map_preset),
             cross_non_macos,

@@ -908,6 +908,7 @@ fn build_ffmpeg_encoder_args(
 fn detect_ffmpeg_hw_encoder(ffmpeg: &Path, codec: VideoCodec) -> String {
     use std::sync::Mutex;
     struct CachedEncoders {
+        ffmpeg_path: PathBuf,
         h264: String,
         hevc: String,
         vaapi: Option<String>,
@@ -915,15 +916,23 @@ fn detect_ffmpeg_hw_encoder(ffmpeg: &Path, codec: VideoCodec) -> String {
         probed_at: std::time::Instant,
     }
     static DETECTED: Mutex<Option<CachedEncoders>> = Mutex::new(None);
+    let canonical_ffmpeg = fs::canonicalize(ffmpeg).unwrap_or_else(|_| ffmpeg.to_path_buf());
     let current_vaapi = find_vaapi_render_device();
     let has_nvidia = Path::new("/dev/nvidia0").exists();
     let has_hw_device = has_nvidia || current_vaapi.is_some();
     if let Ok(guard) = DETECTED.lock() {
         if let Some(cached) = guard.as_ref() {
-            let sw_only = cached.h264 == "libx264" && cached.hevc == "libx265";
+            let requested_sw = match codec {
+                VideoCodec::H264 => cached.h264 == "libx264",
+                VideoCodec::Hevc => cached.hevc == "libx265",
+            };
             let expired =
-                has_hw_device && sw_only && cached.probed_at.elapsed() >= HW_PROBE_FAILURE_TTL;
-            if !expired && cached.vaapi == current_vaapi && cached.nvidia == has_nvidia {
+                has_hw_device && requested_sw && cached.probed_at.elapsed() >= HW_PROBE_FAILURE_TTL;
+            if !expired
+                && cached.ffmpeg_path == canonical_ffmpeg
+                && cached.vaapi == current_vaapi
+                && cached.nvidia == has_nvidia
+            {
                 return match codec {
                     VideoCodec::H264 => cached.h264.clone(),
                     VideoCodec::Hevc => cached.hevc.clone(),
@@ -966,6 +975,7 @@ fn detect_ffmpeg_hw_encoder(ffmpeg: &Path, codec: VideoCodec) -> String {
     );
     if let Ok(mut guard) = DETECTED.lock() {
         *guard = Some(CachedEncoders {
+            ffmpeg_path: canonical_ffmpeg,
             h264: h264.clone(),
             hevc: hevc.clone(),
             vaapi: current_vaapi,
@@ -1351,15 +1361,15 @@ impl PortalBlockReason {
         match self {
             Self::ScreenLocked(_) => (
                 "Linux 桌面已锁定",
-                "请到 Linux 电脑前解锁屏幕，解锁后画面将自动恢复",
+                "请在 PiuLink 点击「串流控制 → 解锁屏幕」输入密码解锁，或在电脑前解锁",
             ),
             Self::UserCancelled => (
                 "Linux 屏幕共享已取消",
-                "请重新发起连接，并在 Linux 电脑弹窗中点击「允许」",
+                "请重新发起连接，并在 Linux 弹窗中点击「允许」",
             ),
             Self::Inhibited => (
                 "Linux 桌面暂不可录屏",
-                "当前处于锁屏或登录界面，请解锁 Linux 电脑后重试",
+                "当前处于锁屏或登录界面，请在 PiuLink 解锁或在电脑前解锁后重试",
             ),
             Self::ApprovalTimeout => (
                 "等待 Linux 屏幕共享授权",
@@ -1376,7 +1386,7 @@ impl PortalBlockReason {
         match self {
             Self::ScreenLocked(_) => (
                 "PiuLink Linux Wayland",
-                "Desktop Locked - Unlock host to resume Wayland stream",
+                "Desktop Locked - Unlock in PiuLink or on the host",
             ),
             Self::UserCancelled => (
                 "PiuLink Linux Wayland",
@@ -1384,7 +1394,7 @@ impl PortalBlockReason {
             ),
             Self::Inhibited => (
                 "PiuLink Linux Wayland",
-                "Wayland session inhibited (host locked / gdm-greeter)",
+                "Wayland session inhibited (locked / gdm-greeter) - Unlock in PiuLink",
             ),
             Self::ApprovalTimeout => (
                 "PiuLink Linux Wayland",
@@ -2843,10 +2853,38 @@ fn gst_element_available(element: &str) -> bool {
         .is_some_and(|st| st.success())
 }
 
-fn resolve_gstreamer_encoder_preference(codec: VideoCodec, preferred_enc: &str) -> String {
+fn resolve_gstreamer_encoder_preference(codec: VideoCodec, preferred_enc: &str) -> Result<String> {
     let trimmed = preferred_enc.trim();
     if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
-        return trimmed.to_string();
+        if trimmed.eq_ignore_ascii_case("software") || trimmed.eq_ignore_ascii_case("cpu") {
+            return Ok(match codec {
+                VideoCodec::H264 => "x264enc".into(),
+                VideoCodec::Hevc => "x265enc".into(),
+            });
+        }
+        validate_explicit_encoder(trimmed, codec)?;
+        let known = matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "x264enc"
+                | "x265enc"
+                | "vah264enc"
+                | "vah265enc"
+                | "nvh264enc"
+                | "nvh265enc"
+                | "libx264"
+                | "libx265"
+                | "h264_vaapi"
+                | "hevc_vaapi"
+                | "h264_nvenc"
+                | "hevc_nvenc"
+        );
+        if !known {
+            anyhow::bail!(
+                "unsupported explicit GStreamer encoder '{trimmed}' for {:?}; expected one of x264enc/x265enc/vah264enc/vah265enc/nvh264enc/nvh265enc",
+                codec
+            );
+        }
+        return Ok(trimmed.to_string());
     }
     static GST_VA_H264: OnceLock<bool> = OnceLock::new();
     static GST_VA_H265: OnceLock<bool> = OnceLock::new();
@@ -2855,17 +2893,17 @@ fn resolve_gstreamer_encoder_preference(codec: VideoCodec, preferred_enc: &str) 
             if find_vaapi_render_device().is_some()
                 && *GST_VA_H264.get_or_init(|| gst_element_available("vah264enc"))
             {
-                return "vah264enc".into();
+                return Ok("vah264enc".into());
             }
-            "x264enc".into()
+            Ok("x264enc".into())
         }
         VideoCodec::Hevc => {
             if find_vaapi_render_device().is_some()
                 && *GST_VA_H265.get_or_init(|| gst_element_available("vah265enc"))
             {
-                return "vah265enc".into();
+                return Ok("vah265enc".into());
             }
-            "x265enc".into()
+            Ok("x265enc".into())
         }
     }
 }
@@ -2875,11 +2913,11 @@ fn build_gstreamer_pipewire_args(
     pw_fd: c_int,
     node_id: u32,
     preferred_enc: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let fps = req.fps.max(1);
     let gop = (fps / 2).max(15);
     let bitrate = req.bitrate_kbps.max(500);
-    let enc_choice = resolve_gstreamer_encoder_preference(req.codec, preferred_enc);
+    let enc_choice = resolve_gstreamer_encoder_preference(req.codec, preferred_enc)?;
     let use_va = enc_choice.contains("vaapi") || enc_choice == "vah264enc" || enc_choice == "vah265enc";
     let use_nv = enc_choice.contains("nvenc") || enc_choice == "nvh264enc" || enc_choice == "nvh265enc";
     let pix_fmt = if use_va { "NV12" } else { "I420" };
@@ -2895,6 +2933,8 @@ fn build_gstreamer_pipewire_args(
         "videoconvert".into(),
         "!".into(),
         "videoscale".into(),
+        "!".into(),
+        "videorate".into(),
         "!".into(),
         format!(
             "video/x-raw,format={pix_fmt},width={},height={},framerate={fps}/1",
@@ -2976,7 +3016,7 @@ fn build_gstreamer_pipewire_args(
     }
 
     args.extend(["!".into(), "fdsink".into(), "fd=1".into()]);
-    args
+    Ok(args)
 }
 
 fn find_cjk_diagnostic_font() -> Option<String> {
@@ -3329,6 +3369,23 @@ impl HostPlatformBackend for LinuxHostBackend {
         // (RemoteDesktop + ScreenCast with persist_mode=2) -> PipeWire -> GStreamer.
         if !use_testsrc && !force_x11grab && (is_wayland_session() || use_pipewire) {
             if let Some(gst) = find_in_path("gst-launch-1.0") {
+                if find_in_path("gst-inspect-1.0").is_some()
+                    && !gst_element_available("pipewiresrc")
+                {
+                    eprintln!(
+                        "[piulink-linux] Wayland 录屏缺少 pipewiresrc 插件，请执行: sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly"
+                    );
+                    let ffmpeg = explicit_ffmpeg.unwrap_or_else(resolve_media_helper);
+                    return spawn_diagnostic_slate_annexb(
+                        req,
+                        &ffmpeg,
+                        &preferred_enc,
+                        "缺少 Wayland PipeWire 插件",
+                        "请运行: sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly",
+                        "PiuLink Linux Wayland",
+                        "Install: sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly",
+                    );
+                }
                 match open_wayland_portal_session(draw_mouse_bool) {
                     Ok(session_arc) => {
                         let (inherited_fd, node_id) = {
@@ -3337,12 +3394,20 @@ impl HostPlatformBackend for LinuxHostBackend {
                             (dup_fd, guard.stream_node_id)
                         };
                         if inherited_fd >= 0 {
-                            let args = build_gstreamer_pipewire_args(
+                            let args = match build_gstreamer_pipewire_args(
                                 req,
                                 inherited_fd,
                                 node_id,
                                 &preferred_enc,
-                            );
+                            ) {
+                                Ok(args) => args,
+                                Err(err) => {
+                                    unsafe {
+                                        libc::close(inherited_fd);
+                                    }
+                                    return Err(err);
+                                }
+                            };
                             let mut cmd = Command::new(&gst);
                             cmd.args(&args)
                                 .stdin(Stdio::null())
@@ -3353,14 +3418,64 @@ impl HostPlatformBackend for LinuxHostBackend {
                                 libc::close(inherited_fd);
                             }
                             match spawned {
-                                Ok(child) => return Ok(child),
+                                Ok(mut child) => {
+                                    // Brief early-exit diagnostic check (B391-03) so bad GStreamer
+                                    // pipelines surface immediately instead of falling through to
+                                    // black x11grab on Wayland.
+                                    std::thread::sleep(Duration::from_millis(80));
+                                    if let Ok(Some(status)) = child.try_wait() {
+                                        eprintln!(
+                                            "[piulink-linux] GStreamer PipeWire 管线启动后立即退出 ({status})，请安装插件: sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly | {} {}",
+                                            gst.display(),
+                                            args.join(" ")
+                                        );
+                                        let ffmpeg =
+                                            explicit_ffmpeg.unwrap_or_else(resolve_media_helper);
+                                        return spawn_diagnostic_slate_annexb(
+                                            req,
+                                            &ffmpeg,
+                                            &preferred_enc,
+                                            "Wayland 录屏管线启动失败",
+                                            "请运行: sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly",
+                                            "PiuLink Linux Wayland",
+                                            "Install: sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly",
+                                        );
+                                    } else {
+                                        return Ok(child);
+                                    }
+                                }
                                 Err(err) => {
                                     eprintln!(
                                         "[piulink-linux] GStreamer PipeWire 启动失败（{}）: {err}",
                                         gst.display()
                                     );
+                                    let ffmpeg =
+                                        explicit_ffmpeg.unwrap_or_else(resolve_media_helper);
+                                    return spawn_diagnostic_slate_annexb(
+                                        req,
+                                        &ffmpeg,
+                                        &preferred_enc,
+                                        "Wayland 录屏管线启动失败",
+                                        "请运行: sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly",
+                                        "PiuLink Linux Wayland",
+                                        "Install: sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly",
+                                    );
                                 }
                             }
+                        } else {
+                            eprintln!(
+                                "[piulink-linux] PipeWire FD 复制失败，无法启动 Wayland 录屏管线"
+                            );
+                            let ffmpeg = explicit_ffmpeg.unwrap_or_else(resolve_media_helper);
+                            return spawn_diagnostic_slate_annexb(
+                                req,
+                                &ffmpeg,
+                                &preferred_enc,
+                                "Wayland PipeWire 通道异常",
+                                "请运行: sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly",
+                                "PiuLink Linux Wayland",
+                                "PipeWire stream fd error; install gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly",
+                            );
                         }
                     }
                     Err(reason) => {
@@ -3389,9 +3504,9 @@ impl HostPlatformBackend for LinuxHostBackend {
                     &ffmpeg,
                     &preferred_enc,
                     "缺少 Wayland 录屏组件",
-                    "请安装 gstreamer1.0-tools 与 gstreamer1.0-pipewire",
+                    "请运行: sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly",
                     "PiuLink Linux Wayland",
-                    "Missing gst-launch-1.0 / pipewiresrc for Wayland capture",
+                    "Install: sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly",
                 );
             }
         }
@@ -3723,7 +3838,7 @@ mod tests {
             codec: VideoCodec::H264,
             display_id: None,
         };
-        let va_args = build_gstreamer_pipewire_args(&req, 7, 42, "vah264enc");
+        let va_args = build_gstreamer_pipewire_args(&req, 7, 42, "vah264enc").unwrap();
         assert!(va_args.iter().any(|a| a == "pipewiresrc"), "{va_args:?}");
         assert!(va_args.iter().any(|a| a == "fd=7"), "{va_args:?}");
         assert!(va_args.iter().any(|a| a == "path=42"), "{va_args:?}");
@@ -3734,7 +3849,7 @@ mod tests {
         );
         assert!(va_args.iter().any(|a| a == "vah264enc"), "{va_args:?}");
 
-        let sw_args = build_gstreamer_pipewire_args(&req, 9, 99, "x264enc");
+        let sw_args = build_gstreamer_pipewire_args(&req, 9, 99, "x264enc").unwrap();
         assert!(sw_args.iter().any(|a| a == "fd=9"), "{sw_args:?}");
         assert!(sw_args.iter().any(|a| a == "path=99"), "{sw_args:?}");
         assert!(

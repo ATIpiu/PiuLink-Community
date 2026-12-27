@@ -177,11 +177,23 @@ pub fn ensure_vdd_resolution_in_xml(
             .split("</resolution>")
             .any(|block| block.contains(&w_tag) && block.contains(&h_tag) && block.contains(&fps_tag));
         if !already_present {
-            let entry = format!(
-                "  <resolution>\n      <width>{width}</width>\n      <height>{height}</height>\n      <refresh_rate>{target_fps}</refresh_rate>\n    </resolution>\n  "
-            );
-            xml.insert_str(res_end, &entry);
-            changed = true;
+            let (pruned, remaining) =
+                prune_excess_vdd_resolutions_in_str(&mut xml, MAX_SAFE_VDD_RESOLUTIONS.saturating_sub(1));
+            if pruned {
+                changed = true;
+            }
+            if remaining >= MAX_SAFE_VDD_RESOLUTIONS {
+                eprintln!(
+                    "WARN: skipping insertion of {width}x{height}@{target_fps}Hz; vdd_settings.xml has {remaining} unmarked user entries (cap {MAX_SAFE_VDD_RESOLUTIONS})"
+                );
+            } else {
+                let insert_at = xml.find("</resolutions>").unwrap_or(xml.len());
+                let entry = format!(
+                    "  <resolution>\n      <width>{width}</width>\n      <height>{height}</height>\n      <refresh_rate>{target_fps}</refresh_rate>\n    </resolution>\n  "
+                );
+                xml.insert_str(insert_at, &entry);
+                changed = true;
+            }
         }
     }
 
@@ -202,9 +214,9 @@ pub const MAX_DYNAMIC_CUSTOM_MODES: usize = 8;
 const DYNAMIC_CUSTOM_MODE_MARKER: &str = "<!-- piulink-dynamic-custom -->";
 
 /// Ensures a custom `(width, height, fps)` mode is registered in the host's `vdd_settings.xml`.
+/// Routes through the bounded dynamic custom-mode helper so runtime additions stay capped.
 pub fn ensure_vdd_custom_mode(width: u32, height: u32, fps: Option<u32>) -> Result<bool> {
-    let xml_path = get_vdd_settings_dir().join("vdd_settings.xml");
-    ensure_vdd_resolution_in_xml(&xml_path, width, height, fps)
+    inject_vdd_dynamic_custom_mode(width, height, fps)
 }
 
 /// Injects an aligned non-standard `(width, height, fps)` free-window mode into
@@ -296,16 +308,35 @@ pub fn inject_vdd_dynamic_custom_mode_in_xml(
         cursor = close_idx;
     }
 
-    // Evict oldest dynamic custom modes FIFO so inserting the new entry stays <= max_custom_modes.
+    // Dry-run FIFO eviction + cap pruning on a clone so we never evict existing
+    // dynamic/curated modes when the new mode must be skipped due to unmarked user entries.
+    let mut candidate = xml.clone();
     let to_evict = dynamic_spans
         .len()
         .saturating_add(1)
         .saturating_sub(max_custom_modes);
     if to_evict > 0 {
         for &(start, end) in dynamic_spans.iter().take(to_evict).rev() {
-            xml.replace_range(start..end, "");
+            candidate.replace_range(start..end, "");
         }
     }
+
+    // Also enforce the overall MttVDD safe resolution cap before inserting.
+    let (_, remaining) = prune_excess_vdd_resolutions_in_str(
+        &mut candidate,
+        MAX_SAFE_VDD_RESOLUTIONS.saturating_sub(1),
+    );
+    if remaining >= MAX_SAFE_VDD_RESOLUTIONS {
+        eprintln!(
+            "WARN: skipping dynamic mode {aligned_w}x{aligned_h}@{target_fps}Hz; vdd_settings.xml has {remaining} unmarked user entries (cap {MAX_SAFE_VDD_RESOLUTIONS})"
+        );
+        if changed {
+            atomic_write(xml_path, xml.as_bytes())?;
+        }
+        return Ok(changed);
+    }
+
+    xml = candidate;
 
     let insert_at = xml.find("</resolutions>").unwrap_or(xml.len());
     let entry = format!(
@@ -389,7 +420,12 @@ pub fn verify_vdd_mode_in_xml(
 }
 
 #[cfg(windows)]
-fn is_mode_present_on_device(device_name: &str, width: u32, height: u32) -> bool {
+fn is_mode_present_on_device(
+    device_name: &str,
+    width: u32,
+    height: u32,
+    fps: Option<u32>,
+) -> bool {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW};
@@ -405,7 +441,9 @@ fn is_mode_present_on_device(device_name: &str, width: u32, height: u32) -> bool
         if unsafe { EnumDisplaySettingsW(dev_wide.as_ptr(), idx, &mut dm) } == 0 {
             return false;
         }
-        if dm.dmPelsWidth == width && dm.dmPelsHeight == height {
+        let fps_matches =
+            fps.is_none_or(|hz| (dm.dmDisplayFrequency as i64 - hz as i64).abs() <= 1);
+        if dm.dmPelsWidth == width && dm.dmPelsHeight == height && fps_matches {
             return true;
         }
         idx = idx.saturating_add(1);
@@ -413,7 +451,12 @@ fn is_mode_present_on_device(device_name: &str, width: u32, height: u32) -> bool
 }
 
 #[cfg(not(windows))]
-fn is_mode_present_on_device(_device_name: &str, _width: u32, _height: u32) -> bool {
+fn is_mode_present_on_device(
+    _device_name: &str,
+    _width: u32,
+    _height: u32,
+    _fps: Option<u32>,
+) -> bool {
     false
 }
 
@@ -433,6 +476,7 @@ pub fn refresh_vdd_display_modes() -> Result<bool> {
 pub fn refresh_and_verify_vdd_mode_with<FReadCount, FSendCount, FModeVisible>(
     width: u32,
     height: u32,
+    fps: Option<u32>,
     mut read_xml_count: FReadCount,
     mut send_monitor_count: FSendCount,
     mut is_mode_visible: FModeVisible,
@@ -442,7 +486,7 @@ pub fn refresh_and_verify_vdd_mode_with<FReadCount, FSendCount, FModeVisible>(
 where
     FReadCount: FnMut() -> Option<u32>,
     FSendCount: FnMut(u32) -> Result<()>,
-    FModeVisible: FnMut(u32, u32) -> bool,
+    FModeVisible: FnMut(u32, u32, Option<u32>) -> bool,
 {
     let Some(count) = read_xml_count().filter(|&c| c > 0) else {
         return Ok(VddModeRefreshStatus::SkippedNoActiveMonitor);
@@ -450,9 +494,10 @@ where
     send_monitor_count(count)?;
     let aligned_w = (width & !1).clamp(640, 8192);
     let aligned_h = (height & !1).clamp(360, 8192);
+    let target_fps = fps.map(|f| f.clamp(15, 480));
     let attempts = max_polls.max(1);
     for attempt in 0..attempts {
-        if is_mode_visible(aligned_w, aligned_h) {
+        if is_mode_visible(aligned_w, aligned_h, target_fps) {
             return Ok(VddModeRefreshStatus::VerifiedInModeTable);
         }
         if attempt + 1 < attempts && !poll_interval.is_zero() {
@@ -464,18 +509,20 @@ where
 
 /// Refreshes MttVDD display modes via `SETDISPLAYCOUNT` (retaining the XML count
 /// check) and polls `EnumDisplaySettingsW` on `device_name` so callers know whether
-/// `(width, height)` was verified in the live mode table or only updated in XML.
+/// `(width, height, fps)` was verified in the live mode table or only updated in XML.
 pub fn refresh_and_verify_vdd_mode(
     device_name: &str,
     width: u32,
     height: u32,
+    fps: Option<u32>,
 ) -> Result<VddModeRefreshStatus> {
     refresh_and_verify_vdd_mode_with(
         width,
         height,
+        fps,
         get_vdd_monitor_count,
         set_vdd_monitor_count,
-        |w, h| is_mode_present_on_device(device_name, w, h),
+        |w, h, hz| is_mode_present_on_device(device_name, w, h, hz),
         10,
         std::time::Duration::from_millis(50),
     )
@@ -552,6 +599,97 @@ fn ensure_global_refresh_rate_in_xml(xml_path: &Path, fps: u32) -> Result<bool> 
     Ok(true)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResolutionEntryKind {
+    Dynamic,
+    Curated,
+    User,
+}
+
+fn classify_resolution_block(block: &str) -> ResolutionEntryKind {
+    if block.contains(DYNAMIC_CUSTOM_MODE_MARKER) {
+        return ResolutionEntryKind::Dynamic;
+    }
+    let is_curated = CURATED_CORE_RESOLUTIONS.iter().any(|&(w, h)| {
+        let w_tag = format!("<width>{w}</width>");
+        let h_tag = format!("<height>{h}</height>");
+        block.contains(&w_tag) && block.contains(&h_tag)
+    });
+    if is_curated {
+        ResolutionEntryKind::Curated
+    } else {
+        ResolutionEntryKind::User
+    }
+}
+
+/// Prunes `<resolution>` blocks in `xml` down to at most `max_entries`.
+/// Evicts dynamic-marked entries first (oldest FIFO), then curated entries (oldest FIFO).
+/// Never silently deletes unmarked user entries; emits a warning if still over `max_entries`.
+/// Returns `(modified, remaining_count)`.
+fn prune_excess_vdd_resolutions_in_str(xml: &mut String, max_entries: usize) -> (bool, usize) {
+    let Some(res_end) = xml.find("</resolutions>") else {
+        return (false, 0);
+    };
+    let res_start = xml[..res_end].rfind("<resolutions>").unwrap_or(0);
+    let mut spans: Vec<(usize, usize, ResolutionEntryKind)> = Vec::new();
+    let mut cursor = res_start;
+    while let Some(rel_open) = xml[cursor..res_end].find("<resolution>") {
+        let open_idx = cursor + rel_open;
+        let Some(rel_close) = xml[open_idx..res_end].find("</resolution>") else {
+            break;
+        };
+        let close_idx = open_idx + rel_close + "</resolution>".len();
+        let kind = classify_resolution_block(&xml[open_idx..close_idx]);
+        let mut trim_start = open_idx;
+        while trim_start > res_start && matches!(xml.as_bytes()[trim_start - 1], b' ' | b'\t') {
+            trim_start -= 1;
+        }
+        let mut trim_end = close_idx;
+        if xml[trim_end..].starts_with("\r\n") {
+            trim_end += 2;
+        } else if xml[trim_end..].starts_with('\n') {
+            trim_end += 1;
+        }
+        spans.push((trim_start, trim_end, kind));
+        cursor = close_idx;
+    }
+    if spans.len() <= max_entries {
+        return (false, spans.len());
+    }
+
+    let mut need_to_remove = spans.len() - max_entries;
+    let mut remove_indices: Vec<usize> = Vec::new();
+    for target_kind in [ResolutionEntryKind::Dynamic, ResolutionEntryKind::Curated] {
+        for (idx, &(_, _, kind)) in spans.iter().enumerate() {
+            if need_to_remove == 0 {
+                break;
+            }
+            if kind == target_kind {
+                remove_indices.push(idx);
+                need_to_remove -= 1;
+            }
+        }
+    }
+
+    let remaining = spans.len() - remove_indices.len();
+    if remaining > max_entries {
+        eprintln!(
+            "WARN: vdd_settings.xml still has {remaining} resolution entries (cap {max_entries}); preserving unmarked user entries"
+        );
+    }
+
+    if remove_indices.is_empty() {
+        return (false, remaining);
+    }
+
+    remove_indices.sort_unstable_by(|a, b| b.cmp(a));
+    for idx in remove_indices {
+        let (start, end, _) = spans[idx];
+        xml.replace_range(start..end, "");
+    }
+    (true, remaining)
+}
+
 fn prune_excess_vdd_resolutions(xml_path: &Path) -> Result<bool> {
     if !xml_path.is_file() {
         return Ok(false);
@@ -561,28 +699,9 @@ fn prune_excess_vdd_resolutions(xml_path: &Path) -> Result<bool> {
     if xml.to_ascii_lowercase().contains("<customedid>true</customedid>") {
         return Ok(false);
     }
-    let Some(res_end) = xml.find("</resolutions>") else {
+    let (changed, _) = prune_excess_vdd_resolutions_in_str(&mut xml, MAX_SAFE_VDD_RESOLUTIONS);
+    if !changed {
         return Ok(false);
-    };
-    let res_start = xml[..res_end].rfind("<resolutions>").unwrap_or(0);
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut cursor = res_start;
-    while let Some(rel_open) = xml[cursor..res_end].find("<resolution>") {
-        let open_idx = cursor + rel_open;
-        let Some(rel_close) = xml[open_idx..res_end].find("</resolution>") else {
-            break;
-        };
-        let close_idx = open_idx + rel_close + "</resolution>".len();
-        spans.push((open_idx, close_idx));
-        cursor = close_idx;
-    }
-    if spans.len() <= MAX_SAFE_VDD_RESOLUTIONS {
-        return Ok(false);
-    }
-    // Keep the last MAX_SAFE_VDD_RESOLUTIONS entries (newest/most relevant) and prune older bloat.
-    let to_remove = spans.len() - MAX_SAFE_VDD_RESOLUTIONS;
-    for &(start, end) in spans.iter().take(to_remove).rev() {
-        xml.replace_range(start..end, "");
     }
     atomic_write(xml_path, xml.as_bytes())?;
     Ok(true)
@@ -623,4 +742,51 @@ pub fn provision_vdd_settings_from_dir(inf_path: &Path, target_dir: &Path) -> Re
         }
     }
     ensure_curated_modes(&target_xml)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inject_vdd_dynamic_custom_mode_does_not_evict_when_unmarked_entries_hit_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-vdd-dryrun-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let xml_path = dir.join("vdd_settings.xml");
+
+        let mut resolutions = String::new();
+        // Add MAX_SAFE_VDD_RESOLUTIONS non-curated unmarked user entries so insertion must be skipped.
+        for i in 0..MAX_SAFE_VDD_RESOLUTIONS {
+            let w = 1312 + (i as u32) * 16;
+            resolutions.push_str(&format!(
+                "  <resolution>\n    <width>{w}</width>\n    <height>776</height>\n    <refresh_rate>60</refresh_rate>\n  </resolution>\n"
+            ));
+        }
+        // Plus one existing dynamic custom mode that must NOT be evicted when the new mode is skipped.
+        resolutions.push_str(&format!(
+            "  <resolution>\n    {DYNAMIC_CUSTOM_MODE_MARKER}\n    <width>2340</width>\n    <height>1080</height>\n    <refresh_rate>60</refresh_rate>\n  </resolution>\n"
+        ));
+
+        let initial = format!(
+            "<vdd_settings>\n  <global>\n    <g_refresh_rate>60</g_refresh_rate>\n  </global>\n  <resolutions>\n{resolutions}  </resolutions>\n</vdd_settings>\n"
+        );
+        fs::write(&xml_path, &initial).unwrap();
+
+        let changed =
+            inject_vdd_dynamic_custom_mode_in_xml(&xml_path, 2560, 1080, Some(60), 1).unwrap();
+        assert!(!changed);
+        let after = fs::read_to_string(&xml_path).unwrap();
+        assert!(
+            after.contains("<width>2340</width>"),
+            "existing dynamic custom mode should not be evicted when new mode is skipped"
+        );
+        assert!(
+            !after.contains("<width>2560</width>"),
+            "new mode should not be inserted when unmarked entries are at cap"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

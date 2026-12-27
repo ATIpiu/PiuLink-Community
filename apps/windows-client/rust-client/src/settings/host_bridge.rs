@@ -419,7 +419,10 @@ where
     G: FnOnce(&mut T) -> Result<(), String>,
 {
     let mut result = request()?;
-    sync_local(&mut result)?;
+    if let Err(err) = sync_local(&mut result) {
+        eprintln!("[piulink-client] WARN: host pref updated, but local sync failed: {err}");
+        return Err(format!("主机配置已更新，但本机启动项同步失败：{err}"));
+    }
     Ok(result)
 }
 

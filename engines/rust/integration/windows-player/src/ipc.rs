@@ -114,6 +114,10 @@ impl Bridge {
         self.send(serde_json::json!({ "protocolVersion": 1, "openFileTransfer": true }))
     }
 
+    pub fn request_open_unlock_screen(&mut self) -> io::Result<()> {
+        self.send(serde_json::json!({ "protocolVersion": 1, "openUnlockScreen": true }))
+    }
+
     pub fn request_switch_codec(&mut self, codec: &str) -> io::Result<()> {
         self.send(serde_json::json!({
             "protocolVersion": 1,

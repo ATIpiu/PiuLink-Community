@@ -10,8 +10,10 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.preference.PreferenceManager;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -24,9 +26,11 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import com.limelight.BuildConfig;
 import com.limelight.HudPreferences;
+import com.limelight.KeyInterceptorService;
 import com.limelight.R;
 import com.limelight.preferences.AutoUnlockDialog;
 import com.limelight.preferences.LogActivity;
@@ -149,8 +153,8 @@ public final class MobileSettingsOverview extends LinearLayout {
     private final View hostAudioRow;
 
     // Detail values & switches
-    private final TextView codecValue, hwPadValue,
-            gamepadValue, hostValue, phoneHostValue, autoUnlockValue, rendezvousValue, versionValue;
+    private final TextView codecValue, systemShortcutsValue, hwPadValue,
+            gamepadValue, hostValue, autoUnlockValue, rendezvousValue, versionValue;
     private final CheckBox perfSwitch, pipSwitch;
     private final View perfRow, pipRow;
     private final String[] modeValues;
@@ -308,6 +312,10 @@ public final class MobileSettingsOverview extends LinearLayout {
         customFpsChip = createSegmentButton(activity.getString(R.string.settings_custom_fps));
         customFpsChip.setOnClickListener(v -> showCustomFpsDialog());
         fpsTrackRow.addView(customFpsChip, new LayoutParams(-2, -2));
+        Button fpsMore = createSegmentButton(activity.getString(R.string.settings_quick_more));
+        fpsMore.setTextColor(ContextCompat.getColor(activity, R.color.piulink_blue));
+        fpsMore.setOnClickListener(v -> showFrameRateDialog());
+        fpsTrackRow.addView(fpsMore, new LayoutParams(-2, -2));
         fpsWrap.addView(fpsTrackRow, new LayoutParams(-2, -2));
         studioCard.addView(fpsWrap, new LayoutParams(-1, -2));
         TextView displayScopeHint = label(12f, R.color.piulink_text_secondary);
@@ -479,8 +487,13 @@ public final class MobileSettingsOverview extends LinearLayout {
         handleAutoDimRow = handleAutoDimRowOut[0];
         addActionRow(inputCard, R.string.settings_row_shortcuts_mapping, false, true,
                 () -> new KeyMappingEditor(activity).show());
+        systemShortcutsValue = addActionRow(inputCard,
+                R.string.settings_row_system_shortcuts_accessibility,
+                activity.getString(R.string.settings_row_system_shortcuts_subtitle),
+                true, true, this::showAccessibilityGuideDialog);
         hwPadValue = addSectionRow(inputCard, R.string.settings_row_external_gamepad, 2, true, open, sections);
-        gamepadValue = addSectionRow(inputCard, R.string.settings_row_virtual_gamepad, 4, false, open, sections);
+        gamepadValue = addSectionRow(inputCard, R.string.settings_row_virtual_gamepad, 4, true, open, sections);
+        addActionRow(inputCard, "更多操控设置", false, false, () -> open.accept(3));
 
         // 3. 外观与体验 (Appearance & Experience)
         appearanceGroup = column();
@@ -515,8 +528,9 @@ public final class MobileSettingsOverview extends LinearLayout {
         View[] pipRowOut = new View[1];
         pipSwitch = addSwitchRow(appearanceCard, R.string.settings_row_pip,
                 "切回桌面或回复消息时自动缩成小窗继续保持连接",
-                "checkbox_enable_pip", true, false, pipRowOut);
+                "checkbox_enable_pip", true, true, pipRowOut);
         pipRow = pipRowOut[0];
+        addActionRow(appearanceCard, "更多外观设置", false, false, () -> open.accept(6));
 
         // 4. 音频 (Audio)
         audioGroup = column();
@@ -553,16 +567,15 @@ public final class MobileSettingsOverview extends LinearLayout {
         View[] hostAudioRowOut = new View[1];
         hostAudioSwitch = addSwitchRow(audioGamepadCard, R.string.settings_quick_host_audio,
                 "串流时被控电脑扬声器也同步播放声音",
-                "checkbox_host_audio", false, false, hostAudioRowOut);
+                "checkbox_host_audio", false, true, hostAudioRowOut);
         hostAudioRow = hostAudioRowOut[0];
+        addActionRow(audioGamepadCard, "更多音频设置", false, false, () -> open.accept(1));
 
         // 5. 工具与帮助 (Tools & Help)
         toolsGroup = column();
         rightColumn.addView(toolsGroup, new LayoutParams(-1, -2));
         addSectionHeading(toolsGroup, R.string.settings_group_tools, true);
         LinearLayout toolsCard = createGroupCard(toolsGroup);
-        phoneHostValue = addActionRow(toolsCard, R.string.nav_phone_host, true, true,
-                () -> activity.startActivity(new Intent(activity, com.limelight.piulink.host.PhoneHostActivity.class)));
         hostValue = addSectionRow(toolsCard, R.string.settings_row_host_options, 5, true, open, sections);
         autoUnlockValue = addActionRow(toolsCard, R.string.settings_auto_unlock_title, true, true,
                 () -> AutoUnlockDialog.showForSavedHosts(activity, () -> refresh(false)));
@@ -731,6 +744,20 @@ public final class MobileSettingsOverview extends LinearLayout {
 
         String rawCodec = store.getString("video_format", "auto");
         codecValue.setText(MobileSettingsSection.ADVANCED.option(activity, rawCodec, activity.getText(R.string.detail_auto)));
+        if (systemShortcutsValue != null) {
+            boolean interceptorPrefOn = store.getBoolean("checkbox_keyboard_interceptor", false);
+            boolean interceptorRunning = KeyInterceptorService.isServiceRunning;
+            if (interceptorPrefOn && interceptorRunning) {
+                systemShortcutsValue.setText(R.string.accessibility_status_enabled);
+                systemShortcutsValue.setTextColor(ContextCompat.getColor(activity, R.color.piulink_blue));
+            } else if (interceptorPrefOn) {
+                systemShortcutsValue.setText(R.string.accessibility_status_need_system);
+                systemShortcutsValue.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
+            } else {
+                systemShortcutsValue.setText(R.string.accessibility_status_disabled);
+                systemShortcutsValue.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
+            }
+        }
         hwPadValue.setText(prefs.multiController ? R.string.detail_separate_pads : R.string.detail_one_pad);
         gamepadValue.setText(prefs.onscreenController ? R.string.settings_on_state : R.string.settings_off_state);
         hostValue.setText(prefs.playHostAudio ? R.string.detail_both_devices : R.string.detail_client_only);
@@ -757,10 +784,6 @@ public final class MobileSettingsOverview extends LinearLayout {
                     + activity.getString(checked ? R.string.settings_on_state : R.string.settings_off_state));
         }
 
-        if (phoneHostValue != null) {
-            boolean hostRunning = com.limelight.piulink.host.PhoneHostService.isServiceRunning();
-            phoneHostValue.setText(hostRunning ? R.string.settings_on_state : R.string.settings_off_state);
-        }
         if (autoUnlockValue != null) {
             autoUnlockValue.setText(AutoUnlockDialog.shortSummary(activity));
         }
@@ -771,6 +794,38 @@ public final class MobileSettingsOverview extends LinearLayout {
             versionValue.setText("v" + BuildConfig.VERSION_NAME);
         }
         updateFilterPills();
+    }
+
+    private void showAccessibilityGuideDialog() {
+        new TouchDialog(activity)
+                .setTitle(R.string.accessibility_guide_title)
+                .setMessage(R.string.accessibility_guide_steps)
+                .setPositiveButton(R.string.accessibility_btn_open_settings, (d, w) -> {
+                    PreferenceManager.getDefaultSharedPreferences(activity).edit()
+                            .putBoolean("checkbox_keyboard_interceptor", true)
+                            .apply();
+                    refresh(false);
+                    try {
+                        activity.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                    } catch (Exception e) {
+                        Toast.makeText(activity, R.string.accessibility_settings_unavailable,
+                                Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNeutralButton(R.string.accessibility_btn_open_app_info, (d, w) -> openAppDetailsSettings())
+                .setNegativeButton(R.string.accessibility_btn_close, null)
+                .show();
+    }
+
+    private void openAppDetailsSettings() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", activity.getPackageName(), null));
+            activity.startActivity(intent);
+        } catch (Exception e) {
+            Toast.makeText(activity, R.string.accessibility_settings_unavailable,
+                    Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void applyThemeChoice(String target) {
@@ -944,13 +999,23 @@ public final class MobileSettingsOverview extends LinearLayout {
         return addNavigationRow(card, titleRes, subtitle, showValue, showBottomDivider, action, null);
     }
 
+    private TextView addActionRow(LinearLayout card, CharSequence title, boolean showValue,
+                                  boolean showBottomDivider, Runnable action) {
+        return addNavigationRow(card, 0, title, null, showValue, showBottomDivider, action, null);
+    }
+
     private TextView addNavigationRow(LinearLayout card, int titleRes, boolean showValue,
                                       boolean showBottomDivider, Runnable action, View[] rowOut) {
-        return addNavigationRow(card, titleRes, null, showValue, showBottomDivider, action, rowOut);
+        return addNavigationRow(card, titleRes, null, null, showValue, showBottomDivider, action, rowOut);
     }
 
     private TextView addNavigationRow(LinearLayout card, int titleRes, String subtitle, boolean showValue,
                                       boolean showBottomDivider, Runnable action, View[] rowOut) {
+        return addNavigationRow(card, titleRes, null, subtitle, showValue, showBottomDivider, action, rowOut);
+    }
+
+    private TextView addNavigationRow(LinearLayout card, int titleRes, CharSequence titleText, String subtitle,
+                                      boolean showValue, boolean showBottomDivider, Runnable action, View[] rowOut) {
         LinearLayout line = new LinearLayout(activity);
         line.setOrientation(HORIZONTAL);
         line.setGravity(Gravity.CENTER_VERTICAL);
@@ -966,7 +1031,11 @@ public final class MobileSettingsOverview extends LinearLayout {
         titleCol.setOrientation(VERTICAL);
         TextView name = label(15f, R.color.piulink_text_primary);
         name.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        name.setText(titleRes);
+        if (titleRes != 0) {
+            name.setText(titleRes);
+        } else if (titleText != null) {
+            name.setText(titleText);
+        }
         name.setMaxLines(1);
         name.setEllipsize(TextUtils.TruncateAt.END);
         titleCol.addView(name, new LayoutParams(-1, -2));

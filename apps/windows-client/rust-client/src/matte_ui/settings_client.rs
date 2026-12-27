@@ -39,16 +39,16 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
     let stgs = s.draft_settings.clone();
     let draft_display = s.draft_display.clone();
     let display_caps = resolve_display_capabilities(
-        s.displays_for_selected(),
+        s.displays_for_settings_target(),
         draft_display.as_deref(),
         privacy_enabled,
         &stgs.resolution,
         stgs.frames_per_second,
         stgs.extras.display_scale_percent,
     );
-    let loaded_displays_count = s.displays_for_selected().len();
-    let streaming_selected = s.is_streaming_selected_device();
-    let can_reconfigure = s.can_reconfigure_active_stream();
+    let loaded_displays_count = s.displays_for_settings_target().len();
+    let streaming_selected = !use_global && dev.is_some() && s.is_streaming_selected_device();
+    let can_reconfigure = !use_global && dev.is_some() && s.can_reconfigure_active_stream();
     let reconfiguring = s.pending_reconfigure.is_some();
     let selected_gamepad = if gamepad_modes.contains(&stgs.extras.host_gamepad.as_str()) { stgs.extras.host_gamepad.clone() } else { String::new() };
     let custom_port_enabled = s.custom_port_enabled;
@@ -359,7 +359,11 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                     }
                 }
                 div {
-                    key: "settings-tab-{tab_gen}",
+                    key: if matches!(tab, SettingsTab::Stream | SettingsTab::Input) {
+                        format!("settings-tab-{tab_gen}-{switcher_val}")
+                    } else {
+                        format!("settings-tab-{tab_gen}")
+                    },
                     class: "pl-tab-panel",
                     match tab {
                     SettingsTab::Stream => rsx! { settings_client_stream::ClientStreamTab { state } },

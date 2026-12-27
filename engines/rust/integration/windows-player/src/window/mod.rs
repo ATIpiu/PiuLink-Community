@@ -142,6 +142,9 @@ pub fn run() -> io::Result<()> {
         cli_key_map.as_deref(),
         env_key_map.as_deref(),
     ) {
+        Some(spec) if spec.eq_ignore_ascii_case("none") => {
+            piulink_client_app::key_mapping::KeyMappingTable::new()
+        }
         Some(spec) => piulink_client_app::key_mapping::KeyMappingTable::from_spec(&spec),
         None => mappings::load_rules()
             .map(|rules| piulink_client_app::key_mapping::KeyMappingTable::from_rules(&rules))

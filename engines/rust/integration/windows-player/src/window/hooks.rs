@@ -230,6 +230,10 @@ impl PlaybackHooks for Hooks {
                 .controls
                 .file_transfer_intent
                 .swap(false, Ordering::AcqRel);
+            let open_unlock_screen = self
+                .controls
+                .unlock_screen_intent
+                .swap(false, Ordering::AcqRel);
             let switch_codec = self
                 .controls
                 .codec_switch_intent
@@ -269,6 +273,13 @@ impl PlaybackHooks for Hooks {
                 if let Err(err) = pipe.request_open_file_transfer() {
                     eprintln!("WARN: open file transfer IPC request failed: {err}");
                     stream_bar::push_hot_apply_toast("打开文件传输窗口失败");
+                    pipe_failed = true;
+                }
+            }
+            if open_unlock_screen {
+                if let Err(err) = pipe.request_open_unlock_screen() {
+                    eprintln!("WARN: open unlock screen IPC request failed: {err}");
+                    stream_bar::push_hot_apply_toast("打开解锁屏幕窗口失败");
                     pipe_failed = true;
                 }
             }

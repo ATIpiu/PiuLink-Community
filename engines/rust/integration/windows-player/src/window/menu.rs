@@ -493,6 +493,14 @@ impl State {
                     stream_bar::push_hot_apply_toast("正在打开文件传输窗口…");
                 }
             }
+            stream_bar::OPEN_UNLOCK_SCREEN => {
+                if !controls.can_switch_codec {
+                    stream_bar::push_hot_apply_toast("独立播放模式不支持远程解锁");
+                } else {
+                    controls.unlock_screen_intent.store(true, Ordering::Release);
+                    stream_bar::push_hot_apply_toast("正在打开解锁窗口…");
+                }
+            }
             crate::stream_panel::SET_VIDEO_CODEC => {
                 let code = action.value.clamp(0, 2) as u8;
                 let label = crate::stream_panel::codec_label(code);

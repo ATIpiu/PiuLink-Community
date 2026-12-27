@@ -82,7 +82,7 @@ public final class SetupActivity extends ThemedActivity {
         text(body, getString(R.string.setup_progress, step + 1), 14);
         text(body, getString(new int[]{R.string.setup_pc_title, R.string.setup_ts_title,
                 R.string.setup_pair_title}[step]), 28);
-        text(body, getString(new int[]{R.string.setup_pc_body, R.string.guide_remote_routes,
+        text(body, getString(new int[]{R.string.setup_pc_body, R.string.setup_ts_body,
                 R.string.guide_pair_routes}[step]), 16);
         if (step == 0) {
             button(body, R.string.setup_lan_discover, true, v -> showComputers());

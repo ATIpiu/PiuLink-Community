@@ -370,17 +370,27 @@ impl PairedHost {
         companion_port: u16,
         cancel: Option<&AtomicBool>,
     ) {
+        if let Err(err) = self.trigger_remote_unlock(credential, companion_port, cancel) {
+            crate::settings::record_event_detail("connect.auth", err);
+        }
+    }
+
+    pub(crate) fn trigger_remote_unlock(
+        &self,
+        credential: &str,
+        companion_port: u16,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String, String> {
         if credential.is_empty() {
-            return;
+            return Err("解锁密码不能为空。".into());
         }
         let Some(port) = self.status.https_port else {
-            return;
+            return Err("主机未提供 HTTPS 解锁端口。".into());
         };
-        let Ok(payload) = serde_json::to_vec(&serde_json::json!({ "credential": credential })) else {
-            return;
-        };
+        let payload = serde_json::to_vec(&serde_json::json!({ "credential": credential }))
+            .map_err(|err| format!("编码解锁请求失败: {err}"))?;
         let payload = Zeroizing::new(payload);
-        let deadline = Instant::now() + Duration::from_millis(1500);
+        let deadline = Instant::now() + Duration::from_millis(3500);
         let response = self.request_cancellable(
             port,
             "POST",
@@ -391,38 +401,59 @@ impl PairedHost {
             deadline,
             cancel,
         );
-        match response {
+        let resp = match response {
             Ok(resp) if resp.status == 404 && companion_port != 0 && port != companion_port => {
-                if let Err(err) = self.request_cancellable(
+                self.request_cancellable(
                     companion_port,
                     "POST",
                     "/piulink/auto-unlock",
                     &[("Content-Type", "application/json")],
                     &payload,
                     XML_LIMIT,
-                    Instant::now() + Duration::from_millis(1500),
+                    Instant::now() + Duration::from_millis(3500),
                     cancel,
-                ) {
-                    crate::settings::record_event_detail(
-                        "connect.auth",
-                        format!("auto-unlock fallback on :{companion_port} failed: {err}"),
-                    );
-                }
+                )
+                .map_err(|err| {
+                    format!(
+                        "通过伴随端口 ({companion_port}) 发送解锁请求失败，请检查网络或确认远端被控服务正常运行（{err}）。"
+                    )
+                })?
             }
-            Ok(resp) if !(200..300).contains(&resp.status) => {
-                crate::settings::record_event_detail(
-                    "connect.auth",
-                    format!("auto-unlock returned HTTP {}", resp.status),
-                );
-            }
+            Ok(resp) => resp,
             Err(err) => {
-                crate::settings::record_event_detail(
-                    "connect.auth",
-                    format!("auto-unlock request failed: {err}"),
-                );
+                return Err(format!(
+                    "无法连接到远端主机执行解锁，请检查网络或确认远端被控服务正常运行（{err}）。"
+                ));
             }
-            _ => {}
+        };
+        if !(200..300).contains(&resp.status) {
+            return Err(match resp.status {
+                400 => "远端主机拒绝了解锁请求，请确认系统登录密码或 PIN 格式是否正确。".into(),
+                401 | 403 => {
+                    "解锁鉴权未通过，请确认本机已与远端完成配对且登录密码或 PIN 正确。".into()
+                }
+                404 => "远端主机暂不支持远程自动解锁，请将远端 PiuLink 被控端升级到最新版本。"
+                    .into(),
+                409 | 423 => "远端主机当前处于未锁屏或忙碌状态，无需重复解锁。".into(),
+                429 => "解锁尝试过于频繁，请稍后再试。".into(),
+                status => format!(
+                    "远端解锁失败（HTTP {status}），请确认登录密码或 PIN 正确且远端被控服务正常运行。"
+                ),
+            });
         }
+        let text = String::from_utf8_lossy(&resp.body);
+        if let Some(start) = text.find("<auto_unlock>") {
+            let rest = &text[start + "<auto_unlock>".len()..];
+            if let Some(end) = rest.find("</auto_unlock>") {
+                return Ok(rest[..end].trim().to_owned());
+            }
+        }
+        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&resp.body) {
+            if let Some(status) = json.get("status").and_then(|v| v.as_str()) {
+                return Ok(status.to_owned());
+            }
+        }
+        Ok("started".to_owned())
     }
 }
 

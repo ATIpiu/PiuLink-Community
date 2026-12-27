@@ -1015,6 +1015,9 @@ fn control(
                     if message.open_file_transfer {
                         prompts.notify("open_file_transfer", lease.host.host_id());
                     }
+                    if message.open_unlock_screen {
+                        prompts.notify("open_unlock_screen", lease.host.host_id());
+                    }
                     if let Some(ref requested_codec) = message.switch_video_codec {
                         if let Some(codec) = normalize_switch_codec(requested_codec) {
                             prompts.notify_switch_codec(lease.host.host_id(), codec);
@@ -1224,6 +1227,8 @@ struct Telemetry {
     microphone_port: Option<u16>,
     #[serde(default)]
     open_file_transfer: bool,
+    #[serde(default)]
+    open_unlock_screen: bool,
     #[serde(default)]
     switch_video_codec: Option<String>,
     #[serde(default)]

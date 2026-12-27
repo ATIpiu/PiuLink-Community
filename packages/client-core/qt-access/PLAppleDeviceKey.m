@@ -1,7 +1,7 @@
 #import "PLAppleDeviceKey.h"
 #import <Security/Security.h>
 #import <TargetConditionals.h>
-#if TARGET_OS_OSX
+#if TARGET_OS_OSX || TARGET_OS_SIMULATOR
 #import <sys/stat.h>
 #import <errno.h>
 #import <fcntl.h>
@@ -20,7 +20,7 @@
 
 - (BOOL)open:(NSError **)error {
     if (_key) return YES;
-#if TARGET_OS_OSX
+#if TARGET_OS_OSX || TARGET_OS_SIMULATOR
     NSArray<NSURL *> *urls = [[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask];
     NSURL *base = urls.firstObject ?: [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"] isDirectory:YES];
     NSURL *dir = [base URLByAppendingPathComponent:@"PiuLink" isDirectory:YES];
@@ -32,6 +32,7 @@
     };
     NSError *failure = nil;
     NSData *existing = [NSData dataWithContentsOfURL:fileURL options:0 error:&failure];
+#if TARGET_OS_OSX
     if (!existing && [failure.domain isEqualToString:NSCocoaErrorDomain] && failure.code == NSFileReadNoSuchFileError) {
         NSURL *legacyQtURL = [dir URLByAppendingPathComponent:@"qt-device-key.bin" isDirectory:NO];
         NSURL *legacyProofURL = [dir URLByAppendingPathComponent:@"device-proof-key.bin" isDirectory:NO];
@@ -55,6 +56,7 @@
             return NO;
         }
     }
+#endif
     if (!existing && [failure.domain isEqualToString:NSCocoaErrorDomain] && failure.code == NSFileReadNoSuchFileError) {
         NSDictionary *genAttrs = @{
             (__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,

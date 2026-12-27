@@ -122,6 +122,7 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
         )
     });
     let s = state.read();
+    let use_global = s.settings_use_global_default;
     let dev = s.settings_target_device().cloned();
     let privacy_device = dev.as_ref().map(|d| d.target().to_owned());
     let privacy_enabled = privacy_device.is_some() && s.privacy_target == privacy_device;
@@ -132,17 +133,18 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
     let gamepad_modes = dev.as_ref().and_then(|d| s.host_gamepad_modes.get(d.target())).cloned().unwrap_or_default();
     let stgs = s.draft_settings.clone();
     let draft_display = s.draft_display.clone();
+    let target_displays = s.displays_for_settings_target();
     let display_caps = resolve_display_capabilities(
-        s.displays_for_selected(),
+        target_displays,
         draft_display.as_deref(),
         privacy_enabled,
         &stgs.resolution,
         stgs.frames_per_second,
         stgs.extras.display_scale_percent,
     );
-    let loaded_displays_count = s.displays_for_selected().len();
-    let streaming_selected = s.is_streaming_selected_device();
-    let can_reconfigure = s.can_reconfigure_active_stream();
+    let loaded_displays_count = target_displays.len();
+    let streaming_selected = !use_global && dev.is_some() && s.is_streaming_selected_device();
+    let can_reconfigure = !use_global && dev.is_some() && s.can_reconfigure_active_stream();
     let reconfiguring = s.pending_reconfigure.is_some();
     let busy = s.busy;
     drop(s);
@@ -1155,28 +1157,6 @@ pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
                                     state.write().draft_settings.extras.show_virtual_gamepad = e.checked();
                                     persist_draft_settings(state);
                                 },
-                            }
-                        }
-                        div { class: "p-setting-row",
-                            span {
-                                "键盘按键重映射"
-                                small { "自定义串流时的键盘按键映射规则（独立窗口管理并保存）" }
-                            }
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-ghost v6-sm",
-                                "data-act": "open-key-mappings",
-                                onclick: move |_| {
-                                    spawn(async move {
-                                        let res = tokio::task::spawn_blocking(crate::stream::edit_key_mappings).await;
-                                        match res {
-                                            Ok(Ok(())) => {}
-                                            Ok(Err(err)) => announce(state, err),
-                                            Err(err) => announce(state, format!("无法打开按键映射窗口：{err}")),
-                                        }
-                                    });
-                                },
-                                "打开按键映射"
                             }
                         }
                     }

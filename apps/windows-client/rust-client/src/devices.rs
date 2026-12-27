@@ -43,7 +43,10 @@ pub(crate) fn write_text_atomic(path: &std::path::Path, body: &str) -> std::io::
     write_res
 }
 
-pub(crate) use network::{is_local_approval_route, is_self_host_address, magic_packet, DirectInviteError, Invite};
+pub(crate) use network::{
+    is_local_approval_route, is_self_host_address, magic_packet, matches_self_host_address,
+    self_connect_allowed, DirectInviteError, Invite,
+};
 use repository::Repository;
 
 pub(crate) const DEFAULT_PORT: u16 = 48_989;
@@ -1215,6 +1218,22 @@ pub(crate) fn auto_rename_if_placeholder(
         };
         Ok(profile.auto_rename_if_unchanged(expected_name, new_name))
     })
+}
+
+pub(crate) fn profile_target_by_id(id: &str) -> String {
+    if let Ok(uuid) = id.parse::<Uuid>() {
+        if let Ok(profiles) = Repository::local().and_then(|repo| repo.load()) {
+            if let Some(target) = profiles
+                .into_iter()
+                .find(|profile| profile.id() == Some(uuid))
+                .and_then(|profile| profile.device().ok())
+                .map(|device| device.target().to_owned())
+            {
+                return target;
+            }
+        }
+    }
+    id.to_owned()
 }
 
 pub(crate) fn set_unlock_credential(

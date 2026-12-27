@@ -117,10 +117,8 @@ public final class MatteHomeController {
     private String activePairingJson;
     private volatile boolean noticesInFlight;
     private long lastNoticesFetchMs;
-    private static final boolean PHONE_HOST_BRIDGE_ENABLED = true;
     private volatile String lastAnnouncementsJson = "[]";
     private volatile String lastUpdateJson = "null";
-    private final com.limelight.piulink.host.PhoneHostService.StatusListener phoneHostListener = snapshot -> pushPhoneHostState(snapshot);
 
     @SuppressLint("SetJavaScriptEnabled")
     public MatteHomeController(Activity activity, Callbacks callbacks) {
@@ -178,10 +176,6 @@ public final class MatteHomeController {
                 pushAnnouncements(lastAnnouncementsJson);
                 pushUpdateAvailable(lastUpdateJson);
                 refreshNoticesAsync(false);
-                if (PHONE_HOST_BRIDGE_ENABLED) {
-                    com.limelight.piulink.host.PhoneHostService.addStatusListener(phoneHostListener);
-                    pushPhoneHostState(com.limelight.piulink.host.PhoneHostService.getLatestSnapshot());
-                }
                 java.util.List<String> queued;
                 synchronized (pendingJsScripts) {
                     queued = new java.util.ArrayList<>(pendingJsScripts);
@@ -266,57 +260,6 @@ public final class MatteHomeController {
         pushComputers(lastComputersJson);
     }
 
-    private void pushPhoneHostState(com.limelight.piulink.host.PhoneHostService.HostSnapshot snap) {
-        if (!PHONE_HOST_BRIDGE_ENABLED) {
-            return;
-        }
-        try {
-            JSONObject obj = new JSONObject();
-            boolean running = snap != null && snap.running;
-            obj.put("running", running);
-            obj.put("activeSession", snap != null && snap.streaming);
-            String localIp = "";
-            String accessPassword = "";
-            String pendingApproval = "";
-            int pairedCount = 0;
-            if (running && com.limelight.piulink.host.HostNativeBridge.isLoaded()) {
-                try {
-                    JSONObject st = new JSONObject(com.limelight.piulink.host.HostNativeBridge.status());
-                    localIp = st.optString("local_ip", "");
-                    accessPassword = st.optString("access_password", "");
-                    pendingApproval = st.isNull("pending_approval_client") ? "" : st.optString("pending_approval_client", "");
-                    pairedCount = st.optInt("paired_count", 0);
-                } catch (JSONException e) {
-                    LimeLog.warning("MatteHomeController.pushPhoneHostState status JSON error: " + e.getMessage());
-                }
-            }
-            obj.put("localIp", localIp);
-            obj.put("accessPassword", accessPassword);
-            obj.put("pendingApprovalClient", pendingApproval);
-            obj.put("httpPort", snap != null && snap.basePort > 0 ? snap.basePort : com.limelight.piulink.host.PhoneHostService.getSavedBasePort(activity));
-            obj.put("pendingPinClient", snap != null && snap.pinRequested ? (snap.pinClientInfo != null ? snap.pinClientInfo : "新设备") : "");
-            obj.put("pairedCount", pairedCount);
-            obj.put("hasProjection", snap != null && snap.hasProjection);
-            obj.put("accessibilityEnabled", com.limelight.piulink.host.PiuLinkHostInputService.isServiceEnabled(activity));
-            boolean inviteEnabled = snap != null && snap.inviteActive;
-            String inviteCode = snap != null && snap.inviteCode != null ? snap.inviteCode : "";
-            if (!inviteEnabled && com.limelight.piulink.host.HostNativeBridge.isLoaded()) {
-                try {
-                    JSONObject inv = new JSONObject(com.limelight.piulink.host.HostNativeBridge.updateInvite("status", ""));
-                    inviteEnabled = inv.optBoolean("enabled", false);
-                    inviteCode = inv.optString("inviteCode", "");
-                } catch (JSONException e) {
-                    LimeLog.warning("MatteHomeController.pushPhoneHostState invite JSON error: " + e.getMessage());
-                }
-            }
-            obj.put("inviteEnabled", inviteEnabled);
-            obj.put("inviteCode", inviteCode);
-            evalJs("if(window.onPhoneHostState)window.onPhoneHostState(" + jsQuote(obj.toString()) + ");");
-        } catch (JSONException e) {
-            LimeLog.warning("MatteHomeController.pushPhoneHostState build JSON error: " + e.getMessage());
-        }
-    }
-
     public void setConnectingState(boolean active, String text, String uuid) {
         connectingActive = active;
         connectingText = text != null ? text : "";
@@ -390,7 +333,6 @@ public final class MatteHomeController {
     }
 
     public void destroy() {
-        com.limelight.piulink.host.PhoneHostService.removeStatusListener(phoneHostListener);
         pageLoaded = false;
         appsExecutor.shutdownNow();
         ViewGroup parent = webView.getParent() instanceof ViewGroup ? (ViewGroup) webView.getParent() : null;
@@ -793,126 +735,6 @@ public final class MatteHomeController {
                 if (pc != null) {
                     callbacks.sendFile(pc);
                 }
-            });
-        }
-
-        @JavascriptInterface
-        public void openPhoneHost() {
-            if (!PHONE_HOST_BRIDGE_ENABLED) {
-                LimeLog.warning("MatteHomeController.openPhoneHost blocked: PhoneHost UI disabled");
-                return;
-            }
-            runOnUi(() -> {
-                Intent intent = new Intent(activity, com.limelight.piulink.host.PhoneHostActivity.class);
-                activity.startActivity(intent);
-            });
-        }
-
-        @JavascriptInterface
-        public void togglePhoneHost(boolean enable) {
-            if (!PHONE_HOST_BRIDGE_ENABLED) {
-                LimeLog.warning("MatteHomeController.togglePhoneHost blocked: PhoneHost UI disabled");
-                return;
-            }
-            runOnUi(() -> {
-                if (enable) {
-                    String name = com.limelight.piulink.host.PhoneHostService.getSavedDeviceName(activity);
-                    int port = com.limelight.piulink.host.PhoneHostService.getSavedBasePort(activity);
-                    com.limelight.piulink.host.PhoneHostProjectionActivity.launchForStart(activity, name, port);
-                } else {
-                    com.limelight.piulink.host.PhoneHostService.stopService(activity);
-                }
-            });
-        }
-
-        @JavascriptInterface
-        public void copyPhoneHostAddress() {
-            if (!PHONE_HOST_BRIDGE_ENABLED) {
-                return;
-            }
-            appsExecutor.execute(() -> {
-                String ip = "127.0.0.1";
-                int port = com.limelight.piulink.host.PhoneHostService.getSavedBasePort(activity);
-                try {
-                    JSONObject st = new JSONObject(com.limelight.piulink.host.HostNativeBridge.status());
-                    String sIp = st.optString("local_ip", "");
-                    if (!sIp.isEmpty()) ip = sIp;
-                    int sPort = st.optInt("http_port", port);
-                    if (sPort > 0) port = sPort;
-                } catch (Exception ignored) {
-                }
-                final String addr = ip + ":" + port;
-                runOnUi(() -> {
-                    android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                            activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
-                    if (cm != null) {
-                        cm.setPrimaryClip(android.content.ClipData.newPlainText("PiuLink Host", addr));
-                        Toast.makeText(activity, "已复制本机地址", Toast.LENGTH_SHORT).show();
-                    }
-                });
-            });
-        }
-
-        @JavascriptInterface
-        public void togglePhoneHostInvite() {
-            if (!PHONE_HOST_BRIDGE_ENABLED) {
-                return;
-            }
-            appsExecutor.execute(() -> {
-                try {
-                    JSONObject cur = new JSONObject(com.limelight.piulink.host.HostNativeBridge.updateInvite("status", ""));
-                    String code = cur.optString("inviteCode", "");
-                    if (!cur.optBoolean("enabled", false) || code.isEmpty()) {
-                        JSONObject enabled = new JSONObject(com.limelight.piulink.host.HostNativeBridge.updateInvite("enable", ""));
-                        code = enabled.optString("inviteCode", "");
-                    }
-                    final String finalCode = code;
-                    runOnUi(() -> {
-                        if (!finalCode.isEmpty()) {
-                            android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                                    activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
-                            if (cm != null) {
-                                cm.setPrimaryClip(android.content.ClipData.newPlainText("PiuLink Invite", finalCode));
-                                Toast.makeText(activity, "已复制远程邀请链接", Toast.LENGTH_SHORT).show();
-                            }
-                        }
-                        pushPhoneHostState(com.limelight.piulink.host.PhoneHostService.getLatestSnapshot());
-                    });
-                } catch (Exception ignored) {
-                }
-            });
-        }
-
-        @JavascriptInterface
-        public void submitPhoneHostPin(String pin) {
-            if (!PHONE_HOST_BRIDGE_ENABLED) {
-                return;
-            }
-            appsExecutor.execute(() -> {
-                com.limelight.piulink.host.HostNativeBridge.submitPin(pin != null ? pin.trim() : "");
-                runOnUi(() -> pushPhoneHostState(com.limelight.piulink.host.PhoneHostService.getLatestSnapshot()));
-            });
-        }
-
-        @JavascriptInterface
-        public void cancelPhoneHostPin() {
-            if (!PHONE_HOST_BRIDGE_ENABLED) {
-                return;
-            }
-            appsExecutor.execute(() -> {
-                com.limelight.piulink.host.HostNativeBridge.cancelPin();
-                runOnUi(() -> pushPhoneHostState(com.limelight.piulink.host.PhoneHostService.getLatestSnapshot()));
-            });
-        }
-
-        @JavascriptInterface
-        public void decidePhoneHostApproval(boolean allow) {
-            if (!PHONE_HOST_BRIDGE_ENABLED) {
-                return;
-            }
-            appsExecutor.execute(() -> {
-                com.limelight.piulink.host.HostNativeBridge.decideApproval(allow);
-                runOnUi(() -> pushPhoneHostState(com.limelight.piulink.host.PhoneHostService.getLatestSnapshot()));
             });
         }
 

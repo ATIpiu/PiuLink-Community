@@ -146,6 +146,11 @@ pub enum Action {
         id: String,
         credential: Option<zeroize::Zeroizing<String>>,
     },
+    UnlockRemote {
+        id: String,
+        credential: zeroize::Zeroizing<String>,
+        save: bool,
+    },
     Configure(String, StreamSettings, Option<String>),
     SetAppFavorite {
         profile: uuid::Uuid,
@@ -186,6 +191,7 @@ pub enum Reply {
         favorite: bool,
     },
     Displays(Vec<Display>),
+    RemoteUnlock(String),
     StreamClosed,
     StreamRouteUnavailable(String),
     StreamInterrupted(crate::stream::RecoveryPeer),
@@ -267,6 +273,63 @@ impl Backend {
                     credential.as_deref().map(String::as_str),
                     cancelled,
                 );
+            }
+            Action::UnlockRemote {
+                id,
+                credential,
+                save,
+            } => {
+                let target = devices::profile_target_by_id(id);
+                if credential.is_empty() && *save {
+                    return Err("解锁密码不能为空。".into());
+                }
+                if *save {
+                    devices::set_unlock_credential(id, Some(credential.as_str()), cancelled)?;
+                }
+                let route = devices::routes::resolve_for_stream(&target, cancelled)?;
+                let companion_port = route
+                    .tunnel
+                    .as_ref()
+                    .and_then(crate::invite::Route::forwarded_companion_port)
+                    .unwrap_or(0);
+                let send_unlock = |peer: &native_session::PairedHost| -> Result<String, String> {
+                    if credential.is_empty() {
+                        let profile_id = id
+                            .parse::<uuid::Uuid>()
+                            .map_err(|_| "设备 ID 无效，无法读取已保存的解锁密码。".to_owned())?;
+                        let host_id = peer
+                            .host_id()
+                            .parse::<uuid::Uuid>()
+                            .map_err(|_| "无法识别远端主机身份，请手动输入密码解锁。".to_owned())?;
+                        let saved = devices::unlock_store::load(
+                            profile_id,
+                            host_id,
+                            peer.pinned_host_fingerprint(),
+                        )?
+                        .ok_or_else(|| {
+                            "未找到与当前主机匹配的已保存解锁密码，请重新输入系统登录密码或 PIN。"
+                                .to_owned()
+                        })?;
+                        peer.trigger_remote_unlock(saved.as_str(), companion_port, Some(cancelled))
+                    } else {
+                        peer.trigger_remote_unlock(
+                            credential.as_str(),
+                            companion_port,
+                            Some(cancelled),
+                        )
+                    }
+                };
+                let outcome = match &route.paired_peer {
+                    Some(peer) => send_unlock(peer)?,
+                    None => {
+                        let peer = native_session::PairedHost::discover_cancellable(
+                            &route.address,
+                            Some(cancelled),
+                        )?;
+                        send_unlock(&peer)?
+                    }
+                };
+                return Ok(Reply::RemoteUnlock(outcome));
             }
             Action::Apps(target) => {
                 let route = devices::routes::resolve_for_stream(target, cancelled)?;

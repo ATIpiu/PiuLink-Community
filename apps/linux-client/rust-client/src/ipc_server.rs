@@ -32,6 +32,9 @@ use crate::{
     ClientPaths, UiPrefs, DEFAULT_COMPANION_PORT,
 };
 
+const SELF_CONNECT_ERROR_MSG: &str =
+    "不能连接本机作为远程主机：该地址指向当前这台电脑，请在另一台设备上使用「远程邀请」连接本机。";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SmokeAck {
@@ -309,7 +312,7 @@ fn trigger_file_queue_drainer(paths: ClientPaths, worker: Arc<FileQueueWorker>) 
                 let companion_port = rec.companion_port.unwrap_or(DEFAULT_COMPANION_PORT);
                 let pinned_fp = crate::require_pinned_host_fp(rec)?;
                 if local_host::is_self_host_address(&host) {
-                    anyhow::bail!("不能连接本机作为远程主机。");
+                    anyhow::bail!(SELF_CONNECT_ERROR_MSG);
                 }
                 let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
                 let uploaded = companion::upload_transfer_file(
@@ -879,7 +882,7 @@ fn resolve_transfer_target(
         .preferred_address()
         .ok_or_else(|| anyhow::anyhow!("host '{}' has no address", rec.name))?;
     if local_host::is_self_host_address(host) {
-        anyhow::bail!("不能连接本机作为远程主机。");
+        anyhow::bail!(SELF_CONNECT_ERROR_MSG);
     }
     let pinned_fp = crate::require_pinned_host_fp(rec)?;
     let companion_port = parse_valid_port(body.get("companionPort"), "companionPort")?
@@ -947,23 +950,37 @@ fn dispatch_api(
                 .map(piulink_client_app::key_mapping::KeyMapPreset::parse);
             let rules_update = if let Some(arr) = body.get("keyMappings").and_then(Value::as_array)
             {
-                let parsed: Vec<piulink_client_app::key_mapping::KeyMappingRule> = arr
-                    .iter()
-                    .filter_map(|item| {
-                        let from = item.get("from").and_then(Value::as_u64)?;
-                        let to = item.get("to").and_then(Value::as_u64)?;
-                        let from = u8::try_from(from).ok()?;
-                        let to = u8::try_from(to).ok()?;
-                        (from != 0 && to != 0 && from != to).then_some(
-                            piulink_client_app::key_mapping::KeyMappingRule { from, to },
-                        )
-                    })
-                    .collect();
+                let mut parsed = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let from_u64 = item
+                        .get("from")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| anyhow::anyhow!("keyMappings[{idx}].from must be an integer 1..=255"))?;
+                    let to_u64 = item
+                        .get("to")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| anyhow::anyhow!("keyMappings[{idx}].to must be an integer 1..=255"))?;
+                    let from = u8::try_from(from_u64)
+                        .ok()
+                        .filter(|v| *v != 0)
+                        .ok_or_else(|| anyhow::anyhow!("keyMappings[{idx}].from must be 1..=255"))?;
+                    let to = u8::try_from(to_u64)
+                        .ok()
+                        .filter(|v| *v != 0)
+                        .ok_or_else(|| anyhow::anyhow!("keyMappings[{idx}].to must be 1..=255"))?;
+                    if from == to {
+                        anyhow::bail!("keyMappings[{idx}]: self-mapping ({from}->{to}) is not allowed");
+                    }
+                    parsed.push(piulink_client_app::key_mapping::KeyMappingRule { from, to });
+                }
                 Some(parsed)
+            } else if let Some(spec) = body.get("keyMap").and_then(Value::as_str) {
+                Some(
+                    piulink_client_app::key_mapping::parse_key_mapping_spec_strict(spec)
+                        .map_err(|e| anyhow::anyhow!("invalid keyMap: {e}"))?,
+                )
             } else {
-                body.get("keyMap")
-                    .and_then(Value::as_str)
-                    .map(piulink_client_app::key_mapping::parse_spec)
+                None
             };
             if preset_update.is_some() || rules_update.is_some() {
                 if let Some(host_uuid) = host_scope {
@@ -1076,7 +1093,7 @@ fn dispatch_api(
                 anyhow::bail!("host name and address are required");
             }
             if local_host::is_self_host_address(address) {
-                anyhow::bail!("不能连接本机作为远程主机。");
+                anyhow::bail!(SELF_CONNECT_ERROR_MSG);
             }
             let uuid = body["uuid"]
                 .as_str()
@@ -1122,6 +1139,9 @@ fn dispatch_api(
                         }
                     }
                 };
+            if local_host::is_self_host_address(&addr) {
+                anyhow::bail!(SELF_CONNECT_ERROR_MSG);
+            }
             let rec = save_host_record(&state.paths, &parsed.host_id, &name, &addr, port, None)?;
             Ok(json!({
                 "host": rec,
@@ -1289,7 +1309,7 @@ fn dispatch_api(
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("host has no address"))?;
             if local_host::is_self_host_address(host) {
-                anyhow::bail!("不能连接本机作为远程主机。");
+                anyhow::bail!(SELF_CONNECT_ERROR_MSG);
             }
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
             let apps = gamestream::fetch_app_list(
@@ -1313,7 +1333,7 @@ fn dispatch_api(
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("host has no address"))?;
             if local_host::is_self_host_address(host) {
-                anyhow::bail!("不能连接本机作为远程主机。");
+                anyhow::bail!(SELF_CONNECT_ERROR_MSG);
             }
             let companion_port = rec.companion_port.unwrap_or(DEFAULT_COMPANION_PORT);
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
@@ -1348,7 +1368,7 @@ fn dispatch_api(
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("host has no address"))?;
             if local_host::is_self_host_address(host) {
-                anyhow::bail!("不能连接本机作为远程主机。");
+                anyhow::bail!(SELF_CONNECT_ERROR_MSG);
             }
             let global_prefs = load_prefs(&state.paths)?;
             let prefs = rec.effective_stream_prefs(&global_prefs);

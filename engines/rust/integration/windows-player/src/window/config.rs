@@ -98,11 +98,12 @@ impl Config {
         cli_spec: Option<&str>,
         env_spec: Option<&str>,
     ) -> Option<String> {
-        cli_spec
-            .or(env_spec)
-            .or(self.key_map.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        fn clean(o: Option<&str>) -> Option<&str> {
+            o.map(str::trim).filter(|s| !s.is_empty())
+        }
+        clean(cli_spec)
+            .or_else(|| clean(env_spec))
+            .or_else(|| clean(self.key_map.as_deref()))
             .map(str::to_owned)
     }
 
@@ -255,15 +256,19 @@ where
         if s == "--key-map" {
             if let Some(value) = iter.next() {
                 let trimmed = value.as_ref().trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_owned());
-                }
+                return Some(if trimmed.is_empty() {
+                    "none".to_owned()
+                } else {
+                    trimmed.to_owned()
+                });
             }
         } else if let Some(value) = s.strip_prefix("--key-map=") {
             let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
+            return Some(if trimmed.is_empty() {
+                "none".to_owned()
+            } else {
+                trimmed.to_owned()
+            });
         }
     }
     None
@@ -629,5 +634,27 @@ mod codec_tests {
             .unwrap(),
             Codec::Hevc
         );
+    }
+
+    #[test]
+    fn resolve_key_map_spec_skips_blank_cli_and_env_overrides() {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{"endpoint":"127.0.0.1:48010","rtspUrl":"rtsp://127.0.0.1:48010","riKey":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],"riKeyId":1,"width":1920,"height":1080,"fps":60,"codec":"h264","bitrateKbps":10000,"audioChannels":2,"displayMode":"windowed","desktopMouseMode":true,"hdr":false,"keyMap":"  capslock=ctrl  "}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.resolve_key_map_spec(Some("   "), Some("")).as_deref(),
+            Some("capslock=ctrl")
+        );
+        assert_eq!(
+            cfg.resolve_key_map_spec(None, Some("  a=b ")).as_deref(),
+            Some("a=b")
+        );
+        assert_eq!(
+            cfg.resolve_key_map_spec(Some(" c=d "), Some("a=b")).as_deref(),
+            Some("c=d")
+        );
+        cfg.key_map = Some("   ".to_string());
+        assert_eq!(cfg.resolve_key_map_spec(Some(""), Some("  ")), None);
     }
 }

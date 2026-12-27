@@ -78,6 +78,7 @@ DEB_DEPENDS = "libc6 (>= 2.31)"
 DEB_RECOMMENDS = (
     "libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, "
     "libavcodec62 | libavcodec61 | libavcodec60 | libavcodec-extra, "
+    "gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, "
     "libpipewire-0.3-0t64 | libpipewire-0.3-0, libpulse0, pulseaudio-utils, "
     "libx11-6, libxtst6, libva2, fonts-noto-cjk | fonts-wqy-microhei"
 )
@@ -150,6 +151,8 @@ def build_via_dpkg_deb(bin_dir: Path, out_dir: Path, version: str, arch: str, li
         write_text(root / "usr/share/piulink-suite/version", version + "\n")
 
         icon_src = ROOT / "assets/brand/exports/google-play/piulink-google-play-512.png"
+        if not icon_src.is_file():
+            icon_src = ROOT / "apps/linux-suite/rust-suite/assets/piulink.png"
         if icon_src.is_file():
             icon_dst = root / "usr/share/icons/hicolor/512x512/apps/piulink.png"
             icon_dst.parent.mkdir(parents=True, exist_ok=True)

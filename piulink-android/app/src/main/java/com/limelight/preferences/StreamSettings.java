@@ -18,8 +18,10 @@ import android.preference.ListPreference;
 import android.preference.Preference;
 import android.preference.PreferenceCategory;
 import android.preference.PreferenceFragment;
+import android.net.Uri;
 import android.preference.PreferenceManager;
 import android.preference.PreferenceScreen;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.util.Range;
 import android.view.Display;
@@ -44,6 +46,7 @@ import com.limelight.KeyInterceptorService;
 import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.computers.P2pKeepAliveService;
 import com.limelight.utils.Dialog;
+import com.limelight.utils.TouchDialog;
 import com.limelight.utils.UiHelper;
 
 import java.lang.reflect.Method;
@@ -51,6 +54,7 @@ import java.util.Arrays;
 
 public class StreamSettings extends ThemedActivity {
     private static final String STATE_SELECTED_SECTION = "selected_section";
+    private static final String STATE_ACTIVE_FILTER = "active_filter";
     private static final String ARG_SELECTED_SECTION = "selected_section";
 
     private static final String[] SECTION_KEYS = {
@@ -83,6 +87,7 @@ public class StreamSettings extends ThemedActivity {
     private View backButton;
     private ListView settingsList;
     private com.limelight.piulink.MobileSettingsOverview mobileOverview;
+    private String activeFilterName;
     private int horizontalInsetLeft;
     private int horizontalInsetRight;
 
@@ -113,6 +118,7 @@ public class StreamSettings extends ThemedActivity {
         if (savedInstanceState != null) {
             selectedSection = savedInstanceState.getInt(STATE_SELECTED_SECTION, -1);
             if (selectedSection < -1 || selectedSection >= SECTION_KEYS.length) selectedSection = -1;
+            activeFilterName = savedInstanceState.getString(STATE_ACTIVE_FILTER, null);
         }
 
         bindSettingsLayout();
@@ -280,6 +286,9 @@ public class StreamSettings extends ThemedActivity {
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             lp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
             sectionContainer.addView(mobileOverview, lp);
+            if (activeFilterName != null) {
+                mobileOverview.setActiveFilterByName(activeFilterName);
+            }
             mobileOverview.refresh();
             return;
         }
@@ -425,6 +434,10 @@ public class StreamSettings extends ThemedActivity {
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         outState.putInt(STATE_SELECTED_SECTION, selectedSection);
+        String filterToSave = mobileOverview != null ? mobileOverview.getActiveFilterName() : activeFilterName;
+        if (filterToSave != null) {
+            outState.putString(STATE_ACTIVE_FILTER, filterToSave);
+        }
         super.onSaveInstanceState(outState);
     }
 
@@ -449,6 +462,9 @@ public class StreamSettings extends ThemedActivity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (mobileOverview != null) {
+            activeFilterName = mobileOverview.getActiveFilterName();
+        }
         horizontalInsetLeft = 0;
         horizontalInsetRight = 0;
         bindSettingsLayout();
@@ -770,7 +786,7 @@ public class StreamSettings extends ThemedActivity {
                                             keyboardInterceptorPref.setChecked(true);
                                         } else {
                                             keyboardInterceptorPref.setChecked(false);
-                                            openAccessibilitySettings();
+                                            openAccessibilitySettings(keyboardInterceptorPref);
                                         }
                                     }
 
@@ -1294,14 +1310,46 @@ public class StreamSettings extends ThemedActivity {
         }
 
         private void openAccessibilitySettings() {
-            try {
-                Intent intent = new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS);
-                startActivity(intent);
-            } catch (Exception e) {
-                android.widget.Toast.makeText(getActivity(),
-                        R.string.accessibility_settings_unavailable,
-                        android.widget.Toast.LENGTH_SHORT).show();
+            openAccessibilitySettings(null);
+        }
+
+        private void openAccessibilitySettings(CheckBoxPreference keyboardInterceptorPref) {
+            Activity activity = getActivity();
+            if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+                return;
             }
+            new TouchDialog(activity)
+                    .setTitle(R.string.accessibility_guide_title)
+                    .setMessage(R.string.accessibility_guide_steps)
+                    .setPositiveButton(R.string.accessibility_btn_open_settings, (d, w) -> {
+                        PreferenceManager.getDefaultSharedPreferences(activity).edit()
+                                .putBoolean("checkbox_keyboard_interceptor", true)
+                                .apply();
+                        if (keyboardInterceptorPref != null) {
+                            keyboardInterceptorPref.setChecked(true);
+                        }
+                        try {
+                            Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+                            startActivity(intent);
+                        } catch (Exception e) {
+                            Toast.makeText(activity,
+                                    R.string.accessibility_settings_unavailable,
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    })
+                    .setNeutralButton(R.string.accessibility_btn_open_app_info, (d, w) -> {
+                        try {
+                            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", activity.getPackageName(), null));
+                            startActivity(intent);
+                        } catch (Exception e) {
+                            Toast.makeText(activity,
+                                    R.string.accessibility_settings_unavailable,
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    })
+                    .setNegativeButton(R.string.accessibility_btn_close, null)
+                    .show();
         }
     }
 }

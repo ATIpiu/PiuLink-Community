@@ -11,8 +11,6 @@
     <string name="add_host">添加主机</string>
     <string name="app_running">正在运行</string>
     <string name="settings_label">设置</string>
-    <string name="nav_phone_host">本机被控</string>
-    <string name="phone_host_accessibility_desc">允许已配对的 PiuLink 主控端在本机执行远程触控、鼠标和键盘输入。</string>
     <string name="view_logs_title">查看日志</string>
     <string name="view_logs_summary">查看保存在本机的连接与串流诊断信息</string>
     <string name="scan_from_gallery">从相册选择</string>
@@ -685,4 +683,18 @@
     <string name="key_interceptor_enable_failed">系统快捷键拦截未生效，请在无障碍设置中重新开启 PiuLink 权限</string>
     <string name="keyboard_custom_shortcuts_corrupt">自定义快捷键配置已损坏，已重置为默认设置</string>
     <string name="display_targets_load_failed">加载电脑显示器列表失败：%1$s</string>
+    <string name="settings_row_system_shortcuts_accessibility">转发系统快捷键（无障碍）</string>
+    <string name="settings_row_system_shortcuts_subtitle">开启后可将 Alt+Tab、Alt+K、Win 等快捷键直接发给电脑</string>
+    <string name="accessibility_status_enabled">已开启</string>
+    <string name="accessibility_status_need_system">需在系统无障碍中开启</string>
+    <string name="accessibility_status_disabled">未开启</string>
+    <string name="accessibility_guide_title">开启「转发系统快捷键（无障碍）」</string>
+    <string name="accessibility_guide_steps">按以下 2 步完成设置，即可把 Alt+Tab、Alt+K、Win 等系统快捷键直接发给电脑：\n\n1. 点「去开启无障碍」→ 在系统无障碍中进入「已下载的应用 / 已安装的服务」→ 找到 PiuLink 并开启。\n\n2. 若 Android 13+ 提示「受限设置」无法勾选：点「打开应用信息」→ 点击右上角 ⋮ → 选择「允许受限设置」，再返回无障碍开启。</string>
+    <string name="accessibility_btn_open_settings">去开启无障碍</string>
+    <string name="accessibility_btn_open_app_info">打开应用信息</string>
+    <string name="accessibility_btn_close">关闭</string>
+    <string name="accessibility_btn_got_it">知道了</string>
+    <string name="alt_switch_accessibility_title">避免 Alt 组合键切出手机桌面</string>
+    <string name="alt_switch_accessibility_message">刚才按 Alt 组合键把手机切出去了？开启「系统快捷键拦截（无障碍）」后，Alt+Tab / Alt+K 等组合键就会直接发给电脑，不会再切走页面。\n\n1. 点「去开启无障碍」→ 在系统无障碍中进入「已下载的应用 / 已安装的服务」→ 找到 PiuLink 并开启。\n\n2. 若 Android 13+ 提示「受限设置」无法勾选：点「打开应用信息」→ 点击右上角 ⋮ → 选择「允许受限设置」，再返回无障碍开启。</string>
+    <string name="compact_ime_hide_keyboard">收起键盘</string>
 </resources>

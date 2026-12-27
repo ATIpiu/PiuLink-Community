@@ -300,7 +300,11 @@ pub(super) fn negotiate_with_permit<'a>(
         remote_os,
         host_name,
         exclusive_display: lease.exclusive,
-        key_map: (!key_map_spec.is_empty()).then_some(key_map_spec),
+        key_map: Some(if key_map_spec.is_empty() {
+            "none".to_owned()
+        } else {
+            key_map_spec
+        }),
     })
 }
 

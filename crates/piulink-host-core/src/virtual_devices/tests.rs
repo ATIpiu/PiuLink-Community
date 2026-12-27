@@ -204,7 +204,7 @@ fn provision_vdd_settings_prunes_bloated_resolution_table_to_safe_cap() {
         let w = 1000 + i * 16;
         let h = 600 + i * 10;
         resolutions.push_str(&format!(
-            "  <resolution><width>{w}</width><height>{h}</height><refresh_rate>60</refresh_rate></resolution>\n"
+            "  <resolution><!-- piulink-dynamic-custom --><width>{w}</width><height>{h}</height><refresh_rate>60</refresh_rate></resolution>\n"
         ));
     }
     let bloated = format!(
@@ -493,12 +493,13 @@ fn refresh_and_verify_vdd_mode_distinguishes_verified_vs_xml_only_vs_skipped() {
     let skipped = refresh_and_verify_vdd_mode_with(
         1720,
         1080,
+        Some(120),
         || Some(0),
         |c| {
             sent.push(c);
             Ok(())
         },
-        |_, _| true,
+        |_, _, _| true,
         3,
         std::time::Duration::ZERO,
     )
@@ -508,18 +509,19 @@ fn refresh_and_verify_vdd_mode_distinguishes_verified_vs_xml_only_vs_skipped() {
     assert_eq!(skipped.as_str(), "skipped_no_active_monitor");
     assert!(sent.is_empty());
 
-    // Mode appears on 2nd poll -> VerifiedInModeTable.
+    // Mode appears on 2nd poll -> VerifiedInModeTable (with fps threaded through).
     let mut polls = 0usize;
     let verified = refresh_and_verify_vdd_mode_with(
         1721,
         1081,
+        Some(120),
         || Some(1),
         |c| {
             sent.push(c);
             Ok(())
         },
-        |w, h| {
-            assert_eq!((w, h), (1720, 1080));
+        |w, h, hz| {
+            assert_eq!((w, h, hz), (1720, 1080, Some(120)));
             polls += 1;
             polls >= 2
         },
@@ -533,16 +535,34 @@ fn refresh_and_verify_vdd_mode_distinguishes_verified_vs_xml_only_vs_skipped() {
     assert_eq!(sent, vec![1]);
     assert_eq!(polls, 2);
 
+    // Same (w,h) at wrong Hz never verifies -> XmlUpdatedOnly.
+    let wrong_hz = refresh_and_verify_vdd_mode_with(
+        1720,
+        1080,
+        Some(120),
+        || Some(1),
+        |c| {
+            sent.push(c);
+            Ok(())
+        },
+        |w, h, hz| w == 1720 && h == 1080 && hz == Some(60),
+        3,
+        std::time::Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(wrong_hz, VddModeRefreshStatus::XmlUpdatedOnly);
+
     // Mode never appears in live table -> XmlUpdatedOnly.
     let xml_only = refresh_and_verify_vdd_mode_with(
         1720,
         1080,
+        None,
         || Some(2),
         |c| {
             sent.push(c);
             Ok(())
         },
-        |_, _| false,
+        |_, _, _| false,
         3,
         std::time::Duration::ZERO,
     )
@@ -550,7 +570,7 @@ fn refresh_and_verify_vdd_mode_distinguishes_verified_vs_xml_only_vs_skipped() {
     assert_eq!(xml_only, VddModeRefreshStatus::XmlUpdatedOnly);
     assert!(!xml_only.is_verified());
     assert_eq!(xml_only.as_str(), "xml_updated_only");
-    assert_eq!(sent, vec![1, 2]);
+    assert_eq!(sent, vec![1, 1, 2]);
 
     // XML verification helper confirms injected dynamic mode presence.
     let dir = temp_dir("vdd-verify-xml");
@@ -617,5 +637,70 @@ fn cached_vdd_verification_rejects_untrusted_directory_and_unsigned_devcon() {
 
     let pnputil = vdd::resolve_pnputil_path();
     assert!(pnputil.is_absolute(), "pnputil path must never be bare relative: {}", pnputil.display());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prune_evicts_dynamic_then_curated_and_preserves_unmarked_user_entries() {
+    let dir = temp_dir("vdd-prune-priority");
+    let xml_path = dir.join("vdd_settings.xml");
+
+    // 10 unmarked user entries + 3 curated + 2 dynamic = 15 entries (cap = 12).
+    // Pruning should remove the 2 dynamic entries first, then 1 curated entry,
+    // leaving all 10 unmarked user entries intact.
+    let mut resolutions = String::new();
+    for i in 0..10 {
+        let w = 1100 + i * 20;
+        let h = 700 + i * 10;
+        resolutions.push_str(&format!(
+            "  <resolution><width>{w}</width><height>{h}</height><refresh_rate>60</refresh_rate></resolution>\n"
+        ));
+    }
+    resolutions.push_str(
+        "  <resolution><width>1280</width><height>720</height><refresh_rate>60</refresh_rate></resolution>\n",
+    );
+    resolutions.push_str(
+        "  <resolution><width>1920</width><height>1080</height><refresh_rate>60</refresh_rate></resolution>\n",
+    );
+    resolutions.push_str(
+        "  <resolution><width>2560</width><height>1440</height><refresh_rate>60</refresh_rate></resolution>\n",
+    );
+    resolutions.push_str(
+        "  <resolution><!-- piulink-dynamic-custom --><width>1720</width><height>1080</height><refresh_rate>60</refresh_rate></resolution>\n",
+    );
+    resolutions.push_str(
+        "  <resolution><!-- piulink-dynamic-custom --><width>1820</width><height>1080</height><refresh_rate>60</refresh_rate></resolution>\n",
+    );
+    let xml = format!(
+        "<vdd_settings><monitors><count>1</count></monitors><global></global><resolutions>\n{resolutions}</resolutions></vdd_settings>"
+    );
+    fs::write(&xml_path, xml).unwrap();
+
+    // Calling ensure_vdd_resolution_in_xml with a new entry triggers pruning and stays <= 12.
+    assert!(ensure_vdd_resolution_in_xml(&xml_path, 3000, 2000, Some(60)).unwrap());
+    let after = fs::read_to_string(&xml_path).unwrap();
+    assert_eq!(after.matches("<resolution>").count(), 12);
+    assert!(!after.contains("piulink-dynamic-custom"));
+    assert!(after.contains("<width>1100</width>"));
+    assert!(after.contains("<width>3000</width>"));
+
+    // All-unmarked user entries above cap must NOT be silently deleted.
+    let mut user_only = String::new();
+    for i in 0..14 {
+        let w = 1020 + i * 20;
+        let h = 720 + i * 10;
+        user_only.push_str(&format!(
+            "  <resolution><width>{w}</width><height>{h}</height><refresh_rate>60</refresh_rate></resolution>\n"
+        ));
+    }
+    let user_xml = format!(
+        "<vdd_settings><monitors><count>1</count></monitors><global><g_refresh_rate>60</g_refresh_rate></global><resolutions>\n{user_only}</resolutions></vdd_settings>"
+    );
+    fs::write(&xml_path, user_xml).unwrap();
+    assert!(!ensure_vdd_resolution_in_xml(&xml_path, 3100, 2100, Some(60)).unwrap());
+    let preserved = fs::read_to_string(&xml_path).unwrap();
+    assert_eq!(preserved.matches("<resolution>").count(), 14);
+    assert!(!preserved.contains("<width>3100</width>"));
+
     let _ = fs::remove_dir_all(&dir);
 }

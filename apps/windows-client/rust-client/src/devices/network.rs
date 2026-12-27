@@ -93,24 +93,64 @@ pub(super) fn discover(cancelled: &AtomicBool) -> Result<Vec<Device>, String> {
 }
 
 fn local_host_uniqueid() -> Option<String> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    let path = std::path::PathBuf::from(base)
-        .join("PiuLink")
-        .join("RustHost")
-        .join("state.json");
-    let raw = std::fs::read_to_string(path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    val.get("root")
-        .and_then(|r| r.get("uniqueid"))
-        .and_then(serde_json::Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
+    let mut candidates = Vec::new();
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(
+            std::path::PathBuf::from(base)
+                .join("PiuLink")
+                .join("RustHost")
+                .join("state.json"),
+        );
+    }
+    if let Some(program_data) =
+        std::env::var_os("ProgramData").or_else(|| std::env::var_os("PROGRAMDATA"))
+    {
+        let pd = std::path::PathBuf::from(program_data);
+        candidates.push(pd.join("ATIPiu Labs").join("PiuLink Host").join("state.json"));
+        candidates.push(pd.join("PiuLink").join("RustHost").join("state.json"));
+    }
+    for path in candidates {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(uid) = val
+            .get("root")
+            .and_then(|r| r.get("uniqueid"))
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(uid);
+        }
+    }
+    None
 }
 
-pub(crate) fn is_self_host_address(raw_target: &str) -> bool {
-    if cfg!(test) || std::env::var("PIULINK_ALLOW_SELF_CONNECT").as_deref() == Ok("1") {
+pub(crate) fn self_connect_allowed() -> bool {
+    cfg!(test) || std::env::var("PIULINK_ALLOW_SELF_CONNECT").as_deref() == Ok("1")
+}
+
+fn matches_local_computer_name(host: &str) -> bool {
+    let Ok(local_name) = std::env::var("COMPUTERNAME") else {
+        return false;
+    };
+    let local_name = local_name.trim();
+    if local_name.is_empty() {
         return false;
     }
+    let stripped = match host.rsplit_once('.') {
+        Some((prefix, suffix)) if !prefix.is_empty() && suffix.eq_ignore_ascii_case("local") => {
+            prefix
+        }
+        _ => host,
+    };
+    host.eq_ignore_ascii_case(local_name) || stripped.eq_ignore_ascii_case(local_name)
+}
+
+pub(crate) fn matches_self_host_address(raw_target: &str) -> bool {
     let trimmed = raw_target.trim();
     if trimmed.is_empty()
         || trimmed.starts_with("http://")
@@ -130,7 +170,9 @@ pub(crate) fn is_self_host_address(raw_target: &str) -> bool {
         trimmed
     };
     let host_no_zone = host_part.split('%').next().unwrap_or(host_part);
-    if host_no_zone.eq_ignore_ascii_case("localhost") {
+    if host_no_zone.eq_ignore_ascii_case("localhost")
+        || matches_local_computer_name(host_no_zone)
+    {
         return true;
     }
     let Ok(ip) = host_no_zone.parse::<IpAddr>() else {
@@ -153,6 +195,13 @@ pub(crate) fn is_self_host_address(raw_target: &str) -> bool {
             .unwrap_or(false),
         IpAddr::V6(_) => false,
     }
+}
+
+pub(crate) fn is_self_host_address(raw_target: &str) -> bool {
+    if self_connect_allowed() {
+        return false;
+    }
+    matches_self_host_address(raw_target)
 }
 
 fn candidates(interfaces: &[Interface]) -> Vec<Ipv4Addr> {
@@ -355,7 +404,7 @@ fn parse_host_name(xml: &roxmltree::Document<'_>) -> Option<String> {
 }
 
 pub(super) fn is_self_host_invite(invite: &Invite<'_>) -> bool {
-    if cfg!(test) || std::env::var("PIULINK_ALLOW_SELF_CONNECT").as_deref() == Ok("1") {
+    if self_connect_allowed() {
         return false;
     }
     invite

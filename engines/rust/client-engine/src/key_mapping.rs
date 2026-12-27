@@ -112,6 +112,42 @@ pub fn format_spec(rules: &[KeyMappingRule]) -> String {
         .join(",")
 }
 
+/// Strictly parse a compact CLI/env spec (`162=91,91=162`, `0xA2=0x5B;0x5B=0xA2`, or `swap_ctrl_meta`),
+/// rejecting malformed tokens instead of silently dropping them.
+pub fn parse_key_mapping_spec_strict(spec: &str) -> Result<Vec<KeyMappingRule>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.eq_ignore_ascii_case("swap_ctrl_meta")
+        || trimmed.eq_ignore_ascii_case("swap-ctrl-meta")
+    {
+        return Ok(swap_ctrl_meta_rules().to_vec());
+    }
+    let mut rules = Vec::new();
+    for part in trimmed.split(|c| c == ',' || c == ';' || c == ' ') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let Some((lhs, rhs)) = p.split_once('=').or_else(|| p.split_once(':')) else {
+            return Err(format!("invalid key mapping rule '{p}': expected FROM=TO"));
+        };
+        let from = parse_vk_token(lhs)
+            .ok_or_else(|| format!("invalid source virtual key '{}' in '{p}'", lhs.trim()))?;
+        let to = parse_vk_token(rhs)
+            .ok_or_else(|| format!("invalid target virtual key '{}' in '{p}'", rhs.trim()))?;
+        if from == 0 || to == 0 {
+            return Err(format!("virtual key code must be 1..=255 in '{p}'"));
+        }
+        if from == to {
+            return Err(format!("self-mapping is not allowed in '{p}'"));
+        }
+        rules.push(KeyMappingRule { from, to });
+    }
+    Ok(rules)
+}
+
 /// Parse a compact CLI/env spec (`162=91,91=162` or `0xA2=0x5B;0x5B=0xA2` or `swap_ctrl_meta`).
 pub fn parse_spec(spec: &str) -> Vec<KeyMappingRule> {
     let trimmed = spec.trim();
@@ -431,5 +467,27 @@ mod tests {
         assert_eq!(parsed, rules);
         assert!(parsed.contains(&KeyMappingRule { from: VK_LCONTROL, to: VK_LWIN }));
         assert!(parsed.contains(&KeyMappingRule { from: VK_CAPITAL, to: 27 }));
+    }
+
+    #[test]
+    fn strict_spec_parser_rejects_malformed_tokens() {
+        assert_eq!(parse_key_mapping_spec_strict("").unwrap(), vec![]);
+        assert_eq!(
+            parse_key_mapping_spec_strict("162=91,0x5B:0xA2").unwrap(),
+            vec![
+                KeyMappingRule { from: 162, to: 91 },
+                KeyMappingRule { from: 0x5B, to: 0xA2 },
+            ]
+        );
+        assert_eq!(
+            parse_key_mapping_spec_strict("swap_ctrl_meta").unwrap(),
+            swap_ctrl_meta_rules().to_vec()
+        );
+        assert!(parse_key_mapping_spec_strict("65 = 66").is_err());
+        assert!(parse_key_mapping_spec_strict("65").is_err());
+        assert!(parse_key_mapping_spec_strict("0=66").is_err());
+        assert!(parse_key_mapping_spec_strict("65=65").is_err());
+        assert!(parse_key_mapping_spec_strict("999=66").is_err());
+        assert!(parse_key_mapping_spec_strict("65=66,bad").is_err());
     }
 }

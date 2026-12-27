@@ -304,7 +304,6 @@ pub fn discover_lan_hosts_with_port(custom_port: Option<u16>) -> Vec<DiscoveredH
                     }
                 }
                 let mut verified = false;
-                let mut first_candidate_ep: Option<String> = None;
                 'ip_loop: for ip in ips {
                     if ip.is_loopback()
                         || self_ips_clone.contains(&ip)
@@ -312,12 +311,6 @@ pub fn discover_lan_hosts_with_port(custom_port: Option<u16>) -> Vec<DiscoveredH
                         || matches!(ip, IpAddr::V4(v4) if is_clash_tun_ipv4(v4) || v4.is_link_local())
                     {
                         continue;
-                    }
-                    if first_candidate_ep.is_none() {
-                        first_candidate_ep = Some(match ip {
-                            IpAddr::V4(v4) => format!("{v4}:{srv_port}"),
-                            IpAddr::V6(v6) => format!("[{v6}]:{srv_port}"),
-                        });
                     }
                     for &port in &ports_to_try {
                         if let Some(info) = fetch_serverinfo(ip, port) {
@@ -331,23 +324,7 @@ pub fn discover_lan_hosts_with_port(custom_port: Option<u16>) -> Vec<DiscoveredH
                         }
                     }
                 }
-                if !verified {
-                    if let Some(ep) = first_candidate_ep {
-                        results.push((
-                            instance.clone(),
-                            ep,
-                            ServerInfo {
-                                hostname: instance.clone(),
-                                uniqueid: String::new(),
-                                https_port: None,
-                                external_port: Some(srv_port),
-                                companion_port: None,
-                                device_access: None,
-                                mac: None,
-                            },
-                        ));
-                    }
-                }
+                let _ = verified;
             }
             results
         }));

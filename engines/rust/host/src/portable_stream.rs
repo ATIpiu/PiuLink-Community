@@ -25,6 +25,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+const RTSP_DESCRIBE_SDP: &str = "a=x-ss-general.featureFlags:0\n\
+a=x-ss-general.encryptionSupported:7\n\
+a=x-ss-general.encryptionRequested:7\n\
+a=fmtp:97 surround-params=642014235\n\
+a=fmtp:97 surround-params=85301623457\n\
+sprop-parameter-sets=AAAAAU\n";
+
 struct Input {
     sink: Box<dyn InputSink>,
     keys: BTreeSet<u16>,
@@ -240,7 +247,7 @@ impl PortableStream {
             "OPTIONS" => 200,
             "DESCRIBE" => {
                 self.described = true;
-                response_body.push_str("a=x-ss-general.featureFlags:0\na=x-ss-general.encryptionSupported:7\na=x-ss-general.encryptionRequested:7\nsprop-parameter-sets=AAAAAU\n");
+                response_body.push_str(RTSP_DESCRIBE_SDP);
                 extra.push_str("Content-Type: application/sdp\r\n");
                 200
             }
@@ -674,6 +681,12 @@ mod audio_send_tests {
         assert_eq!(negotiated_audio_bitrate_bps(2), 128_000);
         assert_eq!(negotiated_audio_bitrate_bps(6), 256_000);
         assert_eq!(negotiated_audio_bitrate_bps(8), 384_000);
+    }
+
+    #[test]
+    fn rtsp_describe_sdp_uses_gamestream_surround_channel_order() {
+        assert!(RTSP_DESCRIBE_SDP.contains("a=fmtp:97 surround-params=642014235\n"));
+        assert!(RTSP_DESCRIBE_SDP.contains("a=fmtp:97 surround-params=85301623457\n"));
     }
 
     #[test]

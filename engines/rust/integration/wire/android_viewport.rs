@@ -175,6 +175,43 @@ impl Viewport {
         self.update();
     }
 
+    fn pinch_and_pan(&mut self, factor: f32, anchor_x: f32, anchor_y: f32, dx: f32, dy: f32) {
+        if self.width <= 0.0 || !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        if self.scale > 0.0
+            && factor > 0.0
+            && factor.is_finite()
+            && anchor_x.is_finite()
+            && anchor_y.is_finite()
+        {
+            let auto_keyboard =
+                self.keyboard && !self.keep_keyboard_zoom && !self.keyboard_manual_zoom;
+            let next = (self.scale * factor).clamp(1.0, MAX_ZOOM);
+            self.manual_x = anchor_x - (anchor_x - self.x) * next / self.scale;
+            self.manual_y = anchor_y - (anchor_y - self.y) * next / self.scale;
+            self.zoom = next;
+            if auto_keyboard {
+                self.keyboard_manual_zoom = true;
+            }
+            if self.zoom == 1.0 {
+                if self.keyboard && !self.keep_keyboard_zoom {
+                    self.manual_x = (self.left + self.right - self.width) / 2.0;
+                    self.manual_y = (self.top + self.bottom - self.height) / 2.0;
+                } else {
+                    self.manual_x = 0.0;
+                    self.manual_y = 0.0;
+                }
+                self.pointer_x = f32::NAN;
+            }
+        }
+        if self.zoom > 1.0 {
+            self.manual_x += dx;
+            self.manual_y += dy;
+        }
+        self.update();
+    }
+
     fn position(&mut self, nx: f32, ny: f32, caret: bool) {
         if caret != self.keyboard || self.width <= 0.0 {
             return;
@@ -397,7 +434,7 @@ pub unsafe extern "C" fn pl_android_viewport_update(
     let Some(values) = values.as_ref() else {
         return false;
     };
-    let [a, b, c, _, _, _] = *values;
+    let [a, b, c, d, e, _] = *values;
     let viewport = &mut *viewport;
     match operation {
         1 => viewport.layout(*values, flag),
@@ -417,6 +454,7 @@ pub unsafe extern "C" fn pl_android_viewport_update(
             viewport.keep_keyboard_zoom = flag;
             viewport.update();
         }
+        8 => viewport.pinch_and_pan(a, b, c, d, e),
         _ => return false,
     }
     true

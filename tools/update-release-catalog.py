@@ -190,6 +190,18 @@ def main(
                         and old.get("mapSha256")
                         and tuple(map(int, old["version"].split("."))) >= tuple(map(int, version.split(".")))
                     ):
+                        old_ver = tuple(map(int, old["version"].split(".")))
+                        new_ver = tuple(map(int, version.split(".")))
+                        incoming_digest = (asset.get("digest") or "").strip().lower()
+                        incoming_sha = incoming_digest.removeprefix("sha256:")
+                        existing_sha = (old.get("sha256") or "").strip().lower()
+                        if old_ver == new_ver and incoming_sha and existing_sha and incoming_sha != existing_sha:
+                            raise ValueError(
+                                f"Channel '{channel}' already has version {old['version']} indexed with "
+                                f"sha256 {existing_sha}, but release asset '{name}' in {tag} has "
+                                f"sha256 {incoming_sha}. Release tags are immutable; bump the version number "
+                                f"and publish a new release tag instead."
+                            )
                         break
                     if not 0 < asset["size"] <= 1 << 30:
                         raise ValueError("Unexpected asset size")

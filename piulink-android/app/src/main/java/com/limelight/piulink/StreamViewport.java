@@ -16,6 +16,7 @@ public final class StreamViewport {
     private static final int CAPTURE_CHANGED = 5;
     private static final int PAN = 6;
     private static final int SET_KEEP_KEYBOARD_ZOOM = 7;
+    private static final int PINCH_AND_PAN = 8;
 
     private static final int NATIVE_SIZE = probeNativeSize();
 
@@ -169,6 +170,38 @@ public final class StreamViewport {
         float baseY = (keyboard && keepKeyboardZoom) ? y : manualY;
         manualX = boundFree(baseX + dx, width * zoom, left, right);
         manualY = boundFree(baseY + dy, height * zoom, top, bottom);
+        updateFallback();
+    }
+
+    public void pinchAndPan(float factor, float anchorX, float anchorY, float dx, float dy) {
+        if (zoomLocked) return;
+        if (state != null) {
+            step(PINCH_AND_PAN, factor, anchorX, anchorY, dx, dy, 0, false);
+            return;
+        }
+        if (width <= 0 || !Float.isFinite(dx) || !Float.isFinite(dy)) return;
+        if (scale > 0 && factor > 0 && Float.isFinite(factor)
+                && Float.isFinite(anchorX) && Float.isFinite(anchorY)) {
+            boolean autoKeyboard = keyboard && !keepKeyboardZoom && !keyboardManualZoom;
+            float next = Math.max(1f, Math.min(MAX_ZOOM, scale * factor));
+            manualX = anchorX - (anchorX - x) * next / scale;
+            manualY = anchorY - (anchorY - y) * next / scale;
+            zoom = next;
+            if (autoKeyboard) keyboardManualZoom = true;
+            if (zoom == 1f) {
+                if (keyboard && !keepKeyboardZoom) {
+                    manualX = (left + right - width) / 2f;
+                    manualY = (top + bottom - height) / 2f;
+                } else {
+                    manualX = manualY = 0;
+                }
+                pointerX = Float.NaN;
+            }
+        }
+        if (zoom > 1f) {
+            manualX += dx;
+            manualY += dy;
+        }
         updateFallback();
     }
 

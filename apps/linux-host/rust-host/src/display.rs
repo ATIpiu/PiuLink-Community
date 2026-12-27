@@ -45,6 +45,10 @@ pub struct LinuxDisplay {
     pub refresh_rate: u32,
     pub bounds: DisplayBounds,
     #[serde(default)]
+    pub scale_percent: Option<u32>,
+    #[serde(default)]
+    pub transform: Option<u32>,
+    #[serde(default)]
     pub modes: Vec<DisplayMode>,
 }
 
@@ -80,7 +84,7 @@ impl LinuxDisplay {
             width: Some(self.width),
             height: Some(self.height),
             refresh_rate: Some(self.refresh_rate),
-            scale_percent: None,
+            scale_percent: self.scale_percent,
             scale_options: Vec::new(),
             modes,
             is_selected,
@@ -200,6 +204,8 @@ pub fn parse_xrandr_query(query: &str, headless: bool) -> Vec<LinuxDisplay> {
                             width,
                             height,
                         },
+                        scale_percent: None,
+                        transform: None,
                         modes: Vec::new(),
                     });
                     continue;
@@ -443,6 +449,8 @@ pub fn parse_niri_outputs_json(raw: &str, focused_output: Option<&str>) -> Resul
                 width: logical.width,
                 height: logical.height,
             },
+            scale_percent: None,
+            transform: None,
             modes,
         });
         active_idx += 1;
@@ -544,7 +552,7 @@ pub fn plan_display_selection(
             }
         }
         DisplayBackend::Mutter => {
-            let selected: Vec<LinuxDisplay> = displays
+            let mut selected: Vec<LinuxDisplay> = displays
                 .iter()
                 .filter(|d| !req.exclusive || d.connector == target.connector)
                 .map(|d| {
@@ -562,6 +570,7 @@ pub fn plan_display_selection(
                     clone
                 })
                 .collect();
+            reflow_mutter_sibling_x(&mut selected);
             if let Some(plan) = plan_mutter_apply_command(None, &selected) {
                 plans.push(plan);
             }
@@ -735,6 +744,82 @@ fn resolve_session_dbus_address() -> Option<String> {
     None
 }
 
+/// Returns the slice strictly within the current Mutter GVariant mode tuple
+/// starting right after `('mode_id'` (paren depth 1).
+fn mode_tuple_tail(chunk: &str, mpos: usize) -> &str {
+    let mut depth: i32 = 1;
+    let mut in_quote = false;
+    let mut end = chunk.len();
+    for (off, ch) in chunk[mpos..].char_indices() {
+        match ch {
+            '\'' => in_quote = !in_quote,
+            '(' if !in_quote => depth += 1,
+            ')' if !in_quote => {
+                depth -= 1;
+                if depth == 0 {
+                    end = mpos + off + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    &chunk[mpos..end]
+}
+
+fn mutter_effective_dim(dim: u32, scale_percent: Option<u32>) -> i32 {
+    scale_percent
+        .filter(|&s| (50..=400).contains(&s))
+        .map(|s| ((f64::from(dim) * 100.0) / f64::from(s)).round() as i32)
+        .unwrap_or(dim as i32)
+        .max(1)
+}
+
+fn reflow_mutter_sibling_x(displays: &mut [LinuxDisplay]) {
+    if displays.len() <= 1 {
+        return;
+    }
+    let mut order: Vec<usize> = (0..displays.len()).collect();
+    order.sort_by_key(|&i| (displays[i].bounds.x, displays[i].bounds.y, i));
+    let mut placed: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(displays.len());
+    for idx in order {
+        let d = &mut displays[idx];
+        let eff_w = mutter_effective_dim(d.width, d.scale_percent);
+        let eff_h = mutter_effective_dim(d.height, d.scale_percent);
+        for _ in 0..=placed.len() {
+            let mut moved = false;
+            for &(px, px_end, py, py_end) in &placed {
+                let dx = d.bounds.x;
+                let dx_end = dx.saturating_add(eff_w);
+                let dy = d.bounds.y;
+                let dy_end = dy.saturating_add(eff_h);
+                if dx < px_end && px < dx_end && dy < py_end && py < dy_end {
+                    let x_overlap = dx_end.min(px_end) - dx.max(px);
+                    let y_overlap = dy_end.min(py_end) - dy.max(py);
+                    if x_overlap > y_overlap {
+                        if d.bounds.y < py_end {
+                            d.bounds.y = py_end;
+                            moved = true;
+                        }
+                    } else if d.bounds.x < px_end {
+                        d.bounds.x = px_end;
+                        moved = true;
+                    }
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        placed.push((
+            d.bounds.x,
+            d.bounds.x.saturating_add(eff_w),
+            d.bounds.y,
+            d.bounds.y.saturating_add(eff_h),
+        ));
+    }
+}
+
 /// Parses monitor connector + current mode from `org.gnome.Mutter.DisplayConfig.GetCurrentState`
 /// GVariant text output.
 pub fn parse_mutter_display_state(raw: &str) -> Vec<LinuxDisplay> {
@@ -797,11 +882,7 @@ pub fn parse_mutter_display_state(raw: &str) -> Vec<LinuxDisplay> {
                         if !modes.contains(&m) {
                             modes.push(m);
                         }
-                        let mut after_end = chunk.len().min(mpos + 220);
-                        while after_end > mpos && !chunk.is_char_boundary(after_end) {
-                            after_end -= 1;
-                        }
-                        let after = &chunk[mpos..after_end];
+                        let after = mode_tuple_tail(chunk, mpos);
                         if after.contains("'is-current': <true>") {
                             cur_w = w;
                             cur_h = h;
@@ -841,11 +922,78 @@ pub fn parse_mutter_display_state(raw: &str) -> Vec<LinuxDisplay> {
                     width: cur_w,
                     height: cur_h,
                 },
+                scale_percent: None,
+                transform: None,
                 modes,
             });
             next_x += cur_w as i32;
         }
     }
+
+    // Apply logical monitor layout metadata (x, y, scale, transform, primary) when present.
+    let mut lm_pos = 0usize;
+    let mut primary_conn: Option<String> = None;
+    while let Some(rel) = raw[lm_pos..].find("[('") {
+        let conn_start = lm_pos + rel + 3;
+        let Some(conn_end_rel) = raw[conn_start..].find('\'') else {
+            break;
+        };
+        let conn = raw[conn_start..conn_start + conn_end_rel].trim();
+        let header_slice = &raw[..lm_pos + rel];
+        if let Some(tuple_open) = header_slice.rfind('(') {
+            let fields_str = header_slice[tuple_open + 1..].trim_end_matches(|c: char| c == ',' || c == ' ');
+            let fields: Vec<&str> = fields_str.split(',').map(str::trim).collect();
+            if fields.len() >= 5 {
+                let lx = fields[0].strip_prefix("int32").unwrap_or(fields[0]).trim().parse::<i32>().ok();
+                let ly = fields[1].strip_prefix("int32").unwrap_or(fields[1]).trim().parse::<i32>().ok();
+                let lscale = fields[2]
+                    .strip_prefix("double")
+                    .unwrap_or(fields[2])
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|s| (s * 100.0).round().clamp(50.0, 400.0) as u32);
+                let ltransform = fields[3]
+                    .strip_prefix("uint32")
+                    .unwrap_or(fields[3])
+                    .trim()
+                    .parse::<u32>()
+                    .ok();
+                let lprimary = match fields[4].trim() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                };
+                if let Some(d) = displays.iter_mut().find(|d| d.connector == conn) {
+                    if let Some(x) = lx {
+                        d.bounds.x = x;
+                    }
+                    if let Some(y) = ly {
+                        d.bounds.y = y;
+                    }
+                    if lscale.is_some() {
+                        d.scale_percent = lscale;
+                    }
+                    if ltransform.is_some() {
+                        d.transform = ltransform;
+                    }
+                    if let Some(p) = lprimary {
+                        d.is_primary = p;
+                        if p {
+                            primary_conn = Some(conn.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        lm_pos = conn_start + conn_end_rel + 1;
+    }
+    if let Some(ref primary) = primary_conn {
+        for d in &mut displays {
+            d.is_primary = d.connector == *primary;
+        }
+    }
+
     displays
 }
 
@@ -923,11 +1071,7 @@ fn parse_mutter_live_modes(raw: &str) -> BTreeMap<String, Vec<MutterLiveMode>> {
                             .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.')
                             .parse::<f64>()
                             .unwrap_or(60.0);
-                        let mut after_end = chunk.len().min(mpos + 220);
-                        while after_end > mpos && !chunk.is_char_boundary(after_end) {
-                            after_end -= 1;
-                        }
-                        let is_current = chunk[mpos..after_end].contains("'is-current': <true>");
+                        let is_current = mode_tuple_tail(chunk, mpos).contains("'is-current': <true>");
                         modes.push(MutterLiveMode {
                             id: mode_id.to_string(),
                             width: w,
@@ -974,11 +1118,24 @@ fn resolve_mutter_mode_id<'a>(
     if let Some((m, _)) = best {
         return Some(m.id.as_str());
     }
-    modes
+    if let Some(current) = modes
         .iter()
         .find(|m| m.width == width && m.height == height && m.is_current)
-        .or_else(|| modes.iter().find(|m| m.width == width && m.height == height))
-        .map(|m| m.id.as_str())
+    {
+        eprintln!(
+            "[piulink-linux-display] Mutter mode '{requested_mode_id}' not matched within 1.5Hz; falling back to current mode '{}' (effective_fps={:.3}, reason=no_close_fps_match)",
+            current.id, current.fps
+        );
+        return Some(current.id.as_str());
+    }
+    if let Some(first) = modes.iter().find(|m| m.width == width && m.height == height) {
+        eprintln!(
+            "[piulink-linux-display] Mutter mode '{requested_mode_id}' not matched within 1.5Hz; falling back to first matching resolution mode '{}' (effective_fps={:.3}, reason=resolution_only_fallback)",
+            first.id, first.fps
+        );
+        return Some(first.id.as_str());
+    }
+    None
 }
 
 fn rewrite_mutter_logical_monitors_modes(
@@ -1067,10 +1224,23 @@ fn format_mutter_logical_monitors(displays: &[LinuxDisplay]) -> String {
         let is_primary = d.is_primary || (idx == 0 && !displays.iter().any(|x| x.is_primary));
         let mode_id = format!("{}x{}@{}.000", d.width, d.height, d.refresh_rate.max(30));
         let connector = d.connector.replace('\'', "");
+        let scale = d
+            .scale_percent
+            .filter(|&s| (50..=400).contains(&s))
+            .map(|s| f64::from(s) / 100.0)
+            .unwrap_or(1.0);
+        let scale_str = if (scale - 1.0).abs() < 0.001 {
+            "1.0".to_string()
+        } else {
+            format!("{scale:.2}")
+        };
+        let transform = d.transform.unwrap_or(0);
         entries.push(format!(
-            "({}, {}, 1.0, uint32 0, {}, [('{}', '{}', {{}})])",
+            "({}, {}, {}, uint32 {}, {}, [('{}', '{}', {{}})])",
             d.bounds.x,
             d.bounds.y,
+            scale_str,
+            transform,
             if is_primary { "true" } else { "false" },
             connector,
             mode_id
@@ -1254,6 +1424,8 @@ pub fn detect_drm_virtual_displays() -> Vec<LinuxDisplay> {
                 width: chosen_mode.width,
                 height: chosen_mode.height,
             },
+            scale_percent: None,
+            transform: None,
             modes,
         });
     }
@@ -1351,9 +1523,17 @@ pub fn virtual_display_status() -> VirtualDisplayStatus {
     let displays = detect_drm_virtual_displays();
     let active = !displays.is_empty();
     let pref = load_virtual_display_pref();
-    let message = if active {
+    let message = if active && module_loaded {
         format!(
             "Linux 内核虚拟屏 (VKMS) 已就绪：{} 块虚拟屏运行中（目标 {}×{} @ {}Hz）",
+            displays.len(),
+            pref.width,
+            pref.height,
+            pref.fps
+        )
+    } else if active {
+        format!(
+            "检测到 {} 块通用 DRM 虚拟屏连接器运行中（目标 {}×{} @ {}Hz，vkms 模块未加载）",
             displays.len(),
             pref.width,
             pref.height,
@@ -1490,9 +1670,12 @@ pub fn plan_virtual_display_mode_commands(
                         width,
                         height,
                     },
+                    scale_percent: None,
+                    transform: None,
                     modes: vec![DisplayMode { width, height, fps }],
                 });
             }
+            reflow_mutter_sibling_x(&mut updated);
             plan_mutter_apply_command(None, &updated)
                 .into_iter()
                 .collect()
@@ -1605,6 +1788,8 @@ pub fn fallback_virtual_display() -> LinuxDisplay {
             width: 1920,
             height: 1080,
         },
+        scale_percent: None,
+        transform: None,
         modes: vec![
             DisplayMode {
                 width: 1920,
@@ -2174,6 +2359,8 @@ mod tests {
                 width: 1920,
                 height: 1080,
             },
+            scale_percent: None,
+            transform: None,
             modes: vec![DisplayMode {
                 width: 1920,
                 height: 1080,
@@ -2299,6 +2486,97 @@ mod tests {
             resolved.iter().any(|a| a.contains("'1920x1080@59.999'")),
             "expected live fractional mode id in {resolved:?}"
         );
+    }
+
+    #[test]
+    fn reflow_mutter_sibling_x_preserves_vertically_stacked_monitors() {
+        let mut top = sample_display("DP-1", DisplayBackend::Mutter, false);
+        top.bounds = DisplayBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mut bottom = sample_display("HDMI-1", DisplayBackend::Mutter, false);
+        bottom.is_primary = false;
+        bottom.bounds = DisplayBounds {
+            x: 0,
+            y: 1080,
+            width: 1920,
+            height: 1080,
+        };
+        let mut displays = vec![top, bottom];
+        reflow_mutter_sibling_x(&mut displays);
+        assert_eq!(displays[0].bounds.x, 0);
+        assert_eq!(displays[0].bounds.y, 0);
+        assert_eq!(displays[1].bounds.x, 0);
+        assert_eq!(displays[1].bounds.y, 1080);
+    }
+
+    #[test]
+    fn reflow_mutter_sibling_x_pushes_vertically_overlapping_monitors_downward() {
+        let mut top = sample_display("DP-1", DisplayBackend::Mutter, false);
+        top.width = 1920;
+        top.height = 1440;
+        top.bounds = DisplayBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1440,
+        };
+        let mut bottom = sample_display("HDMI-1", DisplayBackend::Mutter, false);
+        bottom.is_primary = false;
+        bottom.width = 1920;
+        bottom.height = 1080;
+        bottom.bounds = DisplayBounds {
+            x: 0,
+            y: 1080,
+            width: 1920,
+            height: 1080,
+        };
+        let mut displays = vec![top, bottom];
+        reflow_mutter_sibling_x(&mut displays);
+        assert_eq!(displays[0].bounds.x, 0);
+        assert_eq!(displays[0].bounds.y, 0);
+        assert_eq!(displays[1].bounds.x, 0);
+        assert_eq!(displays[1].bounds.y, 1440);
+    }
+
+    #[test]
+    fn reflow_mutter_sibling_x_pushes_horizontally_overlapping_monitors_apart() {
+        let mut left = sample_display("DP-1", DisplayBackend::Mutter, false);
+        left.bounds = DisplayBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mut right = sample_display("HDMI-1", DisplayBackend::Mutter, false);
+        right.is_primary = false;
+        right.bounds = DisplayBounds {
+            x: 1000,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mut displays = vec![left, right];
+        reflow_mutter_sibling_x(&mut displays);
+        assert_eq!(displays[0].bounds.x, 0);
+        assert_eq!(displays[1].bounds.x, 1920);
+    }
+
+    #[test]
+    fn parse_mutter_display_state_clears_default_primary_when_logical_primary_differs() {
+        let raw = "(uint32 5, [\
+            (('DP-1', 'DEL', 'Dell', '1'), [('1920x1080@60.000', 1920, 1080, 60.0, 1.0, [1.0], {'is-current': <true>})], {}),\
+            (('HDMI-1', 'DEL', 'Dell', '2'), [('1920x1080@60.000', 1920, 1080, 60.0, 1.0, [1.0], {'is-current': <true>})], {})\
+        ], [\
+            (1920, 0, 1.0, uint32 0, true, [('HDMI-1', 'DEL', 'Dell', '2')], {})\
+        ], {})";
+        let displays = parse_mutter_display_state(raw);
+        assert_eq!(displays.len(), 2);
+        assert!(!displays[0].is_primary, "DP-1 should not remain primary");
+        assert!(displays[1].is_primary, "HDMI-1 should be the sole primary");
     }
 
     #[test]

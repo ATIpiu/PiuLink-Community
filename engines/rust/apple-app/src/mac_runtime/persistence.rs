@@ -943,12 +943,18 @@ fn apply_stream_settings_json(stream: &mut StreamSettingsState, ss: &Map<String,
         for item in arr {
             let from = item
                 .get("from")
-                .and_then(Value::as_u64)
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                })
                 .and_then(|n| u8::try_from(n).ok())
                 .unwrap_or(0);
             let to = item
                 .get("to")
-                .and_then(Value::as_u64)
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                })
                 .and_then(|n| u8::try_from(n).ok())
                 .unwrap_or(0);
             if from != 0 && to != 0 && from != to {

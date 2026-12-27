@@ -2565,18 +2565,26 @@ index 7cf6e8e..93188cd 100644
      if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
          Log(LOG_E, @"Failed to initialize audio subsystem: %s\n", SDL_GetError());
          return -1;
-@@ -248,8 +251,27 @@ static void startAudioOutput(void) {
+@@ -248,8 +251,34 @@ static void startAudioOutput(void) {
      PLSetPictureInPictureAudioPaused(NO);
  #endif
-     SDL_PauseAudioDevice(audioDevice, 0);
+-    SDL_PauseAudioDevice(audioDevice, 0);
 -    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback
 -        withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
 +    AVAudioSession *session = [AVAudioSession sharedInstance];
++    NSError *audioErr = nil;
 +    if (![[session category] isEqualToString:AVAudioSessionCategoryPlayAndRecord]) {
-+        [session setCategory:AVAudioSessionCategoryPlayback
-+                 withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
++        if (![session setCategory:AVAudioSessionCategoryPlayback
++                      withOptions:AVAudioSessionCategoryOptionMixWithOthers
++                            error:&audioErr] && audioErr) {
++            Log(LOG_W, @"Failed to configure AVAudioSession category: %@\n", audioErr);
++        }
 +    }
-+    [session setActive:YES error:nil];
++    audioErr = nil;
++    if (![session setActive:YES error:&audioErr] && audioErr) {
++        Log(LOG_W, @"Failed to activate AVAudioSession: %@\n", audioErr);
++    }
++    SDL_PauseAudioDevice(audioDevice, 0);
 +    if (!audioInterruptionObserver) {
 +        audioInterruptionObserver = [[NSNotificationCenter defaultCenter]
 +            addObserverForName:AVAudioSessionInterruptionNotification
@@ -2595,7 +2603,7 @@ index 7cf6e8e..93188cd 100644
  }
  
  int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, void* context, int flags)
-@@ -286,6 +308,11 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
+@@ -286,6 +315,11 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
  
  void ArCleanup(void)
  {
@@ -2607,7 +2615,7 @@ index 7cf6e8e..93188cd 100644
      if (opusDecoder != NULL) {
          opus_multistream_decoder_destroy(opusDecoder);
          opusDecoder = NULL;
-@@ -362,10 +389,9 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
+@@ -362,10 +396,9 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
      if (atomic_load(&pictureInPictureAudioPaused)) return;
  #endif
      if (decodeLen > 0) {
@@ -2621,7 +2629,7 @@ index 7cf6e8e..93188cd 100644
          }
          
          if (SDL_QueueAudio(audioDevice,
-@@ -545,13 +571,21 @@ -(id) initWithConfig:(StreamConfiguration*)config renderer:(VideoDecoderRenderer
+@@ -545,13 +578,21 @@ -(id) initWithConfig:(StreamConfiguration*)config renderer:(VideoDecoderRenderer
      _streamConfig.bitrate = config.bitRate;
      _streamConfig.supportedVideoFormats = config.supportedVideoFormats;
      _streamConfig.audioConfiguration = config.audioConfiguration;

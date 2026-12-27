@@ -463,6 +463,13 @@ impl Window {
                 self.update_displays(displays);
                 format!("主机报告 {} 块显示器。", self.displays.len())
             }
+            Ok(Reply::RemoteUnlock(status)) => match status.as_str() {
+                "started" => "已发送解锁指令，正在解锁远程桌面…".into(),
+                "already_unlocked" => "远程桌面当前未锁屏。".into(),
+                "cooldown" => "操作过于频繁，请 10 秒后重试。".into(),
+                "unavailable" => "当前主机会话暂不支持远程解锁。".into(),
+                _ => "已发送解锁指令。".into(),
+            },
             Ok(Reply::StreamClosed | Reply::StreamReadyToReconfigure(_)) => "已断开串流。".into(),
             Ok(Reply::StreamInterrupted(_)) => "远端串流已中断。".into(),
             Ok(Reply::StreamRouteUnavailable(reason)) => reason,

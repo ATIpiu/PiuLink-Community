@@ -201,6 +201,9 @@ pub(super) fn App() -> Element {
                         let was_settings = current_modal == ModalKind::Settings;
                         {
                             let mut st = state.write();
+                            if matches!(current_modal, ModalKind::NewConnection | ModalKind::Discovered) && st.busy {
+                                st.cancel_active_work();
+                            }
                             if matches!(
                                 st.modal,
                                 ModalKind::Settings
@@ -359,6 +362,7 @@ pub(super) fn App() -> Element {
                                     class: "{check_btn_class}",
                                     "data-act": "nav-check",
                                     "aria-label": "设备自查",
+                                    title: "设备自查",
                                     onclick: move |_| {
                                         let tx = {
                                             let mut st = state.write();

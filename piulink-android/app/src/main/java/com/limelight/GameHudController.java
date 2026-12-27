@@ -70,7 +70,7 @@ final class GameHudController {
         if (visible) {
             refreshRustHudNow(false);
             startTicker();
-            if (game.performanceOverlayView.hasRows()) {
+            if (game.performanceOverlayView.hasRows() && !game.isHidingOverlays && !game.streamMenuOpen) {
                 game.performanceOverlayView.setVisibility(View.VISIBLE);
                 game.updatePerformanceOverlayGeometry();
             }
@@ -120,7 +120,7 @@ final class GameHudController {
         if (formatted != null && !formatted.isEmpty()
                 && !game.performanceOverlayView.hasStructuredRows()) {
             game.performanceOverlayView.setText(formatted);
-            if (!game.isHidingOverlays && game.performanceOverlayView.hasRows()) {
+            if (!game.isHidingOverlays && !game.streamMenuOpen && game.performanceOverlayView.hasRows()) {
                 game.performanceOverlayView.setVisibility(View.VISIBLE);
                 game.updatePerformanceOverlayGeometry();
             }

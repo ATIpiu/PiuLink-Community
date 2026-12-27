@@ -644,7 +644,7 @@ pub(super) fn spawn_set_local_file_inbox(
 pub(super) fn spawn_refresh_host_all(mut state: Signal<MatteUiState>) {
     let (exe, tx) = {
         let mut s = state.write();
-        if s.local_host_busy {
+        if !s.local_host.installed || s.local_host_busy {
             return;
         }
         s.local_host_busy = true;

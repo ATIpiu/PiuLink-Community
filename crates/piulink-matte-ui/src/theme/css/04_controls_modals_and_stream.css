@@ -284,6 +284,9 @@
   position: absolute;
   z-index: 40;
   min-width: 215px;
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  scrollbar-width: thin;
   padding: 6px;
   border: 1px solid var(--piu-glass-edge);
   border-radius: var(--piu-radius-menu);

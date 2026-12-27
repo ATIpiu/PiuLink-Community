@@ -1,10 +1,10 @@
-//! Pure-Rust Win32 Clipboard integration (`CF_UNICODETEXT`).
+//! Cross-platform clipboard integration (Win32 `CF_UNICODETEXT` and Linux Wayland/X11).
 
 use anyhow::{bail, Result};
 
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 
-/// Sets the Windows system clipboard text (`CF_UNICODETEXT`).
+/// Sets the system clipboard text.
 pub fn set_clipboard_text(text: &str) -> Result<()> {
     if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
         bail!("Clipboard payload exceeds maximum allowed size.");
@@ -13,20 +13,28 @@ pub fn set_clipboard_text(text: &str) -> Result<()> {
     {
         set_windows_clipboard_text(text)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        set_linux_clipboard_text(text)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = text;
         bail!("Clipboard write is unsupported on this platform.");
     }
 }
 
-/// Reads the current Windows system clipboard text (`CF_UNICODETEXT`) if present.
+/// Reads the current system clipboard text if present.
 pub fn get_clipboard_text() -> Result<Option<String>> {
     #[cfg(windows)]
     {
         get_windows_clipboard_text()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        get_linux_clipboard_text()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         bail!("Clipboard read is unsupported on this platform.")
     }
@@ -166,6 +174,290 @@ fn get_windows_clipboard_text() -> Result<Option<String>> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxClipboardBackend {
+    WlClipboard,
+    Xclip,
+    Xsel,
+    None,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_clipboard_backend(
+    is_wayland: bool,
+    has_x11: bool,
+    has_wl_clipboard: bool,
+    has_xclip: bool,
+    has_xsel: bool,
+) -> LinuxClipboardBackend {
+    if is_wayland {
+        return if has_wl_clipboard {
+            LinuxClipboardBackend::WlClipboard
+        } else {
+            LinuxClipboardBackend::None
+        };
+    }
+    if has_x11 && has_xclip {
+        return LinuxClipboardBackend::Xclip;
+    }
+    if has_x11 && has_xsel {
+        return LinuxClipboardBackend::Xsel;
+    }
+    LinuxClipboardBackend::None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn normalize_wl_paste_bytes(raw: &[u8], used_no_newline: bool) -> &[u8] {
+    if used_no_newline {
+        raw
+    } else {
+        raw.strip_suffix(b"\n").unwrap_or(raw)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn truncate_utf8_bytes(bytes: &[u8], max_bytes: usize) -> String {
+    if bytes.len() <= max_bytes {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let slice = &bytes[..max_bytes];
+    match std::str::from_utf8(slice) {
+        Ok(valid) => valid.to_owned(),
+        Err(err) => {
+            if err.error_len().is_none() {
+                String::from_utf8_lossy(&slice[..err.valid_up_to()]).into_owned()
+            } else {
+                let mut end = slice.len();
+                while end > 0 && (slice[end - 1] & 0xC0) == 0x80 {
+                    end -= 1;
+                }
+                if end > 0 {
+                    let lead = slice[end - 1];
+                    let expected_len = if lead & 0x80 == 0 {
+                        1
+                    } else if lead & 0xE0 == 0xC0 {
+                        2
+                    } else if lead & 0xF0 == 0xE0 {
+                        3
+                    } else if lead & 0xF8 == 0xF0 {
+                        4
+                    } else {
+                        1
+                    };
+                    if slice.len() - (end - 1) < expected_len {
+                        end -= 1;
+                    } else {
+                        end = slice.len();
+                    }
+                }
+                String::from_utf8_lossy(&slice[..end]).into_owned()
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn which_exists(bin: &str) -> bool {
+    std::process::Command::new("sh")
+        .args(["-c", &format!("command -v {bin} >/dev/null 2>&1")])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_clipboard_backend() -> (LinuxClipboardBackend, bool, bool) {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_wl = which_exists("wl-copy") && which_exists("wl-paste");
+    let has_xclip = which_exists("xclip");
+    let has_xsel = which_exists("xsel");
+    let backend = resolve_linux_clipboard_backend(is_wayland, has_x11, has_wl, has_xclip, has_xsel);
+    (backend, is_wayland, has_x11)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_clipboard_missing_backend_message(is_wayland: bool, has_x11: bool, op: &str) -> String {
+    if is_wayland {
+        "Wayland session detected without wl-clipboard (wl-copy/wl-paste); install it with: sudo apt install wl-clipboard"
+            .to_string()
+    } else if has_x11 {
+        "X11 session detected without xclip or xsel; install it with: sudo apt install xclip"
+            .to_string()
+    } else {
+        format!("No graphical Wayland/X11 display session detected for clipboard {op}")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_linux_clipboard_text(text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let (backend, is_wayland, has_x11) = detect_linux_clipboard_backend();
+    match backend {
+        LinuxClipboardBackend::WlClipboard => {
+            if text.is_empty() {
+                let exit = Command::new("wl-copy")
+                    .arg("--clear")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()?;
+                if !exit.success() {
+                    bail!("wl-copy --clear exited with {exit}");
+                }
+                return Ok(());
+            }
+            let mut child = Command::new("wl-copy")
+                .args(["--type", "text/plain;charset=utf-8"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(text.as_bytes())?;
+            }
+            let exit = child.wait()?;
+            if !exit.success() {
+                bail!("wl-copy exited with {exit}");
+            }
+            Ok(())
+        }
+        LinuxClipboardBackend::Xclip | LinuxClipboardBackend::Xsel => {
+            let (program, args): (&str, &[&str]) = if backend == LinuxClipboardBackend::Xclip {
+                ("xclip", &["-selection", "clipboard", "-i"])
+            } else {
+                ("xsel", &["--clipboard", "--input"])
+            };
+            let mut child = Command::new(program)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(text.as_bytes())?;
+            }
+            let exit = child.wait()?;
+            if !exit.success() {
+                bail!("{program} exited with {exit}");
+            }
+            Ok(())
+        }
+        LinuxClipboardBackend::None => {
+            bail!(
+                "{}",
+                linux_clipboard_missing_backend_message(is_wayland, has_x11, "write")
+            );
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_wl_paste_empty_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("nothing is copied") || lower.contains("no selection")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_wl_paste_no_suitable_type_stderr(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("no suitable type")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_xclip_empty_or_missing_target_stderr(stderr: &str) -> bool {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("target") && lower.contains("not available")
+}
+
+#[cfg(target_os = "linux")]
+fn get_linux_clipboard_text() -> Result<Option<String>> {
+    use std::process::{Command, Stdio};
+
+    let (backend, is_wayland, has_x11) = detect_linux_clipboard_backend();
+    match backend {
+        LinuxClipboardBackend::WlClipboard => {
+            let attempts: &[(&[&str], bool)] = &[
+                (&["--no-newline", "--type", "text/plain;charset=utf-8"], true),
+                (&["--no-newline", "--type", "text/plain"], true),
+                (&["--type", "text/plain;charset=utf-8"], false),
+                (&["--type", "text/plain"], false),
+            ];
+            let mut last_err = String::new();
+            let mut saw_no_suitable_type = false;
+            for (args, used_no_newline) in attempts {
+                let out = Command::new("wl-paste")
+                    .args(*args)
+                    .stdin(Stdio::null())
+                    .output()?;
+                if out.status.success() {
+                    let normalized = normalize_wl_paste_bytes(&out.stdout, *used_no_newline);
+                    return Ok(Some(truncate_utf8_bytes(normalized, MAX_CLIPBOARD_TEXT_BYTES)));
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if is_wl_paste_empty_stderr(&stderr) {
+                    return Ok(None);
+                }
+                if is_wl_paste_no_suitable_type_stderr(&stderr) {
+                    saw_no_suitable_type = true;
+                }
+                last_err = format!("wl-paste {:?} exited with {} ({stderr})", args, out.status);
+            }
+            if saw_no_suitable_type {
+                return Ok(None);
+            }
+            bail!("{last_err}");
+        }
+        LinuxClipboardBackend::Xclip => {
+            let attempts: &[&[&str]] = &[
+                &["-selection", "clipboard", "-t", "UTF8_STRING", "-o"],
+                &["-selection", "clipboard", "-o"],
+            ];
+            let mut last_err = String::new();
+            let mut all_empty_or_missing_target = true;
+            for args in attempts {
+                let out = Command::new("xclip")
+                    .args(*args)
+                    .stdin(Stdio::null())
+                    .output()?;
+                if out.status.success() {
+                    return Ok(Some(truncate_utf8_bytes(&out.stdout, MAX_CLIPBOARD_TEXT_BYTES)));
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if !is_xclip_empty_or_missing_target_stderr(&stderr) {
+                    all_empty_or_missing_target = false;
+                }
+                last_err = format!("xclip {:?} exited with {} ({stderr})", args, out.status);
+            }
+            if all_empty_or_missing_target {
+                return Ok(None);
+            }
+            bail!("{last_err}");
+        }
+        LinuxClipboardBackend::Xsel => {
+            let out = Command::new("xsel")
+                .args(["--clipboard", "--output"])
+                .stdin(Stdio::null())
+                .output()?;
+            if !out.status.success() {
+                bail!("xsel exited with {}", out.status);
+            }
+            Ok(Some(truncate_utf8_bytes(&out.stdout, MAX_CLIPBOARD_TEXT_BYTES)))
+        }
+        LinuxClipboardBackend::None => {
+            bail!(
+                "{}",
+                linux_clipboard_missing_backend_message(is_wayland, has_x11, "read")
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +480,73 @@ mod tests {
             String::from_utf16_lossy(bounded_utf16_prefix(&terminated)),
             "Hi"
         );
+    }
+
+    #[test]
+    fn linux_clipboard_backend_selection_matches_client_rules() {
+        assert_eq!(
+            resolve_linux_clipboard_backend(true, true, false, true, true),
+            LinuxClipboardBackend::None
+        );
+        assert_eq!(
+            resolve_linux_clipboard_backend(true, false, true, false, false),
+            LinuxClipboardBackend::WlClipboard
+        );
+        assert_eq!(
+            resolve_linux_clipboard_backend(false, true, false, true, true),
+            LinuxClipboardBackend::Xclip
+        );
+        assert_eq!(
+            resolve_linux_clipboard_backend(false, true, false, false, true),
+            LinuxClipboardBackend::Xsel
+        );
+        assert_eq!(
+            resolve_linux_clipboard_backend(false, false, true, true, true),
+            LinuxClipboardBackend::None
+        );
+    }
+
+    #[test]
+    fn linux_wl_paste_normalization_and_utf8_truncation() {
+        assert_eq!(normalize_wl_paste_bytes(b"hello\n", true), b"hello\n");
+        assert_eq!(normalize_wl_paste_bytes(b"hello\n", false), b"hello");
+        assert_eq!(normalize_wl_paste_bytes(b"hello\n\n", false), b"hello\n");
+        let sample = "你好世界🚀";
+        assert_eq!(truncate_utf8_bytes(sample.as_bytes(), 5), "你");
+        assert_eq!(truncate_utf8_bytes(sample.as_bytes(), 14), "你好世界");
+    }
+
+    #[test]
+    fn linux_clipboard_stderr_classification_handles_empty_and_non_text() {
+        assert!(is_wl_paste_empty_stderr("Nothing is copied"));
+        assert!(is_wl_paste_empty_stderr("No selection"));
+        assert!(!is_wl_paste_empty_stderr("Failed to connect to compositor"));
+
+        assert!(is_wl_paste_no_suitable_type_stderr("No suitable type of content copied"));
+        assert!(!is_wl_paste_no_suitable_type_stderr("Nothing is copied"));
+
+        assert!(is_xclip_empty_or_missing_target_stderr(""));
+        assert!(is_xclip_empty_or_missing_target_stderr("   "));
+        assert!(is_xclip_empty_or_missing_target_stderr("Error: target UTF8_STRING not available"));
+        assert!(is_xclip_empty_or_missing_target_stderr("Error: target STRING not available"));
+        assert!(!is_xclip_empty_or_missing_target_stderr("Error: Can't open display: :99"));
+    }
+
+    #[test]
+    fn linux_clipboard_missing_backend_messages_include_install_hints() {
+        let wayland_msg = linux_clipboard_missing_backend_message(true, true, "read");
+        assert!(
+            wayland_msg.contains("sudo apt install wl-clipboard"),
+            "expected Wayland install hint, got: {wayland_msg}"
+        );
+
+        let x11_msg = linux_clipboard_missing_backend_message(false, true, "write");
+        assert!(
+            x11_msg.contains("sudo apt install xclip"),
+            "expected X11 install hint, got: {x11_msg}"
+        );
+
+        let headless_msg = linux_clipboard_missing_backend_message(false, false, "read");
+        assert!(headless_msg.contains("No graphical Wayland/X11 display session"));
     }
 }

@@ -287,30 +287,14 @@ pub(super) fn local_machine_display_name() -> String {
 
 pub(super) fn is_local_machine_device(device: &crate::commands::Device) -> bool {
     let addr = device.address.trim();
-    if !addr.is_empty() {
-        let host = addr
-            .strip_prefix('[')
-            .and_then(|s| s.split(']').next())
-            .unwrap_or_else(|| {
-                if addr.matches(':').count() == 1 {
-                    addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr)
-                } else {
-                    addr
-                }
-            });
-        if host.eq_ignore_ascii_case("localhost")
-            || host == "127.0.0.1"
-            || host == "::1"
-            || crate::devices::is_self_host_address(addr)
-        {
-            return true;
-        }
+    if !addr.is_empty() && crate::devices::matches_self_host_address(addr) {
+        return true;
     }
     if let Ok(local_name) = std::env::var("COMPUTERNAME") {
         let local_name = local_name.trim();
         if !local_name.is_empty()
             && device.name.trim().eq_ignore_ascii_case(local_name)
-            && (addr.is_empty() || crate::devices::is_self_host_address(addr))
+            && (addr.is_empty() || crate::devices::matches_self_host_address(addr))
         {
             return true;
         }

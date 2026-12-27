@@ -176,11 +176,22 @@ impl Catalog {
         let path = profile.join("apps.json");
         let config = profile.join("host.conf");
         let legacy = engine.join("config/host.conf");
+        let legacy_sunshine = profile.join("sunshine.conf");
         if installed && !config.try_exists()? && legacy.try_exists()? {
             let mut file = tempfile::NamedTempFile::new_in(profile)?;
             std::io::copy(&mut fs::File::open(legacy)?, &mut file)?;
             file.as_file().sync_all()?;
             file.persist_noclobber(&config)?;
+        } else if !config.try_exists()? && legacy_sunshine.try_exists()? {
+            eprintln!(
+                "[piulink-host] migrating legacy config {} to canonical {}",
+                legacy_sunshine.display(),
+                config.display()
+            );
+            let mut file = tempfile::NamedTempFile::new_in(profile)?;
+            std::io::copy(&mut fs::File::open(&legacy_sunshine)?, &mut file)?;
+            file.as_file().sync_all()?;
+            let _ = file.persist_noclobber(&config);
         }
         let settings = read_settings(&config)?;
         if !path.try_exists()? {

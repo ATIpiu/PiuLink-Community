@@ -708,8 +708,12 @@ fn effective_silent_start_with(
     host_cfg: &HostConfig,
     tray_path: Option<&std::path::Path>,
 ) -> bool {
-    if host_cfg.preferences_path().is_file() {
-        return host_cfg.load_preferences().silent_start;
+    if let Ok(raw) = fs::read_to_string(host_cfg.preferences_path()) {
+        if let Ok(json) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+            if let Some(explicit) = json.get("silentStart").and_then(Value::as_bool) {
+                return explicit;
+            }
+        }
     }
     tray_path
         .map(load_tray_prefs_from)
@@ -785,11 +789,23 @@ pub(super) fn sync_client_autostart(enabled: bool, silent: bool) -> Result<(), S
 }
 
 pub(super) fn sync_client_silent_pref(silent: bool) -> Result<(), String> {
-    let mut prefs = load_tray_prefs();
-    prefs.silent_start = silent;
+    let prev_prefs = load_tray_prefs();
+    let prefs = TrayPrefs {
+        silent_start: silent,
+        language: prev_prefs.language.clone(),
+    };
     save_tray_prefs(&prefs)?;
     if is_registry_autostart_enabled() {
-        sync_client_autostart(true, silent)?;
+        if let Err(err) = sync_client_autostart(true, silent) {
+            let rollback_note = match save_tray_prefs(&prev_prefs) {
+                Ok(()) => "已回滚托盘静默启动配置",
+                Err(_) => "托盘静默启动配置回滚失败，请检查配置目录权限",
+            };
+            eprintln!(
+                "[piulink-client] WARN: sync_client_silent_pref partial sync failed ({err}); {rollback_note}"
+            );
+            return Err(format!("更新开机启动参数失败（{rollback_note}）：{err}"));
+        }
     }
     Ok(())
 }

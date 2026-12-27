@@ -289,8 +289,10 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                 "p-dot warning"
                             } else if online_state == Some(false) {
                                 "p-dot offline"
-                            } else {
+                            } else if online_state == Some(true) {
                                 "p-dot online"
+                            } else {
+                                "p-dot"
                             };
                             let route_badge = if is_local {
                                 "本机"
@@ -362,6 +364,12 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                         } else {
                                                             "离线 · {route_badge}"
                                                         }
+                                                    } else if online_state.is_none() {
+                                                        if !d.address.trim().is_empty() {
+                                                            "未检测 · {d.address} · {route_badge}"
+                                                        } else {
+                                                            "未检测 · {route_badge}"
+                                                        }
                                                     } else if !d.address.trim().is_empty() {
                                                         "在线 · {d.address} · {route_badge}"
                                                     } else {
@@ -391,6 +399,8 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                             state.write().navigate_to_modal(ModalKind::SelfStreamConfirm {
                                                                 target: target.clone(),
                                                                 name: dev_name_connect.clone(),
+                                                                app_name: None,
+                                                                app_id: None,
                                                             });
                                                         } else {
                                                             start_stream(state, target.clone(), "Desktop".to_string(), None, None);
@@ -1154,6 +1164,8 @@ pub(super) fn DeviceRow(
                             state.write().navigate_to_modal(ModalKind::SelfStreamConfirm {
                                 target: target_connect.clone(),
                                 name: dev_name_connect.clone(),
+                                app_name: None,
+                                app_id: None,
                             });
                         } else {
                             start_stream(state, target_connect.clone(), "Desktop".to_string(), None, None);
@@ -1190,9 +1202,16 @@ pub(super) fn open_device_menu(mut state: Signal<MatteUiState>, target: String, 
     }
     st.selected_id = target;
     st.sync_draft_from_selected();
+    let win = dioxus::desktop::window();
+    let scale = win.window.scale_factor().max(1.0);
+    let inner = win.window.inner_size();
+    let logical_w = inner.width as f64 / scale;
+    let logical_h = inner.height as f64 / scale;
+    let max_left = (logical_w - 240.0).max(16.0);
+    let max_top = (logical_h - 380.0).max(56.0);
     st.menu_pos = (
-        (click_x - 200.0).max(16.0),
-        (click_y + 10.0).clamp(56.0, 420.0),
+        (click_x - 200.0).clamp(16.0, max_left),
+        (click_y + 10.0).clamp(56.0, max_top),
     );
     st.menu_open = true;
 }
@@ -1203,7 +1222,10 @@ pub(super) fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
     let dev = s.selected_device().cloned();
     let (mx, my) = s.menu_pos;
     let busy = s.busy;
-    let menu_style = format!("left: {mx:.0}px; top: {my:.0}px; right: auto;");
+    let menu_style = format!(
+        "left: {mx:.0}px; top: {my:.0}px; right: auto; max-height: calc(100vh - {:.0}px);",
+        my + 16.0
+    );
     drop(s);
     let Some(dev) = dev else {
         return rsx! {};

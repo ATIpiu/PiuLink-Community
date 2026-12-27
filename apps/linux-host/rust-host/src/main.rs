@@ -491,15 +491,28 @@ fn stop_stream_host_child(child: &mut Child) {
                 libc::kill(pid, libc::SIGTERM);
             }
             let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut leader_exited = false;
             while Instant::now() < deadline {
                 match child.try_wait() {
-                    Ok(Some(_)) => return,
+                    Ok(Some(_)) => {
+                        leader_exited = true;
+                        break;
+                    }
                     Ok(None) => std::thread::sleep(Duration::from_millis(50)),
                     Err(_) => break,
                 }
             }
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
+            // Always send SIGKILL to the process group even if the leader already exited
+            // so orphaned children cannot survive (ignore ESRCH when the group is gone).
+            let rc = unsafe { libc::kill(-pid, libc::SIGKILL) };
+            if rc == -1 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    append_host_log(&format!("warning: kill(-{pid}, SIGKILL) failed: {err}"));
+                }
+            }
+            if leader_exited {
+                return;
             }
         }
     }
@@ -778,7 +791,7 @@ fn serve_loop(
             ));
             break;
         }
-        if let Ok(mut guard) = stream_host_cell.lock() {
+        let pending_respawn = if let Ok(mut guard) = stream_host_cell.lock() {
             if let Some(sh) = guard.as_mut() {
                 if let Ok(Some(status)) = sh.child.try_wait() {
                     if !shutdown_requested()
@@ -786,37 +799,83 @@ fn serve_loop(
                         && sh.startup_retries < 3
                     {
                         sh.startup_retries += 1;
-                        let backoff = Duration::from_secs(u64::from(sh.startup_retries));
-                        append_host_log(&format!(
-                            "piulink-stream-host exited early ({status}); waiting {:?} before retry {}/3",
-                            backoff, sh.startup_retries
-                        ));
-                        std::thread::sleep(backoff);
-                        if !shutdown_requested() {
-                            match spawn_stream_host(
-                                &sh.bin,
-                                &sh.paths,
-                                sh.http_port,
-                                &sh.host_name,
-                                &sh.session_mode,
-                            ) {
-                                Ok(next_child) => {
-                                    sh.child = next_child;
-                                    sh.started_at = Instant::now();
-                                    continue;
-                                }
-                                Err(err) => {
-                                    exit_err = Some(err);
-                                    break;
-                                }
-                            }
-                        }
+                        Some((
+                            sh.bin.clone(),
+                            sh.paths.clone(),
+                            sh.http_port,
+                            sh.host_name.clone(),
+                            sh.session_mode.clone(),
+                            sh.startup_retries,
+                            status,
+                        ))
                     } else {
                         exit_err = Some(anyhow::anyhow!(
                             "piulink-stream-host exited unexpectedly with {status}"
                         ));
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if exit_err.is_some() {
+            break;
+        }
+        if let Some((bin, sh_paths, http_port, host_name, session_mode, start_retry, status)) =
+            pending_respawn
+        {
+            let mut spawned_next: Option<std::process::Child> = None;
+            let mut last_spawn_err: Option<anyhow::Error> = None;
+            let mut retry_num = start_retry;
+            loop {
+                let backoff = Duration::from_secs(u64::from(retry_num));
+                append_host_log(&format!(
+                    "piulink-stream-host exited early ({status}); waiting {:?} before retry {retry_num}/3",
+                    backoff
+                ));
+                std::thread::sleep(backoff);
+                if shutdown_requested() {
+                    break;
+                }
+                match spawn_stream_host(&bin, &sh_paths, http_port, &host_name, &session_mode) {
+                    Ok(next_child) => {
+                        spawned_next = Some(next_child);
                         break;
                     }
+                    Err(err) => {
+                        append_host_log(&format!(
+                            "transient spawn error for piulink-stream-host (attempt {retry_num}/3): {err}"
+                        ));
+                        last_spawn_err = Some(err);
+                        if retry_num >= 3 {
+                            break;
+                        }
+                        retry_num += 1;
+                    }
+                }
+            }
+            if let Some(next_child) = spawned_next {
+                if let Ok(mut guard) = stream_host_cell.lock() {
+                    if let Some(sh) = guard.as_mut() {
+                        sh.child = next_child;
+                        sh.started_at = Instant::now();
+                        sh.startup_retries = retry_num;
+                    } else {
+                        let mut orphan = next_child;
+                        stop_stream_host_child(&mut orphan);
+                    }
+                }
+                continue;
+            }
+            if let Some(err) = last_spawn_err {
+                if !shutdown_requested() {
+                    exit_err = Some(err);
+                    break;
                 }
             }
         }
@@ -876,7 +935,19 @@ fn serve_loop(
     server.stop();
     direct_runner.stop();
     let journal = DisplayRestoreJournal::new(paths.display_journal_file());
-    let _ = journal.clear();
+    if exit_err.is_none() {
+        if journal.load_pending().is_some() {
+            if let Err(err) = journal.repair_desktop() {
+                append_host_log(&format!(
+                    "retaining pending display recovery journal after restore failure: {err}"
+                ));
+            }
+        }
+    } else if journal.load_pending().is_some() {
+        append_host_log(
+            "retaining pending display recovery journal after dirty exit so repair-desktop can restore it",
+        );
+    }
     if let Some(err) = exit_err {
         return Err(err);
     }

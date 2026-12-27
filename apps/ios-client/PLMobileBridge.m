@@ -675,6 +675,14 @@ BOOL MobilePrepareDesktopOnDisplay(NSString *host, uint16_t companionPort, NSStr
         certificate.bytes, certificate.length, key.bytes, key.length, PLSafeReqCStr(permit), PLSafeReqCStr(requestID),
         PLSafeOptCStr(displayID), exclusive, &rawError) == 0;
     PLFinishCall(rawError, success, error);
+    if (!success && error && *error) {
+        NSString *msg = (*error).localizedDescription ?: @"";
+        if ([msg rangeOfString:@"stream_active" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            *error = [NSError errorWithDomain:(*error).domain code:(*error).code userInfo:@{
+                NSLocalizedDescriptionKey: @"主机当前已有设备正在串流，请先断开其他设备后再试。"
+            }];
+        }
+    }
     return success;
 }
 

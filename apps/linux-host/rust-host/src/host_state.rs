@@ -169,6 +169,15 @@ impl XdgPaths {
         }
         let legacy_conf = self.sunshine_dir.join("sunshine.conf");
         if legacy_conf.exists() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static WARNED_LEGACY_CONF: AtomicBool = AtomicBool::new(false);
+            if !WARNED_LEGACY_CONF.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "[piulink-linux-host] using legacy config {}; migrate to canonical {}",
+                    legacy_conf.display(),
+                    host_conf.display()
+                );
+            }
             return legacy_conf;
         }
         host_conf

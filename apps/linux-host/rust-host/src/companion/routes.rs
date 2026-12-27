@@ -713,7 +713,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                                     if let Some(ref journal_path) = guard.display_journal_path {
                                         let journal =
                                             DisplayRestoreJournal::new(journal_path.clone());
-                                        let _ = journal.clear();
+                                        let _ = journal.repair_desktop();
                                     }
                                 }
                             }
@@ -1130,7 +1130,14 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                             &serde_json::to_vec(&resp).unwrap(),
                         )?;
                     } else {
-                        let resp = serde_json::json!({ "error": code });
+                        let resp = if code == "clipboard_unavailable" {
+                            serde_json::json!({
+                                "error": code,
+                                "hint": clipboard_unavailable_hint(),
+                            })
+                        } else {
+                            serde_json::json!({ "error": code })
+                        };
                         write_http_json(
                             stream,
                             503,
@@ -1168,7 +1175,14 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                         } else {
                             "Service Unavailable"
                         };
-                        let resp = serde_json::json!({ "error": code });
+                        let resp = if code == "clipboard_unavailable" {
+                            serde_json::json!({
+                                "error": code,
+                                "hint": clipboard_unavailable_hint(),
+                            })
+                        } else {
+                            serde_json::json!({ "error": code })
+                        };
                         write_http_json(
                             stream,
                             status,
@@ -1783,9 +1797,28 @@ fn redact_diagnostic_line(line: &str) -> String {
     cleaned
 }
 
+fn clipboard_unavailable_hint_for_env(is_wayland: bool) -> &'static str {
+    if is_wayland {
+        "Install wl-clipboard on the Linux host (sudo apt install wl-clipboard)."
+    } else {
+        "Install xclip on the Linux host (sudo apt install xclip)."
+    }
+}
+
+fn clipboard_unavailable_hint() -> &'static str {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    clipboard_unavailable_hint_for_env(is_wayland)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::redact_diagnostic_line;
+    use super::{clipboard_unavailable_hint_for_env, redact_diagnostic_line};
+
+    #[test]
+    fn clipboard_unavailable_hint_matches_session_type() {
+        assert!(clipboard_unavailable_hint_for_env(true).contains("sudo apt install wl-clipboard"));
+        assert!(clipboard_unavailable_hint_for_env(false).contains("sudo apt install xclip"));
+    }
 
     #[test]
     fn redacts_multiple_occurrences_and_spaced_json_secrets() {

@@ -1090,7 +1090,16 @@ public class ComputerManagerService extends Service {
         RETRYABLE_FAILURE
     }
 
+    private static final long LOCAL_IPS_CACHE_TTL_MS = 5000L;
+    private static volatile java.util.Set<String> cachedLocalIps;
+    private static volatile long cachedLocalIpsAtMs;
+
     private static java.util.Set<String> collectLocalInterfaceAddresses() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        java.util.Set<String> existing = cachedLocalIps;
+        if (existing != null && (now - cachedLocalIpsAtMs) < LOCAL_IPS_CACHE_TTL_MS) {
+            return existing;
+        }
         java.util.Set<String> ips = new java.util.HashSet<>();
         ips.add("127.0.0.1");
         ips.add("::1");
@@ -1116,7 +1125,10 @@ public class ComputerManagerService extends Service {
             }
         } catch (Exception ignored) {
         }
-        return ips;
+        java.util.Set<String> snapshot = java.util.Collections.unmodifiableSet(ips);
+        cachedLocalIps = snapshot;
+        cachedLocalIpsAtMs = now;
+        return snapshot;
     }
 
     private boolean isLocalAddressString(String rawAddress, java.util.Set<String> localIps) {
@@ -1128,14 +1140,7 @@ public class ComputerManagerService extends Service {
     }
 
     private boolean isLocalDeviceName(String candidateName) {
-        if (candidateName == null || candidateName.trim().isEmpty()) return false;
-        String clean = candidateName.trim();
-        if (Build.MODEL != null && clean.equalsIgnoreCase(Build.MODEL.trim())) {
-            return true;
-        }
-        String savedHostName = com.limelight.piulink.host.PhoneHostService.getSavedDeviceName(this);
-        return savedHostName != null && !savedHostName.trim().isEmpty()
-                && clean.equalsIgnoreCase(savedHostName.trim());
+        return false;
     }
 
     private boolean isLocalMdnsComputer(MdnsComputer computer) {

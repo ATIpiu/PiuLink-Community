@@ -548,12 +548,56 @@ fn run_audio_stream(
     const OPUS_SET_VBR_REQUEST: c_int = 4006;
     const PA_STREAM_RECORD: c_int = 2;
     const PA_SAMPLE_S16LE: c_int = 3;
+    const PA_CHANNELS_MAX: usize = 32;
+    const PA_CHANNEL_POSITION_FRONT_LEFT: c_int = 1;
+    const PA_CHANNEL_POSITION_FRONT_RIGHT: c_int = 2;
+    const PA_CHANNEL_POSITION_FRONT_CENTER: c_int = 3;
+    const PA_CHANNEL_POSITION_REAR_LEFT: c_int = 5;
+    const PA_CHANNEL_POSITION_REAR_RIGHT: c_int = 6;
+    const PA_CHANNEL_POSITION_LFE: c_int = 7;
+    const PA_CHANNEL_POSITION_SIDE_LEFT: c_int = 10;
+    const PA_CHANNEL_POSITION_SIDE_RIGHT: c_int = 11;
 
     #[repr(C)]
     struct PaSampleSpec {
         format: c_int,
         rate: u32,
         channels: u8,
+    }
+
+    #[repr(C)]
+    struct PaChannelMap {
+        channels: u8,
+        map: [c_int; PA_CHANNELS_MAX],
+    }
+
+    fn build_pa_channel_map(channels: u8) -> Option<PaChannelMap> {
+        let mut map = [0 as c_int; PA_CHANNELS_MAX];
+        match channels {
+            // Match surround_channel_mapping(6): FL, FC, FR, RL, RR, LFE (Vorbis 5.1 order)
+            6 => {
+                map[0] = PA_CHANNEL_POSITION_FRONT_LEFT;
+                map[1] = PA_CHANNEL_POSITION_FRONT_CENTER;
+                map[2] = PA_CHANNEL_POSITION_FRONT_RIGHT;
+                map[3] = PA_CHANNEL_POSITION_REAR_LEFT;
+                map[4] = PA_CHANNEL_POSITION_REAR_RIGHT;
+                map[5] = PA_CHANNEL_POSITION_LFE;
+                Some(PaChannelMap { channels: 6, map })
+            }
+            // Match surround_channel_mapping(8): FL, FC, FR, RL, RR, SL, SR, LFE (Vorbis 7.1 order)
+            8 => {
+                map[0] = PA_CHANNEL_POSITION_FRONT_LEFT;
+                map[1] = PA_CHANNEL_POSITION_FRONT_CENTER;
+                map[2] = PA_CHANNEL_POSITION_FRONT_RIGHT;
+                map[3] = PA_CHANNEL_POSITION_REAR_LEFT;
+                map[4] = PA_CHANNEL_POSITION_REAR_RIGHT;
+                map[5] = PA_CHANNEL_POSITION_SIDE_LEFT;
+                map[6] = PA_CHANNEL_POSITION_SIDE_RIGHT;
+                map[7] = PA_CHANNEL_POSITION_LFE;
+                Some(PaChannelMap { channels: 8, map })
+            }
+            _ => None,
+        }
     }
 
     #[repr(C)]
@@ -578,6 +622,7 @@ fn run_audio_stream(
     type OpusEncoderCtlIntFn = unsafe extern "C" fn(*mut c_void, c_int, i32) -> c_int;
     type OpusEncodeFn = unsafe extern "C" fn(*mut c_void, *const i16, c_int, *mut u8, i32) -> i32;
     type OpusPacketPadFn = unsafe extern "C" fn(*mut u8, i32, i32) -> c_int;
+    type OpusMsPacketPadFn = unsafe extern "C" fn(*mut u8, i32, i32, c_int) -> c_int;
     type OpusEncoderDestroyFn = unsafe extern "C" fn(*mut c_void);
 
     type PaSimpleNewFn = unsafe extern "C" fn(
@@ -587,7 +632,7 @@ fn run_audio_stream(
         *const c_char,
         *const c_char,
         *const PaSampleSpec,
-        *const c_void,
+        *const PaChannelMap,
         *const PaBufferAttr,
         *mut c_int,
     ) -> *mut c_void;
@@ -620,6 +665,12 @@ fn run_audio_stream(
         let pad: OpusPacketPadFn = transmute(load_sym(opus_lib, c"opus_packet_pad")?);
 
         let use_multistream = channels > 2;
+        let ms_pad: Option<OpusMsPacketPadFn> = if use_multistream {
+            Some(transmute(load_sym(opus_lib, c"opus_multistream_packet_pad")?))
+        } else {
+            None
+        };
+        let mut ms_streams: i32 = 1;
         let mut err: c_int = 0;
         let (enc, ctl, encode, destroy): (
             *mut c_void,
@@ -636,6 +687,7 @@ fn run_audio_stream(
             let ms_destroy: OpusEncoderDestroyFn =
                 transmute(load_sym(opus_lib, c"opus_multistream_encoder_destroy")?);
             let (streams, coupled, mapping) = surround_channel_mapping(channels);
+            ms_streams = streams;
             let handle = ms_create(
                 48_000,
                 c_int::from(channels),
@@ -719,6 +771,10 @@ fn run_audio_stream(
                         rate: 48_000,
                         channels,
                     };
+                    let channel_map = build_pa_channel_map(channels);
+                    let channel_map_ptr = channel_map
+                        .as_ref()
+                        .map_or(null(), |m| m as *const PaChannelMap);
                     let attr = PaBufferAttr {
                         maxlength: frame_bytes.saturating_mul(6),
                         tlength: u32::MAX,
@@ -746,7 +802,7 @@ fn run_audio_stream(
                                 primary.as_ptr(),
                                 c"Desktop Audio".as_ptr(),
                                 &spec,
-                                null(),
+                                channel_map_ptr,
                                 &attr,
                                 &mut pa_err,
                             )
@@ -766,7 +822,7 @@ fn run_audio_stream(
                                             dev_c.as_ptr(),
                                             c"Desktop Audio".as_ptr(),
                                             &spec,
-                                            null(),
+                                            channel_map_ptr,
                                             &attr,
                                             &mut fb_err,
                                         )
@@ -847,9 +903,19 @@ fn run_audio_stream(
         let silence = vec![0i16; pcm_len];
         let mut stdout = io::stdout().lock();
         let mut next_due = Instant::now();
+        let mut using_silence = false;
+        let mut captured_frames: u64 = 0;
+        let mut silence_frames: u64 = 0;
         loop {
             if let Some(frame) = queue.pop_timeout(period) {
                 next_due = Instant::now();
+                if using_silence {
+                    using_silence = false;
+                    eprintln!(
+                        "[piulink-linux-audio] audio capture resumed (captured={captured_frames}, silence={silence_frames})"
+                    );
+                }
+                captured_frames = captured_frames.saturating_add(1);
                 let written = encode(
                     enc_guard.ptr,
                     frame.as_ptr(),
@@ -860,7 +926,17 @@ fn run_audio_stream(
                 if written > 0 {
                     let w = written as usize;
                     if w < opus_bytes {
-                        let _ = pad(encoded.as_mut_ptr(), written, opus_bytes as i32);
+                        let pad_rc = if let Some(ms_pad_fn) = ms_pad {
+                            ms_pad_fn(encoded.as_mut_ptr(), written, opus_bytes as i32, ms_streams)
+                        } else {
+                            pad(encoded.as_mut_ptr(), written, opus_bytes as i32)
+                        };
+                        if pad_rc < 0 {
+                            eprintln!(
+                                "[piulink-linux-audio] opus packet pad failed (rc={pad_rc}, written={written}, target={opus_bytes}); skipping frame"
+                            );
+                            continue;
+                        }
                     }
                     if stdout.write_all(&encoded[..opus_bytes]).is_err()
                         || stdout.flush().is_err()
@@ -871,6 +947,13 @@ fn run_audio_stream(
                 continue;
             }
 
+            if !using_silence {
+                using_silence = true;
+                eprintln!(
+                    "[piulink-linux-audio] audio capture idle/unavailable; emitting silence keepalive (captured={captured_frames}, silence={silence_frames})"
+                );
+            }
+            silence_frames = silence_frames.saturating_add(1);
             let written = encode(
                 enc_guard.ptr,
                 silence.as_ptr(),
@@ -881,7 +964,17 @@ fn run_audio_stream(
             if written > 0 {
                 let w = written as usize;
                 if w < opus_bytes {
-                    let _ = pad(encoded.as_mut_ptr(), written, opus_bytes as i32);
+                    let pad_rc = if let Some(ms_pad_fn) = ms_pad {
+                        ms_pad_fn(encoded.as_mut_ptr(), written, opus_bytes as i32, ms_streams)
+                    } else {
+                        pad(encoded.as_mut_ptr(), written, opus_bytes as i32)
+                    };
+                    if pad_rc < 0 {
+                        eprintln!(
+                            "[piulink-linux-audio] opus silence packet pad failed (rc={pad_rc}, written={written}, target={opus_bytes}); skipping frame"
+                        );
+                        continue;
+                    }
                 }
                 if stdout.write_all(&encoded[..opus_bytes]).is_err() || stdout.flush().is_err() {
                     break;

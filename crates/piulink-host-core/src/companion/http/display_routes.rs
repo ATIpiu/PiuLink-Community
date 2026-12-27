@@ -584,55 +584,80 @@ pub(super) fn handle_displays_lease_route<S: Read + Write>(
 
 fn enqueue_lease_repair(ctx: CompanionContext) {
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
-    static REPAIR_QUEUE: OnceLock<Arc<(Mutex<Option<CompanionContext>>, Condvar)>> = OnceLock::new();
+    const MAX_REPAIR_RETRIES: u32 = 15;
+    const REPAIR_RETRY_DELAY: Duration = Duration::from_millis(200);
+    type QueueState = Arc<(Mutex<Option<(CompanionContext, u32)>>, Condvar)>;
+    static REPAIR_QUEUE: OnceLock<QueueState> = OnceLock::new();
     let pair = REPAIR_QUEUE.get_or_init(|| {
-        let state = Arc::new((Mutex::new(None::<CompanionContext>), Condvar::new()));
+        let state = Arc::new((Mutex::new(None::<(CompanionContext, u32)>), Condvar::new()));
         let bg_state = Arc::clone(&state);
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("piulink-lease-repair".to_string())
             .spawn(move || {
                 let (lock, cvar) = &*bg_state;
                 loop {
-                    let next_ctx = {
+                    let next_item = {
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while guard.is_none() {
                             guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
                         guard.take()
                     };
-                    let Some(ctx_bg) = next_ctx else { continue };
+                    let Some((ctx_bg, retries)) = next_item else { continue };
                     if ctx_bg.has_active_lease() {
                         continue;
                     }
                     let confirmed_idle =
                         matches!(ctx_bg.get_stream_state(), Ok(s) if !s.is_busy());
                     if !confirmed_idle {
+                        if retries < MAX_REPAIR_RETRIES {
+                            {
+                                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard.is_none() {
+                                    *guard = Some((ctx_bg, retries + 1));
+                                }
+                            }
+                            std::thread::sleep(REPAIR_RETRY_DELAY);
+                        }
                         continue;
                     }
-                    if let Some(_display_guard) = ctx_bg.try_lock_session_displays() {
-                        if !ctx_bg.has_active_lease() {
-                            *ctx_bg
-                                .selected_display_id
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = None;
-                            *ctx_bg
-                                .exclusive_display
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = false;
-                            *ctx_bg
-                                .virtual_extension_active
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = false;
-                            if let Some(r) = ctx_bg.recovery.as_ref() {
-                                let _ = r.repair_desktop();
+                    let Some(_display_guard) = ctx_bg.try_lock_session_displays() else {
+                        if retries < MAX_REPAIR_RETRIES {
+                            {
+                                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard.is_none() {
+                                    *guard = Some((ctx_bg, retries + 1));
+                                }
                             }
+                            std::thread::sleep(REPAIR_RETRY_DELAY);
                         }
+                        continue;
                     };
+                    if !ctx_bg.has_active_lease() {
+                        *ctx_bg
+                            .selected_display_id
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        *ctx_bg
+                            .exclusive_display
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = false;
+                        *ctx_bg
+                            .virtual_extension_active
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = false;
+                        if let Some(r) = ctx_bg.recovery.as_ref() {
+                            let _ = r.repair_desktop();
+                        }
+                    }
                 }
-            });
+            })
+        {
+            eprintln!("WARN: failed to spawn piulink-lease-repair thread: {err}");
+        }
         state
     });
     let mut guard = pair.0.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(ctx);
+    *guard = Some((ctx, 0));
     pair.1.notify_one();
 }

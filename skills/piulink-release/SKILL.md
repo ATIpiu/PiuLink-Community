@@ -112,10 +112,24 @@ gh release create vX.Y.Z @files -R ATIpiu/PiuLink-Community --target main --titl
    git push origin HEAD:main
    git push community HEAD:main
    ```
-4. 线上回查软件内更新索引，确认本次发版通道均已返回 `X.Y.Z`：
+4. **双官方更新镜像节点即时同步**：`atipiu-vps`（`https://piulink.atipiu.org:8443/updates/`，源为 GitHub Raw）与 `ali-47`（`https://47.93.41.226:8443/updates/`，源为 `piulink.atipiu.org:8443`）均部署了 `piulink-update-mirror.timer`（每 5 分钟自动刷新）。推送 `updates/` 后可依次立即触发一次同步，使双节点与最新 `channels.json`、`channels.json.sig` 及分块索引即时生效：
    ```powershell
-   $c = Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/channels.json'
-   $c.'win-suite'.version, $c.'android-client'.version, $c.'mac-arm64'.version, $c.'linux-suite'.version
+   ssh -o BatchMode=yes atipiu-vps "systemctl start piulink-update-mirror.service"
+   ssh -o BatchMode=yes ali-47 "systemctl start piulink-update-mirror.service"
+   ```
+5. **三源回查与端内更新实测**：确认 GitHub Raw、`piulink.atipiu.org:8443`、`47.93.41.226:8443` 三处均已返回 `X.Y.Z` 且字节长度一致，双官方节点对 `/updates/channels.json` 与 `/updates/channels.json.sig` 均返回 `Access-Control-Allow-Origin: *`（供 macOS/iOS WebView 直接拉取），并用本机 `piulink-direct.exe update check` 实测各已发布渠道均能通过 Ed25519 验签并识别出 `X.Y.Z`：
+   ```powershell
+   foreach ($u in @(
+     'https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/channels.json',
+     'https://piulink.atipiu.org:8443/updates/channels.json',
+     'https://47.93.41.226:8443/updates/channels.json'
+   )) {
+     $c = Invoke-RestMethod -Uri $u
+     "$u => win=$($c.'win-suite'.version) android=$($c.'android-client'.version) mac=$($c.'mac-arm64'.version) linux=$($c.'linux-suite'.version)"
+   }
+   curl.exe -sS -I https://piulink.atipiu.org:8443/updates/channels.json | Select-String "HTTP/|Content-Length|Access-Control-Allow-Origin"
+   curl.exe -sS -I https://47.93.41.226:8443/updates/channels.json | Select-String "HTTP/|Content-Length|Access-Control-Allow-Origin"
+   & "C:\Program Files\ATIPiu Labs\PiuLink Client\piulink-direct.exe" update check win-suite 0.7.0
    ```
 
 ---

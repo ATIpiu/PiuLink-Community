@@ -105,6 +105,19 @@ pub(super) fn render_apps_modal(mut state: Signal<MatteUiState>) -> Element {
     let busy = s.busy;
     drop(s);
 
+    let is_local_target = dev.as_ref().map(is_local_machine_device).unwrap_or_else(|| {
+        let t = target.trim();
+        !t.is_empty()
+            && (t.eq_ignore_ascii_case("localhost")
+                || t == "127.0.0.1"
+                || t == "::1"
+                || crate::devices::is_self_host_address(t))
+    });
+    let dev_display_name = dev
+        .as_ref()
+        .map(|d| d.name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| target.clone());
     let t_quit = target.clone();
     let t_refresh = target.clone();
 
@@ -154,6 +167,7 @@ pub(super) fn render_apps_modal(mut state: Signal<MatteUiState>) -> Element {
                             let app_name = app.name.clone();
                             let app_id = app.id;
                             let t_launch = target.clone();
+                            let confirm_name = dev_display_name.clone();
                             let is_fav = app.id.is_some_and(|id| fav_set.contains(&id));
                             let is_recent = recent_names.contains(&app.name.to_lowercase());
                             let hid = host_id.clone();
@@ -184,7 +198,16 @@ pub(super) fn render_apps_modal(mut state: Signal<MatteUiState>) -> Element {
                                         class: "p-app-launch",
                                         disabled: busy,
                                         onclick: move |_| {
-                                            start_stream(state, t_launch.clone(), app_name.clone(), app_id, None);
+                                            if is_local_target {
+                                                state.write().navigate_to_modal(ModalKind::SelfStreamConfirm {
+                                                    target: t_launch.clone(),
+                                                    name: confirm_name.clone(),
+                                                    app_name: Some(app_name.clone()),
+                                                    app_id,
+                                                });
+                                            } else {
+                                                start_stream(state, t_launch.clone(), app_name.clone(), app_id, None);
+                                            }
                                         },
                                         div { class: "{badge_cls}",
                                             match cat {
@@ -289,6 +312,8 @@ pub(super) fn render_displays_modal(mut state: Signal<MatteUiState>) -> Element 
                     if can_reconfigure {
                         {
                             let mut st = state.write();
+                            st.settings_use_global_default = false;
+                            st.sync_draft_from_selected();
                             st.draft_display = None;
                             if st.privacy_target.as_deref() == Some(dev_target_auto.as_str()) {
                                 st.privacy_target = None;
@@ -349,6 +374,8 @@ pub(super) fn render_displays_modal(mut state: Signal<MatteUiState>) -> Element 
                                 if can_reconfigure {
                                     {
                                         let mut st = state.write();
+                                        st.settings_use_global_default = false;
+                                        st.sync_draft_from_selected();
                                         st.draft_display = Some(did.clone());
                                         if st.privacy_target.as_deref() == Some(target_for_disp.as_str()) {
                                             st.privacy_target = None;
@@ -1336,6 +1363,26 @@ pub(super) fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element 
 
 #[component]
 pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
+    let mut chosen_target = use_signal(|| {
+        let s = state.read();
+        let remote_devices: Vec<_> = s
+            .devices
+            .iter()
+            .filter(|d| !is_local_machine_device(d))
+            .collect();
+        s.selected_device()
+            .filter(|d| !is_local_machine_device(d))
+            .or_else(|| {
+                remote_devices
+                    .iter()
+                    .copied()
+                    .find(|d| s.device_online.get(d.target()) == Some(&true))
+            })
+            .or_else(|| remote_devices.first().copied())
+            .map(|d| d.target().to_owned())
+            .unwrap_or_default()
+    });
+    let current_chosen = chosen_target.read().clone();
     let s = state.read();
     let remote_devices: Vec<_> = s
         .devices
@@ -1343,9 +1390,9 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
         .filter(|d| !is_local_machine_device(d))
         .cloned()
         .collect();
-    let selected_remote = s
-        .selected_device()
-        .filter(|d| !is_local_machine_device(d))
+    let selected_remote = remote_devices
+        .iter()
+        .find(|d| d.target() == current_chosen)
         .cloned()
         .or_else(|| {
             remote_devices
@@ -1413,6 +1460,7 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
                                     value: "{target}",
                                     onchange: move |e| {
                                         let next = e.value();
+                                        chosen_target.set(next.clone());
                                         let mut st = state.write();
                                         if st.selected_id != next {
                                             st.remote_files_target.clear();
@@ -1529,8 +1577,25 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
                             } else {
                                 for item in transfers {
                                     {
-                                        let pct = item.progress.round() as i32;
-                                        let bar_style = format!("width: {:.0}%;", item.progress);
+                                        let indeterminate = item.progress < 0.0;
+                                        let clamped_progress = item.progress.clamp(0.0, 100.0);
+                                        let pct = clamped_progress.round() as i32;
+                                        let bar_style = if indeterminate {
+                                            "width: 0%;".to_string()
+                                        } else {
+                                            format!("width: {:.0}%;", clamped_progress)
+                                        };
+                                        let is_download = item.name.starts_with("下载 · ")
+                                            || item.detail.starts_with("已保存到收件目录")
+                                            || item.detail.starts_with("正在下载");
+                                        let sending_label = if indeterminate {
+                                            "传输中…".to_string()
+                                        } else if is_download {
+                                            format!("下载中 {pct}%")
+                                        } else {
+                                            format!("发送中 {pct}%")
+                                        };
+                                        let done_label = if is_download { "已下载" } else { "已发送" };
                                         let cancel_flag = Arc::clone(&item.cancel);
                                         rsx! {
                                             div { class: "v6-history-row",
@@ -1545,7 +1610,7 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
                                                 }
                                                 div { class: "v6-history-meta",
                                                     if item.status == TransferStatus::Sending {
-                                                        span { class: "v6-xfer-pill is-sending", "发送中 {pct}%" }
+                                                        span { class: "v6-xfer-pill is-sending", "{sending_label}" }
                                                         button {
                                                             r#type: "button",
                                                             class: "p-text-button",
@@ -1556,7 +1621,7 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
                                                             "取消"
                                                         }
                                                     } else if item.status == TransferStatus::Done {
-                                                        span { class: "v6-xfer-pill is-done", "已发送" }
+                                                        span { class: "v6-xfer-pill is-done", "{done_label}" }
                                                     } else {
                                                         span { class: "v6-xfer-pill is-failed", "失败" }
                                                     }
@@ -1590,6 +1655,7 @@ pub(super) fn FileTransferPage(mut state: Signal<MatteUiState>) -> Element {
                                             r#type: "button",
                                             class: if is_sel { "v6-side-dev-row is-selected" } else { "v6-side-dev-row" },
                                             onclick: move |_| {
+                                                chosen_target.set(t.clone());
                                                 let mut st = state.write();
                                                 if st.selected_id != t {
                                                     st.remote_files_target.clear();

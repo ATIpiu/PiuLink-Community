@@ -7,7 +7,7 @@
 | 平台 | 最新版本 | 官方发布包形态 | 最低系统要求 | 状态 |
 | --- | --- | --- | --- | --- |
 | **Windows** | `0.7.0` | `PiuLink-v0.7.0-win-x64.exe`（WiX v6 Burn 统一整合包，内部串联 Host MSI + Client MSI，零 .NET 依赖） | 64 位 **Windows 10 1809（17763）+** | ✅ 正式支持 |
-| **macOS** | `0.7.0` | `PiuLink-v0.7.0-macos-arm64-unsigned.zip`（Apple Silicon）/ `PiuLink-v0.7.0-macos-x64-unsigned.zip`（Intel） | 控制端 **macOS 12.0+**；被控端 **macOS 13.0+**；5.1/7.1 环绕声 **14.2+**；HEVC Main10 HDR **15.0+（仅 Apple Silicon）** | ✅ 可用（未签名 ZIP） |
+| **macOS** | `0.7.0` | `PiuLink-v0.7.0-macos-arm64-unsigned.zip`（Apple Silicon）/ `PiuLink-v0.7.0-macos-x64-unsigned.zip`（Intel） | 控制端与被控端 **macOS 13.0+**；5.1/7.1 环绕声 **14.2+**；HEVC Main10 HDR **15.0+（仅 Apple Silicon）** | ✅ 可用（未签名 ZIP） |
 | **Linux** | `0.7.0` | `PiuLink-v0.7.0-linux-amd64.deb`（打包器亦支持 `arm64`，自动平滑替换旧版 `piulink-client`/`piulink-host`）；也支持免 root 用户目录安装 | `libc6 >= 2.31`；图形界面需 `GTK3` + `WebKit2GTK 4.1`；**播放器当前需 X11/XWayland** | ✅ 正式支持（无新版 AppImage/RPM） |
 | **Android** | `0.7.0` | `PiuLink-v0.7.0-android-universal.apk`（通用推荐）/ `PiuLink-v0.7.0-android-arm64-v8a.apk`（ARM64 精简版 ~5.93 MiB） | **Android 8.0（API 26）+**（支持手机 / 平板 / Android TV） | ✅ 正式支持 |
 | **iOS / iPadOS** | `0.7.0` | `PiuLink-v0.7.0-ios-arm64-unsigned.ipa`（需自行签名安装） | **iOS / iPadOS 15.0+**（仅 ARM64） | 🧪 公开预览（真机待验收） |

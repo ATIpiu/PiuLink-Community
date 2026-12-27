@@ -5,6 +5,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    println!("cargo:rerun-if-env-changed=RC_EXE");
     println!("cargo:rerun-if-changed=../../../../apps/windows-client/rust-client/installer-version.txt");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -27,7 +28,11 @@ fn main() {
 }
 
 fn parse_version_quad(v: &str) -> (u16, u16, u16, u16) {
-    let clean = v.split('-').next().unwrap_or(v).trim_start_matches('v');
+    let clean = v
+        .split(['-', '+'])
+        .next()
+        .unwrap_or(v)
+        .trim_start_matches('v');
     let mut parts = clean.split('.').map(|p| p.parse::<u16>().unwrap_or(0));
     (
         parts.next().unwrap_or(0),
@@ -76,9 +81,15 @@ fn embed_version_resource(
     original_filename: &str,
 ) {
     let Some(rc_exe) = find_rc_exe() else {
+        println!(
+            "cargo:warning=rc.exe not found; skipping Windows VERSIONINFO embedding for {original_filename}"
+        );
         return;
     };
     let Ok(out_dir) = env::var("OUT_DIR") else {
+        println!(
+            "cargo:warning=OUT_DIR not set; skipping Windows VERSIONINFO embedding for {original_filename}"
+        );
         return;
     };
     let out_dir = PathBuf::from(out_dir);
@@ -115,16 +126,34 @@ END
     );
     let rc_path = out_dir.join("piulink_version.rc");
     let res_path = out_dir.join("piulink_version.res");
-    if fs::write(&rc_path, rc_content).is_err() {
+    if let Err(err) = fs::write(&rc_path, rc_content) {
+        println!(
+            "cargo:warning=failed to write version resource script {}: {err}",
+            rc_path.display()
+        );
         return;
     }
-    let status = Command::new(rc_exe)
+    match Command::new(&rc_exe)
         .arg("/nologo")
         .arg("/fo")
         .arg(&res_path)
         .arg(&rc_path)
-        .status();
-    if status.is_ok_and(|s| s.success()) && res_path.is_file() {
-        println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        .status()
+    {
+        Ok(status) if status.success() && res_path.is_file() => {
+            println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        }
+        Ok(status) => {
+            println!(
+                "cargo:warning=rc.exe ({}) failed for {original_filename} with status {status}",
+                rc_exe.display()
+            );
+        }
+        Err(err) => {
+            println!(
+                "cargo:warning=failed to execute rc.exe ({}) for {original_filename}: {err}",
+                rc_exe.display()
+            );
+        }
     }
 }
