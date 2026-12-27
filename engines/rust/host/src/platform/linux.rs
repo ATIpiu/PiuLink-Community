@@ -2708,9 +2708,27 @@ struct LinuxInputEvent {
 const UI_SET_EVBIT: libc::c_ulong = 0x4004_5564;
 const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565;
 const UI_SET_RELBIT: libc::c_ulong = 0x4004_5566;
+const UI_SET_ABSBIT: libc::c_ulong = 0x4004_5567;
 const UI_DEV_CREATE: libc::c_ulong = 0x5501;
 const UI_DEV_DESTROY: libc::c_ulong = 0x5502;
 const UI_DEV_SETUP: libc::c_ulong = 0x405c_5503;
+const UI_ABS_SETUP: libc::c_ulong = 0x401c_5504;
+
+#[repr(C)]
+struct InputAbsInfo {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+}
+
+#[repr(C)]
+struct UinputAbsSetup {
+    code: u16,
+    absinfo: InputAbsInfo,
+}
 
 struct UinputSink {
     fd: c_int,
@@ -2730,12 +2748,29 @@ impl UinputSink {
         unsafe {
             let ok = libc::ioctl(fd, UI_SET_EVBIT as _, 0x01 as c_int) >= 0 // EV_KEY
                 && libc::ioctl(fd, UI_SET_EVBIT as _, 0x02 as c_int) >= 0 // EV_REL
+                && libc::ioctl(fd, UI_SET_EVBIT as _, 0x03 as c_int) >= 0 // EV_ABS
                 && libc::ioctl(fd, UI_SET_RELBIT as _, 0x00 as c_int) >= 0 // REL_X
                 && libc::ioctl(fd, UI_SET_RELBIT as _, 0x01 as c_int) >= 0 // REL_Y
-                && libc::ioctl(fd, UI_SET_RELBIT as _, 0x08 as c_int) >= 0; // REL_WHEEL
+                && libc::ioctl(fd, UI_SET_RELBIT as _, 0x08 as c_int) >= 0 // REL_WHEEL
+                && libc::ioctl(fd, UI_SET_ABSBIT as _, 0x00 as c_int) >= 0 // ABS_X
+                && libc::ioctl(fd, UI_SET_ABSBIT as _, 0x01 as c_int) >= 0; // ABS_Y
             if !ok {
                 libc::close(fd);
                 return None;
+            }
+            for abs_code in [0x00u16, 0x01u16] {
+                let abs_setup = UinputAbsSetup {
+                    code: abs_code,
+                    absinfo: InputAbsInfo {
+                        value: 0,
+                        minimum: 0,
+                        maximum: 32767,
+                        fuzz: 0,
+                        flat: 0,
+                        resolution: 0,
+                    },
+                };
+                let _ = libc::ioctl(fd, UI_ABS_SETUP as _, &abs_setup);
             }
             for btn in [0x110, 0x111, 0x112, 0x113, 0x114] {
                 let _ = libc::ioctl(fd, UI_SET_KEYBIT as _, btn as c_int);
@@ -2820,7 +2855,40 @@ impl InputSink for UinputSink {
         }
     }
 
-    fn mouse_move_abs(&mut self, _x: i16, _y: i16, _ref_w: i16, _ref_h: i16) {}
+    fn mouse_move_abs(&mut self, x: i16, y: i16, ref_w: i16, ref_h: i16) {
+        if ref_w <= 0 || ref_h <= 0 {
+            return;
+        }
+        let ax = ((i64::from(x).clamp(0, i64::from(ref_w)) * 32767) / i64::from(ref_w)) as i32;
+        let ay = ((i64::from(y).clamp(0, i64::from(ref_h)) * 32767) / i64::from(ref_h)) as i32;
+        let ev_x = LinuxInputEvent {
+            tv_sec: 0,
+            tv_usec: 0,
+            type_: 0x03,
+            code: 0x00,
+            value: ax,
+        };
+        let ev_y = LinuxInputEvent {
+            tv_sec: 0,
+            tv_usec: 0,
+            type_: 0x03,
+            code: 0x01,
+            value: ay,
+        };
+        let syn = LinuxInputEvent {
+            tv_sec: 0,
+            tv_usec: 0,
+            type_: 0,
+            code: 0,
+            value: 0,
+        };
+        unsafe {
+            let sz = std::mem::size_of::<LinuxInputEvent>();
+            let _ = libc::write(self.fd, (&raw const ev_x).cast(), sz);
+            let _ = libc::write(self.fd, (&raw const ev_y).cast(), sz);
+            let _ = libc::write(self.fd, (&raw const syn).cast(), sz);
+        }
+    }
 
     fn mouse_button(&mut self, down: bool, button: u8) {
         self.emit(0x01, button_to_evdev(button) as u16, i32::from(down));
@@ -3285,6 +3353,193 @@ fn build_gstreamer_args(
     args
 }
 
+/// Raises `CAP_SYS_ADMIN` into the inheritable + ambient capability sets right before `execve`
+/// so that an unprivileged `piulink-stream-host` binary carrying `cap_sys_admin+p` can delegate
+/// DRM/KMS framebuffer capture strictly to the `ffmpeg -f kmsgrab` child process.
+#[cfg(target_os = "linux")]
+fn raise_cap_sys_admin_ambient() {
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    const CAP_SYS_ADMIN: u32 = 21;
+    const CAP_SYS_ADMIN_MASK: u32 = 1u32 << CAP_SYS_ADMIN;
+    const PR_CAP_AMBIENT: libc::c_int = 47;
+    const PR_CAP_AMBIENT_RAISE: libc::c_ulong = 2;
+
+    let mut hdr = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapData::default(); 2];
+    unsafe {
+        if libc::syscall(libc::SYS_capget, &mut hdr as *mut CapHeader, data.as_mut_ptr()) != 0 {
+            return;
+        }
+        if (data[0].permitted & CAP_SYS_ADMIN_MASK) == 0 {
+            return;
+        }
+        data[0].inheritable |= CAP_SYS_ADMIN_MASK;
+        if libc::syscall(libc::SYS_capset, &mut hdr as *mut CapHeader, data.as_ptr()) != 0 {
+            return;
+        }
+        let _ = libc::prctl(
+            PR_CAP_AMBIENT,
+            PR_CAP_AMBIENT_RAISE,
+            CAP_SYS_ADMIN as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        );
+    }
+}
+
+fn wake_linux_display_dpms() {
+    let needs_wake = fs::read_dir("/sys/class/drm").ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            let p = entry.path();
+            let status = fs::read_to_string(p.join("status")).unwrap_or_default();
+            let dpms = fs::read_to_string(p.join("dpms")).unwrap_or_default();
+            status.trim() == "connected" && !dpms.trim().eq_ignore_ascii_case("On")
+        })
+    });
+    if !needs_wake {
+        return;
+    }
+    let _ = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.gnome.Mutter.DisplayConfig",
+            "--object-path",
+            "/org/gnome/Mutter/DisplayConfig",
+            "--method",
+            "org.freedesktop.DBus.Properties.Set",
+            "org.gnome.Mutter.DisplayConfig",
+            "PowerSaveMode",
+            "<int32 0>",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    std::thread::sleep(Duration::from_millis(350));
+}
+
+fn find_kms_dri_card() -> Option<String> {
+    let entries = fs::read_dir("/sys/class/drm").ok()?;
+    let mut fallback: Option<String> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((card, _)) = name.split_once('-') else {
+            continue;
+        };
+        if !card.starts_with("card") || !card[4..].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let p = entry.path();
+        let status = fs::read_to_string(p.join("status")).unwrap_or_default();
+        if status.trim() != "connected" {
+            continue;
+        }
+        let dev = format!("/dev/dri/{card}");
+        if !Path::new(&dev).exists() {
+            continue;
+        }
+        let enabled = fs::read_to_string(p.join("enabled")).unwrap_or_default();
+        if enabled.trim() == "enabled" {
+            return Some(dev);
+        }
+        if fallback.is_none() {
+            fallback = Some(dev);
+        }
+    }
+    fallback
+}
+
+fn spawn_kmsgrab_annexb(
+    req: &VideoCaptureRequest,
+    ffmpeg: &str,
+    preferred_enc: &str,
+) -> Option<Child> {
+    use std::os::unix::process::CommandExt;
+
+    wake_linux_display_dpms();
+    let card = find_kms_dri_card()?;
+    let (encoder, muxer) = resolve_ffmpeg_encoder_choice(preferred_enc, req.codec, |codec| {
+        detect_ffmpeg_hw_encoder(Path::new(ffmpeg), codec)
+    })
+    .ok()?;
+    let fps = req.fps.max(1);
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-loglevel",
+        "error",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-device",
+        &card,
+        "-f",
+        "kmsgrab",
+        "-framerate",
+        &fps.to_string(),
+        "-i",
+        "-",
+    ]);
+    if encoder.ends_with("_vaapi") {
+        cmd.args([
+            "-vf",
+            &format!(
+                "hwmap=derive_device=vaapi,scale_vaapi=w={}:h={}:format=nv12",
+                req.width, req.height
+            ),
+        ]);
+    } else {
+        cmd.args([
+            "-vf",
+            &format!(
+                "hwmap=derive_device=vaapi,scale_vaapi=w={}:h={}:format=nv12,hwdownload,format=nv12",
+                req.width, req.height
+            ),
+        ]);
+    }
+    cmd.args(build_ffmpeg_encoder_args(
+        &encoder,
+        req.codec,
+        req.bitrate_kbps,
+        fps,
+    ));
+    cmd.args(["-f", muxer, "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(|| {
+            raise_cap_sys_admin_ambient();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().ok()?;
+    std::thread::sleep(Duration::from_millis(180));
+    match child.try_wait() {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(child),
+        Err(_) => None,
+    }
+}
+
 impl HostPlatformBackend for LinuxHostBackend {
     fn os_name(&self) -> &'static str {
         "linux"
@@ -3354,8 +3609,17 @@ impl HostPlatformBackend for LinuxHostBackend {
         let display = env::var("DISPLAY").unwrap_or_else(|_| ":0.0".into());
         let preferred_enc = env::var("PIULINK_ENCODER").unwrap_or_default();
         let capture_source = env::var("PIULINK_CAPTURE_SOURCE").unwrap_or_default();
+        let force_kmsgrab = capture_source.eq_ignore_ascii_case("kmsgrab");
         let force_x11grab = capture_source.eq_ignore_ascii_case("x11grab");
         let use_pipewire = capture_source.eq_ignore_ascii_case("pipewire");
+
+        if force_kmsgrab {
+            let ffmpeg = explicit_ffmpeg.clone().unwrap_or_else(resolve_media_helper);
+            if let Some(child) = spawn_kmsgrab_annexb(req, &ffmpeg, &preferred_enc) {
+                eprintln!("[piulink-linux] 已启用 DRM/KMS 硬件采集（kmsgrab）");
+                return Ok(child);
+            }
+        }
         let use_testsrc = capture_source.eq_ignore_ascii_case("testsrc")
             || (!use_pipewire
                 && !force_x11grab
@@ -3481,6 +3745,18 @@ impl HostPlatformBackend for LinuxHostBackend {
                     Err(reason) => {
                         eprintln!("[piulink-linux] {}", reason.chinese_log());
                         let ffmpeg = explicit_ffmpeg.unwrap_or_else(resolve_media_helper);
+                        if matches!(
+                            reason,
+                            PortalBlockReason::ScreenLocked(_) | PortalBlockReason::Inhibited
+                        ) {
+                            if let Some(child) = spawn_kmsgrab_annexb(req, &ffmpeg, &preferred_enc)
+                            {
+                                eprintln!(
+                                    "[piulink-linux] 锁屏/登录界面已自动切换为 DRM/KMS 硬件采集（可直接键鼠操作解锁）"
+                                );
+                                return Ok(child);
+                            }
+                        }
                         let (zh_title, zh_sub) = reason.slate_zh();
                         let (en_title, en_sub) = reason.slate_en();
                         return spawn_diagnostic_slate_annexb(
@@ -3635,6 +3911,12 @@ impl HostPlatformBackend for LinuxHostBackend {
     fn open_input_sink(&self, video: [u32; 2]) -> Box<dyn InputSink> {
         let wayland = is_wayland_session();
         if wayland {
+            let locked = super::linux_unlock::is_screen_locked();
+            if locked {
+                if let Some(uinput) = UinputSink::try_open() {
+                    return Box::new(uinput);
+                }
+            }
             if let Ok(guard) = ACTIVE_WAYLAND_PORTAL.lock() {
                 if let Some(session) = guard.as_ref() {
                     let has_rd = session

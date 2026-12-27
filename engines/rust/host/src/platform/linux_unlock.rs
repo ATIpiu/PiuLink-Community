@@ -597,6 +597,25 @@ fn try_loginctl_unlock_session(session_id: &str) {
         .status();
 }
 
+fn try_gnome_screensaver_unlock() {
+    let _ = Command::new("/usr/bin/gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.gnome.ScreenSaver",
+            "--object-path",
+            "/org/gnome/ScreenSaver",
+            "--method",
+            "org.gnome.ScreenSaver.SetActive",
+            "false",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 fn gdm_reauthenticate(
     lib: &'static LibSystemd,
     console: &GnomeConsole,
@@ -837,6 +856,7 @@ fn gdm_reauthenticate(
                     } else if activated && !retried_unlock && start.elapsed() >= Duration::from_millis(1000) {
                         retried_unlock = true;
                         try_loginctl_unlock_session(&console.session_id);
+                        try_gnome_screensaver_unlock();
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
