@@ -851,7 +851,7 @@ fn create_aligned_texture(
     if aw == width && ah == height {
         return Ok(None);
     }
-    let desc = D3D11_TEXTURE2D_DESC {
+    let mut desc = D3D11_TEXTURE2D_DESC {
         Width: aw,
         Height: ah,
         MipLevels: 1,
@@ -867,8 +867,15 @@ fn create_aligned_texture(
         MiscFlags: 0,
     };
     let mut tex = None;
-    unsafe {
-        device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+    let first_attempt = unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) };
+    if first_attempt.is_err() {
+        // Some Intel iGPU drivers (e.g. Iris Xe 32.0.101.7088) return E_INVALIDARG
+        // when D3D11_BIND_DECODER is combined with D3D11_BIND_RENDER_TARGET on NV12/P010.
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+        tex = None;
+        unsafe {
+            device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+        }
     }
     Ok(Some(tex.context("allocating 16-aligned QSV input texture")?))
 }
