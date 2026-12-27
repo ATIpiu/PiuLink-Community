@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -331,5 +332,196 @@ func TestServeHTTPWithGracefulShutdownWaitsForBackgroundGoroutinesBeforeFlush(t 
 	rec, ok := records[day]
 	if !ok || rec.PunchTotal != 1 || rec.PunchExpired != 1 {
 		t.Fatalf("expected background goroutine stats included in final flush, got %+v", records)
+	}
+}
+
+func TestRemoteCodePublishResolveRevoke(t *testing.T) {
+	now := time.Now()
+	d := directory{rooms: map[string]entry{}, now: func() time.Time { return now }}
+	owner := strings.Repeat("a", 64)
+	id := "12345678-1234-1234-1234-123456789abc"
+	room := roomKey(owner, id)
+	hostKey := strings.Repeat("0123456789ABCDEF", 4)
+	lanHints := "192.168.1.2:48989,10.0.0.5:48989"
+
+	publish := func(key, remoteAddr, body string, want int) {
+		t.Helper()
+		req := httptest.NewRequest("POST", prefix+"v1/publish", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		if remoteAddr != "" {
+			req.RemoteAddr = remoteAddr
+		}
+		w := httptest.NewRecorder()
+		d.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("v1/publish: got %d, want %d (body=%s)", w.Code, want, body)
+		}
+	}
+
+	resolveCode := func(remoteAddr, body string, want int) string {
+		t.Helper()
+		req := httptest.NewRequest("POST", prefix+"v1/resolve-code", strings.NewReader(body))
+		if remoteAddr != "" {
+			req.RemoteAddr = remoteAddr
+		}
+		w := httptest.NewRecorder()
+		d.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("v1/resolve-code: got %d, want %d (body=%s)", w.Code, want, body)
+		}
+		return w.Body.String()
+	}
+
+	// Backward-compatible v1/publish without remoteCode still returns 204.
+	publish(owner, "198.51.100.10:12345", `{"hostId":"`+id+`","addresses":["192.168.1.2"]}`, 204)
+
+	// Publish with remoteCode + hostKey + lanHints.
+	publish(owner, "198.51.100.10:12345",
+		`{"hostId":"`+id+`","addresses":["192.168.1.2"],"remoteCode":"482917305","hostKey":"`+hostKey+`","lanHints":"`+lanHints+`"}`,
+		204)
+
+	// Resolve with raw code and spaced/dashed variants without Authorization header.
+	for _, codeInput := range []string{"482917305", "482 917 305", "482-917-305"} {
+		body := resolveCode("203.0.113.20:54321", `{"code":"`+codeInput+`"}`, 200)
+		var got struct {
+			Room      string   `json:"room"`
+			HostID    string   `json:"hostId"`
+			HostKey   string   `json:"hostKey"`
+			Addresses []string `json:"addresses"`
+			LanHints  string   `json:"lanHints"`
+		}
+		if err := json.Unmarshal([]byte(body), &got); err != nil {
+			t.Fatalf("decode resolve-code (%q): %v", codeInput, err)
+		}
+		if got.Room != room || got.HostID != id || got.HostKey != hostKey || got.LanHints != lanHints {
+			t.Fatalf("resolve-code (%q) mismatch: got %+v", codeInput, got)
+		}
+		if len(got.Addresses) < 1 || got.Addresses[0] != "192.168.1.2" {
+			t.Fatalf("resolve-code (%q) unexpected addresses: %+v", codeInput, got.Addresses)
+		}
+	}
+
+	// Different room from a different peer cannot overwrite an unexpired code, but still gets 204.
+	otherOwner := strings.Repeat("b", 64)
+	otherID := "12345678-1234-1234-1234-123456789abd"
+	publish(otherOwner, "198.51.100.99:12345",
+		`{"hostId":"`+otherID+`","addresses":["192.168.1.9"],"remoteCode":"482917305"}`,
+		204)
+	if body := resolveCode("203.0.113.21:54321", `{"code":"482917305"}`, 200); !strings.Contains(body, room) {
+		t.Fatalf("unexpired code was overwritten by different room/peer: %s", body)
+	}
+
+	// Changing code for the same room removes the previous stale code.
+	publish(owner, "198.51.100.10:12345",
+		`{"hostId":"`+id+`","addresses":["192.168.1.2"],"remoteCode":"593826410","hostKey":"`+hostKey+`","lanHints":"`+lanHints+`"}`,
+		204)
+	resolveCode("203.0.113.21:54321", `{"code":"482917305"}`, 404)
+	resolveCode("203.0.113.21:54321", `{"code":"593826410"}`, 200)
+
+	// Revoke removes the 9-digit code so resolve-code returns 404.
+	revokeReq := httptest.NewRequest("POST", prefix+"v1/revoke", strings.NewReader(`{"hostId":"`+id+`"}`))
+	revokeReq.Header.Set("Authorization", "Bearer "+owner)
+	revokeW := httptest.NewRecorder()
+	d.ServeHTTP(revokeW, revokeReq)
+	if revokeW.Code != 204 {
+		t.Fatalf("v1/revoke: got %d, want 204", revokeW.Code)
+	}
+	resolveCode("203.0.113.21:54321", `{"code":"593826410"}`, 404)
+}
+
+func TestRemoteCodeValidationAndRateLimit(t *testing.T) {
+	now := time.Now()
+	d := directory{rooms: map[string]entry{}, now: func() time.Time { return now }}
+	owner := strings.Repeat("a", 64)
+	id := "12345678-1234-1234-1234-123456789abc"
+
+	// Invalid publish fields -> 400.
+	invalidPublishes := []string{
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"remoteCode":"082917305"}`,                          // leading 0
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"remoteCode":"48291730"}`,                           // 8 digits
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"remoteCode":"4829173051"}`,                         // 10 digits
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"remoteCode":"482 917 305"}`,                        // spaces not allowed on publish
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"hostKey":"` + strings.Repeat("a", 64) + `"}`,      // lowercase hex
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"hostKey":"` + strings.Repeat("A", 63) + `"}`,      // short hex
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"lanHints":"192.168.1.2 48989"}`,                   // whitespace
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"lanHints":"` + strings.Repeat("a", 193) + `"}`,    // >192 chars
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"unknownField":"x"}`,                                // unknown field
+	}
+	for _, body := range invalidPublishes {
+		req := httptest.NewRequest("POST", prefix+"v1/publish", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+owner)
+		w := httptest.NewRecorder()
+		d.ServeHTTP(w, req)
+		if w.Code != 400 {
+			t.Fatalf("invalid publish (%s): got %d, want 400", body, w.Code)
+		}
+	}
+
+	// Non-POST or non-empty RawQuery on resolve-code -> 404.
+	for _, req := range []*http.Request{
+		httptest.NewRequest("GET", prefix+"v1/resolve-code", nil),
+		httptest.NewRequest("POST", prefix+"v1/resolve-code?foo=bar", strings.NewReader(`{"code":"482917305"}`)),
+	} {
+		w := httptest.NewRecorder()
+		d.ServeHTTP(w, req)
+		if w.Code != 404 {
+			t.Fatalf("%s %s: got %d, want 404", req.Method, req.URL.String(), w.Code)
+		}
+	}
+
+	// Invalid resolve-code payloads -> 400.
+	invalidResolves := []string{
+		`{"code":""}`,
+		`{"code":"012345678"}`,
+		`{"code":"12345678"}`,
+		`{"code":"1234567890"}`,
+		`{"code":"12345abc9"}`,
+		`{"code":"482917305","extra":1}`,
+		`{"code":"482917305"}{}`,
+	}
+	for i, body := range invalidResolves {
+		req := httptest.NewRequest("POST", prefix+"v1/resolve-code", strings.NewReader(body))
+		req.RemoteAddr = "203.0.113.50:10000"
+		w := httptest.NewRecorder()
+		d.ServeHTTP(w, req)
+		if w.Code != 400 {
+			t.Fatalf("invalid resolve-code #%d (%s): got %d, want 400", i, body, w.Code)
+		}
+	}
+
+	// Rate limit: 20 req/min per IP, 21st returns 429.
+	for i := 0; i < 20; i++ {
+		req := httptest.NewRequest("POST", prefix+"v1/resolve-code", strings.NewReader(`{"code":"482917305"}`))
+		req.RemoteAddr = "203.0.113.60:10000"
+		w := httptest.NewRecorder()
+		d.ServeHTTP(w, req)
+		if w.Code != 404 {
+			t.Fatalf("rate-limit warmup #%d: got %d, want 404", i, w.Code)
+		}
+	}
+	req := httptest.NewRequest("POST", prefix+"v1/resolve-code", strings.NewReader(`{"code":"482917305"}`))
+	req.RemoteAddr = "203.0.113.60:10000"
+	w := httptest.NewRecorder()
+	d.ServeHTTP(w, req)
+	if w.Code != 429 {
+		t.Fatalf("21st resolve-code request: got %d, want 429", w.Code)
+	}
+
+	// pruneExpired removes expired codes and prunes codeResolveLimiter.
+	pubReq := httptest.NewRequest("POST", prefix+"v1/publish",
+		strings.NewReader(`{"hostId":"`+id+`","addresses":["192.168.1.2"],"remoteCode":"712345678"}`))
+	pubReq.Header.Set("Authorization", "Bearer "+owner)
+	pubW := httptest.NewRecorder()
+	d.ServeHTTP(pubW, pubReq)
+	if pubW.Code != 204 {
+		t.Fatalf("publish before prune: got %d, want 204", pubW.Code)
+	}
+	now = now.Add(lease)
+	d.pruneExpired(now)
+	d.Lock()
+	remainingCodes := len(d.codes)
+	d.Unlock()
+	if remainingCodes != 0 {
+		t.Fatalf("pruneExpired left %d expired codes", remainingCodes)
 	}
 }

@@ -645,9 +645,9 @@ pub struct HostGlobalSettings {
     pub fec_percentage: u32,
     #[serde(default = "default_ping_timeout_ms")]
     pub ping_timeout_ms: u32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub public_direct_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub invite_enabled: bool,
     #[serde(default)]
     pub rendezvous_servers: Vec<String>,
@@ -680,8 +680,8 @@ impl Default for HostGlobalSettings {
             upnp: false,
             fec_percentage: 20,
             ping_timeout_ms: 20_000,
-            public_direct_enabled: false,
-            invite_enabled: false,
+            public_direct_enabled: true,
+            invite_enabled: true,
             rendezvous_servers: Vec::new(),
             service: HostServiceSettings::default(),
             capture_and_display: HostCaptureAndDisplaySettings::default(),

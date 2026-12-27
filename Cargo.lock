@@ -4759,6 +4759,7 @@ dependencies = [
  "libc",
  "piulink-client-core",
  "piulink-matte-ui",
+ "piulink-tunnel",
  "rsa 0.9.10",
  "serde",
  "serde_json",

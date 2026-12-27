@@ -38,6 +38,8 @@ impl P2pRendezvousRunner {
         owner: String,
         profile_dir: PathBuf,
         direct_bin: Option<PathBuf>,
+        host_key: String,
+        lan_hints: String,
     ) -> Self {
         let bases = crate::state::normalize_rendezvous_server_list(&service_bases);
         let mut stops = Vec::with_capacity(bases.len());
@@ -49,6 +51,8 @@ impl P2pRendezvousRunner {
             let owner_bg = owner.clone();
             let profile_dir_bg = profile_dir.clone();
             let direct_bin_bg = direct_bin.clone();
+            let host_key_bg = host_key.clone();
+            let lan_hints_bg = lan_hints.clone();
             let handle = thread::spawn(move || {
                 run_loop(
                     stop_bg,
@@ -57,6 +61,8 @@ impl P2pRendezvousRunner {
                     owner_bg,
                     profile_dir_bg,
                     direct_bin_bg,
+                    host_key_bg,
+                    lan_hints_bg,
                 );
             });
             stops.push(stop);
@@ -825,6 +831,8 @@ fn run_loop(
     owner: String,
     profile_dir: PathBuf,
     direct_bin: Option<PathBuf>,
+    host_key: String,
+    lan_hints: String,
 ) {
     let base = if service_base.ends_with('/') {
         service_base
@@ -833,6 +841,7 @@ fn run_loop(
     };
     let publish_url = format!("{base}v1/publish");
     let poll_url = format!("{base}v2/host");
+    let remote_code = piulink_tunnel::mobile_compat::derive_remote_code(&host_id);
     let mut bypass_cache = DirectBypassCache::from_base_url(&base);
     let mut last_publish = Instant::now() - Duration::from_secs(60);
     let mut consecutive_failures: u32 = 0;
@@ -848,7 +857,18 @@ fn run_loop(
 
         if last_publish.elapsed() >= Duration::from_secs(60) {
             let addresses = collect_local_candidate_ips();
-            let body = json!({ "hostId": host_id, "addresses": addresses });
+            let effective_lan_hints = if !lan_hints.is_empty() {
+                lan_hints.clone()
+            } else {
+                addresses.iter().take(4).cloned().collect::<Vec<_>>().join("~")
+            };
+            let body = json!({
+                "hostId": host_id,
+                "addresses": addresses,
+                "remoteCode": remote_code,
+                "hostKey": host_key,
+                "lanHints": effective_lan_hints,
+            });
             match curl_post_json(&publish_url, &owner, &body, &[], 12, &mut bypass_cache) {
                 Some((code, _, _)) if (200..300).contains(&code) => {
                     last_publish = Instant::now();

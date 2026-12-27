@@ -820,6 +820,13 @@ function getSelfCheckStats() {
     allOk: okCount === 4 && !appTranslocated,
   };
 }
+function formatRemoteCode(raw) {
+  const digits = String(raw || '').replace(/[\s-]+/g, '');
+  if (/^[1-9]\d{8}$/.test(digits)) {
+    return digits.slice(0, 3) + ' ' + digits.slice(3, 6) + ' ' + digits.slice(6, 9);
+  }
+  return String(raw || '').trim();
+}
 function hostHomeCard() {
   const hs = state.hostSummary || {};
   const available = state.isMac && hs.available !== false;
@@ -871,8 +878,8 @@ function hostHomeCard() {
       '</div></div>'
     : '';
   const switchRowHtml = '<div class="p-host-toggle-row" style="margin-top:8px">' +
-    '<span><strong>开启邀请</strong></span>' +
-    '<input id="p-host-invite-switch" class="p-switch" type="checkbox" aria-label="开启邀请" ' + (inviteActive ? 'checked ' : '') + disabled(!running || inviteBusy) + '>' +
+    '<span><strong>远程邀请与 P2P 直连</strong></span>' +
+    '<span class="p-badge">' + (running ? (hs.hasPassword === false ? '设密码后自动开启' : '默认已开启') : '正在自动启动…') + '</span>' +
     '</div>';
   const primaryLanAddr = (Array.isArray(hostSettings.addresses) && hostSettings.addresses.length)
     ? hostSettings.addresses[0]
@@ -891,6 +898,24 @@ function hostHomeCard() {
       '<div class="p-inline-actions" style="margin-top:0">' +
         withAction('host-copy-address', '复制地址', 'Copy', 'p-btn p-secondary p-compact-pill') +
         (!running ? withAction('host-toggle-service', '启动服务', null, 'p-btn p-primary p-compact-pill', disabled(changing || state.busy)) : '') +
+      '</div>' +
+    '</div>' +
+  '</div>';
+  const remoteCodeRaw = hs.remoteCode || hostSettings.remoteCode || '';
+  const remoteCodeText = formatRemoteCode(remoteCodeRaw) || '生成中…';
+  const tempPwdText = hs.tempPassword || hostSettings.tempPassword || '生成中…';
+  const quickAccessBoxHtml = '<div class="p-summary-box" style="margin-top:8px;padding:8px 10px;display:flex;flex-direction:column;gap:8px">' +
+    '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+      '<div><small class="p-note" style="display:block;margin:0">本机远控码</small><strong style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:15px;letter-spacing:0.06em">' + esc(remoteCodeText) + '</strong></div>' +
+      '<div class="p-inline-actions" style="margin-top:0">' +
+        withAction('host-copy-remote-code', '复制', 'Copy', 'p-btn p-secondary p-compact-pill', disabled(changing || state.busy)) +
+      '</div>' +
+    '</div>' +
+    '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+      '<div><small class="p-note" style="display:block;margin:0">临时密码</small><strong style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;letter-spacing:0.08em">' + esc(tempPwdText) + '</strong></div>' +
+      '<div class="p-inline-actions" style="margin-top:0">' +
+        withAction('host-copy-temp-password', '复制', 'Copy', 'p-btn p-secondary p-compact-pill', disabled(changing || state.busy)) +
+        withAction('host-rotate-temp-password', '', 'RefreshCw', 'p-icon-button', 'title="刷新临时密码" aria-label="刷新临时密码" ' + disabled(changing || state.busy)) +
       '</div>' +
     '</div>' +
   '</div>';
@@ -927,7 +952,7 @@ function hostHomeCard() {
     '<h2>接收连接</h2>' +
     '<small class="p-host-sub" style="display:block;margin-top:4px">' + esc(subText) + '</small>' +
     '</div>' +
-    hostErrHtml + permBannerHtml + localInfoBoxHtml + switchRowHtml + inlineInviteHtml + activeSessionHtml + approvalHtml +
+    hostErrHtml + permBannerHtml + localInfoBoxHtml + quickAccessBoxHtml + switchRowHtml + inlineInviteHtml + activeSessionHtml + approvalHtml +
     '</div>' +
     '<div class="p-host-footer-rows">' + footerRows + '</div></aside>';
 }
@@ -957,7 +982,7 @@ function hostInviteModal() {
   const qrSize = Number(hs.inviteQrSize || 0);
   const qrPath = typeof hs.inviteQrPath === 'string' && /^[MmHhVvZz0-9.,\s-]+$/.test(hs.inviteQrPath) ? hs.inviteQrPath : '';
   const qrHtml = (inviteLink && qrSize > 0 && qrPath)
-    ? '<div class="p-qr-modal-frame"><svg width="180" height="180" viewBox="0 0 ' + qrSize + ' ' + qrSize + '" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><path fill="#24343a" d="' + qrPath + '"/></svg></div>'
+    ? '<div class="p-qr-modal-frame"><svg width="280" height="280" viewBox="0 0 ' + qrSize + ' ' + qrSize + '" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><path fill="#24343a" d="' + qrPath + '"/></svg></div>'
     : '<div class="p-qr-modal-wait">' + glyph('LoaderCircle', 28, 'p-spinner') + '<small>正在生成二维码与邀请链接…</small></div>';
   const linkActions = inviteLink
     ? '<div class="p-host-qr-actions">' +
@@ -971,7 +996,7 @@ function hostInviteModal() {
     '<span class="p-qr-subtitle">这台电脑</span>' + qrHtml +
     '<span class="p-qr-caption">扫描二维码，或复制链接</span>' +
     linkActions + errHtml +
-    '<p class="p-qr-footer-note">关闭邀请后，此链接失效。关闭此窗口不会停用当前邀请。</p>' +
+    '<p class="p-qr-footer-note">刷新二维码后旧链接将失效。关闭此窗口不会影响当前连接。</p>' +
     '</div></div>';
 }
 function home() {
@@ -1087,11 +1112,11 @@ function inputNew() {
     '<button type="button" role="tab" aria-selected="' + !isInvite + '" class="p-seg-btn' + (!isInvite ? ' is-active' : '') + '" data-action="new-mode" data-tab="manual">手动地址</button>' +
     '</div>';
   const primaryField = isInvite
-    ? '<div class="p-invite-box"><textarea class="p-field p-invite-textarea" id="p-new-addr" placeholder="粘贴邀请链接" maxlength="2048">' + esc(newAddress) + '</textarea>' +
+    ? '<div class="p-invite-box"><textarea class="p-field p-invite-textarea" id="p-new-addr" placeholder="输入 9 位远控码、邀请链接或局域网 IP" maxlength="2048">' + esc(newAddress) + '</textarea>' +
       withAction('paste', '', 'ClipboardPaste', 'p-icon-button p-invite-paste-btn', 'title="粘贴邀请链接" aria-label="粘贴邀请链接" ' + disabled(state.busy)) + '</div>' +
-      '<p class="p-note">在另一台电脑上开启邀请，即可获取链接。</p>'
+      '<p class="p-note">在另一台电脑上查看 9 位远控码或开启邀请链接即可连接。</p>'
     : '<label class="p-form-field" style="margin-top:2px" for="p-new-addr">设备地址</label>' +
-      '<input class="p-field" id="p-new-addr" value="' + esc(newAddress) + '" placeholder="192.168.1.26" maxlength="2048" autocomplete="off">' +
+      '<input class="p-field" id="p-new-addr" value="' + esc(newAddress) + '" placeholder="输入 9 位远控码、邀请链接或局域网 IP" maxlength="2048" autocomplete="off">' +
       '<label class="p-form-field" for="p-new-port">端口</label>' +
       '<input class="p-field" id="p-new-port" value="' + esc(newPort) + '" placeholder="按连接配置填写（默认 ' + esc(state.defaultPort || 48989) + '）" inputmode="numeric" maxlength="5" autocomplete="off">';
   const submitDisabled = state.busy || !String(newAddress || '').trim();
@@ -1308,9 +1333,9 @@ function renderHostSettingsBody() {
       secRow('网络穿透与低抖动', '配置局域网监听地址、跨网 P2P 邀请及 macOS Wi-Fi AWDL 抑制。',
         '<div class="v6-row-block"><div class="p-summary-box">监听地址：' + esc(addrs.length ? addrs.join(' · ') : addrText) +
         (hs.tailscaleStatus ? ('<br>Tailscale：' + esc(hs.tailscaleStatus)) : '') + '</div></div>' +
-        '<label class="p-setting-row"><span>P2P 跨网直连邀请<small>允许通过邀请链接或二维码跨网建立加密直连（需先设置访问密码）</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-public-direct" ' + (hs.allowPublicDirect ? 'checked' : '') + '></label>' +
+        '<div class="p-setting-row"><span>P2P 跨网直连邀请<small>允许通过邀请链接或二维码跨网建立加密直连（设置访问密码后自动保持开启）</small></span><span class="p-badge">' + (hs.hasPassword ? '默认已开启' : '设密码后自动开启') + '</span></div>' +
         '<label class="p-setting-row"><span>Wi-Fi 低抖动 (AWDL 抑制)<small>串流期间临时关闭 macOS awdl0 离信道扫描，消除 524ms 周期抖动，断开自动恢复</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-awdl-suppress" ' + (hs.awdlSuppressEnabled ? 'checked' : '') + '></label>') +
-      secRow('主机监听端口', '默认监听 ' + (state.defaultPort || 48989) + '，修改端口前需先暂停被控服务。',
+      secRow('主机监听端口', '默认监听 ' + (state.defaultPort || 48989) + '，修改端口后将自动重启被控服务生效。',
         '<label class="p-setting-row"><span>启用自定义主机端口<small>开启后主机将绑定指定端口（1029–65514）</small></span><input class="p-switch" type="checkbox" id="p-host-port-custom" ' + (hostPortCustom ? 'checked' : '') + '></label>' +
         '<div class="v6-row-block">' + (hostPortCustom
           ? '<div class="p-engine-row"><input class="p-field" id="p-host-port-input" inputmode="numeric" maxlength="5" value="' + esc(hostPortDraft) + '" placeholder="48989"><button type="button" class="p-btn p-primary p-compact-pill" data-action="host-save-port">应用端口</button></div>'
@@ -1349,10 +1374,10 @@ function renderHostSettingsBody() {
     const inviteCard = '<section class="v6-host-card" aria-label="远程连接与邀请">' +
       '<div class="v6-host-card-head">' +
         '<h3>' + glyph('Shield', 16) + '<span>远程连接与邀请</span></h3>' +
-        '<label style="display:inline-flex;align-items:center;gap:8px;font-size:12.5px;color:var(--v6-sub)">' +
-          '<span>' + (running ? '服务运行中' : '已暂停') + '</span>' +
-          '<input id="p-host-service-switch" class="p-switch" type="checkbox" aria-label="服务开启" ' + (running ? 'checked ' : '') + disabled(changing || state.busy || (!running && summary.canStart === false)) + '>' +
-        '</label>' +
+        '<span class="p-badge" style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px">' +
+          '<span class="p-host-dot ' + (running ? 'is-running' : 'is-changing') + '"></span>' +
+          '<span>' + (running ? '服务运行中（常驻）' : '正在自动启动…') + '</span>' +
+        '</span>' +
       '</div>' +
       '<div class="v6-host-machine-big">' + esc(machineName) + '</div>' +
       '<div class="v6-host-addr-sub">macOS Host · ' + esc(addrText) + '</div>' +
@@ -1407,7 +1432,7 @@ function renderHostSettingsBody() {
         ).join('') +
       '</select></div>' +
       '<div class="v6-mini-row"><span>音频输出设备</span><input class="p-field" id="p-host-audio-sink" value="' + esc(curHostAudioSink) + '" placeholder="default" style="min-width:120px;max-width:150px"></div>' +
-      '<label class="v6-mini-row"><span>P2P 跨网穿透</span><input class="p-switch" type="checkbox" data-host-toggle="toggle-public-direct" ' + (hs.allowPublicDirect ? 'checked' : '') + '></label>' +
+      '<div class="v6-mini-row"><span>P2P 跨网穿透</span><span class="p-badge">' + (hs.hasPassword ? '默认已开启' : '设密码后自动开启') + '</span></div>' +
       '<label class="v6-mini-row"><span>Wi-Fi 低抖动 (AWDL)</span><input class="p-switch" type="checkbox" data-host-toggle="toggle-awdl-suppress" ' + (hs.awdlSuppressEnabled ? 'checked' : '') + '></label>' +
     '</section>';
 
@@ -2978,19 +3003,6 @@ document.addEventListener('click', event => {
   msg(action,{id:button.dataset.id,index:button.dataset.index,app:button.dataset.app});
 });
 document.addEventListener('change', event => {
-  if(event.target.id==='p-host-service-switch') {
-    const next = event.target.checked;
-    event.target.checked = !next;
-    msg('host-toggle-service', { enabled: next });
-    return;
-  }
-  if(event.target.id==='p-host-invite-switch') {
-    const next = event.target.checked;
-    event.target.checked = !next;
-    inviteCopied=false;
-    msg(next ? 'host-invite-enable' : 'host-invite-disable');
-    return;
-  }
   if(event.target.id==='p-settings-device-scope') {
     const nextScope = event.target.value || '__global__';
     window.__settingsDeviceScope = nextScope;
@@ -3139,14 +3151,15 @@ document.addEventListener('submit', event => {
   if(event.target.id==='p-new-form') {
     let addr = String(newAddress || '').trim();
     const port = String(newPort || '').trim();
-    if (newMode === 'manual' && port && addr && !addr.includes('://')) {
+    const isRemoteCode = /^[1-9]\d{8}$/.test(addr.replace(/[\s-]+/g, ''));
+    if (newMode === 'manual' && port && addr && !addr.includes('://') && !isRemoteCode) {
       if (addr.startsWith('[') && addr.endsWith(']')) addr = addr + ':' + port;
       else if (addr.indexOf(':') !== addr.lastIndexOf(':') && !addr.includes('[')) addr = '[' + addr + ']:' + port;
       else if (!addr.includes(':')) addr = addr + ':' + port;
     }
     if (addr) {
       state.busy = true;
-      state.status = (newMode === 'invite' || addr.includes('://')) ? '正在解析邀请并连接主机…' : '正在验证并连接主机…';
+      state.status = (newMode === 'invite' || addr.includes('://') || isRemoteCode) ? '正在解析远控码/邀请并连接主机…' : '正在验证并连接主机…';
       seen.delete($('#p-modal-content'));
       modal();
     }

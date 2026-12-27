@@ -127,7 +127,7 @@ use super::tests_helpers::*;
         for act in [
             "bento-copy-invite",
             "bento-qr",
-            "bento-service-toggle",
+            "bento-service-status",
             "bento-vdd-isolation",
             "bento-static-10hz",
             "bento-encoder-auto",
@@ -140,7 +140,7 @@ use super::tests_helpers::*;
             "bento-lock-wake",
             "bento-audio-route",
             "bento-vigem-status",
-            "bento-p2p",
+            "bento-p2p-status",
             "bento-autostart",
             "bento-check-update",
             "bento-client-prefs",
@@ -239,8 +239,8 @@ use super::tests_helpers::*;
             .map(|(_, id)| *id)
             .collect();
         assert!(
-            change_ids.len() >= 7,
-            "expected >= 7 change listeners (toggles + controls) in Bento Cockpit, found {}",
+            change_ids.len() >= 5,
+            "expected >= 5 change listeners (toggles + controls) in Bento Cockpit, found {}",
             change_ids.len()
         );
 
@@ -1381,4 +1381,42 @@ use super::tests_helpers::*;
         s_ga.settings_scope = SettingsScope::Client;
         s_ga.settings_tab = SettingsTab::Appearance;
         render_to_file("07_settings_general", s_ga);
+    }
+
+    #[test]
+    fn home_host_card_displays_remote_code_and_temp_password_with_qr_intact() {
+        #[component]
+        fn HostCardOnly(props: HarnessProps) -> Element {
+            let state = use_signal(move || {
+                props
+                    .init
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("host card state initialized once")
+            });
+            rsx! {
+                HomeHostCard { state }
+            }
+        }
+
+        let (s, _rx) = populated_state();
+        let props = HarnessProps {
+            init: Arc::new(Mutex::new(Some(s))),
+            render_menu: false,
+            render_modal: false,
+        };
+        let mut dom = VirtualDom::new_with_props(HostCardOnly, props);
+        let mut collector = MutationAttrCollector::default();
+        dom.rebuild(&mut collector);
+
+        assert!(collector.has_text("本机远控码"));
+        assert!(collector.has_text("482 917 305"));
+        assert!(collector.has_text("临时密码"));
+        assert!(collector.has_text("ab34cd"));
+        assert!(collector.has_data_act("home-copy-remote-code"));
+        assert!(collector.has_data_act("home-copy-temp-password"));
+        assert!(collector.has_data_act("home-rotate-temp-password"));
+        assert!(collector.has_class("p-qr-inline-frame"));
+        assert!(collector.has_text("复制邀请链接"));
     }

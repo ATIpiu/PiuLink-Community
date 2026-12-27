@@ -270,8 +270,57 @@ pub struct HostStateData {
     #[serde(default)]
     pub access_password_sha256: Option<String>,
     #[serde(default)]
+    pub temp_password: Option<String>,
+    #[serde(default)]
     pub devices: Vec<PairedDevice>,
     pub updated_at_epoch_secs: u64,
+}
+
+const TEMP_PASSWORD_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+const TEMP_PASSWORD_LEN: usize = 6;
+
+/// Derives a deterministic 9-digit remote control code from `host_id`:
+/// `100_000_000 + (u64_be(SHA256("piulink-remote-code-v1\n" + host_id.to_ascii_lowercase())[..8]) % 900_000_000)`.
+pub fn derive_remote_code(host_id: &str) -> String {
+    let digest = Sha256::digest(
+        format!(
+            "piulink-remote-code-v1\n{}",
+            host_id.trim().to_ascii_lowercase()
+        )
+        .as_bytes(),
+    );
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&digest[..8]);
+    let val = u64::from_be_bytes(buf);
+    format!("{:09}", 100_000_000u64 + (val % 900_000_000u64))
+}
+
+/// Formats a 9-digit remote control code as `"123 456 789"`.
+pub fn format_remote_code(code: &str) -> String {
+    let digits: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 9 {
+        format!("{} {} {}", &digits[0..3], &digits[3..6], &digits[6..9])
+    } else {
+        code.trim().to_string()
+    }
+}
+
+/// Generates a random 6-character temporary access password from the unambiguous alphabet
+/// `abcdefghjkmnpqrstuvwxyz23456789`.
+pub fn generate_temp_password() -> String {
+    let mut out = String::with_capacity(TEMP_PASSWORD_LEN);
+    let mut rng = rand::rngs::OsRng;
+    let alphabet_len = TEMP_PASSWORD_ALPHABET.len() as u32;
+    let limit = (256u32 / alphabet_len) * alphabet_len;
+    while out.len() < TEMP_PASSWORD_LEN {
+        let mut byte = [0u8; 1];
+        rng.fill_bytes(&mut byte);
+        let b = byte[0] as u32;
+        if b < limit {
+            out.push(TEMP_PASSWORD_ALPHABET[(b % alphabet_len) as usize] as char);
+        }
+    }
+    out
 }
 
 const ACCESS_PASSWORD_SCHEME: &str = "pbkdf2-sha256";
@@ -489,18 +538,28 @@ impl HostStateData {
             active_port: None,
             companion_port: COMPANION_PORT,
             ssh_port: env_ssh_port(),
-            allow_public_direct: false,
+            allow_public_direct: true,
             invite: InviteState::default(),
             access_password_sha256: None,
+            temp_password: Some(generate_temp_password()),
             devices: Vec::new(),
             updated_at_epoch_secs: now_epoch_secs(),
         }
     }
 
-    pub fn verify_access_password(&self, password: &str) -> bool {
-        let Some(expected) = self.access_password_sha256.as_deref() else {
-            return false;
-        };
+    pub fn has_any_password(&self) -> bool {
+        self.access_password_sha256.is_some()
+            || self
+                .temp_password
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn remote_code(&self) -> String {
+        derive_remote_code(&self.host_id)
+    }
+
+    fn verify_permanent_password(expected: &str, password: &str) -> bool {
         if let Some(rest) = expected.strip_prefix("pbkdf2-sha256$") {
             let mut parts = rest.split('$');
             let (Some(iter_s), Some(salt_hex), Some(dk_hex), None) =
@@ -533,6 +592,24 @@ impl HostStateData {
         }
         let actual = legacy_hash_access_password(password);
         ct_eq_bytes(&actual, &expected_bytes)
+    }
+
+    pub fn verify_access_password(&self, password: &str) -> bool {
+        if let Some(expected) = self.access_password_sha256.as_deref() {
+            if Self::verify_permanent_password(expected, password) {
+                return true;
+            }
+        }
+        if let Some(temp) = self.temp_password.as_deref() {
+            let expected_norm = temp.trim().to_ascii_lowercase();
+            let provided_norm = password.trim().to_ascii_lowercase();
+            if !expected_norm.is_empty()
+                && ct_eq_bytes(provided_norm.as_bytes(), expected_norm.as_bytes())
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn configured_http_port(&self) -> u16 {
@@ -769,7 +846,15 @@ impl HostStateStore {
             }
             needs_save = true;
         }
-        if data.access_password_sha256.is_none() {
+        if data
+            .temp_password
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            data.temp_password = Some(generate_temp_password());
+            needs_save = true;
+        }
+        if !data.has_any_password() {
             if data.allow_public_direct {
                 data.allow_public_direct = false;
                 needs_save = true;
@@ -793,6 +878,17 @@ impl HostStateStore {
             store.save()?;
         }
         Ok(store)
+    }
+
+    pub fn load(paths: XdgPaths) -> Result<Self> {
+        Self::open(paths)
+    }
+
+    pub fn rotate_temp_password(&mut self) -> Result<String> {
+        let next = generate_temp_password();
+        self.data.temp_password = Some(next.clone());
+        self.save()?;
+        Ok(next)
     }
 
     pub fn tls_identity(&self) -> &HostTlsIdentity {
@@ -835,13 +931,20 @@ impl HostStateStore {
         }
         let mut revoked_sunshine_fps: Vec<String> = Vec::new();
         if self.data.access_password_sha256.is_none() {
+            // Permanent password cleared: revoke all permanently trusted devices.
+            for dev in &mut self.data.devices {
+                if dev.trusted {
+                    dev.trusted = false;
+                    revoked_sunshine_fps.push(dev.fingerprint.clone());
+                }
+            }
+        }
+        if !self.data.has_any_password() {
             self.data.allow_public_direct = false;
             self.data.invite.enabled = false;
             self.data.invite.last_link = None;
-            for dev in &mut self.data.devices {
-                dev.trusted = false;
-                revoked_sunshine_fps.push(dev.fingerprint.clone());
-            }
+        } else {
+            self.data.allow_public_direct = true;
         }
         self.save()?;
         let ss_path = self.paths.sunshine_dir.join("state.json");
@@ -874,7 +977,7 @@ impl HostStateStore {
     }
 
     pub fn set_allow_public_direct(&mut self, enabled: bool) -> Result<()> {
-        if enabled && self.data.access_password_sha256.is_none() {
+        if enabled && !self.data.has_any_password() {
             bail!("Set a host access password before enabling public direct connections.");
         }
         self.data.allow_public_direct = enabled;
@@ -887,7 +990,7 @@ impl HostStateStore {
 
     pub fn set_device_trusted(&mut self, fingerprint: &str, trusted: bool) -> Result<bool> {
         if trusted && self.data.access_password_sha256.is_none() {
-            bail!("Cannot trust a device while no host access password is configured.");
+            bail!("Cannot trust a device while no permanent host access password is configured.");
         }
         let needle = fingerprint.trim().to_ascii_uppercase();
         if let Some(existing) = self
@@ -1307,6 +1410,60 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&ss_path).unwrap()).unwrap();
         assert_eq!(ss_after["root"]["named_devices"].as_array().unwrap().len(), 1);
         assert_eq!(ss_after["root"]["named_devices"][0]["uuid"], "uuid-2");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_code_and_dual_password_verification() {
+        let dir = std::env::temp_dir().join(format!("piulink-remote-code-{}", Uuid::new_v4()));
+        let paths = XdgPaths::from_root(dir.clone());
+        let mut store = HostStateStore::open(paths).unwrap();
+
+        // Deterministic 9-digit remote code matching piulink-tunnel formula.
+        let code1 = derive_remote_code("550e8400-e29b-41d4-a716-446655440000");
+        let code2 = derive_remote_code("  550E8400-E29B-41D4-A716-446655440000  ");
+        assert_eq!(code1, code2);
+        assert_eq!(code1.len(), 9);
+        assert!(code1.bytes().all(|b| b.is_ascii_digit()));
+        assert!((b'1'..=b'9').contains(&code1.as_bytes()[0]));
+        assert_eq!(
+            format_remote_code(&code1),
+            format!("{} {} {}", &code1[0..3], &code1[3..6], &code1[6..9])
+        );
+
+        // Auto-initialized 6-char temp password from unambiguous alphabet.
+        let initial_temp = store
+            .data()
+            .temp_password
+            .clone()
+            .expect("temp_password should be auto-initialized");
+        assert_eq!(initial_temp.len(), 6);
+        assert!(initial_temp
+            .bytes()
+            .all(|b| TEMP_PASSWORD_ALPHABET.contains(&b)));
+        assert!(store.data().has_any_password());
+        assert!(store.data().verify_access_password(&initial_temp));
+        assert!(store
+            .data()
+            .verify_access_password(&format!("  {}  ", initial_temp.to_ascii_uppercase())));
+        assert!(!store.data().verify_access_password("wrongpw"));
+
+        // Permanent password works alongside temp password.
+        store
+            .set_access_password_hash(Some(hash_access_password("PermanentPass2026!")))
+            .unwrap();
+        assert!(store.data().verify_access_password("PermanentPass2026!"));
+        assert!(store.data().verify_access_password(&initial_temp));
+
+        // Rotating temp password invalidates the old temp password while keeping permanent password.
+        let rotated = store.rotate_temp_password().unwrap();
+        assert_eq!(rotated.len(), 6);
+        assert!(store.data().verify_access_password(&rotated));
+        assert!(store.data().verify_access_password("PermanentPass2026!"));
+        if rotated != initial_temp {
+            assert!(!store.data().verify_access_password(&initial_temp));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

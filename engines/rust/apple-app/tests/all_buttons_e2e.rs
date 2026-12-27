@@ -415,11 +415,12 @@ fn security_and_regression_invariants_hold() {
     assert!(!ctrl.state.stream.shared_rust);
     assert!(!ctrl.dispatch_mac_action("save-custom-port", &json!({ "enabled": true, "port": "abc" })).ok);
 
-    // 5d. host-invite-disable clears invite_link; user reducedMotion survives system toggle.
+    // 5d. host-invite-disable keeps P2P invite always-on when password is set; user reducedMotion survives system toggle.
     assert!(ctrl.dispatch_mac_action("host-invite-enable", &json!({})).ok);
     assert!(ctrl.state.host_settings.invite_link.is_some());
     assert!(ctrl.dispatch_mac_action("host-invite-disable", &json!({})).ok);
-    assert!(ctrl.state.host_settings.invite_link.is_none());
+    assert!(ctrl.state.host_settings.invite_link.is_some());
+    assert!(ctrl.state.host_settings.invite_enabled);
     assert!(ctrl.dispatch_mac_action("appearance", &json!({ "key": "reducedMotion", "value": true })).ok);
     assert!(ctrl.dispatch_mac_action("appearance", &json!({ "key": "systemReducedMotion", "value": false })).ok);
     assert!(ctrl.state.reduced_motion);

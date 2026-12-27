@@ -240,9 +240,6 @@ pub(super) fn render_script_wiring() -> String {
     document.getElementById('btn-lh-start').addEventListener('click', async () => {{
       try {{ await api('local-host/start', {{}}); toast('Local host started'); await refreshLocalHost(); }} catch (e) {{ toast(e.message, true); }}
     }});
-    document.getElementById('btn-lh-stop').addEventListener('click', async () => {{
-      try {{ await api('local-host/stop', {{}}); toast('Local host stopped'); await refreshLocalHost(); }} catch (e) {{ toast(e.message, true); }}
-    }});
     document.querySelectorAll('[data-lh-mode]').forEach(b => b.addEventListener('click', async () => {{
       try {{ await api('local-host/mode', {{ mode: b.getAttribute('data-lh-mode') }}); toast('Mode updated'); await refreshLocalHost(); }} catch (e) {{ toast(e.message, true); }}
     }}));
@@ -272,14 +269,71 @@ pub(super) fn render_script_wiring() -> String {
         finally {{ btnVddRemove.disabled = false; }}
       }});
     }}
+    async function copyInputValue(inputId, emptyMsg, okMsg) {{
+      const inp = document.getElementById(inputId);
+      const v = inp ? inp.value.trim() : '';
+      if (!v) {{ toast(emptyMsg, true); return; }}
+      try {{
+        await api('clipboard/write', {{ text: v }});
+        toast(okMsg);
+      }} catch (_e) {{
+        try {{
+          if (navigator.clipboard && navigator.clipboard.writeText) {{
+            await navigator.clipboard.writeText(v);
+            toast(okMsg);
+            return;
+          }}
+        }} catch (_e2) {{}}
+        inp.focus();
+        inp.select();
+        const ok = document.execCommand && document.execCommand('copy');
+        toast(ok ? okMsg : 'Clipboard copy unavailable', !ok);
+      }}
+    }}
+    const btnRemoteCodeCopy = document.getElementById('btn-lh-remote-code-copy');
+    if (btnRemoteCodeCopy) {{
+      btnRemoteCodeCopy.addEventListener('click', () => {{
+        const isZh = CURRENT_LANG.startsWith('zh');
+        copyInputValue(
+          'lh-remote-code',
+          isZh ? '暂无远控码可复制' : 'No remote code to copy',
+          isZh ? '已复制本机远控码' : 'Remote code copied'
+        );
+      }});
+    }}
+    const btnTempPwCopy = document.getElementById('btn-lh-temp-pw-copy');
+    if (btnTempPwCopy) {{
+      btnTempPwCopy.addEventListener('click', () => {{
+        const isZh = CURRENT_LANG.startsWith('zh');
+        copyInputValue(
+          'lh-temp-password',
+          isZh ? '暂无临时密码可复制' : 'No temporary password to copy',
+          isZh ? '已复制临时密码' : 'Temporary password copied'
+        );
+      }});
+    }}
+    const btnTempPwRotate = document.getElementById('btn-lh-temp-pw-rotate');
+    if (btnTempPwRotate) {{
+      btnTempPwRotate.addEventListener('click', async () => {{
+        const isZh = CURRENT_LANG.startsWith('zh');
+        btnTempPwRotate.disabled = true;
+        try {{
+          const res = await api('local-host/rotate-temp-password', {{}});
+          if (res && res.tempPassword) {{
+            const inp = document.getElementById('lh-temp-password');
+            if (inp) inp.value = res.tempPassword;
+          }}
+          toast(isZh ? '临时密码已刷新' : 'Temporary password rotated');
+          await refreshLocalHost();
+        }} catch (e) {{ toast(e.message, true); }}
+        finally {{ btnTempPwRotate.disabled = false; }}
+      }});
+    }}
     document.getElementById('btn-lh-invite-enable').addEventListener('click', async () => {{
       try {{ await api('local-host/invite', {{ action: 'enable' }}); toast('Invite enabled'); await refreshLocalHost(); }} catch (e) {{ toast(e.message, true); }}
     }});
     document.getElementById('btn-lh-invite-rotate').addEventListener('click', async () => {{
       try {{ await api('local-host/invite', {{ action: 'rotate' }}); toast('Invite rotated'); await refreshLocalHost(); }} catch (e) {{ toast(e.message, true); }}
-    }});
-    document.getElementById('btn-lh-invite-disable').addEventListener('click', async () => {{
-      try {{ await api('local-host/invite', {{ action: 'disable' }}); toast('Invite disabled'); await refreshLocalHost(); }} catch (e) {{ toast(e.message, true); }}
     }});
     document.getElementById('btn-lh-invite-copy').addEventListener('click', async () => {{
       const inp = document.getElementById('lh-invite-url');
@@ -858,10 +912,6 @@ pub(super) fn render_script_wiring() -> String {
             await sleep(250);
             rec('btn-lh-invite-copy', document.getElementById('pl-toast').textContent.includes('Copied'), document.getElementById('pl-toast').textContent);
 
-            clickEl(document.getElementById('btn-lh-invite-disable'));
-            const invOff = await waitFor(() => document.getElementById('lh-invite-url').value === '', 4000);
-            rec('btn-lh-invite-disable', !!invOff, invOff ? 'disabled' : 'still populated');
-
             clickEl(document.getElementById('btn-lh-pw-clear'));
             const pwCleared = await waitFor(() => document.getElementById('lh-status-badges').textContent.includes('Password: Open'), 4000);
             rec('btn-lh-pw-clear', !!pwCleared, pwCleared ? 'access password cleared' : 'still set');
@@ -926,14 +976,9 @@ pub(super) fn render_script_wiring() -> String {
             const diagOk = await waitFor(() => document.getElementById('diag-json').textContent.includes('"platform": "linux"'));
             rec('btn-diag-refresh', !!diagOk, diagOk ? 'diagnostics JSON rendered' : 'missing');
 
-            // 20. Local host stop + start buttons (tested last to verify live start/stop lifecycle)
+            // 20. Local host start/recover button (always-on host service; no manual stop button)
             clickEl(document.querySelector('.pl-nav-btn[data-tab="local-host"]'));
             await sleep(150);
-            clickEl(document.getElementById('btn-lh-stop'));
-            const stopToast = await waitFor(() => document.getElementById('pl-toast').textContent.includes('stopped'), 4000);
-            rec('btn-lh-stop', !!stopToast, document.getElementById('pl-toast').textContent);
-
-            await sleep(500);
             clickEl(document.getElementById('btn-lh-start'));
             const startToast = await waitFor(() => document.getElementById('pl-toast').textContent.includes('started'), 4000);
             rec('btn-lh-start', !!startToast, document.getElementById('pl-toast').textContent);

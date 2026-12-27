@@ -31,8 +31,9 @@ pub use file_browser::{
 };
 pub(crate) use file_send::{send as send_file, FileSend, FileSendError};
 pub use invite::{
-    certificate_pin, hex_upper, parse_access_invite, start_invite, valid_pin, AccessGrant,
-    AccessInvite,
+    build_invite_url_from_resolved_code, certificate_pin, derive_remote_code, format_remote_code,
+    hex_upper, normalize_remote_code, parse_access_invite, resolve_remote_code, start_invite,
+    valid_pin, AccessGrant, AccessInvite, ResolvedRemoteCode,
 };
 pub use net::DEFAULT_COMPANION_PORT;
 

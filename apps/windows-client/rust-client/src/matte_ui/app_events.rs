@@ -829,7 +829,10 @@ pub(super) fn handle_ui_event(
                                     if should_reload_devices {
                                         spawn_load_authorized_devices(state);
                                     }
-                                    if active || notice == "已关闭本机邀请链接" {
+                                    if active
+                                        || notice == "已关闭本机邀请链接"
+                                        || notice == "已刷新本机临时密码"
+                                    {
                                         announce(state, notice);
                                     }
                                 }

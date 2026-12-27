@@ -162,6 +162,10 @@ impl MacRuntime {
             "{}join#{room}.{}.{}.{}.{}",
             primary_base, inv.host_id, inv.host_fingerprint, secret, local_hints
         );
+        if state.host_settings.remote_code.is_empty() {
+            state.host_settings.remote_code =
+                piulink_tunnel::mobile_compat::derive_remote_code(&inv.host_id);
+        }
         if let Some(owner) = owner_for_p2p {
             let servers_changed = self.active_p2p_servers != servers;
             if !same_invite || self.p2p_runner.is_none() || servers_changed {
@@ -175,6 +179,8 @@ impl MacRuntime {
                     owner,
                     host_profile_dir(),
                     self.paths.direct_bin.clone(),
+                    inv.host_fingerprint.clone(),
+                    local_hints.clone(),
                 ));
             }
         }

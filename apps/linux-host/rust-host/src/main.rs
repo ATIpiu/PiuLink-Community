@@ -16,9 +16,10 @@ use piulink_linux_host::display::{
     remove_virtual_display, virtual_display_status, DisplayRestoreJournal,
 };
 use piulink_linux_host::host_state::{
-    append_host_log, is_valid_custom_port, load_paired_fingerprints_from_file,
-    open_host_log_append, try_load_host_tls_identity, write_atomic_private, HostStateStore,
-    XdgPaths, COMPANION_PORT, DEFAULT_HTTP_PORT, MAX_CUSTOM_PORT, MIN_CUSTOM_PORT,
+    append_host_log, derive_remote_code, format_remote_code, is_valid_custom_port,
+    load_paired_fingerprints_from_file, open_host_log_append, try_load_host_tls_identity,
+    write_atomic_private, HostStateStore, XdgPaths, COMPANION_PORT, DEFAULT_HTTP_PORT,
+    MAX_CUSTOM_PORT, MIN_CUSTOM_PORT,
 };
 use piulink_linux_host::internal_media;
 use piulink_linux_host::invite::{
@@ -122,6 +123,9 @@ fn apply_access_password(
     }
     let hash = piulink_linux_host::host_state::hash_access_password(pw);
     store.set_access_password_hash(Some(hash))?;
+    if !store.data().invite.enabled {
+        let _ = InviteManager::enable(store);
+    }
     let disconnected = notify_running_host_disconnect(paths, companion_port, None);
     if json_output {
         print_value(&serde_json::json!({
@@ -201,6 +205,7 @@ fn print_help() {
            peers | clients           List paired client devices\n\
            access-password [status|set [<pw>|--stdin]|clear]\n\
                                      Manage host device-access password (reads --stdin or PIULINK_ACCESS_PASSWORD when <pw> omitted)\n\
+           password rotate-temp      Rotate the 6-character temporary access password\n\
            port                      Show active, configured, and derived streaming ports\n\
            set-port <default|port>   Persist custom HTTP port ({MIN_CUSTOM_PORT}-{MAX_CUSTOM_PORT}) and update config\n\
            invite [subcommand]       Manage invite link: status | enable | rotate | disable | service [url|official] | public-direct [on|off]\n\
@@ -728,6 +733,11 @@ fn serve_loop(
             sh.restart_for_revocation()
         });
     }
+    if store.data().has_any_password() && !store.data().invite.enabled {
+        if let Ok(mut invite_store) = HostStateStore::open(paths.clone()) {
+            let _ = InviteManager::enable(&mut invite_store);
+        }
+    }
     let direct_exe = resolve_direct_binary(paths);
     let mut direct_runner = DirectInviteRunner::spawn(paths.clone(), direct_exe);
     let bound = server.local_addr();
@@ -1104,11 +1114,15 @@ pub(crate) fn build_status_json(
     let session_mode = read_session_mode(&paths.config_dir);
     let env_probes = detect_environment_probes(&session_mode, paths);
     let data = store.data();
+    let remote_code = derive_remote_code(&data.host_id);
     serde_json::json!({
         "version": VERSION,
         "platform": "linux",
         "host": current_hostname(),
         "fingerprint": data.host_fingerprint,
+        "remoteCode": remote_code,
+        "remoteCodeFormatted": format_remote_code(&remote_code),
+        "tempPassword": data.temp_password,
         "sessionMode": session_mode,
         "companionPort": companion_port,
         "httpPort": data.active_http_port(),
@@ -1298,6 +1312,9 @@ fn run() -> Result<()> {
     let cmd_slices: Vec<&str> = cmd.iter().map(String::as_str).collect();
     match cmd_slices.as_slice() {
         ["run"] => {
+            if store.data().has_any_password() && !store.data().invite.enabled {
+                let _ = InviteManager::enable(&mut store);
+            }
             let session_mode = read_session_mode(&paths.config_dir);
             let _ = ensure_default_apps_file(&paths.sunshine_dir);
             let http_port = store.data().configured_http_port();
@@ -1375,6 +1392,13 @@ fn run() -> Result<()> {
                     "  Fingerprint : {}",
                     payload["fingerprint"].as_str().unwrap_or("")
                 );
+                println!(
+                    "  Remote Code : {}",
+                    payload["remoteCodeFormatted"].as_str().unwrap_or("")
+                );
+                if let Some(tp) = payload["tempPassword"].as_str() {
+                    println!("  Temp Pass   : {tp}");
+                }
                 println!(
                     "  HTTP Port   : {} (companion {})",
                     store.data().configured_http_port(),
@@ -1572,6 +1596,19 @@ fn run() -> Result<()> {
         }
         ["access-password", "set", pw] => {
             apply_access_password(&mut store, &paths, companion_port, opts.json, pw)?;
+        }
+        ["password", "rotate-temp"] | ["access-password", "rotate-temp"] => {
+            let next = store.rotate_temp_password()?;
+            let code = derive_remote_code(store.host_id());
+            if opts.json {
+                print_value(&serde_json::json!({
+                    "tempPassword": next,
+                    "remoteCode": code,
+                    "remoteCodeFormatted": format_remote_code(&code),
+                }))?;
+            } else {
+                println!("Temporary password rotated: {next}");
+            }
         }
         ["access-password", "clear"] => {
             store.set_access_password_hash(None)?;

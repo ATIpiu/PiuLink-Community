@@ -544,8 +544,6 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     [menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *openItem = [menu addItemWithTitle:@"打开 PiuLink 主界面" action:@selector(showMainWindowFromTray:) keyEquivalent:@""];
     openItem.target = self;
-    self.hostToggleMenuItem = [menu addItemWithTitle:@"切换本机共享服务" action:@selector(toggleHostFromTray:) keyEquivalent:@""];
-    self.hostToggleMenuItem.target = self;
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"退出 PiuLink" action:@selector(terminate:) keyEquivalent:@"q"];
     self.statusItem.menu = menu;
@@ -1007,7 +1005,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
                 [self.window miniaturize:nil];
             } else if ([act isEqualToString:@"maximize"]) {
                 [self.window zoom:nil];
-            } else if ([act isEqualToString:@"host-invite-copy"] || [act isEqualToString:@"host-copy-address"] || [act isEqualToString:@"copy-logs"]) {
+            } else if ([act isEqualToString:@"host-invite-copy"] || [act isEqualToString:@"host-copy-address"] || [act isEqualToString:@"host-copy-remote-code"] || [act isEqualToString:@"host-copy-temp-password"] || [act isEqualToString:@"copy-logs"]) {
                 char *stateRaw = pl_apple_app_state_json(self.app);
                 if (stateRaw) {
                     NSString *stateStr = [NSString stringWithUTF8String:stateRaw];
@@ -1016,6 +1014,12 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
                     if ([act isEqualToString:@"host-invite-copy"]) {
                         NSDictionary *hs = [st[@"hostSettings"] isKindOfClass:NSDictionary.class] ? st[@"hostSettings"] : nil;
                         [self copyTextToPasteboard:hs[@"inviteLink"]];
+                    } else if ([act isEqualToString:@"host-copy-remote-code"]) {
+                        NSDictionary *hs = [st[@"hostSettings"] isKindOfClass:NSDictionary.class] ? st[@"hostSettings"] : nil;
+                        [self copyTextToPasteboard:hs[@"remoteCode"]];
+                    } else if ([act isEqualToString:@"host-copy-temp-password"]) {
+                        NSDictionary *hs = [st[@"hostSettings"] isKindOfClass:NSDictionary.class] ? st[@"hostSettings"] : nil;
+                        [self copyTextToPasteboard:hs[@"tempPassword"]];
                     } else if ([act isEqualToString:@"host-copy-address"]) {
                         NSDictionary *hs = [st[@"hostSettings"] isKindOfClass:NSDictionary.class] ? st[@"hostSettings"] : nil;
                         NSArray *addrs = [hs[@"addresses"] isKindOfClass:NSArray.class] ? hs[@"addresses"] : nil;

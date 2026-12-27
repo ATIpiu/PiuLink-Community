@@ -173,6 +173,10 @@ pub struct WireState {
     pub file_inbox: String,
     #[serde(default)]
     pub rendezvous_servers: Vec<String>,
+    #[serde(default)]
+    pub remote_code: String,
+    #[serde(default)]
+    pub temp_password: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

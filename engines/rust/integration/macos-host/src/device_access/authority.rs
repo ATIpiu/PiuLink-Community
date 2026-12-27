@@ -20,8 +20,39 @@ use std::{
     sync::Mutex,
     time::Instant,
 };
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+const TEMP_PASSWORD_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+const TEMP_PASSWORD_LEN: usize = 6;
+
+fn generate_temp_password() -> Zeroizing<String> {
+    let mut out = String::with_capacity(TEMP_PASSWORD_LEN);
+    let alphabet_len = TEMP_PASSWORD_ALPHABET.len(); // 31
+    let limit = (256 / alphabet_len) * alphabet_len; // 248, unbiased rejection bound
+    let mut buf = [0u8; 16];
+    while out.len() < TEMP_PASSWORD_LEN {
+        OsRng.fill_bytes(&mut buf);
+        for b in buf {
+            if (b as usize) < limit {
+                out.push(TEMP_PASSWORD_ALPHABET[(b as usize) % alphabet_len] as char);
+                if out.len() == TEMP_PASSWORD_LEN {
+                    break;
+                }
+            }
+        }
+    }
+    Zeroizing::new(out)
+}
+
+fn temp_password_matches(expected: &str, candidate: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let normalized = Zeroizing::new(candidate.trim().to_ascii_lowercase());
+    normalized.len() == expected.len() && bool::from(normalized.as_bytes().ct_eq(expected.as_bytes()))
+}
 
 pub(crate) struct Authority {
     path: PathBuf,
@@ -47,6 +78,7 @@ impl Authority {
             state: Mutex::new(State {
                 settings,
                 current_password,
+                temp_password: generate_temp_password(),
                 entries: HashMap::new(),
                 permits: HashMap::new(),
                 once_devices: HashMap::new(),
@@ -80,6 +112,20 @@ impl Authority {
 
     pub fn current_password(&self) -> Option<Zeroizing<String>> {
         self.state_lock().current_password.clone()
+    }
+
+    pub fn temp_password(&self) -> Zeroizing<String> {
+        self.state_lock().temp_password.clone()
+    }
+
+    pub fn rotate_temp_password(&self) -> Zeroizing<String> {
+        let mut state = self.state_lock();
+        let mut next = generate_temp_password();
+        if next.as_str() == state.temp_password.as_str() {
+            next = generate_temp_password();
+        }
+        state.temp_password = next.clone();
+        next
     }
 
     pub fn has_active_grant(&self, owner: [u8; 32], local: crate::listener::HostAddress, remote: crate::listener::HostAddress) -> bool {
@@ -549,10 +595,14 @@ impl Authority {
             return Ok(Outcome::Approval(approval));
         }
 
-        let (Some(password), Some(verifier)) = (&proof.password, state.settings.password.clone())
-        else {
+        let Some(password) = proof.password.as_deref() else {
             return Ok(Outcome::reject("PasswordRequired"));
         };
+        let verifier = state.settings.password.clone();
+        let temp_password = state.temp_password.clone();
+        if verifier.is_none() && temp_password.is_empty() {
+            return Ok(Outcome::reject("PasswordRequired"));
+        }
         if state.failed_passwords.len() + state.verifying_passwords >= ATTEMPTS_PER_WINDOW
             || state.verifying_passwords >= MAX_CONCURRENT_PASSWORDS
         {
@@ -563,7 +613,8 @@ impl Authority {
         state.verifying_passwords += 1;
         drop(state);
 
-        let verified = verifier.matches(password);
+        let verified = temp_password_matches(&temp_password, password)
+            || verifier.as_ref().is_some_and(|v| v.matches(password));
         let now = Instant::now();
         let mut state = self.state_lock();
         state.verifying_passwords -= 1;

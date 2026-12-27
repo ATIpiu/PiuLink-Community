@@ -891,6 +891,16 @@ fn resolve_transfer_target(
     Ok((rec.uuid.clone(), host.to_string(), companion_port, pinned_fp))
 }
 
+fn resolve_invite_or_remote_code(raw: &str, servers: &[String]) -> Result<String> {
+    let trimmed = raw.trim();
+    if let Some(code) = piulink_tunnel::mobile_compat::normalize_remote_code(trimmed) {
+        let resolved = piulink_tunnel::mobile_compat::resolve_remote_code(servers, &code)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        return Ok(resolved.invite_url);
+    }
+    Ok(trimmed.to_string())
+}
+
 fn dispatch_api(
     method: &str,
     path: &str,
@@ -1089,7 +1099,52 @@ fn dispatch_api(
         "hosts/save" => {
             let name = body["name"].as_str().unwrap_or("").trim();
             let address = body["address"].as_str().unwrap_or("").trim();
-            if name.is_empty() || address.is_empty() {
+            if address.is_empty() {
+                anyhow::bail!("host address is required");
+            }
+            if piulink_tunnel::mobile_compat::normalize_remote_code(address).is_some()
+                || address.contains("/join#")
+            {
+                let configured_servers = load_rendezvous_servers(&state.paths);
+                let effective_url = resolve_invite_or_remote_code(address, &configured_servers)?;
+                let parsed = invite::parse_invite_link(&effective_url)?;
+                let effective_name = if name.is_empty() {
+                    format!("Host-{}", &parsed.host_id[..8])
+                } else {
+                    name.to_string()
+                };
+                let (addr, port) =
+                    if let Some((hint_addr, hint_port)) = invite::best_local_hint(&parsed) {
+                        (hint_addr, hint_port)
+                    } else {
+                        match p2p_tunnel::resolve_presence_concurrent(&parsed, &configured_servers)
+                        {
+                            Ok((_, presence)) => {
+                                let best_ip = presence.addresses.first().cloned().unwrap_or_default();
+                                if best_ip.trim().is_empty() {
+                                    anyhow::bail!("远控码/邀请链接未解析到可用主机地址，请确认被控端在线或改用局域网地址");
+                                }
+                                (best_ip, None)
+                            }
+                            Err(err) => {
+                                anyhow::bail!("远控码/邀请链接解析失败，未能获取主机地址: {err}");
+                            }
+                        }
+                    };
+                if local_host::is_self_host_address(&addr) {
+                    anyhow::bail!(SELF_CONNECT_ERROR_MSG);
+                }
+                let rec = save_host_record(
+                    &state.paths,
+                    &parsed.host_id,
+                    &effective_name,
+                    &addr,
+                    port,
+                    None,
+                )?;
+                return Ok(serde_json::to_value(rec)?);
+            }
+            if name.is_empty() {
                 anyhow::bail!("host name and address are required");
             }
             if local_host::is_self_host_address(address) {
@@ -1115,13 +1170,14 @@ fn dispatch_api(
         }
         "hosts/import-invite" => {
             let url = body["url"].as_str().unwrap_or("");
-            let parsed = invite::parse_invite_link(url)?;
+            let configured_servers = load_rendezvous_servers(&state.paths);
+            let effective_url = resolve_invite_or_remote_code(url, &configured_servers)?;
+            let parsed = invite::parse_invite_link(&effective_url)?;
             let name = body["name"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Host-{}", &parsed.host_id[..8]));
-            let configured_servers = load_rendezvous_servers(&state.paths);
             let (addr, port, resolved_server, resolved_addresses) =
                 if let Some((hint_addr, hint_port)) = invite::best_local_hint(&parsed) {
                     (hint_addr, hint_port, None, Vec::new())
@@ -1153,8 +1209,9 @@ fn dispatch_api(
         "hosts/p2p-resolve" => {
             state.cleanup_p2p_tunnels();
             let url = body["url"].as_str().unwrap_or("");
-            let parsed = invite::parse_invite_link(url)?;
             let configured_servers = load_rendezvous_servers(&state.paths);
+            let effective_url = resolve_invite_or_remote_code(url, &configured_servers)?;
+            let parsed = invite::parse_invite_link(&effective_url)?;
             let (winner, presence) =
                 p2p_tunnel::resolve_presence_concurrent(&parsed, &configured_servers)?;
             Ok(json!({
@@ -1165,8 +1222,9 @@ fn dispatch_api(
         "hosts/p2p-open" => {
             state.cleanup_p2p_tunnels();
             let url = body["url"].as_str().unwrap_or("");
-            let parsed = invite::parse_invite_link(url)?;
             let configured_servers = load_rendezvous_servers(&state.paths);
+            let effective_url = resolve_invite_or_remote_code(url, &configured_servers)?;
+            let parsed = invite::parse_invite_link(&effective_url)?;
             let identity = gamestream::ClientIdentity::load_or_create(&state.paths.identity_dir())?;
             let tunnel =
                 p2p_tunnel::connect_p2p_invite_with_servers(&parsed, &identity, &configured_servers)?;
@@ -1657,6 +1715,7 @@ fn dispatch_api(
             let pw = body.get("password").and_then(Value::as_str);
             local_host::local_host_access_password(action, pw)
         }
+        "local-host/rotate-temp-password" => local_host::rotate_local_host_temp_password(),
         "local-host/ssh-approve" => {
             let id = body["id"].as_str().unwrap_or("");
             let fp = body["fingerprint"].as_str().unwrap_or("");

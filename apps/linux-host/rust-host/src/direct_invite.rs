@@ -698,19 +698,57 @@ pub fn build_sidecar_start_json(
     serde_json::to_string(&payload).context("serialize piulink-direct start payload")
 }
 
-/// Publishes host presence (`POST {serviceBase}v1/publish`) with `Authorization: Bearer {owner}`
-/// and candidate LAN/public addresses (filtered to exclude Clash/TUN `198.18.0.0/15`).
+/// Builds a `~`-delimited LAN hints string (up to 4 addresses, max 192 bytes)
+/// for Rendezvous `v1/publish`.
+pub fn build_lan_hints(addresses: &[String]) -> String {
+    let mut hints = String::new();
+    let mut count = 0usize;
+    for addr in addresses {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let extra = if hints.is_empty() {
+            trimmed.len()
+        } else {
+            trimmed.len() + 1
+        };
+        if hints.len() + extra > 192 {
+            break;
+        }
+        if !hints.is_empty() {
+            hints.push('~');
+        }
+        hints.push_str(trimmed);
+        count += 1;
+        if count >= 4 {
+            break;
+        }
+    }
+    hints
+}
+
+/// Publishes host presence (`POST {serviceBase}v1/publish`) with `Authorization: Bearer {owner}`,
+/// candidate LAN/public addresses (filtered to exclude Clash/TUN `198.18.0.0/15`),
+/// 9-digit `remoteCode`, 64-hex `hostKey`, and `lanHints`.
+#[allow(clippy::too_many_arguments)]
 pub fn publish_presence(
     agent: &ureq::Agent,
     service_base: &str,
     owner: &str,
     host_id: Uuid,
     addresses: &[String],
+    remote_code: &str,
+    host_key: &str,
+    lan_hints: &str,
 ) -> Result<()> {
     let url = format!("{service_base}v1/publish");
     let body = serde_json::json!({
         "hostId": host_id.hyphenated().to_string(),
         "addresses": addresses,
+        "remoteCode": remote_code,
+        "hostKey": host_key,
+        "lanHints": lan_hints,
     });
     let response = agent
         .post(&url)
@@ -810,6 +848,8 @@ struct InviteSnapshot {
     invite_enabled: bool,
     owner_token: Option<String>,
     host_id: Uuid,
+    host_fingerprint: String,
+    remote_code: String,
     service_urls: Vec<String>,
 }
 
@@ -818,13 +858,16 @@ fn load_invite_snapshot(state_path: &Path) -> Option<InviteSnapshot> {
     let data: HostStateData = serde_json::from_str(&raw).ok()?;
     let host_id = Uuid::parse_str(data.host_id.trim()).ok()?;
     let service_urls = data.invite.effective_service_urls();
-    let has_password = data.access_password_sha256.is_some();
+    let has_password = data.has_any_password();
+    let remote_code = data.remote_code();
     Some(InviteSnapshot {
         has_password,
         public_enabled: data.allow_public_direct,
         invite_enabled: data.invite.enabled,
         owner_token: data.invite.owner_token,
         host_id,
+        host_fingerprint: data.host_fingerprint,
+        remote_code,
         service_urls,
     })
 }
@@ -1030,7 +1073,17 @@ fn run_server_worker(
         };
         if should_publish {
             let candidates = collect_local_candidate_ips();
-            match publish_presence(&agent, &service_base, &owner, host_id, &candidates) {
+            let lan_hints = build_lan_hints(&candidates);
+            match publish_presence(
+                &agent,
+                &service_base,
+                &owner,
+                host_id,
+                &candidates,
+                &snap.remote_code,
+                &snap.host_fingerprint,
+                &lan_hints,
+            ) {
                 Ok(()) => {
                     last_presence_publish = Some(Instant::now());
                     next_presence_retry = None;

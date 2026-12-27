@@ -147,11 +147,11 @@ pub(super) fn handle_device_access_tls(
         if already_trusted {
             ("Authorized", "trusted", Some(permit_hex))
         } else {
-            let has_password = {
+            let (has_password, has_any_password) = {
                 let auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
-                auth.has_password()
+                (auth.has_password(), auth.has_any_password())
             };
-            if has_password && !password.is_empty() {
+            if has_any_password && !password.is_empty() {
                 let peer_key = if peer_ip.is_loopback() {
                     format!("fp:{peer_fp}")
                 } else {

@@ -459,8 +459,7 @@ pub(super) fn render_shell_html(
                     <div class="pl-srow-widget">
                       <button id="btn-lh-onboarding" class="p-btn pl-mini-btn" type="button">新手引导</button>
                       <button id="btn-lh-refresh" class="p-btn pl-mini-btn" type="button" data-i18n="refresh">刷新状态</button>
-                      <button id="btn-lh-start" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="startHost">启动被控端</button>
-                      <button id="btn-lh-stop" class="p-btn pl-mini-btn" type="button" data-i18n="stopHost">停止</button>
+                      <button id="btn-lh-start" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="startHost">启动/恢复被控端</button>
                     </div>
                   </div>
                   <div class="pl-srow">
@@ -516,16 +515,47 @@ pub(super) fn render_shell_html(
 
             <section class="sec-row">
               <div class="sec-meta">
+                <h2 data-i18n="hostRemoteCodeCard">本机远控码与临时密码</h2>
+                <p data-i18n="hostRemoteCodeHint">将 9 位本机远控码与临时密码（或永久访问密码）提供给控制端即可快速直连。</p>
+              </div>
+              <div class="sec-card">
+                <div class="surface">
+                  <div class="pl-srow">
+                    <div class="pl-srow-label">
+                      <span data-i18n="remoteCodeLabel">本机远控码（9 位）</span>
+                      <small data-i18n="remoteCodeSubHint">与本机身份绑定的 9 位数字远控码</small>
+                    </div>
+                    <div class="pl-srow-widget">
+                      <input id="lh-remote-code" class="pl-input" type="text" readonly placeholder="--- --- ---" style="max-width:170px;font-family:Consolas,monospace;font-weight:600;letter-spacing:1px;text-align:center;" />
+                      <button id="btn-lh-remote-code-copy" class="p-btn p-tint pl-mini-btn" type="button" data-i18n="copy">复制</button>
+                    </div>
+                  </div>
+                  <div class="pl-srow">
+                    <div class="pl-srow-label">
+                      <span data-i18n="tempPasswordLabel">临时密码</span>
+                      <small data-i18n="tempPasswordSubHint">6 位随机临时密码，可随时刷新；也可在下方设置永久访问密码</small>
+                    </div>
+                    <div class="pl-srow-widget">
+                      <input id="lh-temp-password" class="pl-input" type="text" readonly placeholder="------" style="max-width:130px;font-family:Consolas,monospace;font-weight:600;letter-spacing:1px;text-align:center;" />
+                      <button id="btn-lh-temp-pw-copy" class="p-btn p-tint pl-mini-btn" type="button" data-i18n="copy">复制</button>
+                      <button id="btn-lh-temp-pw-rotate" class="p-btn pl-mini-btn" type="button" data-i18n="rotateTempPassword">刷新</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="sec-row">
+              <div class="sec-meta">
                 <h2 data-i18n="hostInviteCard">远程邀请链接 (P2P)</h2>
-                <p data-i18n="hostInviteMetaHint">开启后可生成跨网直连邀请链接，随时支持轮换或关闭。</p>
+                <p data-i18n="hostInviteMetaHint">设置访问密码后默认自动开启跨网 P2P 直连邀请，支持随时轮换链接。</p>
               </div>
               <div class="sec-card">
                 <div class="surface pad">
-                  <input id="lh-invite-url" class="pl-input" type="text" readonly placeholder="尚未开启邀请链接" />
+                  <input id="lh-invite-url" class="pl-input" type="text" readonly placeholder="设置访问密码后自动生成邀请链接" />
                   <div class="pl-actions" style="margin-top:12px;">
-                    <button id="btn-lh-invite-enable" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="enableInvite">开启邀请</button>
+                    <button id="btn-lh-invite-enable" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="enableInvite">生成/刷新邀请</button>
                     <button id="btn-lh-invite-rotate" class="p-btn pl-mini-btn" type="button" data-i18n="rotateInvite">轮换</button>
-                    <button id="btn-lh-invite-disable" class="p-btn pl-mini-btn" type="button" data-i18n="disableInvite">关闭</button>
                     <button id="btn-lh-invite-copy" class="p-btn p-tint pl-mini-btn" type="button" data-i18n="copy">复制</button>
                   </div>
                 </div>
@@ -636,7 +666,7 @@ pub(super) fn render_shell_html(
       <h2 data-i18n="addHostTitle">添加远程主机</h2>
       <div class="pl-form-stack">
         <input id="host-name" class="pl-input" placeholder="主机名称 (如 My-Desktop)" />
-        <input id="host-address" class="pl-input" placeholder="IP 或域名 (如 192.168.1.50)" />
+        <input id="host-address" class="pl-input" placeholder="9 位远控码、邀请链接或局域网 IP (如 192.168.1.50)" />
         <input id="host-port" class="pl-input" type="number" value="48989" placeholder="HTTP 端口 (默认 48989)" />
         <input id="host-mac" class="pl-input" placeholder="MAC 地址 (可选，用于 WoL)" />
       </div>
@@ -657,7 +687,7 @@ pub(super) fn render_shell_html(
       <h2 data-i18n="pasteInviteTitle">解析并保存邀请链接 (P2P)</h2>
       <div class="pl-form-stack">
         <input id="invite-name" class="pl-input" placeholder="设备备注名 (可选)" />
-        <textarea id="invite-url" class="pl-input" rows="3" placeholder="https://atipiu.org:8443/piulink/join#..."></textarea>
+        <textarea id="invite-url" class="pl-input" rows="3" placeholder="9 位远控码、邀请链接或局域网 IP"></textarea>
       </div>
       <div id="invite-status" class="pl-status-pill" style="display:none;margin-top:12px;">
         <span class="pl-spinner" aria-hidden="true"></span>

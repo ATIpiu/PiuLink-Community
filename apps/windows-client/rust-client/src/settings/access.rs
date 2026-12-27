@@ -115,6 +115,7 @@ pub(super) enum Command {
     RevealPassword,
     Enable,
     Rotate,
+    RotateTempPassword,
     Disable,
     Approve(uuid::Uuid),
     RejectApproval(uuid::Uuid),
@@ -261,6 +262,8 @@ pub(super) struct State {
     pub devices: Option<Vec<AuthorizedDevice>>,
     pub device_outcome: Option<DeviceOutcome>,
     pub has_password: bool,
+    pub remote_code: String,
+    pub temp_password: String,
     pub current_password: Option<Zeroizing<String>>,
     pub public_enabled: bool,
     pub host_port: u16,
@@ -346,6 +349,10 @@ struct WireState {
     device_outcome: Option<DeviceOutcome>,
     #[serde(default, rename = "hasPassword")]
     has_password: bool,
+    #[serde(default, rename = "remoteCode")]
+    remote_code: String,
+    #[serde(default, rename = "tempPassword")]
+    temp_password: String,
     #[serde(default, rename = "currentPassword")]
     current_password: Option<String>,
     #[serde(default, rename = "publicEnabled")]
@@ -509,6 +516,8 @@ fn decode(response: &[u8]) -> Result<State, String> {
         devices: state.devices,
         device_outcome: state.device_outcome,
         has_password: state.has_password,
+        remote_code: state.remote_code,
+        temp_password: state.temp_password,
         current_password: state
             .current_password
             .filter(|pwd| !pwd.is_empty())
@@ -678,6 +687,7 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
         Command::SetLanguage(_) => return Err("请选择本机服务支持的语言。".into()),
         Command::Enable => "enableInvite",
         Command::Rotate => "rotateInvite",
+        Command::RotateTempPassword => "rotateTempPassword",
         Command::Disable => "disableInvite",
         Command::Approve(id) => {
             if id.is_nil() {
@@ -1020,6 +1030,7 @@ mod tests {
             (Command::Status, "status"),
             (Command::Enable, "enableInvite"),
             (Command::Rotate, "rotateInvite"),
+            (Command::RotateTempPassword, "rotateTempPassword"),
             (Command::Disable, "disableInvite"),
             (Command::RevealPassword, "revealPassword"),
             (Command::Language, "language"),
@@ -1221,5 +1232,19 @@ mod tests {
             not_installed.stream_service_state.as_deref(),
             Some("NotInstalled")
         );
+    }
+
+    #[test]
+    fn decodes_remote_code_and_temp_password_fields() {
+        let with_codes = decode(
+            br#"{"version":1,"state":{"ready":true,"enabled":true,"remoteCode":"482917305","tempPassword":"ab34cd"}}"#,
+        )
+        .unwrap();
+        assert_eq!(with_codes.remote_code, "482917305");
+        assert_eq!(with_codes.temp_password, "ab34cd");
+
+        let legacy = decode(br#"{"version":1,"state":{"ready":true,"enabled":false}}"#).unwrap();
+        assert!(legacy.remote_code.is_empty());
+        assert!(legacy.temp_password.is_empty());
     }
 }

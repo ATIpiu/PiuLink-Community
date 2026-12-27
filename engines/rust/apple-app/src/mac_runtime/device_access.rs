@@ -78,6 +78,13 @@ impl MacRuntime {
         self.apply_access_reply(&json_str, state)
     }
 
+    pub fn rotate_temp_password(&mut self, state: &mut AppleAppState) -> Result<(), String> {
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("rotate-temp-password {id}")
+        })?;
+        self.apply_access_reply(&json_str, state)
+    }
+
     pub(super) fn apply_access_reply(&self, json_str: &str, state: &mut AppleAppState) -> Result<(), String> {
         apply_access_reply_json(json_str, state)
     }
@@ -275,6 +282,12 @@ fn apply_access_reply_json(json_str: &str, state: &mut AppleAppState) -> Result<
     state.host_settings.has_password = settings.has_password;
     state.host_settings.password_hash_set = settings.has_password;
     state.host_settings.fingerprint = settings.host_fingerprint;
+    if !settings.remote_code.is_empty() {
+        state.host_settings.remote_code = settings.remote_code;
+    }
+    if !settings.temp_password.is_empty() {
+        state.host_settings.temp_password = settings.temp_password;
+    }
 
     let mut merged: Vec<AuthorizedDevice> = state
         .host_settings

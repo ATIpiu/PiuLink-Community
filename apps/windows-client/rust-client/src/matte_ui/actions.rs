@@ -704,6 +704,57 @@ pub(super) fn spawn_action(mut state: Signal<MatteUiState>, action: Action, stat
     });
 }
 
+pub(super) fn spawn_save_remote_code(
+    mut state: Signal<MatteUiState>,
+    name_input: String,
+    code: String,
+) {
+    let (tx, cancel, serial, rendezvous_servers) = {
+        let mut s = state.write();
+        if s.busy {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        s.active_cancel = Some(cancel.clone());
+        s.busy = true;
+        s.error.clear();
+        s.new_addr_error.clear();
+        s.connection_text = "正在查询远控码并连接主机…".to_string();
+        s.connect_serial = s.connect_serial.wrapping_add(1);
+        let servers = if !s.local_host.rendezvous_servers.is_empty() {
+            s.local_host.rendezvous_servers.clone()
+        } else {
+            piulink_host_core::access_authority::default_rendezvous_servers()
+        };
+        (s.tx.clone(), cancel, s.connect_serial, servers)
+    };
+    std::thread::spawn(move || {
+        let res = match piulink_tunnel::mobile_compat::resolve_remote_code(&rendezvous_servers, &code) {
+            Ok(resolved) => {
+                if cancel.load(Ordering::Acquire) {
+                    Ok(Reply::Cancelled)
+                } else {
+                    let final_name = if name_input.trim().is_empty() {
+                        "新电脑".to_string()
+                    } else {
+                        name_input.trim().to_string()
+                    };
+                    let prompt_tx = tx.clone();
+                    Backend::call(
+                        Action::Save(final_name, resolved.invite_url),
+                        &cancel,
+                        move |prompt, answer| {
+                            let _ = prompt_tx.send(UiEvent::Prompt(serial, prompt, answer));
+                        },
+                    )
+                }
+            }
+            Err(err) => Err(err),
+        };
+        let _ = tx.send(UiEvent::ActionFinished(serial, res));
+    });
+}
+
 pub(super) fn prompt_status_text(status: &str) -> String {
     if let Some(rest) = status.strip_prefix("PasswordRejected:") {
         if let Ok(n) = rest.trim().parse::<u8>() {

@@ -77,6 +77,17 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
             ensure_invite_link(true)?;
             Ok(build_state())
         }
+        Command::RotateTempPassword => {
+            let auth_arc = shared_authority()?;
+            {
+                let mut auth = auth_arc
+                    .lock()
+                    .map_err(|_| "本机邀请状态锁已损坏。".to_string())?;
+                auth.reload_from_disk();
+                auth.rotate_temp_password();
+            }
+            Ok(build_state())
+        }
         Command::Disable => {
             disable_invite_link()?;
             Ok(build_state())
@@ -495,6 +506,8 @@ fn build_state() -> State {
         if let Ok(mut guard) = arc.lock() {
             guard.reload_from_disk();
             state.has_password = guard.has_password();
+            state.remote_code = guard.remote_code();
+            state.temp_password = guard.temp_password();
             state.rendezvous_servers = guard.rendezvous_servers();
         } else {
             state.rendezvous_servers =

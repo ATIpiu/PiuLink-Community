@@ -230,7 +230,7 @@ pub const PLAN_B_IDE_GLASS_CSS: &str = r#"
   border-radius: 20px;
 }
 #piulink-demo #p-modal.p-modal-qr {
-  width: min(320px, 100%);
+  width: min(400px, 100%);
   border-radius: 20px;
 }
 #piulink-demo .p-qr-modal-frame,

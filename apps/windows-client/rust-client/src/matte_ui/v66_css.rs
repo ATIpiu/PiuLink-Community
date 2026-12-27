@@ -1079,6 +1079,60 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     font-size: 12.5px;
     color: var(--v6-sub);
 }
+.v6-host-code-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+    border-radius: 12px;
+    background: var(--v6-soft);
+    border: 1px solid var(--v6-line);
+}
+.v6-host-code-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 26px;
+}
+.v6-host-code-label {
+    font-size: 12px;
+    color: var(--v6-sub);
+    white-space: nowrap;
+    flex: none;
+}
+.v6-host-code-val {
+    flex: 1;
+    min-width: 0;
+    font-family: "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular, monospace;
+    font-size: 14px;
+    font-weight: 660;
+    letter-spacing: 0.4px;
+    color: var(--v6-text);
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    user-select: text;
+}
+.v6-host-code-btns {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex: none;
+}
+#piulink-demo .v6-host-mini-btn {
+    width: 26px !important;
+    height: 26px !important;
+    border-radius: 7px !important;
+    padding: 0 !important;
+    background: transparent !important;
+    border: none !important;
+    color: var(--v6-sub) !important;
+    box-shadow: none !important;
+}
+#piulink-demo .v6-host-mini-btn:hover:not(:disabled) {
+    background: var(--v6-hover) !important;
+    color: var(--v6-blue) !important;
+}
 .v6-host-actions {
     display: flex;
     align-items: center;
@@ -1109,6 +1163,12 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     align-items: center;
     justify-content: center;
     margin-bottom: 4px;
+    cursor: pointer;
+    transition: transform .16s ease, box-shadow .16s ease;
+}
+#piulink-demo .p-qr-inline-frame:hover {
+    transform: translateY(-1px) scale(1.02);
+    box-shadow: 0 10px 22px rgba(24, 46, 56, 0.14);
 }
 #piulink-demo .p-host-footer-rows {
     margin-top: 4px;

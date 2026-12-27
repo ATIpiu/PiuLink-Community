@@ -123,10 +123,24 @@ impl AppleAppController {
                     .get("hostId")
                     .or_else(|| payload.get("uuid"))
                     .and_then(Value::as_str);
-                let formatted = Self::format_manual_address(raw_addr, port);
+                let (formatted, resolved_host_id) =
+                    if let Some(code) = piulink_tunnel::mobile_compat::normalize_remote_code(raw_addr) {
+                        match piulink_tunnel::mobile_compat::resolve_remote_code(
+                            &self.state.rendezvous_servers,
+                            &code,
+                        ) {
+                            Ok(resolved) => (resolved.invite_url, Some(resolved.host_id)),
+                            Err(err) => {
+                                self.state.form_error = Some(err.clone());
+                                return Some(DispatchResult::err(action, err));
+                            }
+                        }
+                    } else {
+                        (Self::format_manual_address(raw_addr, port), None)
+                    };
                 if formatted.is_empty() {
-                    self.state.form_error = Some("请输入主机地址或邀请链接。".into());
-                    return Some(DispatchResult::err(action, "请输入主机地址或邀请链接。"));
+                    self.state.form_error = Some("请输入 9 位远控码、邀请链接或局域网 IP。".into());
+                    return Some(DispatchResult::err(action, "请输入 9 位远控码、邀请链接或局域网 IP。"));
                 }
                 let is_invite = formatted.contains("://");
                 if is_invite {
@@ -149,7 +163,8 @@ impl AppleAppController {
                 } else {
                     name.to_owned()
                 };
-                let id = self.upsert_saved_device(incoming_id, host_name, formatted, is_invite);
+                let effective_id = incoming_id.or(resolved_host_id.as_deref());
+                let id = self.upsert_saved_device(effective_id, host_name, formatted, is_invite);
                 self.state.selected_device_id = Some(id);
                 self.state.modal = None;
                 self.state.menu = None;

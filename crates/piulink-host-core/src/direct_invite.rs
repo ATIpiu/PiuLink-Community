@@ -375,6 +375,30 @@ pub fn build_sidecar_start_json(
     serde_json::to_string(&payload).context("serialize piulink-direct start payload")
 }
 
+fn format_lan_hints(addresses: &[String]) -> String {
+    let mut hints = Vec::new();
+    for addr in addresses {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() || hints.iter().any(|h: &String| h == trimmed) {
+            continue;
+        }
+        hints.push(trimmed.to_string());
+        if hints.len() == 4 {
+            break;
+        }
+    }
+    let joined = hints.join("~");
+    if joined.len() <= 192 {
+        joined
+    } else {
+        let mut end = 192;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        joined[..end].to_string()
+    }
+}
+
 /// Publishes host presence (`POST {serviceBase}v1/publish`) with `Authorization: Bearer {owner}`
 /// so `POST {serviceBase}v1/resolve` returns the host's live `hostId` and LAN/Tailscale addresses.
 pub fn publish_presence(
@@ -382,12 +406,18 @@ pub fn publish_presence(
     service_base: &str,
     owner: &str,
     host_id: uuid::Uuid,
+    remote_code: &str,
+    host_fingerprint: &str,
     addresses: &[String],
 ) -> Result<()> {
     let url = format!("{service_base}v1/publish");
+    let lan_hints = format_lan_hints(addresses);
     let body = serde_json::json!({
         "hostId": host_id.hyphenated().to_string(),
         "addresses": addresses,
+        "remoteCode": remote_code,
+        "hostKey": host_fingerprint,
+        "lanHints": lan_hints,
     });
     let response = agent
         .post(&url)
@@ -473,7 +503,7 @@ fn run_supervisor_loop(
             let mut guard = authority.lock().unwrap_or_else(|e| e.into_inner());
             guard.reload_from_disk();
             let active = guard.invite_enabled()
-                && guard.has_password()
+                && guard.has_any_password()
                 && guard.invite_owner_token().is_some();
             (guard.rendezvous_servers(), active)
         };
@@ -584,7 +614,7 @@ fn run_server_worker(
         .new_agent();
 
     let host_config = HostConfig::new(root_dir.clone());
-    let mut last_publish: Option<(Instant, String, uuid::Uuid, Vec<String>)> = None;
+    let mut last_publish: Option<(Instant, String, uuid::Uuid, String, Vec<String>)> = None;
     let mut publish_failures: u32 = 0;
     let mut next_publish_retry: Option<Instant> = None;
     let mut last_publish_log: Option<Instant> = None;
@@ -592,17 +622,20 @@ fn run_server_worker(
     let mut last_poll_log: Option<Instant> = None;
 
     while !global_stop.load(Ordering::Relaxed) && !worker_stop.load(Ordering::Relaxed) {
-        let (invite_enabled, has_password, owner_opt, host_id) = {
+        let (invite_enabled, has_password, has_any_password, owner_opt, host_id, remote_code, host_fingerprint) = {
             let guard = authority.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.invite_enabled(),
                 guard.has_password(),
+                guard.has_any_password(),
                 guard.invite_owner_token().map(str::to_string),
                 guard.host_id(),
+                guard.remote_code(),
+                guard.host_fingerprint().to_string(),
             )
         };
 
-        let Some(owner) = owner_opt.filter(|_| invite_enabled && has_password) else {
+        let Some(owner) = owner_opt.filter(|_| invite_enabled && (has_password || has_any_password)) else {
             last_publish = None;
             publish_failures = 0;
             next_publish_retry = None;
@@ -614,17 +647,32 @@ fn run_server_worker(
         let addresses = detect_lan_ipv4();
         let need_publish = match &last_publish {
             None => true,
-            Some((when, prev_owner, prev_id, prev_addrs)) => {
+            Some((when, prev_owner, prev_id, prev_fp, prev_addrs)) => {
                 when.elapsed() >= PRESENCE_RENEW_INTERVAL
                     || prev_owner != &owner
                     || *prev_id != host_id
+                    || prev_fp != &host_fingerprint
                     || prev_addrs != &addresses
             }
         };
         if need_publish && next_publish_retry.is_none_or(|deadline| Instant::now() >= deadline) {
-            match publish_presence(&agent, &service_base, &owner, host_id, &addresses) {
+            match publish_presence(
+                &agent,
+                &service_base,
+                &owner,
+                host_id,
+                &remote_code,
+                &host_fingerprint,
+                &addresses,
+            ) {
                 Ok(()) => {
-                    last_publish = Some((Instant::now(), owner.clone(), host_id, addresses));
+                    last_publish = Some((
+                        Instant::now(),
+                        owner.clone(),
+                        host_id,
+                        host_fingerprint.clone(),
+                        addresses,
+                    ));
                     publish_failures = 0;
                     next_publish_retry = None;
                     last_publish_log = None;

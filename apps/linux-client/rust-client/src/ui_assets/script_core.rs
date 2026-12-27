@@ -75,6 +75,13 @@ pub(super) fn render_script_core(
         startHost: '启动被控端',
         stopHost: '停止',
         hostServiceStatus: '服务与会话模式',
+        hostRemoteCodeCard: '本机远控码与临时密码',
+        hostRemoteCodeHint: '将 9 位本机远控码与临时密码（或永久访问密码）提供给控制端即可快速直连。',
+        remoteCodeLabel: '本机远控码（9 位）',
+        remoteCodeSubHint: '与本机身份绑定的 9 位数字远控码',
+        tempPasswordLabel: '临时密码',
+        tempPasswordSubHint: '6 位随机临时密码，可随时刷新；也可在下方设置永久访问密码',
+        rotateTempPassword: '刷新',
         hostInviteCard: '远程邀请链接 (P2P)',
         enableInvite: '开启邀请',
         rotateInvite: '轮换',
@@ -181,6 +188,13 @@ pub(super) fn render_script_core(
         startHost: 'Start Host',
         stopHost: 'Stop',
         hostServiceStatus: 'Service & Session Mode',
+        hostRemoteCodeCard: 'Remote Code & Temporary Password',
+        hostRemoteCodeHint: 'Share the 9-digit remote code and temporary password (or permanent access password) to connect directly.',
+        remoteCodeLabel: 'Remote Code (9 digits)',
+        remoteCodeSubHint: 'Deterministic 9-digit code bound to this host',
+        tempPasswordLabel: 'Temporary Password',
+        tempPasswordSubHint: '6-char random password, rotatable anytime; permanent password can also be set below',
+        rotateTempPassword: 'Rotate',
         hostInviteCard: 'Remote Invite Link (P2P)',
         enableInvite: 'Enable Invite',
         rotateInvite: 'Rotate',
@@ -845,6 +859,17 @@ pub(super) fn render_script_core(
             </div>
           `).join('');
         }}
+      }}
+      const remoteCodeInput = document.getElementById('lh-remote-code');
+      if (remoteCodeInput) {{
+        const rawCode = String(st.remoteCode || (st.rawStatus && st.rawStatus.remoteCode) || '').replace(/\D+/g, '');
+        remoteCodeInput.value = rawCode.length === 9
+          ? `${{rawCode.slice(0, 3)}} ${{rawCode.slice(3, 6)}} ${{rawCode.slice(6, 9)}}`
+          : rawCode;
+      }}
+      const tempPwInput = document.getElementById('lh-temp-password');
+      if (tempPwInput) {{
+        tempPwInput.value = st.tempPassword || (st.rawStatus && st.rawStatus.tempPassword) || '';
       }}
       const invInput = document.getElementById('lh-invite-url');
       if (st.inviteStatus && st.inviteStatus.link) {{

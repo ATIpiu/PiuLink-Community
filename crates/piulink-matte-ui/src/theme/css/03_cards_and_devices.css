@@ -127,6 +127,12 @@
   background: #ffffff;
   border: 1px solid rgba(40, 83, 92, 0.14);
   box-shadow: 0 6px 16px rgba(24, 46, 56, 0.08);
+  cursor: pointer;
+  transition: transform .16s ease, box-shadow .16s ease;
+}
+.p-qr-inline-frame:hover {
+  transform: translateY(-1px) scale(1.02);
+  box-shadow: 0 10px 22px rgba(24, 46, 56, 0.14);
 }
 .p-qr-inline-wait {
   width: 184px;
@@ -251,13 +257,13 @@
 .p-qr-caption { font-size: 12.5px; color: var(--muted); text-align: center; }
 .p-qr-footer-note { font-size: 11.5px; color: var(--muted); text-align: center; margin-top: 2px; }
 .p-qr-modal-frame {
-  width: 260px; height: 260px; padding: 10px; border-radius: 18px;
+  width: 324px; height: 324px; padding: 12px; border-radius: 18px;
   display: grid; place-items: center; margin-inline: auto;
   background: #ffffff; border: 1px solid rgba(40, 83, 92, 0.14);
   box-shadow: 0 8px 22px rgba(24, 46, 56, 0.10);
 }
 .p-qr-modal-wait {
-  width: 260px; height: 260px; padding: 16px; border-radius: 18px;
+  width: 324px; height: 324px; padding: 16px; border-radius: 18px;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
   margin-inline: auto; text-align: center; color: var(--muted);
   background: var(--piu-input-bg); border: 1px dashed var(--line);

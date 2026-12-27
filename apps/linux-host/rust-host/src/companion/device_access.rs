@@ -190,7 +190,7 @@ pub(super) fn handle_device_access_v1(
 
     let has_password_configured = disk_state
         .as_ref()
-        .is_some_and(|st| st.access_password_sha256.is_some());
+        .is_some_and(|st| st.has_any_password());
 
     let already_paired = has_password_configured
         && disk_state.as_ref().is_some_and(|st| {

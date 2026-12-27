@@ -362,13 +362,10 @@ pub(super) fn render_host_network_tab(mut state: Signal<MatteUiState>) -> Elemen
     let engine_err = s.host_engine_error.clone();
     let busy = s.local_host_busy;
     let host_port_custom = s.host_port_custom_enabled;
-    let public_rev = s.public_toggle_rev;
     let port_rev = s.host_port_toggle_rev;
     let host_port_input = s.host_port_input.clone();
     let host_port_err = s.host_port_error.clone();
     drop(s);
-    let exe_pub = exe_path.clone();
-    let tx_pub = tx.clone();
     let exe_port_reset = exe_path.clone();
     let exe_port_save = exe_path.clone();
     let tx_port_reset = tx.clone();
@@ -397,60 +394,16 @@ pub(super) fn render_host_network_tab(mut state: Signal<MatteUiState>) -> Elemen
                                 }
                             }
                         }
-                    label { class: "p-setting-row",
+                    div { class: "p-setting-row",
                         span {
-                            "允许公网直连"
-                            small { "允许从其他网络发起 P2P 或公网连接请求" }
+                            "公网 P2P 直连"
+                            small { "不同网络下自动通过 P2P 打洞建立加密连接（需配置本机连接密码）" }
                         }
-                        for _k in [format!("{public_rev}-{}", host.public_enabled)] {
-                            {
-                                let exe_pub = exe_pub.clone();
-                                let tx_pub = tx_pub.clone();
-                                rsx! {
-                                    input {
-                                        key: "{_k}",
-                                        class: "p-switch",
-                                        r#type: "checkbox",
-                                        disabled: busy || !host.ready,
-                                        checked: host.public_enabled,
-                                        onchange: move |e| {
-                                            let desired = e.checked();
-                                            let exe = exe_pub.clone();
-                                            let tx = tx_pub.clone();
-                                            if desired {
-                                                run_with_ready_host_password(state, exe.clone(), false, move |mut state| {
-                                                    let pwd = effective_host_action_password(&state.read());
-                                                    state.write().local_host_busy = true;
-                                                    std::thread::spawn(move || {
-                                                        let stop = AtomicBool::new(false);
-                                                        let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
-                                                        let result = settings::set_local_public(&exe, true, pwd_opt, &stop);
-                                                        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                                            kind: HostUpdateKind::Public,
-                                                            result,
-                                                            notice: "已开启公网直连",
-                                                            clear_passwords: false,
-                                                        });
-                                                    });
-                                                });
-                                            } else {
-                                                let pwd = effective_host_action_password(&state.read());
-                                                state.write().local_host_busy = true;
-                                                std::thread::spawn(move || {
-                                                    let stop = AtomicBool::new(false);
-                                                    let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
-                                                    let result = settings::set_local_public(&exe, false, pwd_opt, &stop);
-                                                    let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                                        kind: HostUpdateKind::Public,
-                                                        result,
-                                                        notice: "已关闭公网直连",
-                                                        clear_passwords: false,
-                                                    });
-                                                });
-                                            }
-                                        },
-                                    }
-                                }
+                        span { class: "p-badge",
+                            if host.has_password {
+                                "默认已开启"
+                            } else {
+                                "设密码后自动开启"
                             }
                         }
                     }

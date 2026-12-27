@@ -763,12 +763,8 @@ impl AppleAppController {
                 DispatchResult::ok(cmd, "已切换静默启动。")
             }
             "toggle-public-direct" => {
-                let next = payload
-                    .get("flag")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(!self.state.host_settings.invite_enabled);
-                if next && !self.state.host_settings.has_password {
-                    let msg = "未设置主机连接密码，无法开启公网 P2P 直连，请先在「安全」页设置连接密码。";
+                if !self.state.host_settings.has_password {
+                    let msg = "未设置主机连接密码，请先在「安全」页设置连接密码后自动开启 P2P 跨网直连。";
                     self.state.host_settings.allow_public_direct = false;
                     self.state.host_settings.public_direct = false;
                     self.state.host_settings.invite_enabled = false;
@@ -778,38 +774,25 @@ impl AppleAppController {
                 }
                 #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
-                    let op = if next {
-                        rt.create_invite(&mut self.state)
-                    } else {
-                        rt.revoke_invite(&mut self.state)
-                    };
-                    if let Err(err) = op {
-                        self.state.form_error = Some(err.clone());
-                        return DispatchResult::err(cmd, err);
+                    if !self.state.host_settings.invite_enabled {
+                        if let Err(err) = rt.create_invite(&mut self.state) {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(cmd, err);
+                        }
                     }
-                    self.state.host_settings.allow_public_direct = next;
-                    self.state.host_settings.public_direct = next;
-                    if !next && self.state.modal.as_deref() == Some("host-invite") {
-                        self.state.modal = None;
-                    }
-                    return DispatchResult::ok(cmd, "已切换跨网 P2P 邀请。");
+                    self.state.host_settings.allow_public_direct = true;
+                    self.state.host_settings.public_direct = true;
+                    return DispatchResult::ok(cmd, "P2P 跨网直连默认保持开启。");
                 }
-                self.state.host_settings.allow_public_direct = next;
-                self.state.host_settings.public_direct = next;
-                self.state.host_settings.invite_enabled = next;
-                if next {
-                    if self.state.host_settings.invite_link.is_none() {
-                        let primary = self.state.primary_rendezvous_server();
-                        self.state.host_settings.invite_link =
-                            Some(invite_join_url(&primary, &Uuid::new_v4().to_string()));
-                    }
-                } else {
-                    self.state.host_settings.invite_link = None;
-                    if self.state.modal.as_deref() == Some("host-invite") {
-                        self.state.modal = None;
-                    }
+                self.state.host_settings.allow_public_direct = true;
+                self.state.host_settings.public_direct = true;
+                self.state.host_settings.invite_enabled = true;
+                if self.state.host_settings.invite_link.is_none() {
+                    let primary = self.state.primary_rendezvous_server();
+                    self.state.host_settings.invite_link =
+                        Some(invite_join_url(&primary, &Uuid::new_v4().to_string()));
                 }
-                DispatchResult::ok(cmd, "已切换跨网 P2P 邀请。")
+                DispatchResult::ok(cmd, "P2P 跨网直连默认保持开启。")
             }
             "toggle-session-guardian" => {
                 let next = payload
@@ -902,11 +885,11 @@ impl AppleAppController {
             "save-host-port" => {
                 if payload.get("flag").and_then(Value::as_bool) == Some(false) {
                     #[cfg(target_os = "macos")]
-                    if self.mac_rt.is_some() {
-                        if self.state.host_settings.running {
-                            let msg = "停止主机后才能更改串流端口。";
-                            self.state.form_error = Some(msg.into());
-                            return DispatchResult::err(cmd, msg);
+                    if let Some(ref mut rt) = self.mac_rt {
+                        let was_running = self.state.host_settings.running;
+                        if was_running {
+                            rt.stop_host();
+                            self.state.host_settings.running = false;
                         }
                         if let Err(err) = crate::mac_runtime::write_host_port(
                             &crate::mac_runtime::host_profile_dir(),
@@ -915,11 +898,17 @@ impl AppleAppController {
                             self.state.form_error = Some(err.clone());
                             return DispatchResult::err(cmd, err);
                         }
+                        let name = self.state.machine_name.clone();
+                        if rt.start_host(48989, &name).is_ok() {
+                            self.state.host_settings.running = true;
+                            self.state.host_summary.error = None;
+                            rt.restore_host_access_and_p2p(&mut self.state);
+                        }
                     }
                     self.state.host_settings.custom_port_enabled = false;
                     self.state.host_settings.custom_port = None;
                     self.state.host_settings.port = 48989;
-                    return DispatchResult::ok(cmd, "已恢复默认主机端口 48989。");
+                    return DispatchResult::ok(cmd, "已恢复默认主机端口 48989 并重启被控服务。");
                 }
                 let port = payload
                     .get("port")
@@ -938,11 +927,10 @@ impl AppleAppController {
                 }
                 let p = port as u16;
                 #[cfg(target_os = "macos")]
-                if self.mac_rt.is_some() {
+                if let Some(ref mut rt) = self.mac_rt {
                     if self.state.host_settings.running {
-                        let msg = "停止主机后才能更改串流端口。";
-                        self.state.form_error = Some(msg.into());
-                        return DispatchResult::err(cmd, msg);
+                        rt.stop_host();
+                        self.state.host_settings.running = false;
                     }
                     if let Err(err) = crate::mac_runtime::write_host_port(
                         &crate::mac_runtime::host_profile_dir(),
@@ -951,11 +939,17 @@ impl AppleAppController {
                         self.state.form_error = Some(err.clone());
                         return DispatchResult::err(cmd, err);
                     }
+                    let name = self.state.machine_name.clone();
+                    if rt.start_host(p, &name).is_ok() {
+                        self.state.host_settings.running = true;
+                        self.state.host_summary.error = None;
+                        rt.restore_host_access_and_p2p(&mut self.state);
+                    }
                 }
                 self.state.host_settings.port = p;
                 self.state.host_settings.custom_port_enabled = p != 48989;
                 self.state.host_settings.custom_port = (p != 48989).then_some(p);
-                DispatchResult::ok(cmd, format!("已应用主机端口 {port}。"))
+                DispatchResult::ok(cmd, format!("已应用主机端口 {port} 并重启被控服务。"))
             }
             "set-password" => {
                 let flag = payload.get("flag").and_then(Value::as_bool);
@@ -982,17 +976,29 @@ impl AppleAppController {
                     next_hash_set = true;
                 }
                 #[cfg(target_os = "macos")]
-                if let Some(ref rt) = self.mac_rt {
+                if let Some(ref mut rt) = self.mac_rt {
                     let pwd_opt = if pwd.is_empty() { None } else { Some(pwd) };
                     if let Err(err) = rt.save_device_access(enabled, pwd_opt, &mut self.state) {
                         self.state.form_error = Some(err.clone());
                         return DispatchResult::err(cmd, err);
+                    }
+                    if self.state.host_settings.has_password {
+                        if self.state.host_settings.running && !self.state.host_settings.invite_enabled {
+                            let _ = rt.create_invite(&mut self.state);
+                        }
+                        self.state.host_settings.allow_public_direct = true;
+                        self.state.host_settings.public_direct = true;
                     }
                 }
                 self.state.host_settings.password_hash_set = next_hash_set;
                 self.state.host_settings.password_enabled = enabled;
                 self.state.host_settings.has_password =
                     self.state.host_settings.password_enabled && self.state.host_settings.password_hash_set;
+                if self.state.host_settings.has_password {
+                    self.state.host_settings.allow_public_direct = true;
+                    self.state.host_settings.public_direct = true;
+                    self.state.host_settings.invite_enabled = true;
+                }
                 DispatchResult::ok(cmd, "已更新主机连接密码设置。")
             }
             "set-mode" | "select-mode" => {

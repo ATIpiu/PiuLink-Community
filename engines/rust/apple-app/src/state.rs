@@ -645,6 +645,10 @@ pub struct HostSummaryState {
     pub pending_approval: Option<String>,
     pub pending_approval_id: Option<String>,
     pub pending_approval_can_trust: bool,
+    #[serde(default)]
+    pub remote_code: String,
+    #[serde(default)]
+    pub temp_password: String,
 }
 
 impl Default for HostSummaryState {
@@ -669,6 +673,8 @@ impl Default for HostSummaryState {
             pending_approval: None,
             pending_approval_id: None,
             pending_approval_can_trust: false,
+            remote_code: String::new(),
+            temp_password: String::new(),
         }
     }
 }
@@ -771,6 +777,10 @@ pub struct HostSettingsState {
     pub gamepad_authorized: bool,
     #[serde(default)]
     pub gamepad_status: String,
+    #[serde(default)]
+    pub remote_code: String,
+    #[serde(default)]
+    pub temp_password: String,
 }
 
 fn default_true() -> bool {
@@ -834,6 +844,8 @@ impl Default for HostSettingsState {
             app_bundle_path: String::new(),
             gamepad_authorized: false,
             gamepad_status: String::new(),
+            remote_code: String::new(),
+            temp_password: String::new(),
         }
     }
 }
@@ -1335,6 +1347,8 @@ impl AppleAppState {
         self.host_summary.active_session_peer = self.host_settings.active_session_peer.clone();
         self.host_summary.input_access_allowed = self.host_settings.input_access_allowed;
         self.host_summary.screen_access_allowed = self.host_settings.screen_access_allowed;
+        self.host_summary.remote_code = self.host_settings.remote_code.clone();
+        self.host_summary.temp_password = self.host_settings.temp_password.clone();
         self.host_summary.pending_approval_can_trust = false;
         if let Some(ref pending) = self.host_settings.pending_approval {
             self.host_summary.pending_approval = Some(pending.device_name.clone());

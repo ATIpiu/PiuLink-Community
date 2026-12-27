@@ -38,6 +38,10 @@ impl HostRuntimeState {
 
         match req.command.as_str() {
             "status" => WireReply::ok(self.snapshot_state(false, false, None, false)),
+            "rotateTempPassword" => {
+                self.lock_authority().rotate_temp_password();
+                WireReply::ok(self.snapshot_state(false, false, None, false))
+            }
             "revealPassword" => {
                 if !self.lock_authority().has_password() {
                     return WireReply::err("No host password is configured.");
@@ -178,6 +182,18 @@ impl HostRuntimeState {
                 if let Err(err) = res {
                     return WireReply::err(err.to_string());
                 }
+                // Once a host password is configured, keep remote invite and P2P enabled by default.
+                {
+                    let mut auth = self.lock_authority();
+                    if !auth.invite_enabled() {
+                        let _ = auth.enable_invite();
+                    }
+                }
+                if !self.preferences.public_enabled {
+                    self.preferences.public_enabled = true;
+                    let _ = self.config.save_preferences(&self.preferences);
+                }
+                self.sync_invite_bridge();
                 // Resetting or changing the host password must disconnect all active
                 // streaming, file-transfer, and terminal sessions immediately.
                 if !revoked_before {

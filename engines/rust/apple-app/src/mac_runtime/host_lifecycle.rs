@@ -91,12 +91,7 @@ impl MacRuntime {
             } else {
                 state.host_summary.error = None;
                 state.host_settings.running = true;
-                let _ = self.refresh_device_access(state);
-                let _ = self.refresh_invite_state(state);
-                let _ = self.list_host_virtual_displays(state);
-                if state.host_settings.has_password && !state.host_settings.invite_enabled {
-                    let _ = self.create_invite(state);
-                }
+                self.restore_host_access_and_p2p(state);
             }
         } else {
             state.host_settings.running = false;
@@ -134,17 +129,20 @@ impl MacRuntime {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .ready;
+            let port = state.host_settings.port;
+            let machine_name = state.machine_name.clone();
             if running {
-                let port = state.host_settings.port;
-                let machine_name = state.machine_name.clone();
                 self.stop_host();
-                if self.start_host(port, &machine_name).is_ok() {
-                    state.host_settings.running = true;
-                    state.host_summary.error = None;
-                }
+            }
+            if (running || state.host_summary.can_start)
+                && self.start_host(port, &machine_name).is_ok()
+            {
+                state.host_settings.running = true;
+                state.host_summary.error = None;
+                self.restore_host_access_and_p2p(state);
             }
             state.toast = Some(
-                "屏幕录制权限已授权并已重启被控服务；若仍黑屏，请点击系统提示的「退出并重新打开」刷新采集令牌。"
+                "屏幕录制权限已授权，被控服务与 P2P 已自动就绪；若仍黑屏，请点击系统提示的「退出并重新打开」刷新采集令牌。"
                     .into(),
             );
         }
@@ -169,17 +167,34 @@ impl MacRuntime {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .ready;
+            let port = state.host_settings.port;
+            let machine_name = state.machine_name.clone();
             if running {
-                let port = state.host_settings.port;
-                let machine_name = state.machine_name.clone();
                 self.stop_host();
-                if self.start_host(port, &machine_name).is_ok() {
-                    state.host_settings.running = true;
-                    state.host_summary.error = None;
-                }
+            }
+            if (running || state.host_summary.can_start)
+                && self.start_host(port, &machine_name).is_ok()
+            {
+                state.host_settings.running = true;
+                state.host_summary.error = None;
+                self.restore_host_access_and_p2p(state);
             }
         }
         allowed
+    }
+
+    /// Refresh device access, virtual displays, and ensure P2P invite is active whenever password is set.
+    pub fn restore_host_access_and_p2p(&mut self, state: &mut AppleAppState) {
+        let _ = self.refresh_device_access(state);
+        let _ = self.refresh_invite_state(state);
+        let _ = self.list_host_virtual_displays(state);
+        if state.host_settings.has_password && !state.host_settings.invite_enabled {
+            let _ = self.create_invite(state);
+        }
+        if state.host_settings.has_password {
+            state.host_settings.allow_public_direct = true;
+            state.host_settings.public_direct = true;
+        }
     }
 
     fn probe_input_access_cli(&self, prompt: bool) -> bool {

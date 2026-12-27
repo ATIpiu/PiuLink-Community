@@ -23,6 +23,8 @@ pub struct LocalHostStatus {
     pub companion_fingerprint: Option<String>,
     pub raw_status: Option<serde_json::Value>,
     pub invite_status: Option<serde_json::Value>,
+    pub remote_code: Option<String>,
+    pub temp_password: Option<String>,
     pub access_password_configured: bool,
     pub pending_approvals: Vec<serde_json::Value>,
     pub peers: Vec<serde_json::Value>,
@@ -263,6 +265,15 @@ pub fn inspect_local_host() -> LocalHostStatus {
         Vec::new()
     };
 
+    let remote_code = raw_status
+        .as_ref()
+        .and_then(|v| v.get("remoteCode").and_then(|s| s.as_str()))
+        .map(str::to_string);
+    let temp_password = raw_status
+        .as_ref()
+        .and_then(|v| v.get("tempPassword").and_then(|s| s.as_str()))
+        .map(str::to_string);
+
     LocalHostStatus {
         host_binary_found,
         host_binary_path,
@@ -271,6 +282,8 @@ pub fn inspect_local_host() -> LocalHostStatus {
         companion_fingerprint,
         raw_status,
         invite_status,
+        remote_code,
+        temp_password,
         access_password_configured,
         pending_approvals,
         peers,
@@ -435,6 +448,10 @@ pub fn local_host_access_password(action: &str, password: Option<&str>) -> Resul
         ("clear", _) => run_host_cli(&["access-password", "clear"]),
         _ => bail!("unsupported access-password action: {action}"),
     }
+}
+
+pub fn rotate_local_host_temp_password() -> Result<serde_json::Value> {
+    run_host_cli(&["password", "rotate-temp"])
 }
 
 pub fn local_host_approve_ssh(request_id: &str, fingerprint: &str) -> Result<serde_json::Value> {

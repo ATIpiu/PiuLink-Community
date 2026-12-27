@@ -137,7 +137,8 @@ impl Host {
                     | "device-access-verify-password"
                     | "device-access-decide"
                     | "device-access-grant-trust"
-                    | "device-access-revoke-trust"),
+                    | "device-access-revoke-trust"
+                    | "rotate-temp-password"),
                 ) => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         let payload = command_payload(&line, command, request);
@@ -308,12 +309,17 @@ impl Host {
                 "enabled": true,
                 "hasPassword": self.authority.has_password(),
                 "hostFingerprint": self.authority.host_pin(),
+                "remoteCode": derive_remote_code(&self.identity.id),
+                "tempPassword": self.authority.temp_password().as_str(),
                 "trustedDevices": self.authority.trusted_devices(),
             }));
         }
         let mut access = self.access.lock().unwrap_or_else(|e| e.into_inner());
         match command {
             "device-access" if payload.is_empty() => (),
+            "rotate-temp-password" if payload.is_empty() => {
+                let _ = self.authority.rotate_temp_password();
+            }
             "device-access-reveal-password" if payload.is_empty() => {
                 let current = self.authority.current_password();
                 return Ok(json!({"currentPassword": current.as_deref()}));
@@ -399,6 +405,8 @@ impl Host {
             "enabled": true,
             "hasPassword": self.authority.has_password(),
             "hostFingerprint": self.authority.host_pin(),
+            "remoteCode": derive_remote_code(&self.identity.id),
+            "tempPassword": self.authority.temp_password().as_str(),
             "trustedDevices": self.authority.trusted_devices(),
         }))
     }
@@ -699,6 +707,20 @@ impl Host {
             _ => bail!("Invalid paired device command"),
         }
     }
+}
+
+pub(super) fn derive_remote_code(host_id: &str) -> String {
+    let digest = Sha256::digest(
+        format!(
+            "piulink-remote-code-v1\n{}",
+            host_id.trim().to_ascii_lowercase()
+        )
+        .as_bytes(),
+    );
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&digest[..8]);
+    let val = u64::from_be_bytes(buf);
+    format!("{:09}", 100_000_000u64 + (val % 900_000_000u64))
 }
 
 pub(super) fn active_invitation<'a>(

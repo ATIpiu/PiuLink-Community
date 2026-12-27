@@ -560,16 +560,21 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
     let busy = s.local_host_busy;
     let err = s.local_host_error.clone();
     let copied = s.invite_copied;
-    let public_rev = s.public_toggle_rev;
     drop(s);
 
-    let exe_toggle = exe_path.clone();
     let exe_rotate = exe_path.clone();
+    let exe_rotate_temp = exe_path.clone();
     let exe_approve = exe_path.clone();
     let exe_reject = exe_path;
     let invite_on = host.enabled || host.link.is_some();
     let link_text = host.link.as_ref().map(|l| (**l).clone());
     let inline_qr_svg = link_text.as_deref().and_then(|l| qr_svg_markup_sized(l, 148));
+    let remote_code_formatted = if host.remote_code.trim().is_empty() {
+        String::new()
+    } else {
+        piulink_host_core::access_authority::format_remote_code(&host.remote_code)
+    };
+    let temp_password_text = host.temp_password.trim().to_string();
     let machine_name = std::env::var("COMPUTERNAME")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -631,57 +636,17 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
         aside { class: "p-host-home-card", "aria-label": "远程邀请",
             div { class: "p-host-home-head",
                 h2 { "远程邀请" }
-                for _k in [format!("home-inv-{}-{}-{}", host.enabled, busy, public_rev)] {
-                    {
-                        let exe_t = exe_toggle.clone();
-                        rsx! {
-                            input {
-                                key: "{_k}",
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                "aria-label": "开启邀请",
-                                disabled: busy || !host.installed,
-                                title: String::from(if !host.installed { "请先安装本机 Host 服务" } else if busy { "当前有其他操作正在进行" } else { "切换远程邀请开关" }),
-                                checked: host.enabled,
-                                onchange: move |e| {
-                                    let turn_on = e.checked();
-                                    let exe = exe_t.clone();
-                                    if turn_on {
-                                        run_with_ready_host_password(state, exe.clone(), false, move |mut state| {
-                                            {
-                                                let mut st = state.write();
-                                                st.local_host_busy = true;
-                                                st.invite_copied = false;
-                                            }
-                                            let tx = state.read().tx.clone();
-                                            std::thread::spawn(move || {
-                                                let stop = AtomicBool::new(false);
-                                                let result = settings::enable_local_invite(&exe, &stop);
-                                                let _ = tx.send(UiEvent::LocalInviteUpdated {
-                                                    result,
-                                                    notice: "已开启并生成邀请二维码",
-                                                });
-                                            });
-                                        });
-                                    } else {
-                                        {
-                                            let mut st = state.write();
-                                            st.local_host_busy = true;
-                                            st.invite_copied = false;
-                                        }
-                                        let tx = state.read().tx.clone();
-                                        std::thread::spawn(move || {
-                                            let stop = AtomicBool::new(false);
-                                            let result = settings::disable_local_invite(&exe, &stop);
-                                            let _ = tx.send(UiEvent::LocalInviteUpdated {
-                                                result,
-                                                notice: "已关闭本机邀请链接",
-                                            });
-                                        });
-                                    }
-                                },
-                            }
-                        }
+                span {
+                    class: "p-badge",
+                    "data-act": "home-service-status",
+                    if !host.installed {
+                        "未安装"
+                    } else if !host.ready {
+                        "服务待就绪"
+                    } else if !host.has_password && temp_password_text.is_empty() {
+                        "待设密码"
+                    } else {
+                        "已默认开启"
                     }
                 }
             }
@@ -837,7 +802,18 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
             div { class: "v6-host-center",
                 if invite_on {
                     if let Some(svg) = inline_qr_svg.as_ref() {
-                        div { class: "p-qr-inline-frame", dangerous_inner_html: "{svg}" }
+                        button {
+                            r#type: "button",
+                            class: "p-qr-inline-frame",
+                            title: "点击放大二维码",
+                            "aria-label": "点击放大二维码",
+                            onclick: move |_| {
+                                let mut st = state.write();
+                                st.invite_copied = false;
+                                st.navigate_to_modal(ModalKind::HostInviteQr);
+                            },
+                            dangerous_inner_html: "{svg}",
+                        }
                     } else if !busy && (!err.is_empty() || !host.ready) {
                         div { class: "p-qr-inline-wait",
                             Icon { kind: IconKind::CircleAlert, size: 22 }
@@ -862,6 +838,90 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                 div { class: "v6-host-status",
                     span { class: "{status_dot_class}" }
                     span { "{status_text}" }
+                }
+            }
+
+            if host.installed && (!remote_code_formatted.is_empty() || !temp_password_text.is_empty()) {
+                div { class: "v6-host-code-box",
+                    if !remote_code_formatted.is_empty() {
+                        {
+                            let code_copy = remote_code_formatted.clone();
+                            rsx! {
+                                div { class: "v6-host-code-row",
+                                    span { class: "v6-host-code-label", "本机远控码" }
+                                    span { class: "v6-host-code-val", "{remote_code_formatted}" }
+                                    div { class: "v6-host-code-btns",
+                                        button {
+                                            r#type: "button",
+                                            class: "p-icon-button v6-host-mini-btn",
+                                            "data-act": "home-copy-remote-code",
+                                            title: "复制本机远控码",
+                                            "aria-label": "复制本机远控码",
+                                            onclick: move |_| {
+                                                if copy_text(&code_copy) {
+                                                    announce(state, "已复制本机远控码");
+                                                } else {
+                                                    announce(state, "复制失败，请重试");
+                                                }
+                                            },
+                                            Icon { kind: IconKind::Copy, size: 13 }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !temp_password_text.is_empty() {
+                        {
+                            let pwd_copy = temp_password_text.clone();
+                            let exe_temp = exe_rotate_temp.clone();
+                            rsx! {
+                                div { class: "v6-host-code-row",
+                                    span { class: "v6-host-code-label", "临时密码" }
+                                    span { class: "v6-host-code-val", "{temp_password_text}" }
+                                    div { class: "v6-host-code-btns",
+                                        button {
+                                            r#type: "button",
+                                            class: "p-icon-button v6-host-mini-btn",
+                                            "data-act": "home-copy-temp-password",
+                                            title: "复制临时密码",
+                                            "aria-label": "复制临时密码",
+                                            onclick: move |_| {
+                                                if copy_text(&pwd_copy) {
+                                                    announce(state, "已复制临时密码");
+                                                } else {
+                                                    announce(state, "复制失败，请重试");
+                                                }
+                                            },
+                                            Icon { kind: IconKind::Copy, size: 13 }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-icon-button v6-host-mini-btn",
+                                            "data-act": "home-rotate-temp-password",
+                                            title: "刷新临时密码",
+                                            "aria-label": "刷新临时密码",
+                                            disabled: busy,
+                                            onclick: move |_| {
+                                                state.write().local_host_busy = true;
+                                                let exe = exe_temp.clone();
+                                                let tx = state.read().tx.clone();
+                                                std::thread::spawn(move || {
+                                                    let stop = AtomicBool::new(false);
+                                                    let result = settings::rotate_local_temp_password(&exe, &stop);
+                                                    let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                                        result,
+                                                        notice: "已刷新本机临时密码",
+                                                    });
+                                                });
+                                            },
+                                            Icon { kind: IconKind::RefreshCw, size: 13 }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

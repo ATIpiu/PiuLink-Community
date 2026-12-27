@@ -101,6 +101,14 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
     if cmd.is_empty() {
         if default_to_gui {
             let paths = ClientPaths::resolve(opts.data_dir);
+            // Auto-start local Linux host service in the background if installed and not yet running.
+            std::thread::spawn(|| {
+                let status = crate::local_host::inspect_local_host();
+                if status.host_binary_found && !status.service_active && !status.companion_reachable
+                {
+                    let _ = crate::local_host::start_local_host_service();
+                }
+            });
             let _ = launch_gui(paths, None, None, false)?;
             return Ok(());
         }
@@ -701,6 +709,9 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
         ["local-host", "invite", action, arg] => {
             print_json(&local_host::local_host_invite_action(action, Some(arg))?)?;
         }
+        ["local-host", "rotate-temp-password"] => {
+            print_json(&local_host::rotate_local_host_temp_password()?)?;
+        }
         ["ssh"] | ["ssh", "list"] => {
             print_json(&ssh::SshStore::load(&paths.ssh_file())?)?;
         }
@@ -790,7 +801,18 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             crate::mcp::run_stdio_server(&paths)?;
         }
         ["parse-invite", url] => {
-            let parsed = parse_invite_link(url)?;
+            let effective_url = if let Some(code) =
+                piulink_tunnel::mobile_compat::normalize_remote_code(url)
+            {
+                let configured_servers = crate::load_rendezvous_servers(&paths);
+                let resolved =
+                    piulink_tunnel::mobile_compat::resolve_remote_code(&configured_servers, &code)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                resolved.invite_url
+            } else {
+                (*url).to_string()
+            };
+            let parsed = parse_invite_link(&effective_url)?;
             print_json(&parsed)?;
         }
         ["p2p-stream", url, rest @ ..] => {
@@ -842,7 +864,18 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 i += 1;
             }
             let password = resolve_cli_access_password(password_from_stdin)?;
-            let parsed = parse_invite_link(url)?;
+            let configured_servers = crate::load_rendezvous_servers(&paths);
+            let effective_url = if let Some(code) =
+                piulink_tunnel::mobile_compat::normalize_remote_code(url)
+            {
+                let resolved =
+                    piulink_tunnel::mobile_compat::resolve_remote_code(&configured_servers, &code)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                resolved.invite_url
+            } else {
+                (*url).to_string()
+            };
+            let parsed = parse_invite_link(&effective_url)?;
             let http_port = http_port
                 .or_else(|| crate::invite::best_local_hint(&parsed).and_then(|(_, hint_port)| hint_port))
                 .unwrap_or(piulink_client_core::GAMESTREAM_PORT);
@@ -850,7 +883,6 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
             let dev_key = crate::device_access::DeviceKey::load_or_create(&paths.identity_dir())?;
 
-            let configured_servers = crate::load_rendezvous_servers(&paths);
             let tunnel = crate::p2p_tunnel::connect_p2p_invite_with_servers(
                 &parsed,
                 &identity,

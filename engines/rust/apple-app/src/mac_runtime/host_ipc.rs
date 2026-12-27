@@ -30,6 +30,10 @@ pub(super) struct HostAccessSettingsJson {
     pub(super) has_password: bool,
     pub(super) host_fingerprint: String,
     #[serde(default)]
+    pub(super) remote_code: String,
+    #[serde(default)]
+    pub(super) temp_password: String,
+    #[serde(default)]
     pub(super) trusted_devices: Vec<HostTrustedDeviceJson>,
 }
 
@@ -229,6 +233,7 @@ fn redact_log_kv_secrets(input: &str) -> String {
         b"refreshtoken",
         b"accesstoken",
         b"authtoken",
+        b"temppassword",
         b"joinkey",
         b"password",
         b"secret",

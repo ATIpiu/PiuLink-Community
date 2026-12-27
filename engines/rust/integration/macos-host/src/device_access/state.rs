@@ -78,6 +78,7 @@ impl InvitationRoute {
 pub(super) struct State {
     pub(super) settings: Settings,
     pub(super) current_password: Option<Zeroizing<String>>,
+    pub(super) temp_password: Zeroizing<String>,
     pub(super) entries: HashMap<Uuid, Entry>,
     pub(super) permits: HashMap<String, Permit>,
     pub(super) once_devices: HashMap<[u8; 32], Device>,

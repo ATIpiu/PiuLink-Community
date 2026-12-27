@@ -83,6 +83,8 @@ pub(super)     fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedRecei
             approval_id: Some(Uuid::new_v4()),
             approval_label: Some("iPad Pro".to_string()),
             has_password: true,
+            remote_code: "482917305".to_string(),
+            temp_password: "ab34cd".to_string(),
             public_enabled: true,
             host_port: 47989,
             addresses: vec!["192.168.1.50".to_string()],

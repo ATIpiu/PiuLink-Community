@@ -299,7 +299,7 @@ pub struct InviteManager;
 impl InviteManager {
     pub fn status(store: &HostStateStore) -> InviteStatusReport {
         let data = store.data();
-        let has_password = data.access_password_sha256.is_some();
+        let has_password = data.has_any_password();
         let active = has_password
             && data.allow_public_direct
             && data.invite.enabled
@@ -372,7 +372,7 @@ impl InviteManager {
     }
 
     pub fn enable(store: &mut HostStateStore) -> Result<(String, RendezvousRegistrationPayload)> {
-        if store.data().access_password_sha256.is_none() {
+        if !store.data().has_any_password() {
             bail!("Set a host access password before creating an invitation.");
         }
         if !store.data().allow_public_direct {
@@ -415,7 +415,7 @@ impl InviteManager {
     }
 
     pub fn rotate(store: &mut HostStateStore) -> Result<(String, RendezvousRegistrationPayload)> {
-        if store.data().access_password_sha256.is_none() {
+        if !store.data().has_any_password() {
             bail!("Set a host access password before rotating an invitation.");
         }
         if !store.data().allow_public_direct {
@@ -436,7 +436,7 @@ impl InviteManager {
 
     pub fn build_registration_payload(store: &HostStateStore) -> Option<RendezvousRegistrationPayload> {
         let data = store.data();
-        if data.access_password_sha256.is_none() || !data.allow_public_direct || !data.invite.enabled {
+        if !data.has_any_password() || !data.allow_public_direct || !data.invite.enabled {
             return None;
         }
         let owner_token = data.invite.owner_token.clone()?;
@@ -627,7 +627,13 @@ mod tests {
     fn share_and_invite_metadata_include_configured_custom_port() {
         let dir = std::env::temp_dir().join(format!("piulink-invite-port-{}", Uuid::new_v4()));
         let mut store = HostStateStore::open(XdgPaths::from_root(dir.clone())).unwrap();
-        // Public direct & invite require a configured access password first.
+        // Auto-initialized temp_password allows public direct & invite immediately.
+        assert!(store.data().has_any_password());
+        assert!(store.data().allow_public_direct);
+
+        // When neither permanent nor temp password is present, public direct & invite are blocked.
+        store.data_mut().temp_password = None;
+        store.set_access_password_hash(None).unwrap();
         assert!(!store.data().allow_public_direct);
         assert!(store.set_allow_public_direct(true).is_err());
         assert!(InviteManager::enable(&mut store).is_err());

@@ -156,10 +156,16 @@ impl MacRuntime {
             let port = state.host_settings.port;
             state.host_settings.addresses = local_ips.iter().map(|ip| format!("{ip}:{port}")).collect();
         }
+        if !state.host_settings.running && state.host_summary.can_start {
+            let port = state.host_settings.port;
+            let machine_name = state.machine_name.clone();
+            if self.start_host(port, &machine_name).is_ok() {
+                state.host_settings.running = true;
+                state.host_summary.error = None;
+            }
+        }
         if state.host_settings.running {
-            let _ = self.refresh_device_access(state);
-            let _ = self.refresh_invite_state(state);
-            let _ = self.list_host_virtual_displays(state);
+            self.restore_host_access_and_p2p(state);
         }
     }
 }

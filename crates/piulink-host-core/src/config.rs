@@ -34,7 +34,7 @@ pub struct HostPreferences {
     pub static_low_hz: bool,
     #[serde(default = "default_language")]
     pub language: String,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub public_enabled: bool,
     #[serde(default)]
     pub file_inbox: String,
@@ -60,7 +60,7 @@ impl Default for HostPreferences {
             smart_display: true,
             static_low_hz: false,
             language: default_language(),
-            public_enabled: false,
+            public_enabled: true,
             file_inbox: default_file_inbox(),
         }
     }

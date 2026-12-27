@@ -19,6 +19,8 @@ pub(crate) struct LocalHostSummary {
     pub approval_id: Option<uuid::Uuid>,
     pub approval_label: Option<String>,
     pub has_password: bool,
+    pub remote_code: String,
+    pub temp_password: String,
     pub public_enabled: bool,
     pub host_port: u16,
     pub addresses: Vec<String>,
@@ -77,6 +79,8 @@ impl LocalHostSummary {
             approval_id,
             approval_label,
             has_password: state.has_password,
+            remote_code: state.remote_code,
+            temp_password: state.temp_password,
             public_enabled: state.public_enabled,
             host_port: if state.host_port == 0 {
                 crate::devices::DEFAULT_PORT
@@ -218,6 +222,18 @@ pub(crate) fn rotate_local_invite(
     stop: &AtomicBool,
 ) -> Result<LocalHostSummary, String> {
     issue_and_poll_invite(executable, access::Command::Rotate, stop)
+}
+
+pub(crate) fn rotate_local_temp_password(
+    executable: &Path,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    target
+        .request(access::Command::RotateTempPassword, stop)
+        .map(LocalHostSummary::from_state)
 }
 
 pub(crate) fn set_local_rendezvous_servers(
