@@ -70,6 +70,7 @@ Update-FileRegex 'apps/linux-suite/rust-suite/Cargo.lock' '(?s)(name\s*=\s*"piul
 # macOS
 Update-FileRegex 'apps/macos-client/VERSION' '\A\s*\d+\.\d+\.\d+\s*\z' "$Version`n" 'macos VERSION'
 Update-FileRegex 'engines/rust/apple-app/Cargo.toml' '(?m)(^version\s*=\s*")[^"]+(")' "`${1}$Version`${2}" 'apple-app version'
+Update-FileRegex 'engines/rust/integration/portable/Cargo.lock' '(?s)(name\s*=\s*"piulink-apple-app"\r?\nversion\s*=\s*")[^"]+(")' "`${1}$Version`${2}" 'portable Cargo.lock apple-app version'
 
 # Android
 Update-FileRegex 'piulink-android/app/build.gradle' '(versionName\s+")[^"]+(")' "`${1}$Version`${2}" 'android versionName'

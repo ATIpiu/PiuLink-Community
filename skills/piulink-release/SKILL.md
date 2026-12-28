@@ -202,24 +202,35 @@ gh release create vX.Y.Z @files -R ATIpiu/PiuLink-Community --target main --titl
      ```
    - 核对已安装 deb 包版本（`dpkg-query -W -f='${Version}\n' piulink-suite`）、可执行文件版本及 `piulink-host.service` 运行态均为 `X.Y.Z`。
 5. **iOS（本机 M4 Mac mini iOS 模拟器必验）**：
-   - 每次包含 iOS 发版时，除产出同源无签名 `PiuLink-vX.Y.Z-ios-arm64-unsigned.ipa` 外，**必须**使用同源准备好的 Xcode 工程（`~/piulink-build/out-ios/iphone/Moonlight.xcodeproj`）编译 `iphonesimulator` 版本并在 M4 Mac mini 的 iOS 模拟器（如已启动的 `iPhone 16 Pro`）上实际安装、冷启动、核验运行态版本号与截图确认主界面正常渲染、无闪退：
+   - 每次包含 iOS 发版时，除产出同源无签名 `PiuLink-vX.Y.Z-ios-arm64-unsigned.ipa` 外，**必须**使用同源准备好的 Xcode 工程（`~/piulink-build/out-ios/iphone/Moonlight.xcodeproj`）编译 `iphonesimulator` 版本并在 M4 Mac mini 的 iOS 模拟器（优先复用已启动 `(Booted)` 的 iPhone 模拟器，否则再从 `available` 中选取并启动）上实际安装、冷启动，脚本显式断言构建态与安装态 `CFBundleShortVersionString` 均等于 `EXPECTED_VERSION`、启动等待后在模拟器命名空间内断言进程存活，并截屏作为主界面渲染的辅助目视证据：
      ```bash
      ssh mac 'set -e
-     SIM_UDID=$(xcrun simctl list devices available | grep -m1 "iPhone" | sed -E "s/.*\(([0-9A-F-]+)\).*/\1/")
+     EXPECTED_VERSION="X.Y.Z"
+     SIM_UDID=$(xcrun simctl list devices available | grep -m1 -E "iPhone.*\(Booted\)" | sed -E "s/.*\(([0-9A-F-]+)\).*/\1/" || true)
+     if [ -z "$SIM_UDID" ]; then
+       SIM_UDID=$(xcrun simctl list devices available | grep -m1 "iPhone" | sed -E "s/.*\(([0-9A-F-]+)\).*/\1/")
+     fi
+     [ -n "$SIM_UDID" ] || { echo "No available iPhone simulator found" >&2; exit 1; }
      xcrun simctl boot "$SIM_UDID" 2>/dev/null || true
      cd ~/piulink-build/out-ios/iphone
      xcodebuild -project Moonlight.xcodeproj -scheme Moonlight -configuration Release -sdk iphonesimulator -destination "id=$SIM_UDID" -derivedDataPath ~/piulink-build/out-ios/sim-derived CODE_SIGNING_ALLOWED=NO build
      APP_PATH="$HOME/piulink-build/out-ios/sim-derived/Build/Products/Release-iphonesimulator/Moonlight.app"
      BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$APP_PATH/Info.plist")
-     plutil -extract CFBundleShortVersionString raw "$APP_PATH/Info.plist"
+     BUILT_VERSION=$(plutil -extract CFBundleShortVersionString raw "$APP_PATH/Info.plist")
+     [ "$BUILT_VERSION" = "$EXPECTED_VERSION" ] || { echo "Built version mismatch: got $BUILT_VERSION, expected $EXPECTED_VERSION" >&2; exit 1; }
      xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" 2>/dev/null || true
      xcrun simctl install "$SIM_UDID" "$APP_PATH"
+     INSTALLED_APP_PATH=$(xcrun simctl get_app_container "$SIM_UDID" "$BUNDLE_ID" app)
+     INSTALLED_VERSION=$(plutil -extract CFBundleShortVersionString raw "$INSTALLED_APP_PATH/Info.plist")
+     [ "$INSTALLED_VERSION" = "$EXPECTED_VERSION" ] || { echo "Installed version mismatch: got $INSTALLED_VERSION, expected $EXPECTED_VERSION" >&2; exit 1; }
      xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
      sleep 4
+     xcrun simctl spawn "$SIM_UDID" launchctl list | grep labs.atipiu.piulink.ios || { echo "App process not alive in simulator" >&2; exit 1; }
      xcrun simctl io "$SIM_UDID" screenshot /tmp/ios-sim-verify.png'
      ```
-   - 拉回 `/tmp/ios-sim-verify.png` 目视确认主界面、九位远控码/记住密码等核心交互区域渲染正常且进程存活（`launchctl list` 存在 `labs.atipiu.piulink.ios`），方可视为 iOS 验收通过。
+   - 确认上述版本断言与进程存活断言（`xcrun simctl spawn "$SIM_UDID" launchctl list | grep labs.atipiu.piulink.ios`）均通过后，拉回 `/tmp/ios-sim-verify.png` 作为辅助目视证据确认主界面、九位远控码/记住密码等核心交互区域渲染正常，方可视为 iOS 验收通过。
 6. **HarmonyOS（当期已发版且设备或模拟器已接入时）**：
    - 同样直接取用 `unified-vX.Y.Z/` 中的同源 `.hap` 执行覆盖安装，并核验应用版本与启动状态。
 7. **签收核验**：
-   - 确认所有已接入端（含 iOS 模拟器）的运行态版本号与本次 Release 标签 `vX.Y.Z`、包内校验和（`SHA256SUMS.txt`）完全一致，并在发布结论中逐端列明实际安装的包名、版本号与运行状态。
+   - **正式安装包校验（Windows / Android / macOS / Linux / HarmonyOS 及 iOS 正式无签名 `iphoneos` IPA）**：确认各端实际安装或发布的正式包与本次 Release 标签 `vX.Y.Z` 及 `SHA256SUMS.txt` 校验和完全一致，并在发布结论中逐端列明包名、版本号与运行状态。
+   - **iOS 模拟器验收（独立于 IPA 哈希）**：因模拟器产物使用 `iphonesimulator` SDK 与架构，无法与正式 `iphoneos` IPA 的 `SHA256SUMS.txt` 校验和一致；需单独记录同源源码 commit、构建态与安装态版本号（`X.Y.Z`）、模拟器进程存活断言结果及主界面截图证据。

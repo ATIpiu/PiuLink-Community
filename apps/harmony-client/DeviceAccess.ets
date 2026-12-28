@@ -285,6 +285,9 @@ async function firstContact(host: string, port: number): Promise<string> {
 const alias = 'PiuLinkDeviceAccessV1';
 const PIN_AES_ALIAS = 'PiuLinkAccessPinAesV1';
 const PIN_ENC_PREFIX = 'huks-aesgcm-v1:';
+const ACCESS_PIN_AAD_PREFIX = 'access-pin:';
+const REMEMBERED_PWD_AAD_PREFIX = 'remembered-pwd:';
+const REMEMBERED_PWD_PREF_PREFIX = 'PiuLink.RememberedPwd.';
 const PIN_GCM_NONCE_BYTES = 12;
 const PIN_GCM_TAG_BYTES = 16;
 const HUKS_ITEM_NOT_EXIST = 12000011;
@@ -314,10 +317,10 @@ async function ensurePinAesKey(): Promise<void> {
   }
 }
 
-async function encryptAccessPin(lowerUuid: string, pin: string): Promise<string> {
+async function encryptAccessSecret(aadPrefix: string, lowerUuid: string, plaintext: string): Promise<string> {
   await ensurePinAesKey();
   const nonce = (await cryptoFramework.createRandom().generateRandom(PIN_GCM_NONCE_BYTES)).data;
-  const aad = StringUtil.stringToUint8Array('access-pin:' + lowerUuid);
+  const aad = StringUtil.stringToUint8Array(aadPrefix + lowerUuid);
   const props: huks.HuksParam[] = [
     { tag: huks.HuksTag.HUKS_TAG_ALGORITHM, value: huks.HuksKeyAlg.HUKS_ALG_AES },
     { tag: huks.HuksTag.HUKS_TAG_KEY_SIZE, value: huks.HuksKeySize.HUKS_AES_KEY_SIZE_256 },
@@ -331,7 +334,7 @@ async function encryptAccessPin(lowerUuid: string, pin: string): Promise<string>
   try {
     const out = (await huks.finishSession(session.handle, {
       properties: props,
-      inData: StringUtil.stringToUint8Array(pin)
+      inData: StringUtil.stringToUint8Array(plaintext)
     })).outData;
     if (!out || out.length <= PIN_GCM_TAG_BYTES) throw new Error('加密访问凭据失败。');
     return PIN_ENC_PREFIX + CryptoUtil.base64Encode(nonce) + ':' + CryptoUtil.base64Encode(out);
@@ -341,7 +344,7 @@ async function encryptAccessPin(lowerUuid: string, pin: string): Promise<string>
   }
 }
 
-async function decryptAccessPin(lowerUuid: string, encoded: string): Promise<string> {
+async function decryptAccessSecret(aadPrefix: string, lowerUuid: string, encoded: string): Promise<string> {
   const body = encoded.substring(PIN_ENC_PREFIX.length);
   const sep = body.indexOf(':');
   if (sep <= 0) return '';
@@ -350,7 +353,7 @@ async function decryptAccessPin(lowerUuid: string, encoded: string): Promise<str
   if (nonce.length !== PIN_GCM_NONCE_BYTES || combined.length <= PIN_GCM_TAG_BYTES) return '';
   const cipherBytes = combined.slice(0, combined.length - PIN_GCM_TAG_BYTES);
   const aeTag = combined.slice(combined.length - PIN_GCM_TAG_BYTES);
-  const aad = StringUtil.stringToUint8Array('access-pin:' + lowerUuid);
+  const aad = StringUtil.stringToUint8Array(aadPrefix + lowerUuid);
   const props: huks.HuksParam[] = [
     { tag: huks.HuksTag.HUKS_TAG_ALGORITHM, value: huks.HuksKeyAlg.HUKS_ALG_AES },
     { tag: huks.HuksTag.HUKS_TAG_KEY_SIZE, value: huks.HuksKeySize.HUKS_AES_KEY_SIZE_256 },
@@ -361,7 +364,13 @@ async function decryptAccessPin(lowerUuid: string, encoded: string): Promise<str
     { tag: huks.HuksTag.HUKS_TAG_ASSOCIATED_DATA, value: aad },
     { tag: huks.HuksTag.HUKS_TAG_AE_TAG, value: aeTag }
   ];
-  const session = await huks.initSession(PIN_AES_ALIAS, { properties: props });
+  let session: huks.HuksSessionHandle;
+  try {
+    session = await huks.initSession(PIN_AES_ALIAS, { properties: props });
+  } catch (error) {
+    Logger.warn('DeviceAccess', `decryptAccessSecret(${aadPrefix}) initSession failed: ${(error as Error).message}`);
+    return '';
+  }
   try {
     const out = (await huks.finishSession(session.handle, {
       properties: props,
@@ -370,9 +379,17 @@ async function decryptAccessPin(lowerUuid: string, encoded: string): Promise<str
     return out ? StringUtil.uint8ArrayToString(out) : '';
   } catch (error) {
     await huks.abortSession(session.handle, { properties: [] }).catch(() => {});
-    Logger.warn('DeviceAccess', `decryptAccessPin failed: ${(error as Error).message}`);
+    Logger.warn('DeviceAccess', `decryptAccessSecret(${aadPrefix}) failed: ${(error as Error).message}`);
     return '';
   }
+}
+
+async function encryptAccessPin(lowerUuid: string, pin: string): Promise<string> {
+  return await encryptAccessSecret(ACCESS_PIN_AAD_PREFIX, lowerUuid, pin);
+}
+
+async function decryptAccessPin(lowerUuid: string, encoded: string): Promise<string> {
+  return await decryptAccessSecret(ACCESS_PIN_AAD_PREFIX, lowerUuid, encoded);
 }
 
 async function loadSavedAccessPin(uuid: string): Promise<string> {
@@ -407,6 +424,67 @@ async function saveEncryptedAccessPin(uuid: string, pin: string): Promise<void> 
   await PreferencesUtil.put('PiuLink.AccessPin.' + lower, encrypted);
   if (lower !== uuid) {
     await PreferencesUtil.put('PiuLink.AccessPin.' + uuid, '').catch(() => {});
+  }
+}
+
+async function clearRememberedPassword(uuid: string): Promise<void> {
+  if (!uuid) return;
+  const lower = uuid.toLowerCase();
+  await PreferencesUtil.put(REMEMBERED_PWD_PREF_PREFIX + lower, '').catch(() => {});
+  if (lower !== uuid) {
+    await PreferencesUtil.put(REMEMBERED_PWD_PREF_PREFIX + uuid, '').catch(() => {});
+  }
+}
+
+async function loadRememberedPassword(uuid: string): Promise<string> {
+  if (!uuid) return '';
+  const lower = uuid.toLowerCase();
+  const pwdKey = REMEMBERED_PWD_PREF_PREFIX + lower;
+  let raw = (await PreferencesUtil.get<string>(pwdKey, '').catch(() => '')) || '';
+  let fromMixedCase = false;
+  if (!raw && lower !== uuid) {
+    raw = (await PreferencesUtil.get<string>(REMEMBERED_PWD_PREF_PREFIX + uuid, '').catch(() => '')) || '';
+    fromMixedCase = raw.length > 0;
+  }
+  if (!raw) return '';
+  if (raw.startsWith(PIN_ENC_PREFIX)) {
+    const decrypted = (await decryptAccessSecret(REMEMBERED_PWD_AAD_PREFIX, lower, raw)).trim();
+    if (decrypted.length > 0 && fromMixedCase) {
+      await PreferencesUtil.put(pwdKey, raw).catch(() => {});
+      await PreferencesUtil.put(REMEMBERED_PWD_PREF_PREFIX + uuid, '').catch(() => {});
+    }
+    return decrypted;
+  }
+  // Seamless migration from legacy plaintext RememberedPwd to HUKS AES-256-GCM.
+  const plain = raw.trim();
+  if (!plain) {
+    await clearRememberedPassword(uuid);
+    return '';
+  }
+  try {
+    const encrypted = await encryptAccessSecret(REMEMBERED_PWD_AAD_PREFIX, lower, plain);
+    await PreferencesUtil.put(pwdKey, encrypted);
+    if (fromMixedCase) {
+      await PreferencesUtil.put(REMEMBERED_PWD_PREF_PREFIX + uuid, '').catch(() => {});
+    }
+  } catch (error) {
+    Logger.warn('DeviceAccess', `RememberedPwd HUKS migration deferred: ${(error as Error).message}`);
+  }
+  return plain;
+}
+
+async function saveEncryptedRememberedPassword(uuid: string, password: string): Promise<void> {
+  if (!uuid) return;
+  const trimmed = password.trim();
+  if (!trimmed) {
+    await clearRememberedPassword(uuid);
+    return;
+  }
+  const lower = uuid.toLowerCase();
+  const encrypted = await encryptAccessSecret(REMEMBERED_PWD_AAD_PREFIX, lower, trimmed);
+  await PreferencesUtil.put(REMEMBERED_PWD_PREF_PREFIX + lower, encrypted);
+  if (lower !== uuid) {
+    await PreferencesUtil.put(REMEMBERED_PWD_PREF_PREFIX + uuid, '').catch(() => {});
   }
 }
 async function signProof(hostKey: string, nonce: string, streamPin: string): Promise<Proof> {
@@ -552,11 +630,10 @@ export class DeviceAccess {
       DeviceAccess.cachedAt = 0;
     }
     await PreferencesUtil.put('PiuLink.AccessPin.' + lower, '').catch(() => {});
-    await PreferencesUtil.put('PiuLink.RememberedPwd.' + lower, '').catch(() => {});
     if (lower !== uuid) {
       await PreferencesUtil.put('PiuLink.AccessPin.' + uuid, '').catch(() => {});
-      await PreferencesUtil.put('PiuLink.RememberedPwd.' + uuid, '').catch(() => {});
     }
+    await clearRememberedPassword(uuid);
   }
 
   static async enabled(uuid: string): Promise<boolean> {
@@ -580,10 +657,9 @@ export class DeviceAccess {
     const key = fileIo.readTextSync(context.filesDir + '/client_key.pem');
     const streamPin = await digest(CryptoUtil.pemToDer(cert));
     const pendingPwd = consumePendingAccessPassword(uuid) ?? '';
-    const rememberedKey = 'PiuLink.RememberedPwd.' + uuid.toLowerCase();
     let savedPwd = '';
     if (!pendingPwd) {
-      savedPwd = ((await PreferencesUtil.get<string>(rememberedKey, '').catch(() => '')) || '').trim();
+      savedPwd = await loadRememberedPassword(uuid);
     }
     let password: string = pendingPwd || savedPwd;
     let usingRememberedPwd: boolean = !pendingPwd && savedPwd.length > 0;
@@ -639,9 +715,13 @@ export class DeviceAccess {
         if (reply.status === 'Authorized' && reply.launchPermit && isPin(reply.launchPermit)) {
           await saveEncryptedAccessPin(uuid, pin);
           if (rememberOnSuccess === true && password.trim().length > 0) {
-            await PreferencesUtil.put(rememberedKey, password.trim()).catch(() => {});
+            try {
+              await saveEncryptedRememberedPassword(uuid, password);
+            } catch (error) {
+              Logger.warn('DeviceAccess', `RememberedPwd HUKS save failed: ${(error as Error).message}`);
+            }
           } else if (rememberOnSuccess === false) {
-            await PreferencesUtil.put(rememberedKey, '').catch(() => {});
+            await clearRememberedPassword(uuid);
           }
           DeviceAccess.invites.delete(uuid.toLowerCase());
           DeviceAccess.lastPromptStatus = null;
@@ -662,7 +742,7 @@ export class DeviceAccess {
       } else if (reply.status === 'PasswordRequired') {
         promptStatus = 'PasswordRequired';
       } else if (reply.status === 'PasswordRejected') {
-        await PreferencesUtil.put(rememberedKey, '').catch(() => {});
+        await clearRememberedPassword(uuid);
         usingRememberedPwd = false;
         promptStatus = 'PasswordRejected';
       } else {
