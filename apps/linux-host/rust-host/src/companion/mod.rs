@@ -76,6 +76,9 @@ pub struct CompanionServerConfig {
     pub host_cert_pem: Option<String>,
     pub host_key_pem: Option<String>,
     pub paired_fingerprints: Vec<String>,
+    /// Fingerprints authorized in-memory during this host process (e.g. via temp/access password
+    /// or one-time approval) so disk-triggered `set_paired_fingerprints` reloads cannot evict them.
+    pub session_authorized_fingerprints: Vec<String>,
     pub selected_display_id: Option<String>,
     pub display_journal_path: Option<PathBuf>,
     pub ssh_pending_path: Option<PathBuf>,

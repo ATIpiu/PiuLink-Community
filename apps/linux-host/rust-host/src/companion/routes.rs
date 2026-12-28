@@ -364,6 +364,9 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                             guard
                                 .paired_fingerprints
                                 .retain(|existing| !existing.eq_ignore_ascii_case(fp));
+                            guard
+                                .session_authorized_fingerprints
+                                .retain(|existing| !existing.eq_ignore_ascii_case(fp));
                         }
                         approvals.deny_for_fingerprint(fp);
                     } else {
@@ -371,6 +374,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                             if let Ok(fps) = load_paired_fingerprints_from_file(hs_path) {
                                 if let Ok(mut guard) = state.write() {
                                     guard.paired_fingerprints = fps;
+                                    guard.session_authorized_fingerprints.clear();
                                 }
                             }
                         }

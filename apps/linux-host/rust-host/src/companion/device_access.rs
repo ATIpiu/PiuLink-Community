@@ -407,6 +407,8 @@ pub(super) fn handle_device_access_v1(
         // Grant the authorized client live Companion session access (display inventory,
         // display selection, session routes) while persisting `trusted: keep_trusted`
         // in host-state.json so one-time authorizations still require re-auth after restart.
+        // Store in `session_authorized_fingerprints` as well so the 1s host-state.json reload
+        // loop in main.rs cannot evict an active non-trusted session before /v1/displays/select.
         if let Ok(mut guard) = state.write() {
             if !guard
                 .paired_fingerprints
@@ -414,6 +416,13 @@ pub(super) fn handle_device_access_v1(
                 .any(|fp| fp.eq_ignore_ascii_case(&client_fp))
             {
                 guard.paired_fingerprints.push(client_fp.clone());
+            }
+            if !guard
+                .session_authorized_fingerprints
+                .iter()
+                .any(|fp| fp.eq_ignore_ascii_case(&client_fp))
+            {
+                guard.session_authorized_fingerprints.push(client_fp.clone());
             }
         }
 
@@ -462,6 +471,9 @@ pub(super) fn handle_device_access_v1(
             if let Ok(mut guard) = state.write() {
                 guard
                     .paired_fingerprints
+                    .retain(|fp| !fp.eq_ignore_ascii_case(old_fp));
+                guard
+                    .session_authorized_fingerprints
                     .retain(|fp| !fp.eq_ignore_ascii_case(old_fp));
             }
         }

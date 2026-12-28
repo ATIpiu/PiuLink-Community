@@ -689,6 +689,7 @@ fn serve_loop(
                     host_cert_pem: Some(store.tls_identity().cert_pem.clone()),
                     host_key_pem: Some(store.tls_identity().key_pem.clone()),
                     paired_fingerprints: store.paired_fingerprints(),
+                    session_authorized_fingerprints: Vec::new(),
                     selected_display_id: None,
                     display_journal_path: Some(paths.display_journal_file()),
                     ssh_pending_path: Some(paths.ssh_pending_file()),

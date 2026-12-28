@@ -751,7 +751,11 @@ pub(super) fn handle_tls_connection(
     let owner = conn
         .peer_certificates()
         .and_then(|certs| certs.first())
-        .and_then(|cert| match_paired_client_cert(cert.as_ref(), &snapshot.paired_fingerprints));
+        .and_then(|cert| {
+            match_paired_client_cert(cert.as_ref(), &snapshot.paired_fingerprints).or_else(|| {
+                match_paired_client_cert(cert.as_ref(), &snapshot.session_authorized_fingerprints)
+            })
+        });
 
     let mut tls_stream = rustls::Stream::new(&mut conn, &mut prefixed);
     set_remaining_read_timeout(&tls_stream, preamble_deadline)?;

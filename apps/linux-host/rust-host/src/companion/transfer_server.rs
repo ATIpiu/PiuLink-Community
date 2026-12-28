@@ -237,6 +237,11 @@ fn handle_connection(
         .map_err(|_| anyhow::anyhow!("state lock poisoned"))?
         .clone();
     let mut paired_fps = snapshot.paired_fingerprints.clone();
+    for fp in &snapshot.session_authorized_fingerprints {
+        if !paired_fps.iter().any(|existing| existing.eq_ignore_ascii_case(fp)) {
+            paired_fps.push(fp.clone());
+        }
+    }
     if let Some(ref state_path) = snapshot.host_state_path {
         for fp in load_paired_fingerprints_from_file(state_path).into_iter().flatten() {
             if !paired_fps.iter().any(|existing| existing.eq_ignore_ascii_case(&fp)) {
