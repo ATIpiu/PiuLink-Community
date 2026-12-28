@@ -283,23 +283,29 @@ pub(super) fn launch_cone_predict_sweep(
     let crypto = crypto.clone();
     let batch_size = if is_sim { 8 } else { 4 };
     let pacing_ms = if is_sim { 2 } else { 3 };
+    let second_pass_delay_ms = if is_sim { 60 } else { 220 };
     tasks.push(tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
-        for (i, chunk) in ports.chunks(batch_size).enumerate() {
-            for (j, &port) in chunk.iter().enumerate() {
-                let frame = PunchFrame {
-                    kind: FrameKind::Ping,
-                    stage: 1,
-                    flags: 0,
-                    tx_id: 20_000 + (i * batch_size + j) as u64,
-                    cand_id: 0,
-                    send_ts_ms: started.elapsed().as_millis() as u32,
-                };
-                let _ = sock
-                    .send_to(&frame.encode(&crypto), SocketAddr::new(ip, port))
-                    .await;
+        for pass in 0..2u64 {
+            if pass > 0 {
+                tokio::time::sleep(Duration::from_millis(second_pass_delay_ms)).await;
             }
-            tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
+            for (i, chunk) in ports.chunks(batch_size).enumerate() {
+                for (j, &port) in chunk.iter().enumerate() {
+                    let frame = PunchFrame {
+                        kind: FrameKind::Ping,
+                        stage: 1,
+                        flags: 0,
+                        tx_id: 20_000 + pass * 1000 + (i * batch_size + j) as u64,
+                        cand_id: 0,
+                        send_ts_ms: started.elapsed().as_millis() as u32,
+                    };
+                    let _ = sock
+                        .send_to(&frame.encode(&crypto), SocketAddr::new(ip, port))
+                        .await;
+                }
+                tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
+            }
         }
     }));
 }
@@ -307,7 +313,8 @@ pub(super) fn launch_cone_predict_sweep(
 fn build_predict_ports(anchor: u16, delta: i16, limit: usize) -> Vec<u16> {
     let sign: i32 = if delta < 0 { -1 } else { 1 };
     let step = delta.unsigned_abs().max(1) as i32;
-    let mut ports = Vec::with_capacity(limit.min(128));
+    let cap = limit.min(192);
+    let mut ports = Vec::with_capacity(cap);
     let mut seen = HashSet::new();
 
     // Exact step multiples first
@@ -318,20 +325,20 @@ fn build_predict_ports(anchor: u16, delta: i16, limit: usize) -> Vec<u16> {
         }
     }
     // Dense forward window to tolerate background port steals (N+k drift)
-    for offset in 1..=80i32 {
+    for offset in 1..=128i32 {
         let p = anchor as i32 + sign * offset;
         if (1024..=65535).contains(&p) && seen.insert(p as u16) {
             ports.push(p as u16);
         }
     }
-    // Small backward window in case of slight reorder
-    for offset in 1..=12i32 {
+    // Backward window in case of slight reorder or multi-core CGNAT pool rollback
+    for offset in 1..=32i32 {
         let p = anchor as i32 - sign * offset;
         if (1024..=65535).contains(&p) && seen.insert(p as u16) {
             ports.push(p as u16);
         }
     }
-    ports.truncate(limit);
+    ports.truncate(cap);
     ports
 }
 
@@ -869,9 +876,17 @@ pub(super) fn launch_birthday_side_with_opts(
                 ip_budget,
                 prior_consumed_ports,
             );
-            // Keep any additional observed ports on this IP with a tight ±16 neighborhood.
+            // Keep anchor (for SymHard dual-pool compatibility with older peers) and any
+            // additional observed ports on this IP with a ±64 neighborhood ahead of random spray.
+            let mut pool_seeds: Vec<u16> = Vec::new();
+            if ip_nat.v4_kind == NatKind::SymHard {
+                pool_seeds.push(anchor_port);
+            }
             if let Some(extras) = extra_ports_by_ip.get(&addr.ip()) {
-                prepend_extra_port_neighborhoods(&mut ports, extras);
+                pool_seeds.extend_from_slice(extras);
+            }
+            if !pool_seeds.is_empty() {
+                prepend_extra_port_neighborhoods(&mut ports, &pool_seeds);
             }
             if !ports.contains(&addr.port()) {
                 ports.insert(0, addr.port());
@@ -954,20 +969,20 @@ pub(super) fn launch_birthday_side_with_opts(
     }
 }
 
-/// Prepends additional observed ports on an egress IP along with their `±1..=16`
-/// unprivileged neighborhoods ahead of `ports`, deduplicating in `O(1)` per
-/// candidate with a `HashSet<u16>`.
+/// Prepends additional observed ports on an egress IP along with their `±1..=64`
+/// unprivileged neighborhoods ahead of `ports` (capped at 4 distinct seed clusters),
+/// deduplicating in `O(1)` per candidate with a `HashSet<u16>`.
 pub(super) fn prepend_extra_port_neighborhoods(ports: &mut Vec<u16>, extras: &[u16]) {
     if extras.is_empty() {
         return;
     }
     let mut seen: HashSet<u16> = ports.iter().copied().collect();
     let mut prepend = Vec::new();
-    for &ep in extras {
+    for &ep in extras.iter().take(4) {
         if seen.insert(ep) {
             prepend.push(ep);
         }
-        for off in 1..=16i32 {
+        for off in 1..=64i32 {
             for cand in [ep as i32 + off, ep as i32 - off] {
                 if (1024..=65535).contains(&cand) {
                     let p = cand as u16;

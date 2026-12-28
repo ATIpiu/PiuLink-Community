@@ -403,6 +403,26 @@ pub async fn rendezvous_v3_with_deps(
             // Report connected outcome asynchronously with a generous timeout so data-plane startup
             // is never delayed while still avoiding spurious v3_expired_no_report audit entries.
             let report = build_report("connected", telemetry.win_path.clone(), None, None);
+            if std::env::var_os("PIULINK_ICE_DEBUG")
+                .is_some_and(|v| v != "0" && !v.is_empty())
+            {
+                eprintln!(
+                    "[punch_v3] CONNECTED role={:?} stage={} dur={}ms win_path={:?} local_nat={:?}(d={:?},v6={},upnp={}) remote_nat={:?}(d={:?},v6={:?},upnp={:?}) local_cands={}",
+                    role,
+                    report.stage,
+                    report.duration_ms,
+                    report.win_path,
+                    report.local_nat,
+                    report.local_delta,
+                    report.local_v6,
+                    report.local_upnp,
+                    report.remote_nat,
+                    report.remote_delta,
+                    report.remote_v6,
+                    report.remote_upnp,
+                    local_cands.len(),
+                );
+            }
             let sig_c = sig.clone();
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(

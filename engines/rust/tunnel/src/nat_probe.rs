@@ -842,16 +842,30 @@ fn compute_v4_anchor(
             }
             .or_else(|| observed.first().copied())
         }
-        NatKind::SymEasyInc => observed
-            .iter()
-            .copied()
-            .chain(s2_mapped)
-            .max_by_key(|a| a.port()),
-        NatKind::SymEasyDec => observed
-            .iter()
-            .copied()
-            .chain(s2_mapped)
-            .min_by_key(|a| a.port()),
+        NatKind::SymEasyInc => {
+            let mut all_samples = observed.to_vec();
+            if let Some(s2) = s2_mapped {
+                all_samples.push(s2);
+            }
+            if let Some((NatKind::SymEasyInc, _, cluster)) =
+                dominant_sequential_cluster(&all_samples)
+            {
+                return cluster.into_iter().max_by_key(|a| a.port());
+            }
+            all_samples.into_iter().max_by_key(|a| a.port())
+        }
+        NatKind::SymEasyDec => {
+            let mut all_samples = observed.to_vec();
+            if let Some(s2) = s2_mapped {
+                all_samples.push(s2);
+            }
+            if let Some((NatKind::SymEasyDec, _, cluster)) =
+                dominant_sequential_cluster(&all_samples)
+            {
+                return cluster.into_iter().min_by_key(|a| a.port());
+            }
+            all_samples.into_iter().min_by_key(|a| a.port())
+        }
         _ => observed.first().copied(),
     }
 }
@@ -1053,7 +1067,80 @@ fn classify_v4_nat_with_distinct_ips(
         }
     }
 
+    if let Some((cluster_kind, cluster_delta, _)) = dominant_sequential_cluster(&all_samples) {
+        return (cluster_kind, cluster_delta, hint);
+    }
+
     (NatKind::SymHard, 0, hint)
+}
+
+/// Detects a sequential symmetric NAT worker pool even when an enterprise/CGNAT
+/// router interleaves multiple independent port-allocation pools or occasional
+/// outlier ports on the same public IP (e.g. Pool A decrementing around 225xx
+/// and Pool B incrementing around 368xx).
+///
+/// Partitions chronological samples into proximity clusters (`|a - b| <= 128`)
+/// and picks the strongest valid sequential cluster (largest sample count,
+/// tie-breaking by most recent sample).
+fn dominant_sequential_cluster(samples: &[SocketAddr]) -> Option<(NatKind, i16, Vec<SocketAddr>)> {
+    if samples.len() < 2 {
+        return None;
+    }
+    // Each cluster stores (chronological samples, last sample index in `samples`).
+    let mut clusters: Vec<(Vec<SocketAddr>, usize)> = Vec::new();
+    for (idx, &addr) in samples.iter().enumerate() {
+        let mut matched: Option<usize> = None;
+        for (c_idx, (members, _)) in clusters.iter().enumerate() {
+            if members
+                .iter()
+                .any(|m| signed_port_diff(m.port(), addr.port()).abs() <= 128)
+            {
+                matched = Some(c_idx);
+                break;
+            }
+        }
+        if let Some(c_idx) = matched {
+            clusters[c_idx].0.push(addr);
+            clusters[c_idx].1 = idx;
+        } else {
+            clusters.push((vec![addr], idx));
+        }
+    }
+
+    let mut best: Option<(usize, usize, NatKind, i16, Vec<SocketAddr>)> = None;
+    for (members, last_idx) in clusters {
+        if members.len() < 2 {
+            continue;
+        }
+        let diffs: Vec<i32> = members
+            .windows(2)
+            .map(|w| signed_port_diff(w[0].port(), w[1].port()))
+            .filter(|&d| d != 0)
+            .collect();
+        if diffs.is_empty() {
+            continue;
+        }
+        let classified = if diffs.iter().all(|&d| (1..=64).contains(&d)) {
+            let opt: Vec<Option<i32>> = diffs.iter().copied().map(Some).collect();
+            Some((NatKind::SymEasyInc, robust_pos_delta(&opt)))
+        } else if diffs.iter().all(|&d| (-64..=-1).contains(&d)) {
+            let opt: Vec<Option<i32>> = diffs.iter().copied().map(Some).collect();
+            Some((NatKind::SymEasyDec, robust_neg_delta(&opt)))
+        } else {
+            None
+        };
+        let Some((kind, delta)) = classified else {
+            continue;
+        };
+        let score = (members.len(), last_idx);
+        if best
+            .as_ref()
+            .is_none_or(|(b_len, b_last, ..)| score > (*b_len, *b_last))
+        {
+            best = Some((members.len(), last_idx, kind, delta, members));
+        }
+    }
+    best.map(|(_, _, kind, delta, members)| (kind, delta, members))
 }
 
 fn robust_pos_delta(samples: &[Option<i32>]) -> i16 {
@@ -1688,5 +1775,61 @@ mod tests {
         assert_eq!(e2.delta, 2);
         // s2_mapped (42004) > 42002, so anchor must incorporate s2_mapped!
         assert_eq!(e2.anchor, SocketAddr::new(ip2, 42004));
+    }
+
+    #[test]
+    fn classify_dual_pool_sequential_nat_with_outlier_ignores_outlier_in_anchor() {
+        let local: SocketAddr = "172.16.5.4:65265".parse().unwrap();
+        let pub_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+
+        // Case 1: Incrementing pool with a single high outlier (40997)
+        let obs1 = vec![
+            SocketAddr::new(pub_ip, 18388),
+            SocketAddr::new(pub_ip, 18394),
+            SocketAddr::new(pub_ip, 40997),
+        ];
+        let s2_1 = Some(SocketAddr::new(pub_ip, 18395));
+        let (kind1, delta1, _) = classify_v4_nat(local, &obs1, s2_1, None);
+        assert_eq!(kind1, NatKind::SymEasyInc);
+        assert_eq!(delta1, 1);
+        let anchor1 = compute_v4_anchor(kind1, delta1, &obs1, s2_1, None).unwrap();
+        assert_eq!(anchor1.port(), 18395);
+
+        // Case 2: Outlier is the very first sample, followed by incrementing cluster
+        let obs2 = vec![
+            SocketAddr::new(pub_ip, 40215),
+            SocketAddr::new(pub_ip, 19174),
+            SocketAddr::new(pub_ip, 19178),
+        ];
+        let s2_2 = Some(SocketAddr::new(pub_ip, 19179));
+        let (kind2, delta2, _) = classify_v4_nat(local, &obs2, s2_2, None);
+        assert_eq!(kind2, NatKind::SymEasyInc);
+        assert_eq!(delta2, 1);
+        let anchor2 = compute_v4_anchor(kind2, delta2, &obs2, s2_2, None).unwrap();
+        assert_eq!(anchor2.port(), 19179);
+
+        // Case 3: Interleaved dual-pool (Pool A decrementing 22512->22511, Pool B incrementing 36880->36884)
+        let obs3 = vec![
+            SocketAddr::new(pub_ip, 22512),
+            SocketAddr::new(pub_ip, 36880),
+            SocketAddr::new(pub_ip, 22511),
+        ];
+        let s2_3 = Some(SocketAddr::new(pub_ip, 36884));
+        let (kind3, delta3, _) = classify_v4_nat(local, &obs3, s2_3, None);
+        assert_eq!(kind3, NatKind::SymEasyInc);
+        assert_eq!(delta3, 4);
+        let anchor3 = compute_v4_anchor(kind3, delta3, &obs3, s2_3, None).unwrap();
+        assert_eq!(anchor3.port(), 36884);
+
+        // Case 4: Truly random SymHard remains SymHard
+        let obs4 = vec![
+            SocketAddr::new(pub_ip, 12000),
+            SocketAddr::new(pub_ip, 45000),
+            SocketAddr::new(pub_ip, 28000),
+        ];
+        let s2_4 = Some(SocketAddr::new(pub_ip, 59000));
+        let (kind4, delta4, _) = classify_v4_nat(local, &obs4, s2_4, None);
+        assert_eq!(kind4, NatKind::SymHard);
+        assert_eq!(delta4, 0);
     }
 }
