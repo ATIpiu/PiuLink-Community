@@ -206,6 +206,8 @@ fn print_help() {
            access-password [status|set [<pw>|--stdin]|clear]\n\
                                      Manage host device-access password (reads --stdin or PIULINK_ACCESS_PASSWORD when <pw> omitted)\n\
            password rotate-temp      Rotate the 6-character temporary access password\n\
+           password set-temp [<pw>|--stdin]\n\
+                                     Set the temporary access password (prefer --stdin to avoid argv exposure)\n\
            port                      Show active, configured, and derived streaming ports\n\
            set-port <default|port>   Persist custom HTTP port ({MIN_CUSTOM_PORT}-{MAX_CUSTOM_PORT}) and update config\n\
            invite [subcommand]       Manage invite link: status | enable | rotate | disable | service [url|official] | public-direct [on|off]\n\
@@ -1608,6 +1610,25 @@ fn run() -> Result<()> {
                 }))?;
             } else {
                 println!("Temporary password rotated: {next}");
+            }
+        }
+        ["password", "set-temp", "--stdin"] | ["access-password", "set-temp", "--stdin"] => {
+            use std::io::Read;
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .context("read temporary password from stdin")?;
+            let pw = buf.trim_end_matches(&['\r', '\n'][..]);
+            let next = store.set_temp_password(pw)?;
+            let code = derive_remote_code(store.host_id());
+            if opts.json {
+                print_value(&serde_json::json!({
+                    "tempPassword": next,
+                    "remoteCode": code,
+                    "remoteCodeFormatted": format_remote_code(&code),
+                }))?;
+            } else {
+                println!("Temporary password updated: {next}");
             }
         }
         ["password", "set-temp", pw] | ["access-password", "set-temp", pw] => {

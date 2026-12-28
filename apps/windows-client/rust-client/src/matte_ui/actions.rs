@@ -688,6 +688,7 @@ pub(super) fn spawn_action(mut state: Signal<MatteUiState>, action: Action, stat
         };
         let cancel = Arc::new(AtomicBool::new(false));
         s.active_cancel = Some(cancel.clone());
+        s.clear_hero_connect_state();
         s.busy = true;
         s.apps_loading = apps_target.is_some();
         s.apps_request_target = apps_target;
@@ -800,6 +801,7 @@ pub(super) fn spawn_save_remote_code(
         }
         let cancel = Arc::new(AtomicBool::new(false));
         s.active_cancel = Some(cancel.clone());
+        s.clear_hero_connect_state();
         s.busy = true;
         s.error.clear();
         s.new_addr_error.clear();

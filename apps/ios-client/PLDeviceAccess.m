@@ -77,6 +77,63 @@ static const NSTimeInterval kPLDeviceAccessPermitTTLSeconds = 90.0;
     return store;
 }
 
++ (NSMutableDictionary<NSString *, NSDictionary *> *)pendingPasswords {
+    static NSMutableDictionary<NSString *, NSDictionary *> *store = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        store = [NSMutableDictionary dictionary];
+    });
+    return store;
+}
+
++ (void)setPendingPassword:(nullable NSString *)password forHostId:(nullable NSString *)hostId {
+    NSString *key = hostId.length ? [self normalizedHostKey:hostId] : @"*";
+    NSString *trimmed = [password isKindOfClass:NSString.class]
+        ? [password stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        : nil;
+    @synchronized (PLDeviceAccess.class) {
+        NSMutableDictionary<NSString *, NSDictionary *> *store = [self pendingPasswords];
+        if (!trimmed.length) {
+            if (hostId.length) {
+                [store removeObjectForKey:key];
+            } else {
+                [store removeAllObjects];
+            }
+            return;
+        }
+        // One-shot host-bound entry with a bounded 120s TTL; clear any stale wildcard entry.
+        if (![key isEqualToString:@"*"]) {
+            [store removeObjectForKey:@"*"];
+        }
+        NSTimeInterval expires = NSProcessInfo.processInfo.systemUptime + 120.0;
+        store[key] = @{
+            @"password": [trimmed copy],
+            @"expires": @(expires),
+        };
+    }
+}
+
++ (nullable NSString *)consumePendingPasswordForHostId:(nullable NSString *)hostId {
+    NSString *key = [self normalizedHostKey:hostId];
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    @synchronized (PLDeviceAccess.class) {
+        NSMutableDictionary<NSString *, NSDictionary *> *store = [self pendingPasswords];
+        NSDictionary *entry = nil;
+        if (key.length) {
+            entry = store[key];
+            [store removeObjectForKey:key];
+        }
+        if (!entry) {
+            entry = store[@"*"];
+            [store removeObjectForKey:@"*"];
+        }
+        if (!entry) return nil;
+        if (now > [entry[@"expires"] doubleValue]) return nil;
+        NSString *pwd = entry[@"password"];
+        return ([pwd isKindOfClass:NSString.class] && pwd.length > 0) ? pwd : nil;
+    }
+}
+
 + (NSString *)normalizedHostKey:(NSString *)hostID {
     return hostID.length ? [hostID.lowercaseString stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"";
 }
@@ -462,6 +519,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
 
 - (void)showChallengeWithError:(NSString *)errorText waitingHost:(BOOL)waitingHost clearPassword:(BOOL)clearPassword {
     if (!self.challenge || self.completed || self.attempt.cancelled) return;
+    [PLDeviceAccess consumePendingPasswordForHostId:self.hostID];
     self.challengeVisible = YES;
     NSDictionary *payload = @{
         @"plMatte": @YES,
@@ -506,6 +564,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     }
     if (self.completed) return;
     self.completed = YES;
+    [PLDeviceAccess consumePendingPasswordForHostId:self.hostID];
     [self cancelInFlightSockets];
     [self dismissChallengeIfNeeded];
     void (^callback)(MobileAccessGrant *) = self.done;
@@ -596,6 +655,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     grant.gameStreamRoute = self.gameStreamRoute;
     grant.companionPort = self.companionPort;
     grant.gameStreamHTTPSPort = self.httpsPort;
+    [PLDeviceAccess consumePendingPasswordForHostId:self.hostID];
     [PLDeviceAccess clearWarmAuthRejectionForHostID:self.hostID];
     Log(LOG_I, @"Protected device authorization accepted on companion port %u", (unsigned)self.companionPort);
     [NSUserDefaults.standardUserDefaults setBool:YES forKey:[PLDeviceAccess marker:self.host]];
@@ -831,9 +891,16 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 (unsigned)(self.httpsPort ?: PLDefaultGameStreamHTTPSPort), (unsigned)self.companionPort);
         }
         if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
+        NSString *effectivePassword = password;
+        if (!effectivePassword.length && !once) {
+            NSString *prefilled = [PLDeviceAccess consumePendingPasswordForHostId:self.hostID];
+            if (prefilled.length) {
+                effectivePassword = prefilled;
+            }
+        }
         NSTimeInterval authStarted = NSDate.date.timeIntervalSinceReferenceDate;
         MobileAccessGrant *grant = MobileAuthorizeDevice(self.address, self.companionPort, self.pin,
-            certificate, key, [PLDeviceSigner new], deviceName, password, self.secret, once, &error);
+            certificate, key, [PLDeviceSigner new], deviceName, effectivePassword, self.secret, once, &error);
         int elapsedMs = (int)MAX(0, (NSDate.date.timeIntervalSinceReferenceDate - authStarted) * 1000.0);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.completed || self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
@@ -864,7 +931,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 [self submit:password once:once];
                 return;
             }
-            BOOL initialProofRecovery = !password.length && !once && [grant.status isEqualToString:@"ProofRejected"];
+            BOOL initialProofRecovery = !effectivePassword.length && !once && [grant.status isEqualToString:@"ProofRejected"];
             BOOL unanswered = [grant.status isEqualToString:@"ApprovalTimedOut"] || [grant.status isEqualToString:@"ApprovalInterrupted"];
             BOOL declinedSoft = [grant.status isEqualToString:@"Declined"] && self.challenge != nil;
             if (unanswered) {

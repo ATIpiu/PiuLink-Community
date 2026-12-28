@@ -1075,6 +1075,13 @@ impl MatteUiState {
         Some((dest, settings, display))
     }
 
+    pub(super) fn clear_hero_connect_state(&mut self) {
+        self.hero_auto_connect_after_save = false;
+        if let Some(mut pwd) = self.hero_pending_password.take() {
+            pwd.zeroize();
+        }
+    }
+
     pub(super) fn cancel_active_work(&mut self) {
         self.cancel_route_op();
         self.connect_serial = self.connect_serial.wrapping_add(1);
@@ -1090,6 +1097,7 @@ impl MatteUiState {
         self.active_reconfigure = None;
         self.active_stream_dest = None;
         self.pending_prompt = None;
+        self.clear_hero_connect_state();
         self.connecting = false;
         self.busy = false;
         self.progress = 0.0;

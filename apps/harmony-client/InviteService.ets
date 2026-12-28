@@ -9,6 +9,11 @@ import { MoonBridge } from './streaming/MoonBridge';
 
 const TAG = 'InviteService';
 const MAX_INVITE_LENGTH = 2048;
+const MAX_RESOLVE_CODE_BODY_BYTES = 16384;
+const REMOTE_CODE_REGEX = /^[1-9]\d{8}$/;
+const HEX_64_REGEX = /^[0-9a-f]{64}$/i;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ZERO_ACCESS_SECRET = '0000000000000000000000000000000000000000000000000000000000000000';
 
 const JOIN_2_PART_REGEX =
   /^https:\/\/([^\s\/?#@\\]+)\/piulink\/join#([0-9a-f]{64})\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
@@ -36,9 +41,30 @@ export interface P2pTunnelSession {
   fileTransferPort: number;
 }
 
+export interface ResolvedRemoteCode {
+  code: string;
+  room: string;
+  hostId: string;
+  hostKey: string;
+  lanHints: string;
+  baseUrl: string;
+  inviteUrl: string;
+}
+
 interface ResolveV1Response {
   hostId?: string;
   addresses?: string[];
+}
+
+interface ResolveCodeV1Response {
+  room?: string;
+  hostId?: string;
+  hostKey?: string;
+  lanHints?: string;
+}
+
+interface ResolveCodeRequestBody {
+  code: string;
 }
 
 export class InviteService {
@@ -382,6 +408,154 @@ export class InviteService {
       throw new Error(failures.map((f: Error) => f.message).join('；'));
     }
     throw preferred || new Error('邀请服务不可用');
+  }
+
+  static normalizeRemoteCode(raw: string): string | null {
+    if (!raw) {
+      return null;
+    }
+    let digits = '';
+    for (let i = 0; i < raw.length; i++) {
+      let ch = raw.charCodeAt(i);
+      if (
+        ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d ||
+        ch === 0x3000 || ch === 0x2d || ch === 0xff0d || ch === 0x2013 || ch === 0x2014
+      ) {
+        continue;
+      }
+      if (ch >= 0xff10 && ch <= 0xff19) {
+        ch = 0x30 + (ch - 0xff10);
+      }
+      if (ch < 0x30 || ch > 0x39) {
+        return null;
+      }
+      digits += String.fromCharCode(ch);
+    }
+    return REMOTE_CODE_REGEX.test(digits) ? digits : null;
+  }
+
+  static formatRemoteCode(code: string): string {
+    const normalized = InviteService.normalizeRemoteCode(code);
+    if (!normalized) {
+      return (code || '').trim();
+    }
+    return `${normalized.substring(0, 3)} ${normalized.substring(3, 6)} ${normalized.substring(6, 9)}`;
+  }
+
+  private static sanitizeResolvedLanHints(rawHints: string): string {
+    if (!rawHints) {
+      return '';
+    }
+    const candidates = rawHints.split('~');
+    const kept: string[] = [];
+    for (let i = 0; i < candidates.length && kept.length < 4; i++) {
+      const hint = candidates[i].trim();
+      if (!hint) {
+        continue;
+      }
+      if (InviteService.validateLanHints(hint) !== null) {
+        kept.push(hint);
+      }
+    }
+    return kept.join('~');
+  }
+
+  private static buildResolveCodeServers(customServers?: string[]): string[] {
+    const result: string[] = [];
+    if (customServers && customServers.length > 0) {
+      for (let i = 0; i < customServers.length; i++) {
+        const normalized = InviteService.normalizeServerBase(customServers[i]);
+        if (normalized.startsWith('https://') && !result.includes(normalized)) {
+          result.push(normalized);
+        }
+      }
+    }
+    for (let i = 0; i < InviteService.DEFAULT_SERVERS.length; i++) {
+      const candidate = InviteService.DEFAULT_SERVERS[i];
+      if (!result.includes(candidate)) {
+        result.push(candidate);
+      }
+    }
+    return result;
+  }
+
+  private static async resolveRemoteCodeFromServer(serverBase: string, code: string): Promise<ResolvedRemoteCode> {
+    const client = http.createHttp();
+    try {
+      const payload: ResolveCodeRequestBody = { code: code };
+      const response = await client.request(`${serverBase}v1/resolve-code`, {
+        method: http.RequestMethod.POST,
+        header: {
+          'Content-Type': 'application/json'
+        },
+        extraData: JSON.stringify(payload),
+        expectDataType: http.HttpDataType.STRING,
+        usingCache: false,
+        maxRedirects: 0,
+        connectTimeout: 5000,
+        readTimeout: 8000
+      });
+      if (response.responseCode === 404) {
+        throw new Error('未找到该 9 位远程代码，请核对对方主机是否在线 (HTTP 404)');
+      }
+      if (response.responseCode !== 200) {
+        throw new Error(`远程代码服务返回 HTTP ${response.responseCode}`);
+      }
+      const raw = (response.result as string) || '';
+      if (raw.length === 0 || raw.length > MAX_RESOLVE_CODE_BODY_BYTES) {
+        throw new Error('远程代码响应大小异常');
+      }
+      const data = JSON.parse(raw) as ResolveCodeV1Response;
+      const room = (data.room || '').trim().toLowerCase();
+      const hostId = (data.hostId || '').trim().toLowerCase();
+      const hostKey = (data.hostKey || '').trim().toUpperCase();
+      if (!HEX_64_REGEX.test(room) || !UUID_REGEX.test(hostId)) {
+        throw new Error('远程代码响应缺少有效的主机路由信息');
+      }
+      if (!HEX_64_REGEX.test(hostKey)) {
+        throw new Error('远程代码响应缺少有效的主机身份指纹');
+      }
+      const lanHints = InviteService.sanitizeResolvedLanHints((data.lanHints || '').trim());
+      const inviteUrl = `${serverBase}join#${room}.${hostId}.${hostKey}.${ZERO_ACCESS_SECRET}.${lanHints}`;
+      return {
+        code: code,
+        room: room,
+        hostId: hostId,
+        hostKey: hostKey,
+        lanHints: lanHints,
+        baseUrl: serverBase,
+        inviteUrl: inviteUrl
+      };
+    } finally {
+      client.destroy();
+    }
+  }
+
+  static async resolveRemoteCode(rawCode: string, customServers?: string[]): Promise<ResolvedRemoteCode> {
+    const code = InviteService.normalizeRemoteCode(rawCode);
+    if (!code) {
+      throw new Error('请输入有效的 9 位远程代码');
+    }
+    const servers = InviteService.buildResolveCodeServers(customServers);
+    const failures: Error[] = [];
+    for (let i = 0; i < servers.length; i++) {
+      const serverBase = servers[i];
+      try {
+        return await InviteService.resolveRemoteCodeFromServer(serverBase, code);
+      } catch (err) {
+        const detail = InviteService.formatErrorMessage(err as Object);
+        Logger.warn(TAG, `resolveRemoteCode failed on ${serverBase}: ${detail}`);
+        failures.push(new Error(`${serverBase}: ${detail}`));
+      }
+    }
+    const preferred = InviteService.selectPreferredFailure(failures);
+    if (preferred && InviteService.isOfflineFailure(preferred)) {
+      throw new Error('未找到该 9 位远程代码，请核对对方主机是否在线');
+    }
+    if (failures.length > 1 && preferred) {
+      throw new Error(failures.map((f: Error) => f.message).join('；'));
+    }
+    throw preferred || new Error('无法解析远程代码，请确认对方已开启主机服务');
   }
 
   static async startP2pTunnel(inviteUrl: string, localHttpPort?: number): Promise<P2pTunnelSession | null> {

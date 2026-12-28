@@ -185,6 +185,10 @@ public final class HostInvite {
     }
 
     List<AddressTuple> localHints(int defaultPort) {
+        return parseLanHints(hints, defaultPort);
+    }
+
+    public static List<AddressTuple> parseLanHints(String hints, int defaultPort) {
         List<AddressTuple> result = new ArrayList<>();
         if (hints == null || hints.isEmpty()) return result;
         String[] addresses = hints.split("~", -1);

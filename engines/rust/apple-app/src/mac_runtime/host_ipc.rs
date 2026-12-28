@@ -422,7 +422,7 @@ fn rotate_disk_log(path: &std::path::Path) {
     let _ = fs::rename(path, backup_path(1));
 }
 
-pub(super) fn append_disk_log(file_name: &str, line: &str) {
+pub(crate) fn append_disk_log(file_name: &str, line: &str) {
     let sanitized = redact_log_line(line);
     let _guard = DISK_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = home_dir().join("Library/Logs/PiuLink");

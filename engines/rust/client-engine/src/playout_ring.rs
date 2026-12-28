@@ -335,6 +335,29 @@ impl AudioPlayoutRing {
         self.underrun_seq.load(Ordering::Acquire)
     }
 
+    /// Monotonically advances `self.head` forward toward `target_head` when `target_head` is
+    /// ahead of the current `head` within the ring capacity window, preventing concurrent
+    /// `clear()`, consumer `pop_into()`, or producer overflow drops from ever rolling `head`
+    /// backward.
+    #[inline]
+    fn advance_head_monotonic(&self, target_head: usize) {
+        let cap = self.buf.len();
+        loop {
+            let cur = self.head.load(Ordering::Acquire);
+            let delta = target_head.wrapping_sub(cur);
+            if delta == 0 || delta > cap {
+                break;
+            }
+            if self
+                .head
+                .compare_exchange_weak(cur, target_head, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
+
     /// Instant mute flush: drops all buffered PCM and instructs the consumer to reset its
     /// resampler phase and `prev_frame` state on the next callback.
     pub fn clear(&self) {
@@ -342,7 +365,7 @@ impl AudioPlayoutRing {
         self.needs_fade_in.store(true, Ordering::Release);
         self.clear_gen.fetch_add(1, Ordering::Release);
         let tail = self.tail.load(Ordering::Acquire);
-        self.head.store(tail, Ordering::Release);
+        self.advance_head_monotonic(tail);
         self.last_push_us.store(0, Ordering::Relaxed);
     }
 
@@ -694,21 +717,7 @@ impl AudioPlayoutRing {
 
         // Publish updated head monotonically strictly AFTER all ring reads (including crossfade_old_head),
         // so a concurrent clear() or producer overflow drop can never be rolled back.
-        let cap = self.buf.len();
-        loop {
-            let cur = self.head.load(Ordering::Acquire);
-            let delta = head.wrapping_sub(cur);
-            if delta == 0 || delta > cap {
-                break;
-            }
-            if self
-                .head
-                .compare_exchange_weak(cur, head, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break;
-            }
-        }
+        self.advance_head_monotonic(head);
 
         if to_read < out.len() {
             // Smooth per-channel fade-out on the silence tail to prevent click, clear `prev_frame`
@@ -962,5 +971,38 @@ mod tests {
         drop(guard);
         ring.pop_into(&mut out);
         assert!(out[32 * 2] > 0);
+    }
+
+    #[test]
+    fn clear_advances_head_monotonically_and_never_regresses() {
+        let ring = AudioPlayoutRing::with_profile(48_000, 48_000, 2, PlayoutProfile::LowLatencyWired);
+        ring.push(&vec![4_000i16; 2000 * 2]);
+        let observed_tail = ring.tail.load(Ordering::Acquire);
+
+        // Simulate another thread advancing head past `observed_tail` (e.g., producer pushed more
+        // and consumer/overflow moved head forward) before a stale clear tries to publish.
+        ring.push(&vec![5_000i16; 1000 * 2]);
+        let advanced_head = observed_tail.wrapping_add(500 * 2);
+        ring.head.store(advanced_head, Ordering::Release);
+
+        // Attempting to advance monotonically to the stale `observed_tail` must NOT roll head back.
+        ring.advance_head_monotonic(observed_tail);
+        assert_eq!(ring.head.load(Ordering::Acquire), advanced_head);
+
+        // Also verify wraparound safety near usize::MAX.
+        let near_max = usize::MAX - 32;
+        ring.head.store(near_max.wrapping_add(64), Ordering::Release);
+        ring.advance_head_monotonic(near_max);
+        assert_eq!(ring.head.load(Ordering::Acquire), near_max.wrapping_add(64));
+
+        // Normal clear() advances head monotonically to current tail without regressing.
+        ring.head.store(0, Ordering::Release);
+        ring.tail.store(0, Ordering::Release);
+        ring.push(&vec![7_000i16; 2000 * 2]);
+        let before = ring.head.load(Ordering::Acquire);
+        ring.clear();
+        let after = ring.head.load(Ordering::Acquire);
+        assert!(after.wrapping_sub(before) <= ring.cap);
+        assert_eq!(ring.available_samples(), 0);
     }
 }

@@ -11,15 +11,33 @@ export class AccessDecision {
   }
 }
 
-/** 一次性预填连接密码（由 AddPcPageV2 传入，供 DeviceAccess.authorize 自动消费） */
+/** 一次性预填连接密码（由 AddPcPageV2 / PcListPageV2 传入，供 DeviceAccess.authorize 自动消费） */
 let pendingAccessPassword: string = '';
+let pendingAccessHostUuid: string = '';
 
-export function setPendingAccessPassword(password: string): void {
-  pendingAccessPassword = password.trim();
+export function setPendingAccessPassword(password: string, hostUuid?: string): void {
+  const trimmed = (password || '').trim();
+  pendingAccessPassword = trimmed;
+  pendingAccessHostUuid = trimmed.length > 0 && hostUuid ? hostUuid.trim().toLowerCase() : '';
+}
+
+export function consumePendingAccessPassword(hostUuid?: string): string | null {
+  if (!pendingAccessPassword) {
+    return null;
+  }
+  const target = (hostUuid || '').trim().toLowerCase();
+  if (pendingAccessHostUuid.length > 0 && target.length > 0 && pendingAccessHostUuid !== target) {
+    return null;
+  }
+  const pwd = pendingAccessPassword;
+  pendingAccessPassword = '';
+  pendingAccessHostUuid = '';
+  return pwd;
 }
 
 export function clearPendingAccessPassword(): void {
   pendingAccessPassword = '';
+  pendingAccessHostUuid = '';
 }
 
 class PromptFields {
@@ -111,9 +129,11 @@ export function chooseAccess(title: string): Promise<AccessDecision | null> {
   if (pendingAccessPassword.length > 0 && !title.startsWith('密码不正确')) {
     const pwd = pendingAccessPassword;
     pendingAccessPassword = '';
+    pendingAccessHostUuid = '';
     return Promise.resolve(new AccessDecision(false, pwd));
   }
   pendingAccessPassword = '';
+  pendingAccessHostUuid = '';
   const ui = UI.get();
   return new Promise<AccessDecision | null>((resolve, reject) => {
     let closed = false;

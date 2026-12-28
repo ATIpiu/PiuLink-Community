@@ -130,7 +130,10 @@ pub fn resolve_linux_host_binary() -> Option<PathBuf> {
 
 fn format_host_cli_args_redacted(args: &[&str]) -> String {
     let mut redacted: Vec<&str> = args.to_vec();
-    if redacted.len() >= 3 && redacted[0] == "access-password" && redacted[1] == "set" {
+    let is_secret_cmd = redacted.len() >= 3
+        && ((redacted[0] == "access-password" && matches!(redacted[1], "set" | "set-temp"))
+            || (redacted[0] == "password" && redacted[1] == "set-temp"));
+    if is_secret_cmd && redacted[2] != "--stdin" {
         redacted[2] = "<redacted>";
     }
     format!("{redacted:?}")
@@ -459,7 +462,8 @@ pub fn set_local_host_temp_password(password: &str) -> Result<serde_json::Value>
     if trimmed.is_empty() {
         bail!("请输入新的临时密码（4-32 位）。");
     }
-    run_host_cli(&["password", "set-temp", trimmed])
+    // Pass secret via stdin pipe so it never appears in process argv (/proc/<pid>/cmdline).
+    run_host_cli_with_stdin(&["password", "set-temp", "--stdin"], trimmed)
 }
 
 pub fn local_host_approve_ssh(request_id: &str, fingerprint: &str) -> Result<serde_json::Value> {
@@ -549,4 +553,29 @@ pub fn is_self_host_address(raw_target: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_host_cli_args_redacted;
+
+    #[test]
+    fn format_host_cli_args_redacts_password_arguments() {
+        assert_eq!(
+            format_host_cli_args_redacted(&["access-password", "set", "SuperSecret123"]),
+            "[\"access-password\", \"set\", \"<redacted>\"]"
+        );
+        assert_eq!(
+            format_host_cli_args_redacted(&["password", "set-temp", "TempPass99"]),
+            "[\"password\", \"set-temp\", \"<redacted>\"]"
+        );
+        assert_eq!(
+            format_host_cli_args_redacted(&["access-password", "set-temp", "TempPass99"]),
+            "[\"access-password\", \"set-temp\", \"<redacted>\"]"
+        );
+        assert_eq!(
+            format_host_cli_args_redacted(&["password", "set-temp", "--stdin"]),
+            "[\"password\", \"set-temp\", \"--stdin\"]"
+        );
+    }
 }

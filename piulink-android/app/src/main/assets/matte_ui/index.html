@@ -762,19 +762,32 @@ html, body {
   color: #eef4ff;
   font-size: 13px;
 }
-.p-device-connect-pill {
+#piulink-app .p-device-connect-pill {
   flex: none;
   min-height: 32px;
   padding: 0 12px;
   border-radius: 9px;
   border: 1px solid var(--piu-glass-edge);
-  background: var(--tint);
-  color: var(--blue);
+  background: var(--tint, var(--piu-btn-secondary-bg));
+  color: var(--blue, var(--accent));
   font-size: 13px;
   font-weight: 600;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+@media (max-width: 400px) {
+  .p-device-row { gap: 6px; }
+  #piulink-app .p-device-main { gap: 8px; padding: 8px 4px; }
+  .p-device-name { min-width: 72px; font-size: 13.5px; }
+  .p-device-meta { font-size: 11.5px; gap: 4px; }
+  #piulink-app .p-device-connect-pill {
+    min-height: 28px;
+    padding: 0 9px;
+    font-size: 12px;
+    border-radius: 8px;
+  }
+  #piulink-app .p-icon-button { width: 32px; height: 32px; }
 }
 .p-empty-devices-note {
   text-align: center;
@@ -1534,6 +1547,9 @@ html, body {
 .pl-reduced-motion .pl-interactive:active:not(:disabled) {
   transform: none !important;
 }
+#p-notices-slot:empty {
+  display: none;
+}
 .p-notice-stack {
   width: 100%;
   max-width: 780px;
@@ -1903,6 +1919,12 @@ window.onHeroConnectError = function(msg) {
   renderHome();
 };
 
+window.onHeroConnectReset = function() {
+  state.heroBusy = false;
+  state.heroPendingPassword = '';
+  renderHome();
+};
+
 window.onPairingEvent = function(jsonStr) {
   try {
     const evt = JSON.parse(jsonStr);
@@ -2249,6 +2271,10 @@ function renderHome() {
     </div>`;
 
   if (editingHero) {
+    const existingNotices = document.getElementById('p-notices-slot');
+    if (existingNotices) {
+      existingNotices.innerHTML = noticesHtml;
+    }
     const existingDevices = document.getElementById('home-devices-section');
     if (existingDevices) {
       existingDevices.outerHTML = devicesHtml;
@@ -2309,14 +2335,14 @@ function renderHome() {
 
   root.innerHTML = `
     <div class="p-home-single">
-      ${noticesHtml}
+      <div id="p-notices-slot">${noticesHtml}</div>
       ${heroHtml}
       ${devicesHtml}
       <div class="p-mobile-bottom-bar">
         <button class="p-btn p-secondary pl-interactive" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>更多连接方式</span></button>
         <button class="p-btn p-secondary pl-interactive" type="button" onclick="openSettings()">${ico('cog', 17)}<span>串流设置</span></button>
       </div>
-      <button id="home-scroll-cue" class="p-scroll-cue is-hidden" type="button" onclick="scrollHomeToLower()">向下滑动查看更多 ↓</button>
+      <button id="home-scroll-cue" class="p-scroll-cue is-hidden" type="button" tabindex="-1" aria-hidden="true" onclick="scrollHomeToLower()">向下滑动查看更多 ↓</button>
       <div class="p-mobile-feedback-row">
         <button class="p-btn p-secondary p-feedback-pill pl-interactive" type="button" onclick="if(native()) native().openLogs();">${ico('upload', 15)}<span>上传日志反馈</span></button>
       </div>
@@ -2330,7 +2356,10 @@ function updateHomeScrollCue() {
   if (!scroller || !cue) return;
   const hasMore = (scroller.scrollHeight - scroller.clientHeight) > 12;
   const nearTop = scroller.scrollTop < 24;
-  cue.classList.toggle('is-hidden', !(hasMore && nearTop));
+  const visible = hasMore && nearTop;
+  cue.classList.toggle('is-hidden', !visible);
+  cue.setAttribute('tabindex', visible ? '0' : '-1');
+  cue.setAttribute('aria-hidden', visible ? 'false' : 'true');
   if (!scroller._cueBound) {
     scroller._cueBound = true;
     scroller.addEventListener('scroll', updateHomeScrollCue, { passive: true });

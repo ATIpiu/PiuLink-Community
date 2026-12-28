@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::commands::{Answer, Reply, StreamSettings};
 use crate::devices::routes::{self};
@@ -362,6 +362,8 @@ pub(super) fn handle_ui_event(
                                             return;
                                         }
                                     }
+                                } else if pending.prompt.kind == "authorize" {
+                                    s.clear_hero_connect_state();
                                 }
                                 s.pending_prompt = Some(pending);
                                 s.navigate_to_modal(ModalKind::AuthPrompt);
@@ -380,6 +382,7 @@ pub(super) fn handle_ui_event(
                                 if ready_now {
                                     // Stream window is now live; unlock the main window so the user
                                     // can immediately connect to additional hosts in parallel windows.
+                                    s.clear_hero_connect_state();
                                     s.busy = false;
                                     s.connecting = false;
                                     s.progress = 0.0;
@@ -404,6 +407,7 @@ pub(super) fn handle_ui_event(
                             let mut s = state.write();
                             s.sync_active_stream_displays();
                             if s.connecting && s.is_active_stream_ready() {
+                                s.clear_hero_connect_state();
                                 s.busy = false;
                                 s.connecting = false;
                                 s.progress = 0.0;
@@ -469,6 +473,7 @@ pub(super) fn handle_ui_event(
                                     s.active_cancel = None;
                                     s.active_reconfigure = None;
                                     s.active_stream = None;
+                                    s.clear_hero_connect_state();
                                     s.busy = false;
                                     s.connecting = false;
                                     s.progress = 0.0;
@@ -583,9 +588,17 @@ pub(super) fn handle_ui_event(
                                     }
                                 }
                                 s.busy = false;
+                                s.connecting = false;
+                                s.progress = 0.0;
+                                s.connection_text.clear();
                                 s.apps_loading = false;
                                 let apps_req_target = s.apps_request_target.take();
                                 s.displays_loading = false;
+                                let auto_connect_after_save = s.hero_auto_connect_after_save;
+                                s.hero_auto_connect_after_save = false;
+                                if !matches!(&res, Ok(Reply::Saved(_)) if auto_connect_after_save) {
+                                    s.clear_hero_connect_state();
+                                }
                                 match res {
                                     Ok(Reply::Devices(devices)) => {
                                         s.devices = devices;
@@ -628,15 +641,13 @@ pub(super) fn handle_ui_event(
                                         s.new_addr_error.clear();
                                         s.edit_error.clear();
                                         clear_host_passwords(&mut s);
-                                        let auto_connect = s.hero_auto_connect_after_save;
-                                        s.hero_auto_connect_after_save = false;
-                                        if auto_connect {
+                                        if auto_connect_after_save {
                                             s.hero_code_input.clear();
-                                            s.hero_pwd_input.clear();
+                                            s.hero_pwd_input.zeroize();
                                         }
                                         s.navigate_back_home();
                                         refresh_devices = true;
-                                        if auto_connect {
+                                        if auto_connect_after_save {
                                             drop(s);
                                             start_stream(
                                                 state,

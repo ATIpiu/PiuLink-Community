@@ -456,9 +456,6 @@ impl DeviceAccessAuthority {
         self.temp_password = next;
         self.state.temp_password = Some((*self.temp_password).clone());
         let _ = self.persist();
-        if let Ok(mut map) = self.failed_attempts.lock() {
-            map.clear();
-        }
         (*self.temp_password).clone()
     }
 
@@ -473,9 +470,6 @@ impl DeviceAccessAuthority {
         self.temp_password = Zeroizing::new(trimmed.to_string());
         self.state.temp_password = Some(trimmed.to_string());
         self.persist()?;
-        if let Ok(mut map) = self.failed_attempts.lock() {
-            map.clear();
-        }
         Ok(trimmed.to_string())
     }
 
@@ -1928,6 +1922,32 @@ mod tests {
         assert_eq!(
             auth.verify_password_for_peer("peer-other", "PermanentPass99"),
             Ok(())
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn temp_password_rotation_and_set_preserve_rate_limit_lockout() {
+        let path = temp_path("temp-pwd-rl-preserve");
+        let dir = path.parent().unwrap();
+        let mut auth = DeviceAccessAuthority::open(path.clone()).unwrap();
+
+        for _ in 0..PASSWORD_RATE_LIMIT_MAX_FAILURES {
+            assert_eq!(
+                auth.verify_password_for_peer("peer-locked", "wrong99"),
+                Err(PasswordVerifyError::PasswordRejected)
+            );
+        }
+        let rotated = auth.rotate_temp_password();
+        assert_eq!(
+            auth.verify_password_for_peer("peer-locked", &rotated),
+            Err(PasswordVerifyError::RateLimited)
+        );
+        let custom = auth.set_temp_password("abcd12").unwrap();
+        assert_eq!(
+            auth.verify_password_for_peer("peer-locked", &custom),
+            Err(PasswordVerifyError::RateLimited)
         );
 
         let _ = fs::remove_dir_all(dir);

@@ -366,6 +366,12 @@ pub(super) fn sanitize_wire_state_for_diagnostics(state: &mut WireState) {
     {
         state.current_password = Some("<redacted>".to_string());
     }
+    if !state.temp_password.trim().is_empty() {
+        state.temp_password = "<redacted>".to_string();
+    }
+    if !state.remote_code.trim().is_empty() {
+        state.remote_code = "<redacted>".to_string();
+    }
 }
 
 pub(crate) fn build_summary_report(

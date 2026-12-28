@@ -128,7 +128,6 @@ impl Authority {
             next = generate_temp_password();
         }
         state.temp_password = next.clone();
-        state.failed_passwords.clear();
         next
     }
 
@@ -145,7 +144,6 @@ impl Authority {
         let next = Zeroizing::new(trimmed.to_string());
         let mut state = self.state_lock();
         state.temp_password = next.clone();
-        state.failed_passwords.clear();
         Ok(next)
     }
 

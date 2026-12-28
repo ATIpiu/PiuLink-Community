@@ -1,4 +1,5 @@
 use super::approvals::{ApprovalDecision, PendingApprovalQueue};
+use super::auth::canonical_peer_ip;
 use super::CompanionServerConfig;
 use crate::host_state::{compute_cert_sha256_fingerprint, HostStateData, PairedDevice};
 use anyhow::{Context, Result};
@@ -7,12 +8,128 @@ use base64::Engine as _;
 use rand::RngCore;
 use rustls::{ServerConfig, ServerConnection, SignatureScheme};
 use serde::Deserialize;
+use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+pub(super) const PASSWORD_RATE_LIMIT_MAX_PER_PEER: usize = 12;
+pub(super) const PASSWORD_RATE_LIMIT_MAX_GLOBAL: usize = 60;
+pub(super) const PASSWORD_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+pub(super) const PASSWORD_RATE_LIMIT_MAX_PEERS: usize = 1024;
+
+#[derive(Default)]
+struct PasswordRateLimitState {
+    per_peer: HashMap<String, VecDeque<Instant>>,
+    global: VecDeque<Instant>,
+}
+
+/// Sliding-window password failure rate limiter enforcing both per-peer
+/// (12 failures / 60s) and global (60 failures / 60s) caps with bounded
+/// peer tracking (1024 peers max, LRU eviction).
+#[derive(Default)]
+pub(super) struct PasswordFailureRateLimiter {
+    inner: Mutex<PasswordRateLimitState>,
+}
+
+impl PasswordFailureRateLimiter {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn peer_key(peer_ip: IpAddr, client_fp: &str) -> String {
+        let canonical = canonical_peer_ip(peer_ip);
+        if canonical.is_loopback() {
+            format!("fp:{}", client_fp.trim().to_ascii_uppercase())
+        } else {
+            format!("ip:{canonical}")
+        }
+    }
+
+    fn prune_expired(queue: &mut VecDeque<Instant>, now: Instant) {
+        while let Some(&ts) = queue.front() {
+            if now.saturating_duration_since(ts) >= PASSWORD_RATE_LIMIT_WINDOW {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Atomically reserves a password-attempt slot BEFORE running password verification
+    /// so concurrent brute-force requests share the exact burst quota without TOCTOU races.
+    /// Returns `Some(reserved_at)` when allowed, or `None` when per-peer or global limits
+    /// are exceeded.
+    pub(super) fn try_reserve(&self, peer_key: &str) -> Option<Instant> {
+        self.try_reserve_at(peer_key, Instant::now())
+    }
+
+    pub(super) fn try_reserve_at(&self, peer_key: &str, now: Instant) -> Option<Instant> {
+        let key = {
+            let trimmed = peer_key.trim();
+            if trimmed.is_empty() {
+                "local".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired(&mut state.global, now);
+        if state.global.len() >= PASSWORD_RATE_LIMIT_MAX_GLOBAL {
+            return None;
+        }
+        if let Some(attempts) = state.per_peer.get_mut(&key) {
+            Self::prune_expired(attempts, now);
+            if attempts.len() >= PASSWORD_RATE_LIMIT_MAX_PER_PEER {
+                return None;
+            }
+        }
+        if !state.per_peer.contains_key(&key)
+            && state.per_peer.len() >= PASSWORD_RATE_LIMIT_MAX_PEERS
+        {
+            state.per_peer.retain(|_, attempts| {
+                Self::prune_expired(attempts, now);
+                !attempts.is_empty()
+            });
+            if state.per_peer.len() >= PASSWORD_RATE_LIMIT_MAX_PEERS {
+                if let Some(oldest_key) = state
+                    .per_peer
+                    .iter()
+                    .min_by_key(|(_, attempts)| attempts.back().copied())
+                    .map(|(k, _)| k.clone())
+                {
+                    state.per_peer.remove(&oldest_key);
+                }
+            }
+        }
+        let attempts = state.per_peer.entry(key).or_default();
+        Self::prune_expired(attempts, now);
+        attempts.push_back(now);
+        state.global.push_back(now);
+        Some(now)
+    }
+
+    /// Clears the peer's failure history and refunds the reserved global slot on successful
+    /// password verification.
+    pub(super) fn record_success(&self, peer_key: &str, reserved_at: Instant) {
+        let key = {
+            let trimmed = peer_key.trim();
+            if trimmed.is_empty() {
+                "local"
+            } else {
+                trimmed
+            }
+        };
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.per_peer.remove(key);
+        if let Some(pos) = state.global.iter().rposition(|&ts| ts == reserved_at) {
+            state.global.remove(pos);
+        }
+    }
+}
 
 /// Probes whether the client TCP socket has disconnected (EOF or reset) while waiting
 /// for interactive host-owner approval, without consuming any buffered data.
@@ -41,6 +158,7 @@ pub(super) fn handle_device_access_v1(
     peer: SocketAddr,
     state: &Arc<RwLock<CompanionServerConfig>>,
     approvals: &PendingApprovalQueue,
+    password_limiter: &Arc<PasswordFailureRateLimiter>,
     stop: &Arc<AtomicBool>,
     tls_config: Option<&Arc<ServerConfig>>,
     deadline: Instant,
@@ -214,12 +332,22 @@ pub(super) fn handle_device_access_v1(
     let decision: &'static str = if already_paired {
         "Authorized"
     } else if let Some(pw) = proof.password.as_deref().filter(|s| !s.is_empty()) {
-        if has_password_configured && disk_state.as_ref().is_some_and(|st| st.verify_access_password(pw)) {
-            // Auto-cancel any pending interactive approval from this same peer on password success.
-            approvals.cancel_for_fingerprint(&client_fp);
-            "Authorized"
+        let rate_key = PasswordFailureRateLimiter::peer_key(peer.ip(), &client_fp);
+        if let Some(reserved_at) = password_limiter.try_reserve(&rate_key) {
+            if has_password_configured
+                && disk_state
+                    .as_ref()
+                    .is_some_and(|st| st.verify_access_password(pw))
+            {
+                password_limiter.record_success(&rate_key, reserved_at);
+                // Auto-cancel any pending interactive approval from this same peer on password success.
+                approvals.cancel_for_fingerprint(&client_fp);
+                "Authorized"
+            } else {
+                "PasswordRejected"
+            }
         } else {
-            "PasswordRejected"
+            "RateLimited"
         }
     } else if proof.request_approval {
         // Never auto-authorize from `proof.invitation` alone: always require either host password
@@ -379,4 +507,59 @@ pub(super) fn handle_device_access_v1(
         tls.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_rate_limiter_locks_out_after_12_failures_and_respects_global_and_window() {
+        let limiter = PasswordFailureRateLimiter::new();
+        let t0 = Instant::now();
+
+        // 12 failed attempts for peer-a are allowed to be evaluated.
+        for i in 0..PASSWORD_RATE_LIMIT_MAX_PER_PEER {
+            assert!(
+                limiter.try_reserve_at("ip:192.168.1.50", t0).is_some(),
+                "attempt {} should be allowed",
+                i + 1
+            );
+        }
+        // 13th attempt within 60s window must be rate-limited.
+        assert!(
+            limiter.try_reserve_at("ip:192.168.1.50", t0 + Duration::from_secs(10)).is_none(),
+            "13th attempt within 60s must be locked out"
+        );
+
+        // Another peer is not affected by peer-a's per-peer lockout, and a successful login
+        // clears its failure state and refunds the global slot.
+        let reserved = limiter
+            .try_reserve_at("ip:192.168.1.51", t0 + Duration::from_secs(10))
+            .expect("independent peer should still be allowed");
+        limiter.record_success("ip:192.168.1.51", reserved);
+
+        // Once the 60s sliding window expires, peer-a can attempt again.
+        assert!(
+            limiter
+                .try_reserve_at("ip:192.168.1.50", t0 + PASSWORD_RATE_LIMIT_WINDOW)
+                .is_some(),
+            "peer-a should be unlocked after 60s sliding window"
+        );
+
+        // Global cap: 60 failures across distinct peers within a window locks out subsequent peers.
+        let global_limiter = PasswordFailureRateLimiter::new();
+        for idx in 0..PASSWORD_RATE_LIMIT_MAX_GLOBAL {
+            let key = format!("ip:10.0.{}.{}", idx / 256, idx % 256);
+            assert!(
+                global_limiter.try_reserve_at(&key, t0).is_some(),
+                "global attempt {} should be allowed",
+                idx + 1
+            );
+        }
+        assert!(
+            global_limiter.try_reserve_at("ip:10.1.0.1", t0).is_none(),
+            "61st global failure within 60s must be rate-limited"
+        );
+    }
 }

@@ -11,6 +11,8 @@ typedef void (^PLDeviceAccessChallenge)(NSString *detail, PLDeviceAccessAnswer a
 + (BOOL)hasConfirmedProtectedIdentityForHost:(TemporaryHost *)host;
 + (BOOL)isReauthRequiredStatus:(NSString *)status;
 + (void)clearPermitForHostID:(NSString *)hostID;
++ (void)setPendingPassword:(nullable NSString *)password forHostId:(nullable NSString *)hostId;
++ (nullable NSString *)consumePendingPasswordForHostId:(nullable NSString *)hostId;
 + (NSString *)clearWarmAuthRejectionForHostID:(NSString *)hostID;
 + (void)warmPermitForHost:(TemporaryHost *)host;
 + (MobileAccessGrant *)takeWarmedPermitForHostID:(NSString *)hostID address:(NSString *)address timeoutMs:(int64_t)timeoutMs;

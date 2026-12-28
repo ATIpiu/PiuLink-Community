@@ -17,6 +17,8 @@ import { ComputerCard } from '../components/ComputerCard';
 import { ComputerListViewModel, ObservableComputer, ComputerDataSource } from '../viewmodel/ComputerViewModel';
 import { AppColors, AppSizes, AppSpacing } from '../common/Theme';
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { buffer } from '@kit.ArkTS';
+import { fileIo } from '@kit.CoreFileKit';
 import { display } from '@kit.ArkUI';
 import { BackgroundImageUtil, BackgroundImageType } from '../utils/BackgroundImageUtil';
 import { BackgroundImage } from '../components/BackgroundImage';
@@ -39,8 +41,12 @@ import {
   SelectDisplayPayload
 } from '../service/HostCompanionService';
 import { AutoUnlockService } from '../service/AutoUnlockService';
-import { InviteService } from '../service/InviteService';
+import { InviteService, P2pTunnelSession } from '../service/InviteService';
 import { DeviceAccess } from '../service/DeviceAccess';
+import { NvHttp } from '../service/streaming/NvHttp';
+import { PairingManager } from '../service/network/PairingManager';
+import { setPendingAccessPassword, clearPendingAccessPassword } from '../components/AccessPrompt';
+import { DEFAULT_HTTP_PORT, LEGACY_HTTP_PORT } from '../common/NetworkConstants';
 import { AddPcPageParams } from './AddPcPageV2';
 import { TransferPageParams } from './TransferPage';
 import { TerminalPageParams } from './TerminalPage';
@@ -82,6 +88,11 @@ struct PcListPageV2 {
   @State private isDarkMode: boolean = false;
   @State private announcements: AnnouncementItem[] = [];
   @State private availableUpdateVersion: string = '';
+  @State private quickRemoteCode: string = '';
+  @State private quickRemotePassword: string = '';
+  @State private isQuickConnecting: boolean = false;
+  @State private quickConnectStatus: string = '';
+  @State private quickConnectError: string = '';
   @StorageProp('topSafeHeight') topSafeHeight: number = 56;  // 动态状态栏安全区高度
 
   // 自定义设备备注缓存
@@ -280,6 +291,275 @@ struct PcListPageV2 {
       await PreferencesUtil.put('skipped_update_version', version);
       ToastQueue.show({ message: `已跳过版本 v${version}` });
     } catch (_) {
+    }
+  }
+
+  @Builder
+  QuickCodeConnectCard() {
+    Column() {
+      Column({ space: 10 }) {
+        Row() {
+          Text('远程代码快速连接')
+            .fontSize(13.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.cText())
+          Blank()
+          Text('输入 9 位代码一键直连')
+            .fontSize(11.5)
+            .fontColor(this.cMute())
+        }
+        .width('100%')
+
+        Row({ space: 8 }) {
+          TextInput({ placeholder: '9 位远程代码（如 123 456 789）', text: this.quickRemoteCode })
+            .layoutWeight(1)
+            .height(40)
+            .fontSize(13.5)
+            .fontColor(this.cText())
+            .caretColor(this.cBlue())
+            .placeholderColor(this.cMute())
+            .placeholderFont({ size: 13 })
+            .backgroundColor(this.cSoft())
+            .borderRadius(10)
+            .border({ width: 1, color: this.quickConnectError.length > 0 ? '#C7424B' : this.cLine() })
+            .padding({ left: 10, right: 10 })
+            .enabled(!this.isQuickConnecting)
+            .onChange((value: string) => {
+              this.quickRemoteCode = value;
+              if (this.quickConnectError.length > 0) {
+                this.quickConnectError = '';
+              }
+            })
+            .onSubmit(() => {
+              this.connectByQuickRemoteCode();
+            })
+
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 5 }) {
+              if (this.isQuickConnecting) {
+                LoadingProgress()
+                  .width(14)
+                  .height(14)
+                  .color('#FFFFFF')
+              }
+              Text(this.isQuickConnecting ? (this.quickConnectStatus || '连接中') : '连接')
+                .fontSize(13.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+            }
+            .justifyContent(FlexAlign.Center)
+          }
+          .height(40)
+          .padding({ left: 16, right: 16 })
+          .borderRadius(10)
+          .backgroundColor('#3261E7')
+          .opacity(InviteService.normalizeRemoteCode(this.quickRemoteCode) !== null && !this.isQuickConnecting ? 1.0 : 0.45)
+          .enabled(InviteService.normalizeRemoteCode(this.quickRemoteCode) !== null && !this.isQuickConnecting)
+          .onClick(() => {
+            this.connectByQuickRemoteCode();
+          })
+        }
+        .width('100%')
+
+        TextInput({ placeholder: '连接密码（可选，免主机弹窗审批）', text: this.quickRemotePassword })
+          .type(InputType.Password)
+          .maxLength(128)
+          .width('100%')
+          .height(38)
+          .fontSize(13)
+          .fontColor(this.cText())
+          .caretColor(this.cBlue())
+          .placeholderColor(this.cMute())
+          .placeholderFont({ size: 12.5 })
+          .backgroundColor(this.cSoft())
+          .borderRadius(10)
+          .border({ width: 1, color: this.cLine() })
+          .padding({ left: 10, right: 10 })
+          .enabled(!this.isQuickConnecting)
+          .onChange((value: string) => {
+            this.quickRemotePassword = value;
+          })
+          .onSubmit(() => {
+            if (InviteService.normalizeRemoteCode(this.quickRemoteCode) !== null) {
+              this.connectByQuickRemoteCode();
+            }
+          })
+
+        if (this.quickConnectError.length > 0) {
+          Text(this.quickConnectError)
+            .fontSize(12)
+            .fontColor(this.isDarkMode ? '#FF949A' : '#C7424B')
+            .width('100%')
+        }
+      }
+      .width('100%')
+      .padding(14)
+      .backgroundColor(this.cPaper())
+      .borderRadius(14)
+      .border({ width: 1, color: this.cLine() })
+    }
+    .width('100%')
+    .padding({ left: 19, right: 19, bottom: 10 })
+  }
+
+  private async startQuickP2pTunnel(
+    inviteUrl: string,
+    inviteUuid: string,
+    ctx: common.UIAbilityContext
+  ): Promise<P2pTunnelSession | null> {
+    const certPath = `${ctx.filesDir}/client_cert.pem`;
+    const keyPath = `${ctx.filesDir}/client_key.pem`;
+    if (!(fileIo.accessSync(certPath) && fileIo.accessSync(keyPath))) {
+      const pm = new PairingManager('127.0.0.1', inviteUuid || 'pending', ctx);
+      await pm.initialize();
+    }
+    const readAll = (path: string): Uint8Array => {
+      const st = fileIo.statSync(path);
+      const buf = new ArrayBuffer(st.size);
+      const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+      try {
+        fileIo.readSync(file.fd, buf);
+      } finally {
+        fileIo.closeSync(file);
+      }
+      return new Uint8Array(buf);
+    };
+    const certPem = readAll(certPath);
+    const keyPem = readAll(keyPath);
+    let pinnedDer: Uint8Array | undefined = undefined;
+    if (inviteUuid) {
+      const existing = this.computerManager.getComputer(inviteUuid);
+      if (existing && existing.serverCert && existing.serverCert.trim().length > 0) {
+        const rawBuf = buffer.from(existing.serverCert.trim(), 'base64');
+        pinnedDer = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.length);
+      }
+    }
+    return await InviteService.startP2pTunnelWithIdentity(inviteUrl, certPem, keyPem, pinnedDer);
+  }
+
+  private async connectByQuickRemoteCode(): Promise<void> {
+    if (this.isQuickConnecting) {
+      return;
+    }
+    const normalized = InviteService.normalizeRemoteCode(this.quickRemoteCode);
+    if (!normalized) {
+      this.quickConnectError = '请输入有效的 9 位远程代码';
+      return;
+    }
+    this.isQuickConnecting = true;
+    this.quickConnectError = '';
+    this.quickConnectStatus = '解析中...';
+    const enteredPwd = this.quickRemotePassword.trim();
+    let startedTunnelHandle = -1;
+    try {
+      const resolved = await InviteService.resolveRemoteCode(normalized);
+      if (enteredPwd.length > 0) {
+        setPendingAccessPassword(enteredPwd, resolved.hostId);
+      } else {
+        clearPendingAccessPassword();
+      }
+
+      const ctx = UI.get().getHostContext() as common.UIAbilityContext;
+      const localInvite = DeviceAccess.parseInvite(resolved.inviteUrl);
+      const parsedInvite = InviteService.parseInvite(resolved.inviteUrl);
+      const hints: string[] = localInvite
+        ? localInvite.hints
+        : (parsedInvite ? parsedInvite.lanHints : []);
+      const inviteUuid = resolved.hostId.toLowerCase();
+
+      const probePorts: number[] = [DEFAULT_HTTP_PORT, LEGACY_HTTP_PORT];
+      const probedCandidates: Set<string> = new Set<string>();
+      const probeCandidateList = async (candidates: string[]): Promise<string> => {
+        for (const hint of candidates) {
+          const endpoint = parseAddressAndPort(hint);
+          const base = endpoint.host.includes(':') ? `[${endpoint.host}]` : endpoint.host;
+          const ports = endpoint.port ? [endpoint.port] : probePorts;
+          for (const port of ports) {
+            const candidate = `${base}:${port}`;
+            if (probedCandidates.has(candidate)) {
+              continue;
+            }
+            probedCandidates.add(candidate);
+            try {
+              const info = await new NvHttp(candidate, null, ctx).getServerInfo();
+              if (!inviteUuid || info.uniqueId.toLowerCase() === inviteUuid) {
+                return candidate;
+              }
+            } catch (_e) {
+              continue;
+            }
+          }
+        }
+        return '';
+      };
+
+      let address = '';
+      if (hints.length > 0) {
+        this.quickConnectStatus = '探测中...';
+        address = await probeCandidateList(hints);
+      }
+      if (!address && parsedInvite && !parsedInvite.isPresentation) {
+        try {
+          const resolvedAddrs = await InviteService.resolveV1(parsedInvite);
+          if (resolvedAddrs.length > 0) {
+            address = await probeCandidateList(resolvedAddrs);
+          }
+        } catch (_e) {
+          // 软降级进入 P2P
+        }
+      }
+      if (!address) {
+        this.quickConnectStatus = '打洞中...';
+        const tunnel = await this.startQuickP2pTunnel(resolved.inviteUrl, inviteUuid, ctx);
+        if (tunnel && tunnel.localAddress) {
+          startedTunnelHandle = tunnel.handle;
+          address = tunnel.localAddress;
+        }
+      }
+      if (!address) {
+        throw new Error('当前网络无法直连该主机，请确认对方主机在线');
+      }
+
+      const result = await this.computerManager.addComputer(address);
+      if (!result) {
+        throw new Error('无法连接到主机，请确认主机服务已启动');
+      }
+      if (result.uuid.toLowerCase() !== inviteUuid) {
+        throw new Error('目标主机标识与远程代码不匹配');
+      }
+      if (localInvite) {
+        DeviceAccess.rememberInvite(localInvite);
+      }
+      if (startedTunnelHandle > 0) {
+        this.computerManager.registerP2pTunnel(result.uuid, startedTunnelHandle);
+        startedTunnelHandle = -1;
+      }
+      if (result.inviteLink !== resolved.inviteUrl) {
+        await this.computerManager.updateComputer(result.uuid, { inviteLink: resolved.inviteUrl });
+      }
+      await this.syncViewModelFromManager();
+      const target = this.viewModel.computers.find(
+        (c: ObservableComputer) => c.uuid.toLowerCase() === result.uuid.toLowerCase()
+      );
+      this.quickRemoteCode = '';
+      this.quickRemotePassword = '';
+      if (target) {
+        this.ensureActions().handleQuickStream(target);
+      } else {
+        clearPendingAccessPassword();
+        ToastQueue.show({ message: '主机已添加', duration: 1500 });
+      }
+    } catch (err) {
+      if (startedTunnelHandle > 0) {
+        InviteService.stopP2pTunnel(startedTunnelHandle);
+      }
+      clearPendingAccessPassword();
+      const msg = (err as Error).message || '远程代码连接失败';
+      this.quickConnectError = msg;
+      ToastQueue.show({ message: msg, duration: 2500 });
+    } finally {
+      this.isQuickConnecting = false;
+      this.quickConnectStatus = '';
     }
   }
 
@@ -748,6 +1028,8 @@ struct PcListPageV2 {
         })
 
         this.NoticesBanner()
+
+        this.QuickCodeConnectCard()
 
         // 电脑列表或空状态
         if (this.isInitializing) {

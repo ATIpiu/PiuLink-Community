@@ -380,9 +380,13 @@ func TestRemoteCodePublishResolveRevoke(t *testing.T) {
 		`{"hostId":"`+id+`","addresses":["192.168.1.2"],"remoteCode":"482917305","hostKey":"`+hostKey+`","lanHints":"`+lanHints+`"}`,
 		204)
 
-	// Resolve with raw code and spaced/dashed variants without Authorization header.
-	for _, codeInput := range []string{"482917305", "482 917 305", "482-917-305"} {
-		body := resolveCode("203.0.113.20:54321", `{"code":"`+codeInput+`"}`, 200)
+	// Resolve with raw code, spaced/dashed, and full-width space/hyphen variants without Authorization header.
+	for _, codeInput := range []string{"482917305", "482 917 305", "482-917-305", "482\u3000917\u3000305", "482－917–305", "482—917\t305"} {
+		payloadBytes, err := json.Marshal(map[string]string{"code": codeInput})
+		if err != nil {
+			t.Fatalf("marshal code %q: %v", codeInput, err)
+		}
+		body := resolveCode("203.0.113.20:54321", string(payloadBytes), 200)
 		var got struct {
 			Room      string   `json:"room"`
 			HostID    string   `json:"hostId"`
@@ -404,11 +408,20 @@ func TestRemoteCodePublishResolveRevoke(t *testing.T) {
 	// Different room from a different peer cannot overwrite an unexpired code, but still gets 204.
 	otherOwner := strings.Repeat("b", 64)
 	otherID := "12345678-1234-1234-1234-123456789abd"
+	otherHostKey := strings.Repeat("FEDCBA9876543210", 4)
 	publish(otherOwner, "198.51.100.99:12345",
-		`{"hostId":"`+otherID+`","addresses":["192.168.1.9"],"remoteCode":"482917305"}`,
+		`{"hostId":"`+otherID+`","addresses":["192.168.1.9"],"remoteCode":"482917305","hostKey":"`+otherHostKey+`"}`,
 		204)
 	if body := resolveCode("203.0.113.21:54321", `{"code":"482917305"}`, 200); !strings.Contains(body, room) {
 		t.Fatalf("unexpired code was overwritten by different room/peer: %s", body)
+	}
+
+	// Same peer (e.g. CGNAT) but different room MUST NOT overwrite victim's unexpired code.
+	publish(otherOwner, "198.51.100.10:12345",
+		`{"hostId":"`+otherID+`","addresses":["192.168.1.9"],"remoteCode":"482917305","hostKey":"`+otherHostKey+`"}`,
+		204)
+	if body := resolveCode("203.0.113.21:54321", `{"code":"482917305"}`, 200); !strings.Contains(body, room) || !strings.Contains(body, hostKey) {
+		t.Fatalf("unexpired code was hijacked by different room behind same peer IP: %s", body)
 	}
 
 	// Changing code for the same room removes the previous stale code.
@@ -436,16 +449,18 @@ func TestRemoteCodeValidationAndRateLimit(t *testing.T) {
 	id := "12345678-1234-1234-1234-123456789abc"
 
 	// Invalid publish fields -> 400.
+	validHostKey := strings.Repeat("0123456789ABCDEF", 4)
 	invalidPublishes := []string{
-		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"remoteCode":"082917305"}`,                          // leading 0
-		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"remoteCode":"48291730"}`,                           // 8 digits
-		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"remoteCode":"4829173051"}`,                         // 10 digits
-		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"remoteCode":"482 917 305"}`,                        // spaces not allowed on publish
-		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"hostKey":"` + strings.Repeat("a", 64) + `"}`,      // lowercase hex
-		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"hostKey":"` + strings.Repeat("A", 63) + `"}`,      // short hex
-		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"lanHints":"192.168.1.2 48989"}`,                   // whitespace
-		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"lanHints":"` + strings.Repeat("a", 193) + `"}`,    // >192 chars
-		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"unknownField":"x"}`,                                // unknown field
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"remoteCode":"482917305"}`,                                                   // missing hostKey with remoteCode
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"remoteCode":"082917305","hostKey":"` + validHostKey + `"}`,                 // leading 0
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"remoteCode":"48291730","hostKey":"` + validHostKey + `"}`,                  // 8 digits
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"remoteCode":"4829173051","hostKey":"` + validHostKey + `"}`,                // 10 digits
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"remoteCode":"482 917 305","hostKey":"` + validHostKey + `"}`,               // spaces not allowed on publish
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"hostKey":"` + strings.Repeat("a", 64) + `"}`,                              // lowercase hex
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"hostKey":"` + strings.Repeat("A", 63) + `"}`,                              // short hex
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"lanHints":"192.168.1.2 48989"}`,                                           // whitespace
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"lanHints":"` + strings.Repeat("a", 193) + `"}`,                            // >192 chars
+		`{"hostId":"` + id + `","addresses":["192.168.1.2"],"unknownField":"x"}`,                                                        // unknown field
 	}
 	for _, body := range invalidPublishes {
 		req := httptest.NewRequest("POST", prefix+"v1/publish", strings.NewReader(body))
@@ -489,6 +504,17 @@ func TestRemoteCodeValidationAndRateLimit(t *testing.T) {
 		}
 	}
 
+	// Empty peer IP on resolve-code -> 403 Forbidden (never bypass rate limiter).
+	{
+		emptyPeerReq := httptest.NewRequest("POST", prefix+"v1/resolve-code", strings.NewReader(`{"code":"482917305"}`))
+		emptyPeerReq.RemoteAddr = ""
+		emptyPeerW := httptest.NewRecorder()
+		d.ServeHTTP(emptyPeerW, emptyPeerReq)
+		if emptyPeerW.Code != http.StatusForbidden {
+			t.Fatalf("empty peer resolve-code: got %d, want 403", emptyPeerW.Code)
+		}
+	}
+
 	// Rate limit: 20 req/min per IP, 21st returns 429.
 	for i := 0; i < 20; i++ {
 		req := httptest.NewRequest("POST", prefix+"v1/resolve-code", strings.NewReader(`{"code":"482917305"}`))
@@ -509,7 +535,7 @@ func TestRemoteCodeValidationAndRateLimit(t *testing.T) {
 
 	// pruneExpired removes expired codes and prunes codeResolveLimiter.
 	pubReq := httptest.NewRequest("POST", prefix+"v1/publish",
-		strings.NewReader(`{"hostId":"`+id+`","addresses":["192.168.1.2"],"remoteCode":"712345678"}`))
+		strings.NewReader(`{"hostId":"`+id+`","addresses":["192.168.1.2"],"remoteCode":"712345678","hostKey":"`+validHostKey+`"}`))
 	pubReq.Header.Set("Authorization", "Bearer "+owner)
 	pubW := httptest.NewRecorder()
 	d.ServeHTTP(pubW, pubReq)

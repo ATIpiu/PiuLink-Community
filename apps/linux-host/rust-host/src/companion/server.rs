@@ -1,6 +1,6 @@
 use super::approvals::{ApprovalDecision, PendingApprovalQueue, PendingApprovalSummary};
 use super::auth::{canonical_peer_ip, is_paired_or_dev_loopback, match_paired_client_cert};
-use super::device_access::handle_device_access_v1;
+use super::device_access::{handle_device_access_v1, PasswordFailureRateLimiter};
 use super::routes::{handle_http_request_io, refresh_displays_if_configured};
 use super::transfer_server::LinuxFileTransferServer;
 use super::transport::{
@@ -362,6 +362,7 @@ impl CompanionServer {
         let state_ref = state.clone();
         let approvals = PendingApprovalQueue::default();
         let approvals_ref = approvals.clone();
+        let password_limiter = Arc::new(PasswordFailureRateLimiter::new());
         let display_refresher: DisplayRefresherCell = Arc::new(RwLock::new(None));
         let refresher_ref = display_refresher.clone();
         let lock_state_probe: LockStateProbeCell = Arc::new(RwLock::new(None));
@@ -403,6 +404,7 @@ impl CompanionServer {
                         };
                         let leases = lease_cell.clone();
                         let app_q = approvals_ref.clone();
+                        let pw_limiter = password_limiter.clone();
                         let stop_conn = stop_flag.clone();
                         let refresher = refresher_ref.clone();
                         let lock_probe = lock_probe_ref.clone();
@@ -419,6 +421,7 @@ impl CompanionServer {
                                     &st,
                                     &leases,
                                     &app_q,
+                                    &pw_limiter,
                                     &stop_conn,
                                     &tls,
                                     &refresher,
@@ -609,6 +612,7 @@ fn handle_connection(
     state: &Arc<RwLock<CompanionServerConfig>>,
     leases: &LeaseCell,
     approvals: &PendingApprovalQueue,
+    password_limiter: &Arc<PasswordFailureRateLimiter>,
     stop: &Arc<AtomicBool>,
     tls_config: &Arc<ServerConfig>,
     refresher: &DisplayRefresherCell,
@@ -638,6 +642,7 @@ fn handle_connection(
                 peer,
                 state,
                 approvals,
+                password_limiter,
                 stop,
                 Some(tls_config),
                 deadline,

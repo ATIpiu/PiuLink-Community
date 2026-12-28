@@ -376,27 +376,33 @@ pub fn build_sidecar_start_json(
 }
 
 fn format_lan_hints(addresses: &[String]) -> String {
-    let mut hints = Vec::new();
+    const MAX_HINTS: usize = 4;
+    const MAX_BYTES: usize = 192;
+    let mut hints: Vec<&str> = Vec::with_capacity(MAX_HINTS);
+    let mut out = String::new();
     for addr in addresses {
         let trimmed = addr.trim();
-        if trimmed.is_empty() || hints.iter().any(|h: &String| h == trimmed) {
+        if trimmed.is_empty() || hints.contains(&trimmed) {
             continue;
         }
-        hints.push(trimmed.to_string());
-        if hints.len() == 4 {
+        let extra = if out.is_empty() {
+            trimmed.len()
+        } else {
+            1 + trimmed.len()
+        };
+        if out.len() + extra > MAX_BYTES {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('~');
+        }
+        out.push_str(trimmed);
+        hints.push(trimmed);
+        if hints.len() == MAX_HINTS {
             break;
         }
     }
-    let joined = hints.join("~");
-    if joined.len() <= 192 {
-        joined
-    } else {
-        let mut end = 192;
-        while end > 0 && !joined.is_char_boundary(end) {
-            end -= 1;
-        }
-        joined[..end].to_string()
-    }
+    out
 }
 
 /// Publishes host presence (`POST {serviceBase}v1/publish`) with `Authorization: Bearer {owner}`
@@ -1351,5 +1357,16 @@ mod tests {
             Some(1_797_611_862)
         );
         assert_eq!(parse_http_date_unix("invalid"), None);
+    }
+
+    #[test]
+    fn format_lan_hints_checks_length_before_appending_without_slicing_mid_ip() {
+        let a = "a".repeat(90);
+        let b = "b".repeat(90);
+        let c = "192.168.1.100".to_string(); // 13 bytes; 90 + 1 + 90 + 1 + 13 = 195 > 192
+        let d = "10.0.0.1".to_string(); // 8 bytes; 90 + 1 + 90 + 1 + 8 = 190 <= 192
+        let result = format_lan_hints(&[a.clone(), b.clone(), c, d.clone()]);
+        assert_eq!(result, format!("{a}~{b}~{d}"));
+        assert!(result.len() <= 192);
     }
 }

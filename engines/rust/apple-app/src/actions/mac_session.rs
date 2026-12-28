@@ -89,7 +89,29 @@ impl AppleAppController {
                     let permit: Option<String> = match rt.authorize_stream_host(&dev_clone, initial_password, false) {
                         Ok(auth) => match auth.status.as_str() {
                             "Authorized" => auth.launch_permit,
-                            "PasswordRequired" | "ApprovalRequired" | "InvalidPassword" => {
+                            "InvalidPassword" | "PasswordRejected" => {
+                                let msg = "主机连接密码错误，请重新输入。".to_owned();
+                                self.pending_connect_app = Some(app_name.clone());
+                                self.pending_connect_device_id = Some(dev_clone.id.clone());
+                                self.state.awaiting_access = true;
+                                self.state.connecting = false;
+                                self.state.form_error = Some(msg.clone());
+                                self.state.modal = Some("authorization".into());
+                                self.state.prompt = Some(PromptState {
+                                    title: "连接授权".into(),
+                                    waiting: false,
+                                    host: dev_clone.name.clone(),
+                                    fingerprint: auth.host_fingerprint,
+                                    message: "请输入正确的主机连接密码，或向主机发起确认请求。".into(),
+                                    can_request_owner: true,
+                                    confirm: "确认".into(),
+                                    error: Some(msg.clone()),
+                                    remaining_attempts: None,
+                                });
+                                self.state.status = msg.clone();
+                                return Some(DispatchResult::err(action, msg));
+                            }
+                            "PasswordRequired" | "ApprovalRequired" => {
                                 self.pending_connect_app = Some(app_name.clone());
                                 self.pending_connect_device_id = Some(dev_clone.id.clone());
                                 self.state.awaiting_access = true;

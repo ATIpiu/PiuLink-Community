@@ -12,7 +12,7 @@ import { PreferencesUtil } from '../utils/PreferencesUtil';
 import { parseAddressAndPort } from '../utils/NetHelper';
 import { HttpClient } from '../utils/HttpClient';
 import { Logger } from '../common/Logger';
-import { chooseAccess } from '../components/AccessPrompt';
+import { chooseAccess, consumePendingAccessPassword } from '../components/AccessPrompt';
 
 interface AccessReply { status: string; launchPermit?: string; method?: string; }
 interface Challenge { nonce: string; }
@@ -577,7 +577,7 @@ export class DeviceAccess {
     const cert = fileIo.readTextSync(context.filesDir + '/client_cert.pem');
     const key = fileIo.readTextSync(context.filesDir + '/client_key.pem');
     const streamPin = await digest(CryptoUtil.pemToDer(cert));
-    let password: string = '';
+    let password: string = consumePendingAccessPassword(uuid) ?? '';
     let once: boolean = false;
     let proofRetried: boolean = false;
     while (true) {

@@ -335,7 +335,7 @@ impl MacRuntime {
             cmd.arg("--host-pin")
                 .arg(pin)
                 .env("PIULINK_HOST_PIN", pin);
-        } else if !device.paired || request_approval || password.is_some() {
+        } else if password.is_none() && (!device.paired || request_approval) {
             cmd.env("PIULINK_TRUST_FIRST_USE", "1");
         }
         if let Some(ref id) = host_id {

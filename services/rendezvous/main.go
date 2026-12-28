@@ -20,6 +20,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 var extraStunServers = parseExtraStun(os.Getenv("PIULINK_EXTRA_STUN"))
@@ -172,14 +173,15 @@ type entry struct {
 }
 type directory struct {
 	sync.Mutex
-	rooms              map[string]entry
-	codes              map[string]codeEntry
-	now                func() time.Time
-	webRooms           map[string]*webRoom
-	resolveLimiter     *ipRateLimiter
-	codeResolveLimiter *ipRateLimiter
-	webHostLimiter     *ipRateLimiter
-	webIceLimiter      *ipRateLimiter
+	rooms                    map[string]entry
+	codes                    map[string]codeEntry
+	now                      func() time.Time
+	webRooms                 map[string]*webRoom
+	resolveLimiter           *ipRateLimiter
+	codeResolveLimiter       *ipRateLimiter
+	codeResolveGlobalLimiter *ipRateLimiter
+	webHostLimiter           *ipRateLimiter
+	webIceLimiter            *ipRateLimiter
 }
 
 func (d *directory) resolveRateLimiter() *ipRateLimiter {
@@ -198,6 +200,15 @@ func (d *directory) codeResolveRateLimiter() *ipRateLimiter {
 		d.codeResolveLimiter = newIPRateLimiter(20, time.Minute, 4096)
 	}
 	return d.codeResolveLimiter
+}
+
+func (d *directory) codeResolveGlobalRateLimiter() *ipRateLimiter {
+	d.Lock()
+	defer d.Unlock()
+	if d.codeResolveGlobalLimiter == nil {
+		d.codeResolveGlobalLimiter = newIPRateLimiter(300, time.Minute, 1)
+	}
+	return d.codeResolveGlobalLimiter
 }
 
 func (d *directory) webHostRateLimiterLocked() *ipRateLimiter {
@@ -236,6 +247,7 @@ func (d *directory) pruneExpired(now time.Time) {
 	onlineHosts := len(d.rooms)
 	limiter := d.resolveLimiter
 	codeResolveLimiter := d.codeResolveLimiter
+	codeResolveGlobalLimiter := d.codeResolveGlobalLimiter
 	webHostLimiter := d.webHostLimiter
 	webIceLimiter := d.webIceLimiter
 	d.Unlock()
@@ -246,6 +258,9 @@ func (d *directory) pruneExpired(now time.Time) {
 	}
 	if codeResolveLimiter != nil {
 		codeResolveLimiter.prune(now)
+	}
+	if codeResolveGlobalLimiter != nil {
+		codeResolveGlobalLimiter.prune(now)
 	}
 	if webHostLimiter != nil {
 		webHostLimiter.prune(now)
@@ -311,7 +326,7 @@ func (d *directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(400)
 			return
 		}
-		if req.RemoteCode != "" && !remoteCodePattern.MatchString(req.RemoteCode) {
+		if req.RemoteCode != "" && (!remoteCodePattern.MatchString(req.RemoteCode) || req.HostKey == "") {
 			w.WriteHeader(400)
 			return
 		}
@@ -382,7 +397,7 @@ func (d *directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				d.codes = make(map[string]codeEntry)
 			}
 			existing, exists := d.codes[req.RemoteCode]
-			if !exists || !now.Before(existing.until) || existing.room == key || existing.peer == peer {
+			if !exists || !now.Before(existing.until) || existing.room == key {
 				for c, ce := range d.codes {
 					if ce.room == key && c != req.RemoteCode {
 						delete(d.codes, c)
@@ -463,16 +478,28 @@ func (d *directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (d *directory) handleResolveCode(w http.ResponseWriter, r *http.Request) {
 	now := d.now()
-	if peer := resolvePeerIP(r); peer != "" {
-		if ok, retry := d.codeResolveRateLimiter().allow(peer, now); !ok {
-			secs := int(retry.Seconds()) + 1
-			if secs < 1 {
-				secs = 1
-			}
-			w.Header().Set("Retry-After", strconv.Itoa(secs))
-			w.WriteHeader(http.StatusTooManyRequests)
-			return
+	peer := resolvePeerIP(r)
+	if peer == "" {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if ok, retry := d.codeResolveRateLimiter().allow(peer, now); !ok {
+		secs := int(retry.Seconds()) + 1
+		if secs < 1 {
+			secs = 1
 		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
+	if ok, retry := d.codeResolveGlobalRateLimiter().allow("0.0.0.0", now); !ok {
+		secs := int(retry.Seconds()) + 1
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
 	}
 	var req struct {
 		Code string `json:"code"`
@@ -483,7 +510,12 @@ func (d *directory) handleResolveCode(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
-	cleaned := strings.NewReplacer(" ", "", "-", "").Replace(req.Code)
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r == '-' || r == '－' || r == '–' || r == '—' {
+			return -1
+		}
+		return r
+	}, req.Code)
 	if !remoteCodePattern.MatchString(cleaned) {
 		w.WriteHeader(400)
 		return
@@ -499,6 +531,7 @@ func (d *directory) handleResolveCode(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 		return
 	}
+	defaultUsageStats.RecordResolve(ce.room, peer, now)
 	resp := struct {
 		Room      string   `json:"room"`
 		HostID    string   `json:"hostId"`

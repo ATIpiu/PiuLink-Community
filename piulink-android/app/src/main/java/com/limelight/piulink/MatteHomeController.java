@@ -68,6 +68,9 @@ public final class MatteHomeController {
             "https://blog.atipiu.org/piulink/announcements.json"
     };
     private static final int ANNOUNCEMENT_BYTE_LIMIT = 16_384;
+    private static final int RESOLVE_CODE_BYTE_LIMIT = 16_384;
+    private static final String HOST_KEY_HEX_PATTERN = "^[0-9A-Fa-f]{64}$";
+    private static final String LAN_HINTS_PATTERN = "^[0-9a-fA-F:.~\\[\\]]{0,192}$";
     private static final int BG_COLOR_LIGHT = 0xFFF5F7FB;
     private static final int BG_COLOR_DARK = 0xFF0E1420;
 
@@ -616,31 +619,74 @@ public final class MatteHomeController {
             runOnUi(() -> callbacks.addManual(raw != null ? raw : ""));
         }
 
+        private void clearHeroPendingState() {
+            evalJs("if(window.onHeroConnectReset){window.onHeroConnectReset();}else if(typeof state!=='undefined'){state.heroPendingPassword='';state.heroBusy=false;if(typeof renderHome==='function')renderHome();}");
+        }
+
+        private void applyFreshLanHints(ComputerDetails target, String lanHints) {
+            if (target == null || lanHints == null || lanHints.isEmpty()) return;
+            int defaultPort = target.localAddress != null ? target.localAddress.port : NvHTTP.DEFAULT_HTTP_PORT;
+            List<ComputerDetails.AddressTuple> hints = com.limelight.computers.HostInvite.parseLanHints(lanHints, defaultPort);
+            if (hints.isEmpty()) return;
+            ComputerDetails.AddressTuple freshV4 = null;
+            ComputerDetails.AddressTuple freshV6 = null;
+            for (ComputerDetails.AddressTuple hint : hints) {
+                if (hint.address.contains(":")) {
+                    if (freshV6 == null) freshV6 = hint;
+                } else {
+                    if (freshV4 == null) freshV4 = hint;
+                }
+            }
+            if (freshV4 != null) {
+                target.localAddress = freshV4;
+            }
+            if (freshV6 != null) {
+                target.ipv6Address = freshV6;
+            }
+            ComputerManagerService.ComputerManagerBinder binder = callbacks.getManagerBinder();
+            if (binder != null && target.uuid != null) {
+                ComputerDetails managed = binder.getComputer(target.uuid);
+                if (managed != null && managed != target) {
+                    if (freshV4 != null) managed.localAddress = freshV4;
+                    if (freshV6 != null) managed.ipv6Address = freshV6;
+                }
+            }
+        }
+
         @JavascriptInterface
         public void connectByRemoteCode(String rawCode, String password) {
             final String input = rawCode != null ? rawCode.trim() : "";
+            final String pwd = password != null ? password.trim() : "";
             if (input.isEmpty()) {
                 runOnUi(() -> evalJs("if(window.onHeroConnectError)window.onHeroConnectError(" + jsQuote("请输入 9 位远程代码或地址") + ");"));
                 return;
             }
             final String digits = input.replaceAll("[\\s\\-]", "");
             if (!digits.matches("^\\d{9}$")) {
-                runOnUi(() -> callbacks.addManual(input, password != null ? password.trim() : ""));
+                runOnUi(() -> {
+                    clearHeroPendingState();
+                    callbacks.addManual(input, pwd);
+                });
                 return;
             }
             appsExecutor.execute(() -> {
-                String[] endpoints = new String[]{
-                        "https://piulink.atipiu.org:8443/piulink/v1/resolve-code",
-                        "https://47.93.41.226:8443/piulink/v1/resolve-code"
-                };
+                List<String> serverBases = com.limelight.computers.HostInvite.getConfiguredServers(activity);
                 String lastError = "无法解析远程代码，请确认对方已开启主机服务";
+                String invalidHostKeyError = null;
+                boolean sawNotFound = false;
                 String inviteUrl = null;
                 String resolvedHostId = null;
-                for (String ep : endpoints) {
+                String resolvedLanHints = "";
+                for (String serverBase : serverBases) {
+                    String base = com.limelight.computers.HostInvite.normalizeServerBase(serverBase);
+                    if (base == null) continue;
+                    String ep = base + "v1/resolve-code";
                     java.net.HttpURLConnection conn = null;
                     try {
                         java.net.URL url = new java.net.URL(ep);
                         conn = (java.net.HttpURLConnection) url.openConnection();
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setUseCaches(false);
                         conn.setRequestMethod("POST");
                         conn.setConnectTimeout(6000);
                         conn.setReadTimeout(6000);
@@ -654,34 +700,48 @@ public final class MatteHomeController {
                         java.io.InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
                         String respBody = "";
                         if (is != null) {
-                            try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(is, java.nio.charset.StandardCharsets.UTF_8))) {
-                                StringBuilder sb = new StringBuilder();
-                                String line;
-                                while ((line = br.readLine()) != null) sb.append(line);
-                                respBody = sb.toString();
+                            try (java.io.InputStream in = is;
+                                 java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream()) {
+                                byte[] buf = new byte[1024];
+                                int read;
+                                while ((read = in.read(buf)) != -1) {
+                                    int remaining = RESOLVE_CODE_BYTE_LIMIT - baos.size();
+                                    if (remaining <= 0) {
+                                        if (code >= 200 && code < 300) {
+                                            throw new java.io.IOException("Resolve response exceeded 16KB limit");
+                                        }
+                                        break;
+                                    }
+                                    baos.write(buf, 0, Math.min(read, remaining));
+                                }
+                                respBody = baos.toString(java.nio.charset.StandardCharsets.UTF_8.name());
                             }
                         }
                         if (code == 404) {
-                            lastError = "未找到该 9 位远程代码，请核对对方主机是否在线";
-                            break;
+                            sawNotFound = true;
+                            continue;
                         }
                         if (code >= 200 && code < 300) {
                             JSONObject obj = new JSONObject(respBody);
                             String room = obj.optString("room", "").trim();
                             String hostId = obj.optString("hostId", "").trim();
-                            String hostKey = obj.optString("hostKey", "").trim().toUpperCase(java.util.Locale.US);
+                            String rawHostKey = obj.optString("hostKey", "").trim();
                             String lanHints = obj.optString("lanHints", "").trim();
-                            if (!room.isEmpty() && !hostId.isEmpty()) {
-                                resolvedHostId = hostId;
-                                String base = "https://piulink.atipiu.org:8443/piulink/";
-                                if (hostKey.length() == 64 && hostKey.matches("^[0-9A-F]{64}$")) {
-                                    String zeros = "0000000000000000000000000000000000000000000000000000000000000000";
-                                    inviteUrl = base + "join#" + room + "." + hostId + "." + hostKey + "." + zeros + (lanHints.isEmpty() ? "" : "." + lanHints);
-                                } else {
-                                    inviteUrl = base + "join#" + room + "." + hostId;
-                                }
-                                break;
+                            if (room.isEmpty() || hostId.isEmpty()) {
+                                lastError = "远程代码服务返回数据不完整，请稍后重试";
+                                continue;
                             }
+                            if (!rawHostKey.matches(HOST_KEY_HEX_PATTERN)) {
+                                invalidHostKeyError = "远程代码缺少有效的主机身份指纹，请升级对方 PiuLink 主机或改用二维码邀请";
+                                continue;
+                            }
+                            String hostKey = rawHostKey.toUpperCase(java.util.Locale.US);
+                            String safeLanHints = lanHints.matches(LAN_HINTS_PATTERN) ? lanHints : "";
+                            String zeros = "0000000000000000000000000000000000000000000000000000000000000000";
+                            resolvedHostId = hostId;
+                            resolvedLanHints = safeLanHints;
+                            inviteUrl = base + "join#" + room + "." + hostId + "." + hostKey + "." + zeros + "." + safeLanHints;
+                            break;
                         } else {
                             lastError = "远程代码服务返回 HTTP " + code;
                         }
@@ -694,15 +754,21 @@ public final class MatteHomeController {
                 }
                 final String finalInvite = inviteUrl;
                 final String finalHostId = resolvedHostId;
-                final String finalErr = lastError;
+                final String finalLanHints = resolvedLanHints;
+                final String finalErr = invalidHostKeyError != null
+                        ? invalidHostKeyError
+                        : (sawNotFound ? "未找到该 9 位远程代码，请核对对方主机是否在线" : lastError);
                 runOnUi(() -> {
                     if (finalInvite == null) {
                         evalJs("if(window.onHeroConnectError)window.onHeroConnectError(" + jsQuote(finalErr) + ");");
                         showToast(finalErr);
                         return;
                     }
-                    final String pwd = password != null ? password.trim() : "";
                     ComputerDetails existing = finalHostId != null ? callbacks.findComputer(finalHostId) : null;
+                    if (existing != null && existing.pairState == PairingManager.PairState.PAIRED) {
+                        applyFreshLanHints(existing, finalLanHints);
+                    }
+                    clearHeroPendingState();
                     if (pwd.isEmpty() && existing != null && existing.state == ComputerDetails.State.ONLINE
                             && existing.pairState == PairingManager.PairState.PAIRED
                             && existing.serverCert != null) {
