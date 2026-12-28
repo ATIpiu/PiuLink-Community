@@ -113,6 +113,7 @@ fn make_payload_for_ios_cmd(cmd: &str, dev_id: &str) -> Value {
         "submitAccessPassword" => json!({ "password": "StrongPassword123!" }),
         "setPref" => json!({ "key": "fps", "value": 120 }),
         "openExternalUrl" => json!({ "url": "https://piulink.atipiu.org/docs" }),
+        "connectByRemoteCode" => json!({ "code": "123 456 789", "password": "secret" }),
         _ => json!({}),
     }
 }

@@ -333,9 +333,21 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     NSArray *args = body[@"args"];
     if (![method isKindOfClass:NSString.class] || ![args isKindOfClass:NSArray.class]) return;
     NSNumber *count = PLMatteWebCommands()[method];
-    if (!count || args.count != count.unsignedIntegerValue) return;
-    for (id value in args) {
-        if ([value isKindOfClass:NSString.class]) {
+    if (!count) return;
+    NSMutableArray *normalizedArgs = [NSMutableArray arrayWithCapacity:count.unsignedIntegerValue];
+    if ([method isEqualToString:@"connectByRemoteCode"] && args.count == 1) {
+        [normalizedArgs addObject:args[0]];
+        [normalizedArgs addObject:@""];
+    } else if (args.count == count.unsignedIntegerValue) {
+        [normalizedArgs addObjectsFromArray:args];
+    } else {
+        return;
+    }
+    for (NSUInteger i = 0; i < normalizedArgs.count; i++) {
+        id value = normalizedArgs[i];
+        if (value == NSNull.null) {
+            normalizedArgs[i] = @"";
+        } else if ([value isKindOfClass:NSString.class]) {
             if ([(NSString *)value length] > 16384) {
                 [self toast:@"请求参数过长，未执行该操作。"];
                 return;
@@ -344,7 +356,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
             return;
         }
     }
-    if (self.command) self.command(method, args);
+    if (self.command) self.command(method, [normalizedArgs copy]);
 }
 
 - (void)callPage:(NSString *)source arguments:(NSDictionary *)args {

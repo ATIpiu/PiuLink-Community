@@ -2,7 +2,7 @@ use crate::state::AppleAppState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-mod helpers;
+pub(crate) mod helpers;
 mod ios;
 mod live_host_cmd;
 mod mac_devices;

@@ -465,9 +465,168 @@ impl AppleAppController {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const DEFAULT_MAC_DIAGNOSTICS_ENDPOINTS: [&str; 3] = [
+    "https://piulink.atipiu.org:8443/piulink/v1/diagnostics",
+    "https://atipiu.org:8443/piulink/v1/diagnostics",
+    "https://47.93.41.226:8443/piulink/v1/diagnostics",
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAX_DIAG_UPLOAD_BYTES: usize = 32 * 1024;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAX_DIAG_EVENTS: usize = 64;
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn normalize_diag_semver(raw: &str) -> String {
+    let mut v = raw.trim();
+    v = v
+        .strip_prefix('v')
+        .or_else(|| v.strip_prefix('V'))
+        .unwrap_or(v);
+    if let Some(idx) = v.find(['-', '+']) {
+        if idx > 0 {
+            v = &v[..idx];
+        }
+    }
+    let parts: Vec<&str> = v.split('.').collect();
+    let valid = parts.len() == 3
+        && (1..=4).contains(&parts[0].len())
+        && (1..=4).contains(&parts[1].len())
+        && (1..=5).contains(&parts[2].len())
+        && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()));
+    if valid {
+        v.to_owned()
+    } else {
+        env!("CARGO_PKG_VERSION").to_owned()
+    }
+}
+
+/// Parses a 20-character hexadecimal diagnostic receipt from plain text or JSON response body.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn parse_diagnostics_receipt(raw_body: &str) -> Result<String, String> {
+    let trimmed = raw_body.trim();
+    let is_valid = |s: &str| s.len() == 20 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_valid(trimmed) {
+        return Ok(trimmed.to_ascii_lowercase());
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        for key in ["receipt", "id"] {
+            if let Some(candidate) = val.get(key).and_then(Value::as_str).map(str::trim) {
+                if is_valid(candidate) {
+                    return Ok(candidate.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    Err("诊断服务器未返回有效的 20 位回执编号".to_owned())
+}
+
+/// Builds a redacted `/piulink/v1/diagnostics` JSON payload for macOS, bounded to `MAX_DIAG_UPLOAD_BYTES`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn build_mac_diagnostics_upload_payload(
+    now_sec: u64,
+    version: &str,
+    description: &str,
+    summary_detail: &str,
+    redacted_log_lines: &[String],
+) -> String {
+    let clean_ver = normalize_diag_semver(version);
+    let clean_desc: String = description.trim().chars().take(500).collect();
+    let clean_summary: String = summary_detail.trim().chars().take(480).collect();
+
+    let mut events = vec![serde_json::json!({
+        "time": now_sec,
+        "code": "diag.snapshot",
+        "level": "info",
+        "detail": clean_summary,
+    })];
+
+    let tail_start = redacted_log_lines.len().saturating_sub(MAX_DIAG_EVENTS - 1);
+    for line in &redacted_log_lines[tail_start..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let level = if lower.contains("error") || lower.contains("panic") || lower.contains("fatal") {
+            "error"
+        } else if lower.contains("warn") || lower.contains("fail") || lower.contains("timeout") {
+            "warning"
+        } else {
+            "info"
+        };
+        let detail: String = trimmed.chars().take(240).collect();
+        events.push(serde_json::json!({
+            "time": now_sec,
+            "code": "diag.log",
+            "level": level,
+            "detail": detail,
+        }));
+    }
+
+    loop {
+        let payload = serde_json::json!({
+            "schema": 1,
+            "platform": "macos",
+            "version": clean_ver,
+            "description": if clean_desc.is_empty() { "macos-app-upload" } else { clean_desc.as_str() },
+            "events": events,
+        });
+        let encoded = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+        if encoded.len() <= MAX_DIAG_UPLOAD_BYTES || events.len() <= 1 {
+            return encoded;
+        }
+        // Drop oldest log event (keeping index 0 snapshot) to stay under the 32 KiB server limit.
+        events.remove(1);
+    }
+}
+
 #[cfg(test)]
 mod dedup_tests {
-    use super::AppleAppController;
+    use super::{
+        build_mac_diagnostics_upload_payload, normalize_diag_semver, parse_diagnostics_receipt,
+        AppleAppController, MAX_DIAG_UPLOAD_BYTES,
+    };
+
+    #[test]
+    fn diagnostics_receipt_parser_accepts_plain_and_json_20_char_hex() {
+        assert_eq!(
+            parse_diagnostics_receipt("0123456789ABCDEF0123\n").unwrap(),
+            "0123456789abcdef0123"
+        );
+        assert_eq!(
+            parse_diagnostics_receipt(r#"{"receipt":"deadbeef001122334455"}"#).unwrap(),
+            "deadbeef001122334455"
+        );
+        assert_eq!(
+            parse_diagnostics_receipt(r#"{"id":"aabbccddeeff00112233"}"#).unwrap(),
+            "aabbccddeeff00112233"
+        );
+        assert!(parse_diagnostics_receipt("too-short").is_err());
+        assert!(parse_diagnostics_receipt("zzzzzzzzzzzzzzzzzzzz").is_err());
+    }
+
+    #[test]
+    fn mac_diagnostics_payload_enforces_schema_and_size_limit() {
+        assert_eq!(normalize_diag_semver("v0.7.13-beta.1"), "0.7.13");
+        let many_logs: Vec<String> = (0..120)
+            .map(|i| format!("WARN line {i}: {}", "x".repeat(300)))
+            .collect();
+        let json_str = build_mac_diagnostics_upload_payload(
+            1_700_000_000,
+            "v0.7.13",
+            "macOS HEVC decode check",
+            "host=running port=48989",
+            &many_logs,
+        );
+        assert!(json_str.len() <= MAX_DIAG_UPLOAD_BYTES);
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["schema"], 1);
+        assert_eq!(parsed["platform"], "macos");
+        assert_eq!(parsed["version"], "0.7.13");
+        assert_eq!(parsed["events"][0]["code"], "diag.snapshot");
+    }
 
     #[test]
     fn upsert_saved_device_keeps_same_name_distinct_hosts_separate() {

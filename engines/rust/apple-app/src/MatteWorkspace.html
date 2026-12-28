@@ -1729,7 +1729,8 @@ function settings() {
         '<div class="p-summary-box">' + esc(state.diagnosticsSummary || '正在收集本机环境与系统摘要…') + '</div>' +
         '<pre class="p-log-box">' + esc((state.logsText || '').trim() ? state.logsText : '暂无运行日志，点击上方「刷新日志」加载最新记录。') + '</pre>' +
         row('logs','打开日志窗口','在独立窗口查看完整日志','File') +
-        row('diagnostics','上传脱敏诊断摘要','自动过滤 IP、路径与链接，仅在确认后上传','Upload') + '</div>') +
+        row('diagnostics','上传脱敏诊断摘要','自动过滤 IP、路径与链接，上传后生成 20 位回执编号','Upload') +
+        row('export-diagnostics-report','导出本地诊断报告 (.md)','保存脱敏诊断报告到下载目录（离线备用）','ArrowDownToLine') + '</div>') +
       (!state.appStore
         ? secRow('版本与更新', 'PiuLink 统一整包更新（macOS 13+）。',
             '<div class="v6-row-block"><p class="p-note" style="margin:0">当前版本 v' + esc(state.version) + '</p>' +

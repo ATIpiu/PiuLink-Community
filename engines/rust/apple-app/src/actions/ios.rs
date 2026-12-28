@@ -8,6 +8,26 @@ impl AppleAppController {
         match command {
             "selectHost" => self.dispatch_mac_action("select", payload),
             "addManual" => self.dispatch_mac_action("save-new", payload),
+            "connectByRemoteCode" | "connect-remote-code" => {
+                let raw_code = payload
+                    .get("code")
+                    .or_else(|| payload.get("address"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if raw_code.is_empty() {
+                    let msg = "请输入 9 位远程代码、IP 或邀请链接。";
+                    self.state.form_error = Some(msg.into());
+                    self.state.connecting = false;
+                    return DispatchResult::err(command, msg);
+                }
+                if self.state.awaiting_access {
+                    return DispatchResult::err(command, "正在等待访问授权。");
+                }
+                self.state.connecting = true;
+                self.state.status = "正在解析远程代码并连接主机…".into();
+                DispatchResult::ok(command, "已发起远程代码连接。")
+            }
             "scanQr" => {
                 self.state.modal = Some("scanQr".into());
                 DispatchResult::ok(command, "已打开扫码界面。")
@@ -512,5 +532,25 @@ mod tests {
             .prefs
             .get("host:host-a:checkbox_smart_display")
             .is_none());
+    }
+
+    #[test]
+    fn ios_connect_by_remote_code_validates_input_and_updates_state() {
+        let mut ctrl = AppleAppController::new(true);
+        let empty = ctrl.dispatch_ios_command_inner(
+            "connectByRemoteCode",
+            &json!({ "code": "   ", "password": "secret" }),
+        );
+        assert!(!empty.ok);
+        assert!(!ctrl.state.connecting);
+        assert!(ctrl.state.form_error.is_some());
+
+        let ok = ctrl.dispatch_ios_command_inner(
+            "connectByRemoteCode",
+            &json!({ "code": "123 456 789", "password": "secret" }),
+        );
+        assert!(ok.ok);
+        assert!(ctrl.state.connecting);
+        assert!(ctrl.state.form_error.is_none());
     }
 }

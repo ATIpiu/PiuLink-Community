@@ -132,10 +132,16 @@ impl AppleAppController {
                 if action == "diagnostics" || action == "logs" {
                     let already_diag = self.state.modal.as_deref() == Some("settings")
                         && self.state.settings_scope == "client"
-                        && self.state.settings_tab == "diagnostics";
+                        && matches!(self.state.settings_tab.as_str(), "diagnostics" | "appearance");
+                    let force_upload = payload
+                        .get("confirmUpload")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let user_desc = payload.get("description").and_then(Value::as_str);
                     self.state.modal = Some("settings".into());
                     self.state.settings_scope = "client".into();
                     self.state.settings_tab = "diagnostics".into();
+                    let _ = (already_diag, force_upload, user_desc);
                     #[cfg(target_os = "macos")]
                     if let Some(rt) = self.mac_rt.as_mut() {
                         rt.refresh_diagnostics_summary(&mut self.state);
@@ -144,11 +150,24 @@ impl AppleAppController {
                             let log_file = rt.ensure_host_log_file();
                             res.external_url = Some(format!("file://{}", log_file.display()));
                             self.state.toast = Some("已在系统默认应用中打开主机日志文件。".into());
-                        } else if action == "diagnostics" && already_diag {
-                            let report = rt.export_diagnostics_report(&self.state);
-                            if let Ok(path) = report {
-                                res.external_url = Some(format!("file://{}", path.display()));
-                                self.state.toast = Some(format!("已生成脱敏诊断摘要：{}", path.display()));
+                        } else if action == "diagnostics" && (already_diag || force_upload) {
+                            match rt.upload_diagnostics_report(&self.state, user_desc) {
+                                Ok(receipt) => {
+                                    let msg = format!("脱敏诊断摘要已上传，20 位回执编号：{receipt}");
+                                    self.state.diagnostics_summary = format!(
+                                        "{} · 最近上传回执：{receipt}",
+                                        self.state.diagnostics_summary
+                                    );
+                                    self.state.toast = Some(msg.clone());
+                                    res.message = msg;
+                                }
+                                Err(err) => {
+                                    let msg = format!(
+                                        "上传脱敏诊断摘要失败：{err}（可改用「导出诊断报告」保存到本地）"
+                                    );
+                                    self.state.toast = Some(msg.clone());
+                                    return Some(DispatchResult::err(action, msg));
+                                }
                             }
                         }
                     }

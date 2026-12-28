@@ -2,6 +2,7 @@
 // pairing, discovery, app-selection, stream, and file-transfer paths as UIKit.
 
 static const void *kPLMatteSettingsScopeAssocKey = &kPLMatteSettingsScopeAssocKey;
+static const void *kPLMattePendingRemotePwdAssocKey = &kPLMattePendingRemotePwdAssocKey;
 
 static inline void PLComputeAlignedNativeAutoResolution(int *outWidth, int *outHeight) {
     CGRect nativeBounds = UIScreen.mainScreen.nativeBounds;
@@ -632,6 +633,7 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
     if (!_plWebConnectID.length) return;
     _plWebConnectID = nil;
     _plWebAccessAnswer = nil;
+    objc_setAssociatedObject(self, kPLMattePendingRemotePwdAssocKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
     [_plMatteWeb updatePairing:@{@"type":@"dismiss"}];
     [_plMatteWeb updateConnecting:NO message:nil hostID:nil];
 }
@@ -700,6 +702,25 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
             errorText = (detail.length && ![detail isEqualToString:defaultPrompt]) ? detail : @"";
         }
         NSString *hostTitle = PLHostDisplayName(host) ?: @"连接确认";
+        NSString *pendingRemotePwd = objc_getAssociatedObject(owner, kPLMattePendingRemotePwdAssocKey);
+        if (![mode isEqualToString:@"connecting"] && !errorText.length && !busy && answer &&
+            [pendingRemotePwd isKindOfClass:NSString.class] && pendingRemotePwd.length > 0) {
+            objc_setAssociatedObject(owner, kPLMattePendingRemotePwdAssocKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            [owner->_plMatteWeb updatePairing:@{
+                @"mode": mode,
+                @"title": hostTitle,
+                @"hostName": hostTitle,
+                @"fingerprint": fingerprint ?: @"",
+                @"statusText": @"正在使用输入的密码验证连接…",
+                @"expectedUuid": host.uuid ?: @"",
+                @"waitingHost": @(waitingHost),
+                @"busy": @(YES),
+                @"clearPassword": @(NO),
+                @"error": @"",
+            }];
+            answer(pendingRemotePwd, NO, NO);
+            return;
+        }
         [owner->_plMatteWeb updatePairing:@{
             @"mode": mode,
             @"title": hostTitle,
@@ -890,7 +911,15 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
 }
 
 - (void)plWebDiscoverEnteredHost:(NSString *)route autoConnect:(BOOL)autoConnect {
-    if (!route.length || _plResolvingRoute || _plWebConnectID.length) return;
+    if (!route.length || _plResolvingRoute || _plWebConnectID.length) {
+        if (autoConnect) {
+            objc_setAssociatedObject(self, kPLMattePendingRemotePwdAssocKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            NSString *msg = !route.length ? @"请输入有效的 9 位远程代码、IP 或邀请链接" : @"已有正在进行的连接，请先取消或等待完成";
+            NSString *js = [NSString stringWithFormat:@"if(window.onHeroConnectError)window.onHeroConnectError(%@);", PLWebJSONString(msg)];
+            [_plMatteWeb evaluateJavaScript:js completionHandler:nil];
+        }
+        return;
+    }
     NSString *inviteHostID = [PiuLinkInvite hostID:route];
     BOOL isInvite = inviteHostID.length > 0;
     NSString *connectToken = isInvite ? inviteHostID : @"__manual_add__";
@@ -961,13 +990,27 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
 - (void)plWebConnectByRemoteCode:(NSString *)rawCode password:(NSString *)password {
     NSString *trimmed = [rawCode isKindOfClass:NSString.class] ? [rawCode trim] : @"";
     if (!trimmed.length) {
+        objc_setAssociatedObject(self, kPLMattePendingRemotePwdAssocKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
         [_plMatteWeb evaluateJavaScript:@"if(window.onHeroConnectError)window.onHeroConnectError('请输入 9 位远程代码或地址');" completionHandler:nil];
         return;
     }
+    if (_plResolvingRoute || _plWebConnectID.length) {
+        objc_setAssociatedObject(self, kPLMattePendingRemotePwdAssocKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        [_plMatteWeb evaluateJavaScript:@"if(window.onHeroConnectError)window.onHeroConnectError('已有正在进行的连接，请先取消或等待完成');" completionHandler:nil];
+        return;
+    }
+    NSString *trimmedPwd = [password isKindOfClass:NSString.class] ? [password trim] : @"";
+    objc_setAssociatedObject(
+        self,
+        kPLMattePendingRemotePwdAssocKey,
+        trimmedPwd.length ? trimmedPwd : nil,
+        OBJC_ASSOCIATION_COPY_NONATOMIC
+    );
     NSMutableString *digits = [NSMutableString string];
     for (NSUInteger i = 0; i < trimmed.length; i++) {
         unichar c = [trimmed characterAtIndex:i];
-        if (c == ' ' || c == '-' || c == '\t') continue;
+        if (c == ' ' || c == '-' || c == '\t' || c == 0x3000 || c == 0xFF0D || c == 0x2013 || c == 0x2014) continue;
+        if (c >= 0xFF10 && c <= 0xFF19) c = (unichar)('0' + (c - 0xFF10));
         if (c >= '0' && c <= '9') [digits appendFormat:@"%C", c];
         else { digits = nil; break; }
     }
@@ -975,6 +1018,7 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
         if ([self plIsDirectRoute:trimmed] || [PiuLinkInvite hostID:trimmed].length) {
             [self plWebDiscoverEnteredHost:trimmed autoConnect:YES];
         } else {
+            objc_setAssociatedObject(self, kPLMattePendingRemotePwdAssocKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
             [_plMatteWeb evaluateJavaScript:@"if(window.onHeroConnectError)window.onHeroConnectError('请输入有效的 9 位远程代码、IP 或邀请链接');" completionHandler:nil];
         }
         return;
@@ -1068,6 +1112,7 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
             MainFrameViewController *owner = weakSelf;
             if (!owner) return;
             if (!inviteUrl.length) {
+                objc_setAssociatedObject(owner, kPLMattePendingRemotePwdAssocKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
                 NSString *js = [NSString stringWithFormat:@"if(window.onHeroConnectError)window.onHeroConnectError(%@);", PLWebJSONString(lastErr)];
                 [owner->_plMatteWeb evaluateJavaScript:js completionHandler:nil];
                 [owner->_plMatteWeb toast:lastErr];

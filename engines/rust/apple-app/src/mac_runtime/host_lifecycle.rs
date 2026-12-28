@@ -397,6 +397,121 @@ impl MacRuntime {
         Ok(out_path)
     }
 
+    pub fn upload_diagnostics_report(
+        &self,
+        state: &AppleAppState,
+        user_description: Option<&str>,
+    ) -> Result<String, String> {
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let raw_logs = self.read_recent_logs();
+        let redacted_lines: Vec<String> = raw_logs
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(redact_diagnostics_text)
+            .collect();
+        let summary_raw = format!(
+            "macos host={} port={} screen={} input={} translocated={} err={}",
+            if state.host_settings.running { "running" } else { "stopped" },
+            state.host_settings.port,
+            if state.host_settings.screen_access_allowed { "ok" } else { "denied" },
+            if state.host_settings.input_access_allowed { "ok" } else { "denied" },
+            state.host_settings.app_translocated,
+            state.host_summary.error.as_deref().unwrap_or("none"),
+        );
+        let redacted_summary = redact_diagnostics_text(&summary_raw);
+        let redacted_desc = user_description
+            .map(redact_diagnostics_text)
+            .unwrap_or_default();
+        let payload_json = crate::actions::helpers::build_mac_diagnostics_upload_payload(
+            now_sec,
+            &state.version,
+            &redacted_desc,
+            &redacted_summary,
+            &redacted_lines,
+        );
+
+        let mut last_err = "无法连接诊断服务器".to_owned();
+        for endpoint in crate::actions::helpers::DEFAULT_MAC_DIAGNOSTICS_ENDPOINTS {
+            let mut child = match Command::new("/usr/bin/curl")
+                .args([
+                    "-sS",
+                    "--connect-timeout",
+                    "6",
+                    "--max-time",
+                    "15",
+                    "-X",
+                    "POST",
+                    "-H",
+                    "Content-Type: application/json",
+                    "-H",
+                    "User-Agent: PiuLink-macOS-Diag",
+                    "--data-binary",
+                    "@-",
+                    "-w",
+                    "\n__STATUS:%{http_code}",
+                    endpoint,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = format!("启动 curl 失败：{e}");
+                    continue;
+                }
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Err(e) = stdin.write_all(payload_json.as_bytes()) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    last_err = format!("写入诊断载荷失败：{e}");
+                    continue;
+                }
+            }
+            let out = match child.wait_with_output() {
+                Ok(o) => o,
+                Err(e) => {
+                    last_err = format!("等待诊断上传返回失败：{e}");
+                    continue;
+                }
+            };
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let (body_part, status_code) = match stdout.rsplit_once("\n__STATUS:") {
+                Some((b, code)) => (b.trim(), code.trim().parse::<u16>().unwrap_or(0)),
+                None => (stdout.trim(), 0),
+            };
+            if out.status.success() && (200..300).contains(&status_code) {
+                match crate::actions::helpers::parse_diagnostics_receipt(body_part) {
+                    Ok(receipt) => return Ok(receipt),
+                    Err(e) => last_err = e,
+                }
+            } else if status_code == 429 {
+                return Err("提交过于频繁，请稍后重试。".to_owned());
+            } else if status_code > 0 {
+                let detail: String = body_part.chars().take(160).collect();
+                last_err = if detail.is_empty() {
+                    format!("诊断服务器返回 HTTP {status_code}")
+                } else {
+                    format!("诊断服务器返回 HTTP {status_code}：{detail}")
+                };
+            } else {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                last_err = if stderr.is_empty() {
+                    "网络异常，诊断摘要上传失败".to_owned()
+                } else {
+                    format!("网络异常：{stderr}")
+                };
+            }
+        }
+        Err(last_err)
+    }
+
     pub fn probe_helpers(&mut self, state: &mut AppleAppState) {
         self.check_app_install_location(state);
         let screen_allowed = self.check_screen_access(false, state);

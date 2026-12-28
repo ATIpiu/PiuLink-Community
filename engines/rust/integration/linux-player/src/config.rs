@@ -195,6 +195,14 @@ pub fn decode_hex_key(hex: &str) -> Result<[u8; 16], String> {
     Ok(out)
 }
 
+fn normalize_codec_name(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !matches!(c, '.' | '-' | '_' | ' ' | '\t'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 impl PlayerConfig {
     pub fn from_json_slice(bytes: &[u8]) -> Result<Self, String> {
         let mut cfg: PlayerConfig =
@@ -341,10 +349,10 @@ impl PlayerConfig {
     }
 
     pub fn supported_video_formats(&self) -> u32 {
-        let codec = self.codec.trim().to_ascii_lowercase();
+        let codec = normalize_codec_name(&self.codec);
         let mut mask = match codec.as_str() {
-            "h264" | "h.264" | "avc" => VIDEO_FORMAT_H264,
-            "hevc" | "h265" | "h.265" => {
+            "h264" | "avc" => VIDEO_FORMAT_H264,
+            "hevc" | "h265" => {
                 let mut m = VIDEO_FORMAT_H265;
                 if self.hdr {
                     m |= VIDEO_FORMAT_H265_MAIN10;
@@ -799,5 +807,36 @@ mod tests {
         }"#;
         let json_cfg = PlayerConfig::from_json_slice(raw).expect("json");
         assert_eq!(json_cfg.key_map.as_deref(), Some("20=162,65=66,66=65"));
+    }
+
+    #[test]
+    fn codec_normalization_handles_ui_dotted_and_spaced_variants() {
+        for raw in ["H.264", "h.264", "h264", "H-264", "H 264", "h_264", "AVC", " avc "] {
+            let mut cfg = PlayerConfig::default();
+            cfg.codec = raw.into();
+            assert_eq!(
+                cfg.supported_video_formats(),
+                VIDEO_FORMAT_H264,
+                "expected strict H.264 mask for codec '{raw}'"
+            );
+        }
+        for raw in ["H.265", "h.265", "h265", "H-265", "H 265", "h_265", "HEVC", " hevc "] {
+            let mut cfg = PlayerConfig::default();
+            cfg.codec = raw.into();
+            assert_eq!(
+                cfg.supported_video_formats(),
+                VIDEO_FORMAT_H265,
+                "expected HEVC mask for codec '{raw}'"
+            );
+        }
+        for raw in ["AV1", "av1", "av-1", "av_1", "av 1"] {
+            let mut cfg = PlayerConfig::default();
+            cfg.codec = raw.into();
+            assert_eq!(
+                cfg.supported_video_formats(),
+                VIDEO_FORMAT_AV1_MAIN8,
+                "expected AV1 mask for codec '{raw}'"
+            );
+        }
     }
 }
