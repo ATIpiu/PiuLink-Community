@@ -7,6 +7,7 @@ import { MIRRORS, MirrorProvider, useMirrors } from "./mirrors.jsx";
 import { Icon } from "./Icons.jsx";
 import { LunarStage } from "./LunarStage.jsx";
 import { Announcements } from "./Announcements.jsx";
+import { Tickets } from "./Tickets.jsx";
 import { recommendDevice } from "./device.js";
 import { usePackageMotion, useSceneMotion } from "./sceneMotion.js";
 import "./motion.css";
@@ -1326,8 +1327,8 @@ export function Experience() {
   const player = useRef(null);
   useSceneMotion(page);
   useEffect(() => {
-    if (["#film", "#downloads", "#changelog"].includes(location.hash)) {
-      document.getElementById(location.hash.slice(1)).scrollIntoView({ behavior: "instant" });
+    if (["#film", "#downloads", "#changelog", "#tickets"].includes(location.hash)) {
+      document.getElementById(location.hash.slice(1))?.scrollIntoView({ behavior: "instant" });
     }
   }, []);
   function playFilm(event) {
@@ -1359,6 +1360,7 @@ export function Experience() {
               所有平台
             </a>
             <a href="#changelog">更新日志</a>
+            <a href="#tickets">工单动态</a>
             <a href={base + "help/docs.html"}>用户文档</a>
             <a href={base + "help/beginners.html"}>新手指南</a>
             <a href={repository + "/issues/new/choose"}>BUG 反馈</a>
@@ -1375,6 +1377,7 @@ export function Experience() {
         <ProductFilm player={player} />
         <AboutProduct />
         <Changelog />
+        <Tickets />
         <Community />
       </main>
       <footer className="wrap footer">

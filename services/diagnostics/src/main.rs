@@ -11,6 +11,10 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 const ROUTE_PATH: &str = "/piulink/v1/diagnostics";
+const TICKETS_ROUTE_PATH: &str = "/piulink/v1/tickets";
+const PUBLIC_TICKETS_FILE: &str = "public_tickets.json";
+const MAX_PUBLIC_TICKETS: usize = 10;
+const MAX_TICKET_BODY: usize = 16 * 1024;
 const MAX_BODY: usize = 32 * 1024;
 const MAX_DESCRIPTION: usize = 500;
 const MAX_DETAIL: usize = 240;
@@ -1001,6 +1005,10 @@ impl Collector {
             None => (req.target.as_str(), ""),
         };
 
+        if path_only == TICKETS_ROUTE_PATH {
+            return self.handle_tickets(req, raw_query);
+        }
+
         if req.method == "GET"
             && (path_only == ROUTE_PATH || path_only.starts_with(&format!("{ROUTE_PATH}/")))
         {
@@ -1211,6 +1219,324 @@ impl Collector {
         }
         HttpResponse::json(200, &resp)
     }
+
+    fn load_public_tickets_unlocked(&self) -> PublicTicketFeed {
+        let path = self.dir.join(PUBLIC_TICKETS_FILE);
+        let Ok(raw) = fs::read(&path) else {
+            return PublicTicketFeed::empty();
+        };
+        if raw.len() > 64 * 1024 {
+            return PublicTicketFeed::empty();
+        }
+        match serde_json::from_slice::<PublicTicketFeed>(&raw) {
+            Ok(mut feed) => {
+                feed.version = 1;
+                feed.limit = MAX_PUBLIC_TICKETS;
+                feed.items.truncate(MAX_PUBLIC_TICKETS);
+                feed
+            }
+            Err(_) => PublicTicketFeed::empty(),
+        }
+    }
+
+    fn upsert_public_ticket(&self, ticket: PublicTicket) -> io::Result<usize> {
+        let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut feed = self.load_public_tickets_unlocked();
+        feed.items.retain(|existing| existing.id != ticket.id);
+        feed.items.push(ticket);
+        feed.items.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        feed.items.truncate(MAX_PUBLIC_TICKETS);
+        feed.version = 1;
+        feed.limit = MAX_PUBLIC_TICKETS;
+        feed.updated_at = OffsetDateTime::from(SystemTime::now())
+            .format(&Rfc3339)
+            .unwrap_or_default();
+        let data = serde_json::to_vec(&feed)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        let tmp = self.dir.join(".public_tickets.json.tmp");
+        let target = self.dir.join(PUBLIC_TICKETS_FILE);
+        write_private_file(&tmp, &data)?;
+        fs::rename(&tmp, &target)?;
+        Ok(feed.items.len())
+    }
+
+    fn handle_tickets(&self, req: &HttpRequest, raw_query: &str) -> HttpResponse {
+        if !raw_query.is_empty() {
+            return HttpResponse::empty(404);
+        }
+        if req.method == "OPTIONS" {
+            return HttpResponse::empty(204)
+                .with_header("Access-Control-Allow-Origin", "*")
+                .with_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                .with_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+                .with_header("Access-Control-Max-Age", "86400");
+        }
+        if req.method == "GET" {
+            let Some(_slot) = self.slots.try_acquire() else {
+                return HttpResponse::empty(503);
+            };
+            let feed = {
+                let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                self.load_public_tickets_unlocked()
+            };
+            let mut resp = HttpResponse::json(200, &feed);
+            resp.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Cache-Control"));
+            return resp
+                .with_header("Cache-Control", "public, max-age=30")
+                .with_header("Access-Control-Allow-Origin", "*");
+        }
+        if req.method != "POST" {
+            return HttpResponse::empty(405);
+        }
+        if self.read_tokens.is_empty() {
+            return HttpResponse::empty(405);
+        }
+        let Some(_slot) = self.slots.try_acquire() else {
+            return HttpResponse::empty(503);
+        };
+        if !self.authorize_read(req.header("authorization")) {
+            let peer = self.resolve_peer_ip(req).unwrap_or(req.remote_ip);
+            if !self.admit(peer, SystemTime::now()) {
+                return HttpResponse::empty(429).with_header("Retry-After", "60");
+            }
+            return HttpResponse::empty(401)
+                .with_header("WWW-Authenticate", r#"Bearer realm="piulink-tickets""#);
+        }
+        let content_type = req.header("content-type").unwrap_or("");
+        let media = content_type.split(';').next().unwrap_or("").trim();
+        let has_encoding = req
+            .header("content-encoding")
+            .is_some_and(|v| !v.trim().is_empty());
+        if !media.eq_ignore_ascii_case("application/json") || has_encoding {
+            return HttpResponse::empty(415);
+        }
+        if req.body_too_large || req.body.len() > MAX_TICKET_BODY {
+            return HttpResponse::empty(413);
+        }
+        let mut de = serde_json::Deserializer::from_slice(&req.body);
+        let input: PublicTicketInput = match PublicTicketInput::deserialize(&mut de) {
+            Ok(d) => d,
+            Err(_) => return HttpResponse::bad_request("malformed ticket json"),
+        };
+        if de.end().is_err() {
+            return HttpResponse::bad_request("malformed ticket json");
+        }
+        let ticket = match input.into_sanitized(SystemTime::now()) {
+            Ok(t) => t,
+            Err(reason) => return HttpResponse::bad_request(reason),
+        };
+        let ticket_id = ticket.id;
+        match self.upsert_public_ticket(ticket) {
+            Ok(count) => HttpResponse::json(
+                200,
+                &PublicTicketUpsertResponse {
+                    ok: true,
+                    id: ticket_id,
+                    count,
+                    limit: MAX_PUBLIC_TICKETS,
+                },
+            ),
+            Err(_) => HttpResponse::empty(503),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicTicketInput {
+    id: u64,
+    #[serde(default)]
+    ticket_type: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    root_cause: String,
+    #[serde(default)]
+    resolution: String,
+    #[serde(default)]
+    evidence: String,
+    #[serde(default)]
+    log_receipt_id: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    github_issue_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PublicTicket {
+    id: u64,
+    ticket_type: String,
+    title: String,
+    summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    root_cause: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    resolution: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    evidence: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    log_receipt_id: String,
+    status: String,
+    created_at: String,
+    updated_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    github_issue_url: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PublicTicketFeed {
+    version: u8,
+    limit: usize,
+    updated_at: String,
+    items: Vec<PublicTicket>,
+}
+
+impl PublicTicketFeed {
+    fn empty() -> Self {
+        Self {
+            version: 1,
+            limit: MAX_PUBLIC_TICKETS,
+            updated_at: String::new(),
+            items: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct PublicTicketUpsertResponse {
+    ok: bool,
+    id: u64,
+    count: usize,
+    limit: usize,
+}
+
+fn sanitize_multiline_text(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut cleaned = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            cleaned.push(ch);
+        }
+    }
+    let scrubbed = scrub_sensitive(&cleaned);
+    scrubbed.trim().chars().take(max_chars).collect::<String>().trim().to_owned()
+}
+
+fn normalize_ticket_type(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "feature" | "feature_request" | "enhancement" => "feature_request",
+        "escalate_human" | "escalation" | "needs_triage" | "needs-triage" => "escalate_human",
+        _ => "bug",
+    }
+}
+
+fn normalize_ticket_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "submitted" => "submitted",
+        "resolved" => "resolved",
+        "closed" => "closed",
+        _ => "open",
+    }
+}
+
+fn normalize_rfc3339(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    let b = trimmed.as_bytes();
+    let valid = b.len() >= 20
+        && b.len() <= 35
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[8..10].iter().all(|c| c.is_ascii_digit())
+        && b[11..13].iter().all(|c| c.is_ascii_digit())
+        && b[14..16].iter().all(|c| c.is_ascii_digit())
+        && b[17..19].iter().all(|c| c.is_ascii_digit())
+        && (trimmed.ends_with('Z')
+            || (b.len() >= 25
+                && (b[b.len() - 6] == b'+' || b[b.len() - 6] == b'-')
+                && b[b.len() - 3] == b':'));
+    if valid {
+        trimmed.to_owned()
+    } else {
+        fallback.to_owned()
+    }
+}
+
+impl PublicTicketInput {
+    fn into_sanitized(self, now: SystemTime) -> Result<PublicTicket, &'static str> {
+        if self.id == 0 {
+            return Err("invalid ticket id");
+        }
+        let now_str = OffsetDateTime::from(now)
+            .format(&Rfc3339)
+            .unwrap_or_default();
+        let summary = sanitize_multiline_text(&self.summary, 600);
+        if summary.is_empty() {
+            return Err("empty ticket summary");
+        }
+        let title_raw = if self.title.trim().is_empty() {
+            summary.lines().next().unwrap_or(&summary).to_owned()
+        } else {
+            self.title
+        };
+        let title = sanitize_detail(&title_raw).chars().take(120).collect::<String>().trim().to_owned();
+        if title.is_empty() {
+            return Err("empty ticket title");
+        }
+        let receipt: String = self
+            .log_receipt_id
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(32)
+            .collect();
+        let gh_url_trim = self.github_issue_url.trim();
+        let github_issue_url = if gh_url_trim.starts_with("https://github.com/")
+            && gh_url_trim.len() <= 200
+            && !gh_url_trim.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            gh_url_trim.to_owned()
+        } else {
+            String::new()
+        };
+        let created_at = normalize_rfc3339(&self.created_at, &now_str);
+        let updated_at = normalize_rfc3339(&self.updated_at, &created_at);
+        Ok(PublicTicket {
+            id: self.id,
+            ticket_type: normalize_ticket_type(&self.ticket_type).to_owned(),
+            title,
+            summary,
+            root_cause: sanitize_multiline_text(&self.root_cause, 400),
+            resolution: sanitize_multiline_text(&self.resolution, 400),
+            evidence: sanitize_multiline_text(&self.evidence, 800),
+            log_receipt_id: receipt,
+            status: normalize_ticket_status(&self.status).to_owned(),
+            created_at,
+            updated_at,
+            github_issue_url,
+        })
+    }
 }
 
 fn parse_query(raw: &str) -> HashMap<String, String> {
@@ -1323,6 +1649,7 @@ impl HttpResponse {
         let reason = match self.status {
             200 => "OK",
             201 => "Created",
+            204 => "No Content",
             400 => "Bad Request",
             401 => "Unauthorized",
             404 => "Not Found",
@@ -1953,5 +2280,73 @@ mod tests {
         assert!(codes.contains(&"host.health"));
         assert!(codes.contains(&"host.crash"));
         assert!(!codes.contains(&"host.log"));
+    }
+
+    #[test]
+    fn public_tickets_upsert_dedup_and_caps_to_latest_10() {
+        let dir = temp_dir("tickets");
+        let c = Collector::new(dir.clone(), 4, vec!["secret-token".to_owned()]);
+
+        // Empty GET returns 200 with 0 items and CORS header
+        let empty_resp = c.handle_request(&HttpRequest {
+            method: "GET".to_owned(),
+            target: TICKETS_ROUTE_PATH.to_owned(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+            body_too_large: false,
+            remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        });
+        assert_eq!(empty_resp.status, 200);
+        let feed: PublicTicketFeed = serde_json::from_slice(&empty_resp.body).unwrap();
+        assert_eq!(feed.limit, 10);
+        assert!(feed.items.is_empty());
+
+        // Unauthorized POST returns 401
+        let unauth = c.handle_request(&HttpRequest {
+            method: "POST".to_owned(),
+            target: TICKETS_ROUTE_PATH.to_owned(),
+            headers: HashMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+            body: br#"{"id":1,"summary":"test"}"#.to_vec(),
+            body_too_large: false,
+            remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        });
+        assert_eq!(unauth.status, 401);
+
+        // Push 12 tickets -> only latest 10 retained, sorted newest first
+        for i in 1u64..=12 {
+            let body = format!(
+                r#"{{"id":{i},"ticket_type":"bug","title":"Issue {i}","summary":"Summary {i} from 192.168.1.{i}","created_at":"2026-12-28T10:{i:02}:00Z","updated_at":"2026-12-28T10:{i:02}:00Z"}}"#
+            );
+            let resp = c.handle_request(&HttpRequest {
+                method: "POST".to_owned(),
+                target: TICKETS_ROUTE_PATH.to_owned(),
+                headers: HashMap::from([
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("authorization".to_owned(), "Bearer secret-token".to_owned()),
+                ]),
+                body: body.into_bytes(),
+                body_too_large: false,
+                remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            });
+            assert_eq!(resp.status, 200);
+        }
+
+        let got = c.handle_request(&HttpRequest {
+            method: "GET".to_owned(),
+            target: TICKETS_ROUTE_PATH.to_owned(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+            body_too_large: false,
+            remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        });
+        assert_eq!(got.status, 200);
+        let feed: PublicTicketFeed = serde_json::from_slice(&got.body).unwrap();
+        assert_eq!(feed.items.len(), 10);
+        assert_eq!(feed.items[0].id, 12);
+        assert_eq!(feed.items[9].id, 3);
+        assert!(!feed.items[0].summary.contains("192.168.1.12"));
+        assert!(feed.items[0].summary.contains("[ip]"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
