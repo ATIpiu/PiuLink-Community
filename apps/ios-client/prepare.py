@@ -189,7 +189,7 @@ def main():
         # Set the iOS build number in the editable project as well as CI, derived from MARKETING_VERSION.
         project_text = "".join(lines)
         import re
-        marketing_version = "0.8.0"
+        marketing_version = "0.8.1"
         ver_parts = [int(part) for part in marketing_version.split(".")]
         build_version = str(ver_parts[0] * 10000 + ver_parts[1] * 100 + ver_parts[2])
         project_text, count = re.subn(
