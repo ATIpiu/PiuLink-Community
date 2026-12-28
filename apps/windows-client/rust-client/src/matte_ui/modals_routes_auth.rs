@@ -646,8 +646,19 @@ pub(super) fn send_prompt_decision(
             .as_ref()
             .is_some_and(|p| p.prompt.kind == "authorize");
     if keep_auth_open {
+        let mut to_save: Option<(String, Zeroizing<String>)> = None;
+        let mut to_remove: Option<String> = None;
         if let Some(p) = st.pending_prompt.as_mut() {
+            let host_key = p.prompt.host.clone();
+            let remember = p.remember_password;
             p.password_input.zeroize();
+            if let Some(ref pwd) = password {
+                if remember && !pwd.trim().is_empty() {
+                    to_save = Some((host_key, Zeroizing::new(pwd.trim().to_string())));
+                } else {
+                    to_remove = Some(host_key);
+                }
+            }
             if let Some(tx) = p.reply.take() {
                 let _ = tx.send(Answer {
                     id: p.prompt.id,
@@ -657,6 +668,14 @@ pub(super) fn send_prompt_decision(
                     text: None,
                     applied: false,
                 });
+            }
+        }
+        if let Some(pair) = to_save {
+            st.pending_remember_password = Some(pair);
+        } else if let Some(host_key) = to_remove {
+            st.pending_remember_password = None;
+            if let Ok(store) = crate::devices::password_store::PasswordStore::local() {
+                store.remove(&host_key);
             }
         }
         clear_host_passwords(&mut st);
@@ -697,6 +716,7 @@ pub(super) fn render_auth_prompt_modal(mut state: Signal<MatteUiState>) -> Eleme
     let fp = pending.prompt.fingerprint.clone();
     let status = pending.prompt.status.clone();
     let pwd = pending.password_input.clone();
+    let remember_pwd = pending.remember_password;
     let verifying = pending.reply.is_none();
     drop(s);
 
@@ -757,6 +777,22 @@ pub(super) fn render_auth_prompt_modal(mut state: Signal<MatteUiState>) -> Eleme
                         }
                         if let Some(err_text) = pwd_error {
                             p { class: "p-form-error", role: "alert", style: "margin:0", "{err_text}" }
+                        }
+                        label {
+                            class: "p-check-row",
+                            style: "display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--piu-text-secondary);cursor:pointer;user-select:none;",
+                            input {
+                                r#type: "checkbox",
+                                id: "p-auth-remember-pwd",
+                                checked: remember_pwd,
+                                disabled: verifying,
+                                onchange: move |e| {
+                                    if let Some(p) = state.write().pending_prompt.as_mut() {
+                                        p.remember_password = e.checked();
+                                    }
+                                },
+                            }
+                            span { "记住密码（本地 DPAPI 加密保存，下次自动验证）" }
                         }
                         button {
                             r#type: "button",

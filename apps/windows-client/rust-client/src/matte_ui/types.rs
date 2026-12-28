@@ -243,6 +243,7 @@ pub(super) struct PendingPrompt {
     pub(super) prompt: Prompt,
     pub(super) reply: Option<std_mpsc::Sender<Answer>>,
     pub(super) password_input: Zeroizing<String>,
+    pub(super) remember_password: bool,
 }
 
 impl Drop for PendingPrompt {

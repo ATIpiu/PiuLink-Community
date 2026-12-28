@@ -93,14 +93,29 @@ static void plStageFailed(int32_t step, int32_t error)
     ListenerCallbacks.stageFailed(step, error);
 }
 
+static bool plIsLoopbackAddress(const struct sockaddr_storage *addr)
+{
+    if (addr->ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+        uint32_t ip = ntohl(sin->sin_addr.s_addr);
+        return (ip >> 24) == 127;
+    }
+    if (addr->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
+        return IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr);
+    }
+    return false;
+}
+
 static void plAddressReady(void)
 {
     if (StreamConfig.streamingRemotely != STREAM_CFG_AUTO) {
         return;
     }
     bool nat64 = isNat64SynthesizedAddress(&RemoteAddr);
+    bool loopback = plIsLoopbackAddress(&RemoteAddr);
     int cap = pl_client_connection_packet_cap(nat64,
-        !nat64 && isPrivateNetworkAddress(&RemoteAddr), RemoteAddr.ss_family == AF_INET);
+        !nat64 && !loopback && isPrivateNetworkAddress(&RemoteAddr), RemoteAddr.ss_family == AF_INET);
     StreamConfig.streamingRemotely = cap == 0 ? STREAM_CFG_LOCAL : STREAM_CFG_REMOTE;
     if (cap != 0) {
         Limelog("Packet size capped at %d bytes for remote IPv%d streaming\n", cap, cap == 1024 ? 4 : 6);

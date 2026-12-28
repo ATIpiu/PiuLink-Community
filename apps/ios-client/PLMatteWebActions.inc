@@ -792,11 +792,23 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
     if (!answer) return;
     BOOL approval = [command isEqualToString:@"requestOwnerApproval"];
     id password = args.firstObject;
+    BOOL hasRememberArg = [command isEqualToString:@"submitAccessPasswordWithRemember"] && args.count >= 2;
+    BOOL remember = hasRememberArg && [args[1] isKindOfClass:NSNumber.class] && [args[1] boolValue];
     if (!approval) {
         if (![password isKindOfClass:NSString.class] || ![password length]) return;
         if (((NSString *)password).length > 256) {
             [_plMatteWeb toast:@"连接密码长度不能超过 256 个字符。"];
             return;
+        }
+        if (_plWebConnectID.length) {
+            if (remember) {
+                [PLDeviceAccess setPendingRememberPassword:(NSString *)password forHostID:_plWebConnectID];
+            } else {
+                [PLDeviceAccess setPendingRememberPassword:nil forHostID:_plWebConnectID];
+                if (hasRememberArg) {
+                    [PLDeviceAccess clearRememberedPasswordForHostID:_plWebConnectID];
+                }
+            }
         }
     }
     // Keep _plWebAccessAnswer active while waiting for Host approval or retrying passwords;
@@ -1278,7 +1290,9 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
         return;
     }
     if ([command isEqualToString:@"cancelConnect"] || [command isEqualToString:@"cancelPairing"]) { [self plWebCancelConnection]; return; }
-    if ([command isEqualToString:@"submitAccessPassword"] || [command isEqualToString:@"requestOwnerApproval"]) {
+    if ([command isEqualToString:@"submitAccessPassword"] ||
+        [command isEqualToString:@"submitAccessPasswordWithRemember"] ||
+        [command isEqualToString:@"requestOwnerApproval"]) {
         [self plRespondToWebAccess:command args:args];
         return;
     }

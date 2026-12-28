@@ -134,6 +134,94 @@ static const NSTimeInterval kPLDeviceAccessPermitTTLSeconds = 90.0;
     }
 }
 
+static NSString * const PLRememberedPasswordService = @"com.atipiu.piulink.remembered-access-password";
+
++ (NSMutableDictionary<NSString *, NSString *> *)pendingRememberedPasswords {
+    static NSMutableDictionary<NSString *, NSString *> *store = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        store = [NSMutableDictionary dictionary];
+    });
+    return store;
+}
+
++ (void)setPendingRememberPassword:(nullable NSString *)password forHostID:(nullable NSString *)hostID {
+    NSString *key = [self normalizedHostKey:hostID];
+    if (!key.length) return;
+    NSString *trimmed = [password isKindOfClass:NSString.class]
+        ? [password stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        : nil;
+    @synchronized (PLDeviceAccess.class) {
+        NSMutableDictionary<NSString *, NSString *> *store = [self pendingRememberedPasswords];
+        if (trimmed.length > 0 && trimmed.length <= 128) {
+            store[key] = [trimmed copy];
+        } else {
+            [store removeObjectForKey:key];
+        }
+    }
+}
+
++ (nullable NSString *)consumePendingRememberPasswordForHostID:(nullable NSString *)hostID {
+    NSString *key = [self normalizedHostKey:hostID];
+    if (!key.length) return nil;
+    @synchronized (PLDeviceAccess.class) {
+        NSMutableDictionary<NSString *, NSString *> *store = [self pendingRememberedPasswords];
+        NSString *pwd = store[key];
+        [store removeObjectForKey:key];
+        return pwd.length ? pwd : nil;
+    }
+}
+
++ (void)saveRememberedPassword:(nullable NSString *)password forHostID:(nullable NSString *)hostID {
+    NSString *key = [self normalizedHostKey:hostID];
+    if (!key.length) return;
+    NSString *trimmed = [password isKindOfClass:NSString.class]
+        ? [password stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        : nil;
+    NSDictionary *query = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: PLRememberedPasswordService,
+        (__bridge id)kSecAttrAccount: key,
+    };
+    if (!trimmed.length || trimmed.length > 128) {
+        SecItemDelete((__bridge CFDictionaryRef)query);
+        return;
+    }
+    NSData *data = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data.length) return;
+    NSDictionary *update = @{ (__bridge id)kSecValueData: data };
+    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)update);
+    if (status == errSecItemNotFound) {
+        NSMutableDictionary *add = [query mutableCopy];
+        add[(__bridge id)kSecValueData] = data;
+        add[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+        SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+    }
+}
+
++ (nullable NSString *)rememberedPasswordForHostID:(nullable NSString *)hostID {
+    NSString *key = [self normalizedHostKey:hostID];
+    if (!key.length) return nil;
+    NSDictionary *query = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: PLRememberedPasswordService,
+        (__bridge id)kSecAttrAccount: key,
+        (__bridge id)kSecReturnData: @YES,
+        (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+    };
+    CFTypeRef result = NULL;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+    if (status != errSecSuccess || !result) return nil;
+    NSData *data = (__bridge_transfer NSData *)result;
+    NSString *pwd = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    NSString *trimmed = [pwd stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return (trimmed.length > 0 && trimmed.length <= 128) ? trimmed : nil;
+}
+
++ (void)clearRememberedPasswordForHostID:(nullable NSString *)hostID {
+    [self saveRememberedPassword:nil forHostID:hostID];
+}
+
 + (NSString *)normalizedHostKey:(NSString *)hostID {
     return hostID.length ? [hostID.lowercaseString stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"";
 }
@@ -656,6 +744,10 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     grant.companionPort = self.companionPort;
     grant.gameStreamHTTPSPort = self.httpsPort;
     [PLDeviceAccess consumePendingPasswordForHostId:self.hostID];
+    NSString *toRemember = [PLDeviceAccess consumePendingRememberPasswordForHostID:self.hostID];
+    if (toRemember.length) {
+        [PLDeviceAccess saveRememberedPassword:toRemember forHostID:self.hostID];
+    }
     [PLDeviceAccess clearWarmAuthRejectionForHostID:self.hostID];
     Log(LOG_I, @"Protected device authorization accepted on companion port %u", (unsigned)self.companionPort);
     [NSUserDefaults.standardUserDefaults setBool:YES forKey:[PLDeviceAccess marker:self.host]];
@@ -892,10 +984,17 @@ static NSString *PLConfirmedHostPin(NSString *text) {
         }
         if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
         NSString *effectivePassword = password;
+        BOOL usedRememberedPassword = NO;
         if (!effectivePassword.length && !once) {
             NSString *prefilled = [PLDeviceAccess consumePendingPasswordForHostId:self.hostID];
             if (prefilled.length) {
                 effectivePassword = prefilled;
+            } else {
+                NSString *remembered = [PLDeviceAccess rememberedPasswordForHostID:self.hostID];
+                if (remembered.length) {
+                    effectivePassword = remembered;
+                    usedRememberedPassword = YES;
+                }
             }
         }
         NSTimeInterval authStarted = NSDate.date.timeIntervalSinceReferenceDate;
@@ -946,10 +1045,14 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 return;
             } else if ([grant.status isEqualToString:@"PasswordRejected"]) {
                 PLConnectionFailureDetail(@"auth", @"rejected", @"PasswordRejected", self.companionPort, elapsedMs, 0);
-                self.wrongPasswordAttempts += 1;
-                if (self.wrongPasswordAttempts >= 3) {
-                    [self fail:@"密码连续错误 3 次，已退出本次连接"];
-                    return;
+                [PLDeviceAccess clearRememberedPasswordForHostID:self.hostID];
+                [PLDeviceAccess consumePendingRememberPasswordForHostID:self.hostID];
+                if (!usedRememberedPassword) {
+                    self.wrongPasswordAttempts += 1;
+                    if (self.wrongPasswordAttempts >= 3) {
+                        [self fail:@"密码连续错误 3 次，已退出本次连接"];
+                        return;
+                    }
                 }
             } else if (![grant.status isEqualToString:@"PasswordRequired"] && !initialProofRecovery) {
                 PLConnectionFailureDetail(@"auth",

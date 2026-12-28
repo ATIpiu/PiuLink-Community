@@ -1322,13 +1322,45 @@ fn dispatch_api(
             let uuid = body["uuid"].as_str().unwrap_or("");
             let port =
                 parse_valid_port(body.get("port"), "port")?.unwrap_or(DEFAULT_COMPANION_PORT);
-            let password = body.get("password").and_then(Value::as_str);
+            let explicit_password = body.get("password").and_then(Value::as_str);
+            let remember_password = body.get("rememberPassword").and_then(Value::as_bool);
             let invitation = body.get("invitation").and_then(Value::as_str);
             let request_approval = body
                 .get("requestApproval")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let auth_timeout = if password.is_none() && request_approval {
+            let id_dir = state.paths.identity_dir();
+            let pwd_store_dir = id_dir.parent().unwrap_or(&id_dir);
+
+            // If no explicit password was supplied, try a remembered password once first.
+            if explicit_password.is_none() {
+                if let Some(saved_pwd) =
+                    crate::remembered_passwords::load_password(pwd_store_dir, uuid)
+                {
+                    let auto_res = crate::authorize_and_connect_host_with_options(
+                        &state.paths,
+                        uuid,
+                        port,
+                        Some(&saved_pwd),
+                        invitation,
+                        false,
+                        Duration::from_secs(15),
+                    );
+                    if let Ok(ref res) = auto_res {
+                        if res.ready_for_app_list
+                            || res.status == "Authorized"
+                            || res.status == "AlreadyAuthorized"
+                        {
+                            return Ok(serde_json::to_value(res)?);
+                        }
+                        if res.status == "PasswordRejected" || res.status == "InvalidPassword" {
+                            crate::remembered_passwords::remove_password(pwd_store_dir, uuid);
+                        }
+                    }
+                }
+            }
+
+            let auth_timeout = if explicit_password.is_none() && request_approval {
                 // No short timeout while waiting for interactive host owner approval.
                 Duration::from_secs(3600)
             } else {
@@ -1338,11 +1370,25 @@ fn dispatch_api(
                 &state.paths,
                 uuid,
                 port,
-                password,
+                explicit_password,
                 invitation,
                 request_approval,
                 auth_timeout,
             )?;
+            if let Some(pwd) = explicit_password {
+                if res.ready_for_app_list
+                    || res.status == "Authorized"
+                    || res.status == "AlreadyAuthorized"
+                {
+                    if remember_password == Some(true) {
+                        let _ = crate::remembered_passwords::save_password(pwd_store_dir, uuid, pwd);
+                    } else if remember_password == Some(false) {
+                        crate::remembered_passwords::remove_password(pwd_store_dir, uuid);
+                    }
+                } else if res.status == "PasswordRejected" || res.status == "InvalidPassword" {
+                    crate::remembered_passwords::remove_password(pwd_store_dir, uuid);
+                }
+            }
             Ok(serde_json::to_value(res)?)
         }
         "hosts/wake" => {

@@ -94,6 +94,9 @@ public final class MatteHomeController {
         void openAppList(ComputerDetails pc, boolean showHidden);
         void cancelPairing();
         void submitAccessPassword(String password);
+        default void submitAccessPassword(String password, boolean remember) {
+            submitAccessPassword(password);
+        }
         void requestOwnerApproval();
         void onClientCertRejected(ComputerDetails pc);
         void onComputersSynced();
@@ -1327,7 +1330,11 @@ public final class MatteHomeController {
 
         @JavascriptInterface
         public void submitAccessPassword(String pwd) {
-            runOnUi(() -> callbacks.submitAccessPassword(pwd != null ? pwd : ""));
+            runOnUi(() -> callbacks.submitAccessPassword(pwd != null ? pwd : "", false));
+        }
+        @JavascriptInterface
+        public void submitAccessPasswordWithRemember(String pwd, boolean remember) {
+            runOnUi(() -> callbacks.submitAccessPassword(pwd != null ? pwd : "", remember));
         }
 
         @JavascriptInterface

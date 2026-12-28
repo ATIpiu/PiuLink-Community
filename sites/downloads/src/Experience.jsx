@@ -512,6 +512,26 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "PiuLink 0.8.0 · 九位远控码直连、全六端记住密码（保留信任设备）、F1~F12 全局热键抢占与移动网串流加固",
+    tag: "v0.8.0",
+    date: "2026-12-28",
+    changes: [
+      "全新九位远控码主页与双密码体系：Windows / macOS / Linux / Android / iOS / HarmonyOS 全六端支持通过 9 位远控码、局域网 IP 或邀请链接一步直连，支持 6 位可自定义临时密码与 8–128 位永久访问密码并行授权。",
+      "全六端新增「记住密码」功能并同步保留「信任设备」：控制端在连接密码弹窗与首页九位远控码入口均支持勾选「记住密码」（Windows 使用 DPAPI、Android 使用 Keystore AES-256-GCM、iOS 使用 Keychain、macOS/Linux 使用 0600 私有存储、HarmonyOS 使用应用安全存储），密码失效或变更时自动清理并回退输入，避免循环报错；被控端「永久信任设备」管理与免密授权机制完整保留。",
+      "修复 Windows 控制端被本机后台软件（如 Snipaste）注册 F1 等全局热键后远程按键不生效的问题：开启系统键捕获时将 F1–F12 纳入低级键盘钩子抢占并成对转发按下/抬起事件；同步修复被控端合成 Win+L 锁屏处理、DXGI 闪烁、浮动工具栏恢复与 LTSC 虚拟屏下载问题。",
+      "跨网打洞与弱网串流加固：修正隧道回环地址（127.0.0.1 / ::1）误判局域网 MTU 导致蜂窝网络视频分片翻倍的问题；优化 P2P 真实信令 RTT 测算、早期 Ping/Pong 握手防卡顿、回环绑定回退与代理优雅退出；同步修复 Android 16+ 前台服务广播延迟、快捷键组合与双指缩放漂移，以及 macOS/iOS/Linux 多项诊断与连接稳定性问题。",
+    ],
+  },
+  {
+    title: "PiuLink 0.7.13 · Linux 锁屏 DRM/KMS 零拷贝直连解锁、一行远程协助脚本 assist.sh 与全端同步",
+    tag: "v0.7.13",
+    date: "2026-12-27",
+    changes: [
+      "Linux 锁屏或登录界面（gdm-greeter）自动切换为零拷贝 DRM/KMS + VA-API 硬件采集，配合 /dev/uinput 绝对光标与键盘注入可直接操作锁屏并不断流进入桌面。",
+      "官网上线 Linux 远程诊断助手一行命令脚本 assist.sh，三端同步完善直连邀请、设备访问权限管理与 Matte 界面交互，iOS 同步更新至 0.7.13。",
+    ],
+  },
+  {
     title: "全六端深度稳定性更新（Windows 0.2.329 / Android 0.3.410 / macOS 0.1.48 / Linux 0.2.10 / iOS 0.1.27 / 鸿蒙 0.1.28）：全链路抗抖动防丢帧、P2P 网卡与时钟加固、超级屏恢复及外设同步升级",
     tag: "windows-0.2.329",
     date: "2026-12-19",
@@ -1338,6 +1358,7 @@ export function Experience() {
             <a className="current-link" href="#downloads">
               所有平台
             </a>
+            <a href="#changelog">更新日志</a>
             <a href={base + "help/docs.html"}>用户文档</a>
             <a href={base + "help/beginners.html"}>新手指南</a>
             <a href={repository + "/issues/new/choose"}>BUG 反馈</a>

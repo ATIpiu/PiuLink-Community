@@ -69,6 +69,7 @@ use super::tests_helpers::*;
                 },
                 reply: Some(reply_tx),
                 password_input: Zeroizing::new("secret".to_string()),
+                remember_password: false,
             });
             s.modal = ModalKind::AuthPrompt;
             render_harness(s, false, true);

@@ -65,8 +65,11 @@ pub(super) struct MatteUiState {
     pub(super) hero_code_input: String,
     pub(super) hero_pwd_input: String,
     pub(super) hero_pwd_visible: bool,
+    pub(super) hero_remember_password: bool,
     pub(super) hero_auto_connect_after_save: bool,
     pub(super) hero_pending_password: Option<Zeroizing<String>>,
+    pub(super) pending_remember_password: Option<(String, Zeroizing<String>)>,
+    pub(super) auto_tried_remembered_serial: Option<u64>,
     pub(super) host_temp_pwd_editing: bool,
     pub(super) host_temp_pwd_draft: String,
 
@@ -374,8 +377,11 @@ impl MatteUiState {
             hero_code_input: String::new(),
             hero_pwd_input: String::new(),
             hero_pwd_visible: false,
+            hero_remember_password: false,
             hero_auto_connect_after_save: false,
             hero_pending_password: None,
+            pending_remember_password: None,
+            auto_tried_remembered_serial: None,
             host_temp_pwd_editing: false,
             host_temp_pwd_draft: String::new(),
             new_conn_tab: NewConnTab::Invite,
@@ -567,7 +573,16 @@ impl MatteUiState {
     }
 
     pub(super) fn pending_for_current_work(&self, serial: u64, prompt: Prompt, tx: std_mpsc::Sender<Answer>) -> Option<PendingPrompt> {
-        let mut pending = PendingPrompt { serial, prompt, reply: Some(tx), password_input: Zeroizing::default() };
+        let remember_password = crate::devices::password_store::PasswordStore::local()
+            .ok()
+            .is_some_and(|store| store.has(&prompt.host));
+        let mut pending = PendingPrompt {
+            serial,
+            prompt,
+            reply: Some(tx),
+            password_input: Zeroizing::default(),
+            remember_password,
+        };
         let matches_connecting = self.busy && serial == self.connect_serial;
         let matches_live = self
             .live_streams
@@ -1078,6 +1093,9 @@ impl MatteUiState {
     pub(super) fn clear_hero_connect_state(&mut self) {
         self.hero_auto_connect_after_save = false;
         if let Some(mut pwd) = self.hero_pending_password.take() {
+            pwd.zeroize();
+        }
+        if let Some((_, mut pwd)) = self.pending_remember_password.take() {
             pwd.zeroize();
         }
     }

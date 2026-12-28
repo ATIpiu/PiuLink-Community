@@ -53,7 +53,7 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
         @"openTailscale": @0, @"openUpdates": @0, @"quitRunningApp": @1, @"refreshDiscovery": @0,
         @"removeComputer": @1, @"requestOwnerApproval": @0, @"resetHostPrefs": @1, @"scanQr": @0, @"sendFile": @1,
         @"selectHost": @1, @"setPref": @2, @"setRemark": @2, @"setSettingsScope": @1,
-        @"submitAccessPassword": @1, @"wakeComputer": @1,
+        @"submitAccessPassword": @1, @"submitAccessPasswordWithRemember": @2, @"wakeComputer": @1,
     };
 }
 

@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 pub(crate) mod cli;
 mod network;
 mod repository;
+pub(crate) mod password_store;
 pub(crate) mod routes;
 pub(crate) mod unlock_store;
 

@@ -77,6 +77,10 @@ pub(super) fn render_shell_html(
                 <input id="hero-remote-password" class="pl-input" type="password" autocomplete="off" placeholder="临时密码或固定密码（已授权设备可留空）" style="flex:1;min-width:200px;height:40px;background:rgba(8,22,54,.28);color:#ffffff;border:1px solid rgba(255,255,255,.24);border-radius:11px;padding:0 14px;" />
                 <button id="btn-hero-connect-code" class="p-btn p-primary" type="button" style="height:40px;padding:0 20px;background:#ffffff;color:#17305a;border:0;border-radius:11px;font-weight:640;">连接桌面 ↗</button>
               </div>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:rgba(235,244,255,.88);cursor:pointer;user-select:none;">
+                <input id="hero-remember-password" type="checkbox" />
+                <span>记住此设备连接密码（本地保存，下次自动验证）</span>
+              </label>
             </div>
           </section>
 
@@ -727,6 +731,10 @@ pub(super) fn render_shell_html(
       <p id="auth-modal-hint" class="pl-muted" style="margin:6px 0 12px;">正在等待主机确认，也可以直接输入连接密码完成授权（连续错误 3 次将中止连接）。</p>
       <div class="pl-form-stack">
         <input id="auth-password-input" class="pl-input" type="password" placeholder="输入连接密码" />
+        <label style="display:inline-flex;align-items:center;gap:8px;margin-top:8px;font-size:12.5px;color:var(--muted);cursor:pointer;user-select:none;">
+          <input id="auth-remember-password" type="checkbox" />
+          <span>记住密码（本地保存，下次连接自动验证）</span>
+        </label>
       </div>
       <div class="pl-actions" style="margin-top:18px;justify-content:flex-end;">
         <button id="btn-cancel-auth" class="p-btn" type="button" data-i18n="cancel">取消</button>

@@ -13,6 +13,7 @@ pub mod gamestream;
 pub mod gtk_webview;
 pub mod invite;
 pub mod ipc_server;
+pub mod remembered_passwords;
 pub mod local_host;
 pub mod mcp;
 pub mod p2p_tunnel;

@@ -13,6 +13,11 @@ typedef void (^PLDeviceAccessChallenge)(NSString *detail, PLDeviceAccessAnswer a
 + (void)clearPermitForHostID:(NSString *)hostID;
 + (void)setPendingPassword:(nullable NSString *)password forHostId:(nullable NSString *)hostId;
 + (nullable NSString *)consumePendingPasswordForHostId:(nullable NSString *)hostId;
++ (void)saveRememberedPassword:(nullable NSString *)password forHostID:(nullable NSString *)hostID;
++ (nullable NSString *)rememberedPasswordForHostID:(nullable NSString *)hostID;
++ (void)clearRememberedPasswordForHostID:(nullable NSString *)hostID;
++ (void)setPendingRememberPassword:(nullable NSString *)password forHostID:(nullable NSString *)hostID;
++ (nullable NSString *)consumePendingRememberPasswordForHostID:(nullable NSString *)hostID;
 + (NSString *)clearWarmAuthRejectionForHostID:(NSString *)hostID;
 + (void)warmPermitForHost:(TemporaryHost *)host;
 + (MobileAccessGrant *)takeWarmedPermitForHostID:(NSString *)hostID address:(NSString *)address timeoutMs:(int64_t)timeoutMs;

@@ -117,6 +117,7 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
     let hero_code = s.hero_code_input.clone();
     let hero_pwd = s.hero_pwd_input.clone();
     let hero_pwd_visible = s.hero_pwd_visible;
+    let hero_remember_pwd = s.hero_remember_password;
     let connecting = s.connecting;
     let busy = s.busy;
     let progress = s.progress;
@@ -400,6 +401,19 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                             "取消"
                                                         }
                                                     }
+                                                }
+                                                label {
+                                                    style: "display:inline-flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;color:var(--piu-text-secondary);cursor:pointer;user-select:none;",
+                                                    input {
+                                                        r#type: "checkbox",
+                                                        id: "p-hero-remember-pwd",
+                                                        checked: hero_remember_pwd,
+                                                        disabled: busy,
+                                                        onchange: move |e| {
+                                                            state.write().hero_remember_password = e.checked();
+                                                        },
+                                                    }
+                                                    span { "记住此设备连接密码（本地加密保存）" }
                                                 }
                                             }
                                             div {

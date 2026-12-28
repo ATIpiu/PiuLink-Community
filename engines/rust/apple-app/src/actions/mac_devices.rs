@@ -176,9 +176,14 @@ impl AppleAppController {
                 self.state.modal = None;
                 self.state.menu = None;
                 self.state.form_error = None;
+                let remember = payload
+                    .get("remember")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let connect_payload = serde_json::json!({
                     "app": "Desktop",
                     "password": password,
+                    "remember": remember,
                 });
                 return self.try_dispatch_mac_session("connect", &connect_payload);
             }

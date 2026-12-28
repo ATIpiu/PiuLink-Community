@@ -85,11 +85,52 @@ impl AppleAppController {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 #[cfg(target_os = "macos")]
+                let initial_remember = payload.get("remember").and_then(Value::as_bool).unwrap_or(false);
+                #[cfg(target_os = "macos")]
+                let remembered_password = if initial_password.is_none() {
+                    crate::remembered_passwords::load_password(&dev_clone.id)
+                } else {
+                    None
+                };
+                #[cfg(target_os = "macos")]
+                let effective_initial_password = initial_password.or(remembered_password.as_deref());
+                #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
-                    let permit: Option<String> = match rt.authorize_stream_host(&dev_clone, initial_password, false) {
+                    let permit: Option<String> = match rt.authorize_stream_host(&dev_clone, effective_initial_password, false) {
                         Ok(auth) => match auth.status.as_str() {
-                            "Authorized" => auth.launch_permit,
+                            "Authorized" => {
+                                if let Some(pwd) = initial_password {
+                                    if initial_remember {
+                                        crate::remembered_passwords::save_password(&dev_clone.id, pwd);
+                                    }
+                                }
+                                auth.launch_permit
+                            }
                             "InvalidPassword" | "PasswordRejected" => {
+                                crate::remembered_passwords::remove_password(&dev_clone.id);
+                                if initial_password.is_none() && remembered_password.is_some() {
+                                    // Stale remembered password was cleared; fall through cleanly to interactive prompt.
+                                    self.pending_connect_app = Some(app_name.clone());
+                                    self.pending_connect_device_id = Some(dev_clone.id.clone());
+                                    self.state.awaiting_access = true;
+                                    self.state.connecting = false;
+                                    self.state.form_error = None;
+                                    self.state.modal = Some("authorization".into());
+                                    self.state.prompt = Some(PromptState {
+                                        title: "连接授权".into(),
+                                        waiting: true,
+                                        host: dev_clone.name.clone(),
+                                        fingerprint: auth.host_fingerprint,
+                                        message: "已记住的连接密码已失效，请重新输入主机连接密码或等待主机确认。".into(),
+                                        can_request_owner: true,
+                                        confirm: "确认".into(),
+                                        error: Some("已记住的密码已失效，请重新输入。".into()),
+                                        remaining_attempts: None,
+                                    });
+                                    rt.start_background_approval(&dev_clone);
+                                    self.state.status = "已记住的密码已失效，请输入新密码或等待主机确认。".into();
+                                    return Some(DispatchResult::ok(action, "已记住的密码已失效，请输入新密码。"));
+                                }
                                 let msg = "主机连接密码错误，请重新输入。".to_owned();
                                 self.pending_connect_app = Some(app_name.clone());
                                 self.pending_connect_device_id = Some(dev_clone.id.clone());
@@ -262,6 +303,10 @@ impl AppleAppController {
                         .pending_connect_app
                         .clone()
                         .unwrap_or_else(|| "Desktop".into());
+                    let remember_password = payload
+                        .get("remember")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let auth_res = self
                         .mac_rt
                         .as_ref()
@@ -269,6 +314,11 @@ impl AppleAppController {
                         .authorize_stream_host(&dev_clone, Some(pwd), false);
                     match auth_res {
                         Ok(auth) if auth.status == "Authorized" => {
+                            if remember_password {
+                                crate::remembered_passwords::save_password(&dev_clone.id, pwd);
+                            } else {
+                                crate::remembered_passwords::remove_password(&dev_clone.id);
+                            }
                             if let Some(ref mut rt) = self.mac_rt {
                                 rt.cancel_background_approval();
                             }
@@ -300,6 +350,9 @@ impl AppleAppController {
                             return Some(DispatchResult::ok(action, "授权通过，正在连接串流。"));
                         }
                         Ok(auth) => {
+                            if matches!(auth.status.as_str(), "InvalidPassword" | "PasswordRejected") {
+                                crate::remembered_passwords::remove_password(&dev_clone.id);
+                            }
                             let msg = match auth.status.as_str() {
                                 "InvalidPassword" => "主机连接密码错误，请重试。",
                                 "RateLimited" => "密码尝试次数过多，请稍后再试。",
@@ -404,6 +457,9 @@ impl AppleAppController {
                             return Some(DispatchResult::ok(action, "正在等待主机确认。"));
                         }
                         Ok(auth) => {
+                            if matches!(auth.status.as_str(), "InvalidPassword" | "PasswordRejected") {
+                                crate::remembered_passwords::remove_password(&dev_clone.id);
+                            }
                             let msg = match auth.status.as_str() {
                                 "InvalidPassword" => "主机连接密码错误，请重试。",
                                 "RateLimited" => "密码尝试次数过多，请稍后再试。",

@@ -552,8 +552,10 @@ export class DeviceAccess {
       DeviceAccess.cachedAt = 0;
     }
     await PreferencesUtil.put('PiuLink.AccessPin.' + lower, '').catch(() => {});
+    await PreferencesUtil.put('PiuLink.RememberedPwd.' + lower, '').catch(() => {});
     if (lower !== uuid) {
       await PreferencesUtil.put('PiuLink.AccessPin.' + uuid, '').catch(() => {});
+      await PreferencesUtil.put('PiuLink.RememberedPwd.' + uuid, '').catch(() => {});
     }
   }
 
@@ -577,7 +579,15 @@ export class DeviceAccess {
     const cert = fileIo.readTextSync(context.filesDir + '/client_cert.pem');
     const key = fileIo.readTextSync(context.filesDir + '/client_key.pem');
     const streamPin = await digest(CryptoUtil.pemToDer(cert));
-    let password: string = consumePendingAccessPassword(uuid) ?? '';
+    const pendingPwd = consumePendingAccessPassword(uuid) ?? '';
+    const rememberedKey = 'PiuLink.RememberedPwd.' + uuid.toLowerCase();
+    let savedPwd = '';
+    if (!pendingPwd) {
+      savedPwd = ((await PreferencesUtil.get<string>(rememberedKey, '').catch(() => '')) || '').trim();
+    }
+    let password: string = pendingPwd || savedPwd;
+    let usingRememberedPwd: boolean = !pendingPwd && savedPwd.length > 0;
+    let rememberOnSuccess: boolean | null = null;
     let once: boolean = false;
     let proofRetried: boolean = false;
     while (true) {
@@ -628,6 +638,11 @@ export class DeviceAccess {
         }
         if (reply.status === 'Authorized' && reply.launchPermit && isPin(reply.launchPermit)) {
           await saveEncryptedAccessPin(uuid, pin);
+          if (rememberOnSuccess === true && password.trim().length > 0) {
+            await PreferencesUtil.put(rememberedKey, password.trim()).catch(() => {});
+          } else if (rememberOnSuccess === false) {
+            await PreferencesUtil.put(rememberedKey, '').catch(() => {});
+          }
           DeviceAccess.invites.delete(uuid.toLowerCase());
           DeviceAccess.lastPromptStatus = null;
           return new Grant(reply.launchPermit, encodedCert, reply.method || '', companionPort);
@@ -647,6 +662,8 @@ export class DeviceAccess {
       } else if (reply.status === 'PasswordRequired') {
         promptStatus = 'PasswordRequired';
       } else if (reply.status === 'PasswordRejected') {
+        await PreferencesUtil.put(rememberedKey, '').catch(() => {});
+        usingRememberedPwd = false;
         promptStatus = 'PasswordRejected';
       } else {
         DeviceAccess.lastPromptStatus = DeviceAccess.describePromptStatus('Denied', host, pin.substring(0, 16));
@@ -656,7 +673,10 @@ export class DeviceAccess {
       DeviceAccess.lastPromptStatus = promptCtx;
       const choice = await chooseAccess(promptCtx.message);
       if (!choice) throw new Error('已取消连接。');
-      once = choice.once; password = choice.password;
+      once = choice.once;
+      password = choice.password;
+      usingRememberedPwd = false;
+      rememberOnSuccess = choice.once ? null : choice.remember;
     }
   }
   static async prepare(host: string, grant: Grant, context: common.UIAbilityContext): Promise<string> {

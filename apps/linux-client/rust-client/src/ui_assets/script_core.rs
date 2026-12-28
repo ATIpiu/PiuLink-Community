@@ -409,10 +409,13 @@ pub(super) fn render_script_core(
           pwdBtn.textContent = isZh ? '正在验证密码…' : 'Verifying password…';
         }}
         let res;
+        const rememberEl = document.getElementById('auth-remember-password');
+        const rememberPassword = !!(rememberEl && rememberEl.checked);
         try {{
           res = await api('hosts/authorize', {{
             uuid,
             password,
+            rememberPassword,
             requestApproval: false
           }});
         }} finally {{

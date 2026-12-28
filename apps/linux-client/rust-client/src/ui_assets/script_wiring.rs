@@ -328,7 +328,9 @@ pub(super) fn render_script_wiring() -> String {
         const uuid = added && (added.uuid || (added.host && added.host.uuid) || added.id);
         if (!uuid) throw new Error('未能解析目标主机 UUID');
         if (pw) {{
-          const authRes = await api('hosts/authorize', {{ uuid, password: pw }});
+          const heroRemEl = document.getElementById('hero-remember-password');
+          const rememberPassword = !!(heroRemEl && heroRemEl.checked);
+          const authRes = await api('hosts/authorize', {{ uuid, password: pw, rememberPassword }});
           if (authRes && authRes.status && authRes.status !== 'Authorized' && authRes.status !== 'AlreadyAuthorized') {{
             throw new Error(authRes.message || ('授权失败：' + authRes.status));
           }}

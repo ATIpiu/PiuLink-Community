@@ -349,7 +349,11 @@ pub(super) fn handle_ui_event(
                                 if pending.prompt.kind == "authorize"
                                     && !pending.prompt.status.starts_with("PasswordRejected")
                                 {
+                                    let host_key = pending.prompt.host.clone();
                                     if let Some(pwd) = s.hero_pending_password.take() {
+                                        if s.hero_remember_password && !pwd.trim().is_empty() {
+                                            s.pending_remember_password = Some((host_key, Zeroizing::new(pwd.trim().to_string())));
+                                        }
                                         if let Some(reply) = pending.reply.take() {
                                             let _ = reply.send(Answer {
                                                 id: pending.prompt.id,
@@ -361,8 +365,30 @@ pub(super) fn handle_ui_event(
                                             });
                                             return;
                                         }
+                                    } else if s.auto_tried_remembered_serial != Some(pending.serial) {
+                                        if let Some(saved) = crate::devices::password_store::PasswordStore::local()
+                                            .ok()
+                                            .and_then(|store| store.load(&host_key))
+                                        {
+                                            s.auto_tried_remembered_serial = Some(pending.serial);
+                                            if let Some(reply) = pending.reply.take() {
+                                                let _ = reply.send(Answer {
+                                                    id: pending.prompt.id,
+                                                    decision: "password",
+                                                    password: Some(saved.to_string()),
+                                                    sequence: None,
+                                                    text: None,
+                                                    applied: false,
+                                                });
+                                                return;
+                                            }
+                                        }
                                     }
                                 } else if pending.prompt.kind == "authorize" {
+                                    let host_key = pending.prompt.host.clone();
+                                    if let Ok(store) = crate::devices::password_store::PasswordStore::local() {
+                                        store.remove(&host_key);
+                                    }
                                     s.clear_hero_connect_state();
                                 }
                                 s.pending_prompt = Some(pending);
@@ -380,6 +406,11 @@ pub(super) fn handle_ui_event(
                                     .is_some_and(|e| e.reconfigure.is_ready())
                                     || s.is_active_stream_ready();
                                 if ready_now {
+                                    if let Some((host_key, pwd)) = s.pending_remember_password.take() {
+                                        if let Ok(store) = crate::devices::password_store::PasswordStore::local() {
+                                            let _ = store.save(&host_key, &pwd);
+                                        }
+                                    }
                                     // Stream window is now live; unlock the main window so the user
                                     // can immediately connect to additional hosts in parallel windows.
                                     s.clear_hero_connect_state();
@@ -391,6 +422,13 @@ pub(super) fn handle_ui_event(
                                 } else {
                                     s.connection_text = msg.clone();
                                     s.progress = (s.progress + 0.14).min(0.9);
+                                    if msg != "正在等待主机确认…" {
+                                        if let Some((host_key, pwd)) = s.pending_remember_password.take() {
+                                            if let Ok(store) = crate::devices::password_store::PasswordStore::local() {
+                                                let _ = store.save(&host_key, &pwd);
+                                            }
+                                        }
+                                    }
                                     if s.modal == ModalKind::AuthPrompt
                                         && s.pending_prompt
                                             .as_ref()

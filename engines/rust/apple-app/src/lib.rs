@@ -13,6 +13,7 @@ pub mod p2p_rendezvous;
 #[cfg(feature = "markup")]
 pub mod markup;
 pub mod qr;
+pub mod remembered_passwords;
 pub mod state;
 
 pub use actions::{AppleAppController, DispatchResult};

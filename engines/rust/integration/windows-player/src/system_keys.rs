@@ -11,7 +11,10 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
-        Input::KeyboardAndMouse::{VK_ESCAPE, VK_LCONTROL, VK_LWIN, VK_RCONTROL, VK_RWIN, VK_TAB},
+        Input::KeyboardAndMouse::{
+            VK_ESCAPE, VK_F1, VK_F12, VK_LCONTROL, VK_LWIN, VK_PROCESSKEY, VK_RCONTROL, VK_RWIN,
+            VK_TAB,
+        },
         WindowsAndMessaging::*,
     },
 };
@@ -107,6 +110,9 @@ unsafe extern "system" fn shortcut(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         if code == HC_ACTION as i32 {
             let event = &*(lparam as *const KBDLLHOOKSTRUCT);
+            if event.flags & LLKHF_INJECTED != 0 || event.vkCode as u16 == VK_PROCESSKEY {
+                return CallNextHookEx(null_mut(), code, wparam, lparam);
+            }
             let accepted = CAPTURE.with(|capture| {
                 let Ok(mut capture) = capture.try_borrow_mut() else {
                     return false;
@@ -156,6 +162,7 @@ struct KeyState {
     controls: u8,
     task_switch: bool,
     escape: bool,
+    fn_keys: u16,
 }
 
 impl KeyState {
@@ -167,6 +174,19 @@ impl KeyState {
                 false
             }
             VK_LWIN | VK_RWIN => true,
+            VK_F1..=VK_F12 => {
+                let bit = 1u16 << (key - VK_F1);
+                let was_down = self.fn_keys & bit != 0;
+                if down {
+                    self.fn_keys |= bit;
+                    true
+                } else if was_down {
+                    self.fn_keys &= !bit;
+                    true
+                } else {
+                    false
+                }
+            }
             VK_TAB | VK_ESCAPE => {
                 let pressed = if key == VK_TAB {
                     &mut self.task_switch
@@ -186,6 +206,17 @@ impl KeyState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwards_function_keys_before_local_register_hotkey() {
+        let mut state = KeyState::default();
+        assert!(!state.intercepts(VK_F1, false, false));
+        assert!(state.intercepts(VK_F1, true, false));
+        assert!(state.intercepts(VK_F1, false, false));
+        assert!(!state.intercepts(VK_F1, false, false));
+        assert!(state.intercepts(VK_F12, true, false));
+        assert!(state.intercepts(VK_F12, false, false));
+    }
 
     #[test]
     fn forwards_system_shortcuts_and_their_matching_releases() {
