@@ -498,7 +498,11 @@ struct SettingsPageV2 {
   
   private loadDecoderCapabilities(): void {
     try {
-      this.decoderCapabilities = StreamingSession.getDecoderCapabilities();
+      const caps = StreamingSession.getDecoderCapabilities();
+      if (!caps) {
+        throw new Error('empty decoder capabilities');
+      }
+      this.decoderCapabilities = caps;
       Logger.info('SettingsPageV2', `解码器能力: H264=${this.decoderCapabilities.supportsH264}, HEVC=${this.decoderCapabilities.supportsHEVC}, AV1=${this.decoderCapabilities.supportsAV1}`);
     } catch (e) {
       Logger.error('SettingsPageV2', `获取解码器能力失败: ${e}`);
@@ -594,11 +598,11 @@ struct SettingsPageV2 {
       // 视频设置
       this.smartDisplay = await this.loadBoolean('piulink.smartDisplay', false);
       AppStorage.setOrCreate<boolean>('smartDisplay', this.smartDisplay);
-      this.resolution = await PreferencesUtil.get<string>(SettingsKeys.RESOLUTION, '1080p');
+      this.resolution = (await PreferencesUtil.get<string>(SettingsKeys.RESOLUTION, '1080p')) || '1080p';
       // 加载自定义分辨率列表
-      const customResStr = await PreferencesUtil.get<string>(SettingsKeys.CUSTOM_RESOLUTIONS, '');
+      const customResStr = (await PreferencesUtil.get<string>(SettingsKeys.CUSTOM_RESOLUTIONS, '')) || '';
       this.customResolutions = customResStr ? customResStr.split(',').filter(s => s.length > 0) : [];
-      this.fps = await PreferencesUtil.get<string>(SettingsKeys.FPS, '60 FPS');
+      this.fps = (await PreferencesUtil.get<string>(SettingsKeys.FPS, '60 FPS')) || '60 FPS';
       this.customFps = await PreferencesUtil.get<number>(SettingsKeys.CUSTOM_FPS, 0);
       this.bitrate = await PreferencesUtil.get<number>(SettingsKeys.BITRATE, 0);
       this.remoteStreamEnabled = await this.loadBoolean(SettingsKeys.REMOTE_STREAM_ENABLED, false);
@@ -662,7 +666,12 @@ struct SettingsPageV2 {
       this.enableStartKeyMenu = await this.loadBoolean(SettingsKeys.ENABLE_START_KEY_MENU, true);
       this.enableKeyInterceptor = await this.loadBoolean(SettingsKeys.ENABLE_KEY_INTERCEPTOR, true);
       // 检查按键注入 API 是否可用（API 13+），不可用则强制禁用反劫持
-      this.keyInterceptorAvailable = InputInterceptorService.getInstance().isInjectApiAvailable();
+      try {
+        this.keyInterceptorAvailable = InputInterceptorService.getInstance().isInjectApiAvailable();
+      } catch (err) {
+        Logger.warn('SettingsPageV2', `检测按键反劫持能力失败: ${err}`);
+        this.keyInterceptorAvailable = false;
+      }
       if (!this.keyInterceptorAvailable && this.enableKeyInterceptor) {
         this.enableKeyInterceptor = false;
         this.saveSetting(SettingsKeys.ENABLE_KEY_INTERCEPTOR, false);
@@ -728,7 +737,12 @@ struct SettingsPageV2 {
       const legacySdrToHdr = await this.loadBoolean(SettingsKeys.SDR_TO_HDR, false);
       this.sdrToHdrMode = await PreferencesUtil.get<number>(SettingsKeys.SDR_TO_HDR_MODE, legacySdrToHdr ? 1 : 0);
       this.sdrToHdr = (this.sdrToHdrMode === 1);
-      this.aihdrSupported = isAihdrSupported();
+      try {
+        this.aihdrSupported = isAihdrSupported();
+      } catch (err) {
+        Logger.warn('SettingsPageV2', `检测 AIHDR 能力失败: ${err}`);
+        this.aihdrSupported = false;
+      }
       this.sdrToHdrPeakNits = await PreferencesUtil.get<number>(SettingsKeys.SDR_TO_HDR_PEAK_NITS, 500);
       this.sdrToHdrSaturation = await PreferencesUtil.get<number>(SettingsKeys.SDR_TO_HDR_SATURATION, 130);
       this.sdrToHdrContrast = await PreferencesUtil.get<number>(SettingsKeys.SDR_TO_HDR_CONTRAST, 100);
@@ -738,7 +752,7 @@ struct SettingsPageV2 {
       this.perfOverlayPosition = await PreferencesUtil.get<string>(SettingsKeys.PERF_OVERLAY_POSITION, '右上角');
       this.perfOverlayLocked = await this.loadBoolean(SettingsKeys.PERF_OVERLAY_LOCKED, false);
       await this.appearanceSettingsWriter.load();
-      if (!this.settingsPageVisible) return;
+      if (!this.settingsPageVisible) return false;
       this.appearanceWriterOwner = this.appearanceSettingsWriter.attach(
         (saved: number): void => {
           this.perfOverlayVerticalPadding = saved;
@@ -754,7 +768,7 @@ struct SettingsPageV2 {
       this.appearanceSettingsReady = true;
       this.perfOverlayBgOpacity = 100 - Math.round(Math.max(0, Math.min(1,
         await PreferencesUtil.get<number>(SettingsKeys.PERF_OVERLAY_BG_OPACITY, 0.53))) * 100);
-      const itemsStr = await PreferencesUtil.get<string>(SettingsKeys.PERF_OVERLAY_ITEMS, 'resolution,decoder,render_fps,packet_loss,bitrate,network_latency,decode_latency');
+      const itemsStr = (await PreferencesUtil.get<string>(SettingsKeys.PERF_OVERLAY_ITEMS, 'resolution,decoder,render_fps,packet_loss,bitrate,network_latency,decode_latency')) || 'resolution,decoder,render_fps,packet_loss,bitrate,network_latency,decode_latency';
       this.perfOverlayItems = itemsStr.split(',').filter(item => item.length > 0);
       this.latencyToast = await this.loadBoolean(SettingsKeys.LATENCY_TOAST, false);
       this.disableWarnings = await this.loadBoolean(SettingsKeys.DISABLE_WARNINGS, false);
@@ -775,10 +789,19 @@ struct SettingsPageV2 {
       this.floatingHandleAutoDim = await this.loadBoolean('piulink.floatingHandle.autoDim', true);
       this.developerMode = await this.loadBoolean(SettingsKeys.DEVELOPER_MODE, false);
       this.devKeyActivated = await this.loadBoolean(SettingsKeys.DEV_KEY_ACTIVATED, false);
-      await DeveloperUnlockService.restorePendingDeviceCode();
+      try {
+        await DeveloperUnlockService.restorePendingDeviceCode();
+      } catch (err) {
+        Logger.warn('SettingsPageV2', `恢复开发者解锁状态失败: ${err}`);
+      }
       
       // 备份
-      this.autoBackupEnabled = await SettingsBackupService.isAutoBackupEnabled();
+      try {
+        this.autoBackupEnabled = await SettingsBackupService.isAutoBackupEnabled();
+      } catch (err) {
+        Logger.warn('SettingsPageV2', `读取自动备份状态失败: ${err}`);
+        this.autoBackupEnabled = false;
+      }
       return true;
     } catch (error) {
       Logger.error('SettingsPageV2', 'Failed to load settings:', error);

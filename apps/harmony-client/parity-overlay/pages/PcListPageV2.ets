@@ -174,31 +174,50 @@ struct PcListPageV2 {
     this.infoDialogController.open();
   }
 
+  private ensureActions(): PcListActions {
+    if (!this.actions) {
+      this.actions = new PcListActions({
+        showConfirmDialog: (config: ConfirmDialogConfig) => this.showConfirmDialog(config),
+        showInfoDialog: (config: InfoDialogConfig) => this.showInfoDialog(config),
+        syncViewModel: () => { this.syncViewModelFromManager(); },
+        showPinDialog: (pin: string, computerName: string) => {
+          this.currentPin = pin;
+          this.pairingComputerName = computerName;
+          this.showPinDialog = true;
+        },
+        hidePinDialog: () => { this.showPinDialog = false; }
+      } as PcListUICallbacks);
+    }
+    return this.actions;
+  }
+
   aboutToAppear(): void {
     this.backgroundPageVisible = true;
-    // 先设置 context 以便后续使用本地缓存（aboutToAppear 期间组件未挂载，走全局 UI 载体取 context）
-    const context = UI.get().getHostContext() as common.UIAbilityContext;
-    this.isDarkMode = context?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
-    this.backgroundUtil.setContext(context);
+    // Initialize actions first so card taps / quick stream / pairing never hit null this.actions
+    // even if a platform capability probe throws during aboutToAppear on HarmonyOS 7.0+.
+    this.ensureActions();
+    try {
+      // 先设置 context 以便后续使用本地缓存（aboutToAppear 期间组件未挂载，走全局 UI 载体取 context）
+      const context = UI.get().getHostContext() as common.UIAbilityContext;
+      this.isDarkMode = context?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+      if (context) {
+        this.backgroundUtil.setContext(context);
+      }
+    } catch (e) {
+      Logger.warn('PcListPageV2', '初始化 UI 上下文失败', e);
+      this.isDarkMode = false;
+    }
     try {
       display.on('change', this.displayChangeListener);
     } catch (e) {
       Logger.warn('PcListPageV2', '屏幕方向监听不可用', e);
     }
-    this.canScanQrCode = QrShareService.isScanQrCodeSupported();
-
-    // 初始化业务逻辑处理类
-    this.actions = new PcListActions({
-      showConfirmDialog: (config: ConfirmDialogConfig) => this.showConfirmDialog(config),
-      showInfoDialog: (config: InfoDialogConfig) => this.showInfoDialog(config),
-      syncViewModel: () => { this.syncViewModelFromManager(); },
-      showPinDialog: (pin: string, computerName: string) => {
-        this.currentPin = pin;
-        this.pairingComputerName = computerName;
-        this.showPinDialog = true;
-      },
-      hidePinDialog: () => { this.showPinDialog = false; }
-    } as PcListUICallbacks);
+    try {
+      this.canScanQrCode = QrShareService.isScanQrCodeSupported();
+    } catch (e) {
+      Logger.warn('PcListPageV2', '扫码能力检测不可用', e);
+      this.canScanQrCode = false;
+    }
 
     this.initializeAsync();
     this.loadBackgroundImage();
@@ -714,6 +733,8 @@ struct PcListPageV2 {
       Column() {
         // 标题栏
         PcListTitleBar({
+          onlineCount: this.viewModel.onlineCount,
+          totalCount: this.viewModel.computerCount,
           config: {
             onlineCount: this.viewModel.onlineCount,
             totalCount: this.viewModel.computerCount,
@@ -973,11 +994,11 @@ struct PcListPageV2 {
                   if (!computer.isOnline) {
                     this.showComputerMenu(computer);
                   } else {
-                    this.actions!.handleComputerTap(computer);
+                    this.ensureActions().handleComputerTap(computer);
                   }
                 },
                 onLongPress: () => this.showComputerMenu(computer),
-                onQuickStream: () => this.actions!.handleQuickStream(computer)
+                onQuickStream: () => this.ensureActions().handleQuickStream(computer)
               })
             }
           }, (computer: ObservableComputer) => `${computer.uuid}:${this.remarkVersion}`)
@@ -1003,11 +1024,11 @@ struct PcListPageV2 {
                   if (!computer.isOnline) {
                     this.showComputerMenu(computer);
                   } else {
-                    this.actions!.handleComputerTap(computer);
+                    this.ensureActions().handleComputerTap(computer);
                   }
                 },
                 onLongPress: () => this.showComputerMenu(computer),
-                onQuickStream: () => this.actions!.handleQuickStream(computer)
+                onQuickStream: () => this.ensureActions().handleQuickStream(computer)
               })
             }
           }, (computer: ObservableComputer) => `${computer.uuid}:${this.remarkVersion}`)
@@ -1279,23 +1300,24 @@ struct PcListPageV2 {
   }
 
   private showComputerMenu(computer: ObservableComputer): void {
+    const actions = this.ensureActions();
     const callbacks: ComputerMenuCallbacks = {
-      onConnectDesktop: (c) => this.actions!.handleQuickStream(c),
-      onResumeGame: (c) => this.actions!.resumeGame(c),
-      onQuitGame: (c) => this.actions!.quitGame(c),
+      onConnectDesktop: (c) => actions.handleQuickStream(c),
+      onResumeGame: (c) => actions.resumeGame(c),
+      onQuitGame: (c) => actions.quitGame(c),
       onSwitchDisplay: (c) => { this.handleSwitchDisplay(c); },
-      onAppList: (c) => { this.actions!.showQuickAppLauncher(c); },
+      onAppList: (c) => { actions.showQuickAppLauncher(c); },
       onPairFileTransfer: (c) => { this.openTransferPage(c); },
       onAutoUnlockConfig: (c) => { this.openAutoUnlockDialog(c); },
       onEditRemark: (c) => { this.openRemarkDialog(c); },
-      onWake: (c) => this.actions!.wakeComputer(c),
-      onPair: (c) => this.actions!.pairWithComputer(c),
-      onUnpair: (c) => this.actions!.unpairComputer(c),
-      onDelete: (c) => this.actions!.deleteComputer(c),
+      onWake: (c) => actions.wakeComputer(c),
+      onPair: (c) => actions.pairWithComputer(c),
+      onUnpair: (c) => actions.unpairComputer(c),
+      onDelete: (c) => actions.deleteComputer(c),
       onHostWebUi: (c) => AppNav.push('HostWebUiPage', { computerId: c.uuid } as HostWebUiPageParams),
-      onSleep: (c) => this.actions!.sleepComputer(c),
-      onTestNetwork: (c) => this.actions!.testNetwork(c),
-      onShowDetails: (c) => this.actions!.showComputerDetails(c)
+      onSleep: (c) => actions.sleepComputer(c),
+      onTestNetwork: (c) => actions.testNetwork(c),
+      onShowDetails: (c) => actions.showComputerDetails(c)
     };
 
     const menuResult = ComputerMenuHelper.generateMenu(computer, callbacks);
@@ -1448,7 +1470,7 @@ struct PcListPageV2 {
       companionPort: info.companionPort || DEFAULT_COMPANION_PORT,
       serverCert: info.serverCert
     };
-    AppNav.stack.pushPathByName('TransferPage', params);
+    AppNav.push('TransferPage', params);
   }
 
   /** 打开远程终端 / SSH 页面 */
@@ -1467,7 +1489,7 @@ struct PcListPageV2 {
       companionPort: info.companionPort || DEFAULT_COMPANION_PORT,
       serverCert: info.serverCert
     };
-    AppNav.stack.pushPathByName('TerminalPage', params);
+    AppNav.push('TerminalPage', params);
   }
 
   /** 打开修改设备备注弹窗 */

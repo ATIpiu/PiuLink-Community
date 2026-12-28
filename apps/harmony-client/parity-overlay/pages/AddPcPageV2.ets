@@ -69,7 +69,11 @@ struct AddPcPageV2 {
     } catch (_e) {
       this.isDarkMode = false;
     }
-    this.canScanQr = QrShareService.isScanQrCodeSupported();
+    try {
+      this.canScanQr = QrShareService.isScanQrCodeSupported();
+    } catch (_e) {
+      this.canScanQr = false;
+    }
     try {
       const params = AppNav.topParams<AddPcPageParams>();
       if (params && params.initialInput && params.initialInput.trim().length > 0) {

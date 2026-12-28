@@ -17,6 +17,7 @@ public final class PiuLinkApplication extends Application {
         return t;
     });
     private int visibleActivities;
+    private int resumedActivities;
 
     void refreshRunningAppForHost(String hostUuid) {
         for (AppView appList : resumedAppLists) {
@@ -40,8 +41,9 @@ public final class PiuLinkApplication extends Application {
         });
         registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
             public void onActivityResumed(Activity activity) {
+                resumedActivities++;
                 if (activity instanceof AppView) resumedAppLists.add((AppView) activity);
-                com.limelight.piulink.transfer.FileReceiveService.start(activity);
+                com.limelight.piulink.transfer.FileReceiveService.onAppResumed(activity);
                 com.limelight.computers.P2pKeepAliveService.ensureRunning(activity);
             }
             public void onActivityCreated(android.app.Activity a, android.os.Bundle b) { }
@@ -50,6 +52,9 @@ public final class PiuLinkApplication extends Application {
             }
             public void onActivityPaused(Activity activity) {
                 resumedAppLists.remove(activity);
+                if (resumedActivities > 0 && --resumedActivities == 0) {
+                    com.limelight.piulink.transfer.FileReceiveService.setAppInForeground(false);
+                }
             }
             public void onActivityStopped(android.app.Activity a) {
                 if (--visibleActivities == 0) com.limelight.computers.P2pKeepAliveService.setAppVisible(false);

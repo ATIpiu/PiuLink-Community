@@ -14,12 +14,13 @@ public final class FileReceiveBootReceiver extends BroadcastReceiver {
         if (context == null || intent == null) return;
         Context appCtx = context.getApplicationContext();
         String action = intent.getAction();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && Intent.ACTION_BOOT_COMPLETED.equals(action)) {
-            // Android 12+ forbids starting connectedDevice foreground services from BOOT_COMPLETED;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Android 12+ (and strictly Android 14-17 / SDK 34-36+) forbids starting
+            // connectedDevice foreground services from BOOT_COMPLETED and MY_PACKAGE_REPLACED;
             // defer start until the user opens the app or connects to a host.
             appCtx.getSharedPreferences("file_transfer", Context.MODE_PRIVATE)
                     .edit().putBoolean("receiver_deferred_on_boot", true).apply();
-            LimeLog.info("FileReceiveBootReceiver: deferred connectedDevice foreground start on Android 12+ boot");
+            LimeLog.info("FileReceiveBootReceiver: deferred connectedDevice foreground start on Android 12+ (" + action + ")");
             return;
         }
         FileReceiveService.start(appCtx);

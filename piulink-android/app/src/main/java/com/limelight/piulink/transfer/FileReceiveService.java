@@ -32,22 +32,86 @@ public final class FileReceiveService extends Service {
     private final ScheduledExecutorService deadlines = Executors.newSingleThreadScheduledExecutor();
     private final java.util.Set<Socket> clients = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger> clientsPerIp = new ConcurrentHashMap<>();
+    private static volatile FileReceiveService activeInstance;
+    private static volatile boolean appInForeground;
+    private static final java.util.concurrent.atomic.AtomicBoolean deferredStart =
+            new java.util.concurrent.atomic.AtomicBoolean();
     private static final java.util.concurrent.atomic.AtomicInteger nextNotifyReqCode =
             new java.util.concurrent.atomic.AtomicInteger(49000);
     private static final int MAX_CONCURRENT_CLIENTS = 8;
     private static final int MAX_CONCURRENT_PER_IP = 2;
     private static final int AUTH_HEADER_TIMEOUT_MS = 10_000;
     private static final long MIN_FREE_SPACE_HEADROOM_BYTES = 100L * 1024L * 1024L;
+
+    public static void setAppInForeground(boolean inForeground) {
+        appInForeground = inForeground;
+    }
+
+    public static void onAppResumed(Activity activity) {
+        appInForeground = true;
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        Context appCtx = activity.getApplicationContext();
+        android.content.SharedPreferences prefs = appCtx.getSharedPreferences("file_transfer", Context.MODE_PRIVATE);
+        if (prefs.getBoolean("receiver_deferred_on_boot", false)) {
+            prefs.edit().remove("receiver_deferred_on_boot").apply();
+        }
+        start(activity);
+    }
+
+    private static boolean canStartForegroundNow(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true;
+        boolean activityForeground = appInForeground;
+        if (!activityForeground && context instanceof Activity) {
+            Activity act = (Activity) context;
+            activityForeground = !act.isFinishing() && !act.isDestroyed();
+        }
+        if (!activityForeground) return false;
+        try {
+            ActivityManager.RunningAppProcessInfo info = new ActivityManager.RunningAppProcessInfo();
+            ActivityManager.getMyMemoryState(info);
+            return info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
+        } catch (RuntimeException ignored) {
+            return activityForeground;
+        }
+    }
+
+    private void requestRefreshPairings() {
+        synchronized (lifecycle) {
+            if (stopping || listener == null) return;
+            main.removeCallbacks(refreshAddress);
+            main.post(refreshAddress);
+        }
+    }
+
     public static void start(Context context) {
+        if (context == null) return;
         // A paired streaming identity is enough to request a transfer token.
         // Start the receiver on the first launch after pairing or loss of its cache.
         if (!FileTransferTokenStore.hasAnyToken(context) &&
                 FileTransferTls.pairedComputers(context).isEmpty()) return;
-        try {
-            Intent service = new Intent(context, FileReceiveService.class);
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(service); else context.startService(service);
+        FileReceiveService running = activeInstance;
+        if (running != null && !running.stopping && running.listener != null) {
+            deferredStart.set(false);
+            running.requestRefreshPairings();
+            return;
         }
-        catch (RuntimeException e) { LimeLog.errEvent("transfer.android.receiver_start_failed", "file-transfer", "file receiver service start failed", e, null, null); }
+        if (!canStartForegroundNow(context)) {
+            deferredStart.set(true);
+            LimeLog.info("FileReceiveService: deferring foreground service start until app resumes");
+            return;
+        }
+        try {
+            Context app = context.getApplicationContext();
+            Intent service = new Intent(app, FileReceiveService.class);
+            if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(service); else app.startService(service);
+            deferredStart.set(false);
+        } catch (IllegalStateException | SecurityException e) {
+            deferredStart.set(true);
+            LimeLog.warning("FileReceiveService: foreground start blocked (" + e.getClass().getSimpleName()
+                    + "), deferred until next resume");
+        } catch (RuntimeException e) {
+            LimeLog.errEvent("transfer.android.receiver_start_failed", "file-transfer", "file receiver service start failed", e, null, null);
+        }
     }
     private NotificationManager notifications() {
         return (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
@@ -72,6 +136,7 @@ public final class FileReceiveService extends Service {
             return true;
         } catch (IllegalStateException | SecurityException unavailable) {
             stopping = true;
+            deferredStart.set(true);
             LimeLog.warning("Could not promote the file receiver to foreground: " + unavailable.getClass().getSimpleName());
             stopSelf();
             return false;
@@ -80,6 +145,7 @@ public final class FileReceiveService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         if (!ensureForeground()) return;
+        activeInstance = this;
         android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager)getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         if (wifi != null) {
             int wifiMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
@@ -470,6 +536,9 @@ public final class FileReceiveService extends Service {
         TransferDeadlineException() { super("Transfer exceeded one hour"); }
     }
     @Override public void onDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
         synchronized (lifecycle) {
             stopping = true;
             main.removeCallbacks(refreshAddress);

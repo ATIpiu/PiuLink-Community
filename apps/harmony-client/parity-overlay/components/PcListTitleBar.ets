@@ -34,7 +34,11 @@ export interface TitleBarConfig {
 @Component
 export struct PcListTitleBar {
   @StorageProp('topSafeHeight') topSafeHeight: number = 56;
-  @Prop config: TitleBarConfig = {
+  // Avoid @Prop deep-cloning callback closures on HarmonyOS 7.0+; reactive counts
+  // are passed as primitive @Prop fields while config holds plain callbacks.
+  @Prop onlineCount: number = 0;
+  @Prop totalCount: number = 0;
+  config: TitleBarConfig = {
     onlineCount: 0,
     totalCount: 0,
     showScanImport: true,
@@ -88,17 +92,17 @@ export struct PcListTitleBar {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-          if (this.config.totalCount > 0) {
+          if ((this.totalCount || this.config?.totalCount || 0) > 0) {
             Row({ space: 5 }) {
               Ellipse()
                 .width(6)
                 .height(6)
                 .fill('#16BB87')
-              Text(`${this.config.onlineCount} 在线`)
+              Text(`${this.onlineCount || this.config?.onlineCount || 0} 在线`)
                 .fontSize(11)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.cLive())
-              Text(`· 共 ${this.config.totalCount} 台`)
+              Text(`· 共 ${this.totalCount || this.config?.totalCount || 0} 台`)
                 .fontSize(11)
                 .fontColor(this.cSub())
             }
@@ -163,7 +167,7 @@ export struct PcListTitleBar {
         })
         .flexShrink(0)
         .onClick(() => {
-          if (this.config.onAddComputer) {
+          if (this.config?.onAddComputer) {
             this.config.onAddComputer();
           } else {
             AppNav.push('AddPcPageV2');
@@ -183,10 +187,12 @@ export struct PcListTitleBar {
         .border({ width: 1, color: this.cLine() })
         .flexShrink(0)
         .onClick(() => {
-          if (this.config.onSettings) {
+          if (this.config?.onSettings) {
             this.config.onSettings();
-          } else if (this.config.onSettingsClick) {
+          } else if (this.config?.onSettingsClick) {
             this.config.onSettingsClick();
+          } else {
+            AppNav.push('SettingsPageV2');
           }
         })
       }

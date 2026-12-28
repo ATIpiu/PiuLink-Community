@@ -1105,7 +1105,7 @@ PerformanceOverlayView performanceOverlayView;
                                 drawTouchPointer();
                                 updatePointerTracking();
                             }
-                            if (pinching) return;
+                            if (pinching || threeFingerPanning) return;
                             if (!caret && requestedAt <= lastLocalViewportMotion) return;
                             viewport.position(0.5f + (x - 0.5f) * captureFractionX,
                                     0.5f + (y - 0.5f) * captureFractionY, caret);
@@ -2375,6 +2375,7 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     synchronized void releaseForwardedKeys() {
+        cancelPendingTouchChordRelease();
         java.util.Map<Short, Byte> releases = forwardedKeys.releaseAll();
         if (conn != null && connected) {
             for (java.util.Map.Entry<Short, Byte> key : releases.entrySet())
@@ -2835,7 +2836,41 @@ PerformanceOverlayView performanceOverlayView;
 
     @Override
     public void handleTextInput(CharSequence text) {
-        if (canSendRemoteText() && text != null) conn.sendUtf8Text(text.toString());
+        if (!canSendRemoteText() || text == null) return;
+        String s = text.toString();
+        if (bottomStickyModifiers != 0 && s.length() == 1) {
+            int mapped = mapAsciiCharToKeyCode(s.charAt(0));
+            if (mapped != KeyEvent.KEYCODE_UNKNOWN) {
+                byte mods = bottomStickyModifiers;
+                clearBottomStickyModifiers();
+                sendTouchChord(mapped, mods);
+                return;
+            }
+        }
+        conn.sendUtf8Text(s);
+    }
+
+    private static int mapAsciiCharToKeyCode(char ch) {
+        if (ch >= 'a' && ch <= 'z') return KeyEvent.KEYCODE_A + (ch - 'a');
+        if (ch >= 'A' && ch <= 'Z') return KeyEvent.KEYCODE_A + (ch - 'A');
+        if (ch >= '0' && ch <= '9') return KeyEvent.KEYCODE_0 + (ch - '0');
+        switch (ch) {
+            case ' ': return KeyEvent.KEYCODE_SPACE;
+            case '\t': return KeyEvent.KEYCODE_TAB;
+            case '\n': case '\r': return KeyEvent.KEYCODE_ENTER;
+            case '-': return KeyEvent.KEYCODE_MINUS;
+            case '=': return KeyEvent.KEYCODE_EQUALS;
+            case '[': return KeyEvent.KEYCODE_LEFT_BRACKET;
+            case ']': return KeyEvent.KEYCODE_RIGHT_BRACKET;
+            case '\\': return KeyEvent.KEYCODE_BACKSLASH;
+            case ';': return KeyEvent.KEYCODE_SEMICOLON;
+            case '\'': return KeyEvent.KEYCODE_APOSTROPHE;
+            case ',': return KeyEvent.KEYCODE_COMMA;
+            case '.': return KeyEvent.KEYCODE_PERIOD;
+            case '/': return KeyEvent.KEYCODE_SLASH;
+            case '`': return KeyEvent.KEYCODE_GRAVE;
+            default: return KeyEvent.KEYCODE_UNKNOWN;
+        }
     }
 
     private TouchContext getTouchContext(int actionIndex)
@@ -3489,14 +3524,55 @@ PerformanceOverlayView performanceOverlayView;
     }
 
 
+    private Runnable pendingTouchChordRelease;
+    private int pendingTouchChordKeyCode = KeyEvent.KEYCODE_UNKNOWN;
+    private byte pendingTouchChordModifiers;
+    private long touchChordSeq;
+
+    private void cancelPendingTouchChordRelease() {
+        if (pendingTouchChordRelease != null && streamView != null) {
+            streamView.removeCallbacks(pendingTouchChordRelease);
+        }
+        pendingTouchChordRelease = null;
+        pendingTouchChordKeyCode = KeyEvent.KEYCODE_UNKNOWN;
+        pendingTouchChordModifiers = 0;
+    }
+
+    private void flushPendingTouchChordRelease() {
+        if (pendingTouchChordKeyCode == KeyEvent.KEYCODE_UNKNOWN) return;
+        int prevKey = pendingTouchChordKeyCode;
+        byte prevMods = pendingTouchChordModifiers;
+        cancelPendingTouchChordRelease();
+        if (conn != null && keyboardTranslator != null) {
+            sendTranslatedShortcutKey(BOTTOM_KEYS, prevKey, KeyboardPacket.KEY_UP);
+            sendShortcutModifiers(BOTTOM_KEYS, prevMods, false);
+        }
+    }
+
     private void sendTouchChord(int keyCode, byte modifiers) {
         if (!canSendRemoteText() || keyboardTranslator == null) return;
+        flushPendingTouchChordRelease();
         short translated = keyboardTranslator.translate(keyCode, -1);
         if (translated == 0 || forwardedKeys.isPressed(translated)) return;
         sendShortcutModifiers(BOTTOM_KEYS, modifiers, true);
-        sendTranslatedShortcutKey(BOTTOM_KEYS, keyCode, KeyboardPacket.KEY_DOWN);
-        sendTranslatedShortcutKey(BOTTOM_KEYS, keyCode, KeyboardPacket.KEY_UP);
-        sendShortcutModifiers(BOTTOM_KEYS, modifiers, false);
+        if (!sendTranslatedShortcutKey(BOTTOM_KEYS, keyCode, KeyboardPacket.KEY_DOWN)) {
+            sendShortcutModifiers(BOTTOM_KEYS, modifiers, false);
+            return;
+        }
+        if (modifiers != 0 && streamView != null) {
+            pendingTouchChordKeyCode = keyCode;
+            pendingTouchChordModifiers = modifiers;
+            final long seq = ++touchChordSeq;
+            Runnable releaseTask = () -> {
+                if (seq != touchChordSeq || isFinishing() || isDestroyed()) return;
+                flushPendingTouchChordRelease();
+            };
+            pendingTouchChordRelease = releaseTask;
+            streamView.postDelayed(releaseTask, 60);
+        } else {
+            sendTranslatedShortcutKey(BOTTOM_KEYS, keyCode, KeyboardPacket.KEY_UP);
+            sendShortcutModifiers(BOTTOM_KEYS, modifiers, false);
+        }
     }
 
     private void setupSoftwareKeyboardTracking() {
@@ -5331,16 +5407,20 @@ PerformanceOverlayView performanceOverlayView;
             pendingPinch = pinching = directTwoFingerScrolling = threeFingerPanning = false;
         }
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            boolean wasViewportGesture = pinching || threeFingerPanning;
             boolean consumed = pinching || directTwoFingerScrolling || threeFingerPanning
                     || (!prefConfig.touchscreenTrackpad && pendingPinch);
             pendingPinch = pinching = directTwoFingerScrolling = threeFingerPanning = false;
+            if (wasViewportGesture) {
+                lastLocalViewportMotion = android.os.SystemClock.uptimeMillis();
+            }
             return consumed;
         }
         // Trackpad mode: 3-finger drag pans the zoomed canvas (leaving 2-finger drag free for scrolling).
         if (prefConfig.touchscreenTrackpad && viewport.isZoomed() && e.getPointerCount() == 3) {
-            float ratio = view == streamView ? viewport.scale : 1f;
-            float offsetX = view == streamView ? viewport.x : view.getX() - streamView.getLeft();
-            float offsetY = view == streamView ? viewport.y : view.getY() - streamView.getTop();
+            float ratio = view == streamView ? streamView.getScaleX() : 1f;
+            float offsetX = view == streamView ? streamView.getTranslationX() : view.getX() - streamView.getLeft();
+            float offsetY = view == streamView ? streamView.getTranslationY() : view.getY() - streamView.getTop();
             float mx3 = (e.getX(0) + e.getX(1) + e.getX(2)) / 3f * ratio + offsetX;
             float my3 = (e.getY(0) + e.getY(1) + e.getY(2)) / 3f * ratio + offsetY;
             if (action == MotionEvent.ACTION_POINTER_DOWN) {
@@ -5349,20 +5429,26 @@ PerformanceOverlayView performanceOverlayView;
                 threeFingerPanning = true;
                 threeFingerMidX = mx3;
                 threeFingerMidY = my3;
+                lastLocalViewportMotion = android.os.SystemClock.uptimeMillis();
                 return true;
             } else if (action == MotionEvent.ACTION_MOVE && threeFingerPanning) {
                 viewport.pan(mx3 - threeFingerMidX, my3 - threeFingerMidY);
                 applyViewport();
+                lastLocalViewportMotion = android.os.SystemClock.uptimeMillis();
                 threeFingerMidX = mx3;
                 threeFingerMidY = my3;
                 return true;
             } else if (action == MotionEvent.ACTION_POINTER_UP && threeFingerPanning) {
                 threeFingerPanning = false;
+                lastLocalViewportMotion = android.os.SystemClock.uptimeMillis();
                 return true;
             }
         }
         if (threeFingerPanning) {
-            if (action == MotionEvent.ACTION_POINTER_UP) threeFingerPanning = false;
+            if (action == MotionEvent.ACTION_POINTER_UP) {
+                threeFingerPanning = false;
+                lastLocalViewportMotion = android.os.SystemClock.uptimeMillis();
+            }
             return true;
         }
         if (action == MotionEvent.ACTION_POINTER_UP && !pinching && prefConfig.touchscreenTrackpad) {
@@ -5380,9 +5466,9 @@ PerformanceOverlayView performanceOverlayView;
             int i1 = upIdx <= 1 ? 2 : 1;
             if (e.getToolType(i0) == MotionEvent.TOOL_TYPE_FINGER &&
                     e.getToolType(i1) == MotionEvent.TOOL_TYPE_FINGER) {
-                float r = view == streamView ? viewport.scale : 1f;
-                float ox = view == streamView ? viewport.x : view.getX() - streamView.getLeft();
-                float oy = view == streamView ? viewport.y : view.getY() - streamView.getTop();
+                float r = view == streamView ? streamView.getScaleX() : 1f;
+                float ox = view == streamView ? streamView.getTranslationX() : view.getX() - streamView.getLeft();
+                float oy = view == streamView ? streamView.getTranslationY() : view.getY() - streamView.getTop();
                 pinchSpan = (float)Math.hypot(e.getX(i1) - e.getX(i0), e.getY(i1) - e.getY(i0)) * r;
                 pinchMidX = (e.getX(i0) + e.getX(i1)) * 0.5f * r + ox;
                 pinchMidY = (e.getY(i0) + e.getY(i1)) * 0.5f * r + oy;
@@ -5398,9 +5484,9 @@ PerformanceOverlayView performanceOverlayView;
             return pinching || directTwoFingerScrolling || (!prefConfig.touchscreenTrackpad && pendingPinch);
         }
 
-        float ratio = view == streamView ? viewport.scale : 1f;
-        float offsetX = view == streamView ? viewport.x : view.getX() - streamView.getLeft();
-        float offsetY = view == streamView ? viewport.y : view.getY() - streamView.getTop();
+        float ratio = view == streamView ? streamView.getScaleX() : 1f;
+        float offsetX = view == streamView ? streamView.getTranslationX() : view.getX() - streamView.getLeft();
+        float offsetY = view == streamView ? streamView.getTranslationY() : view.getY() - streamView.getTop();
         float span = (float)Math.hypot(e.getX(1) - e.getX(0), e.getY(1) - e.getY(0)) * ratio;
         float mx = (e.getX(0) + e.getX(1)) * 0.5f * ratio + offsetX;
         float my = (e.getY(0) + e.getY(1)) * 0.5f * ratio + offsetY;
@@ -5439,6 +5525,13 @@ PerformanceOverlayView performanceOverlayView;
                 if (prefConfig.touchscreenTrackpad) cancelActiveTouches();
                 pendingPinch = false;
                 pinching = true;
+                // Re-anchor at the gesture-recognition point so the initial touch-slop
+                // delta does not jump the focal point on the first active pinch frame.
+                pinchSpan = span;
+                pinchMidX = mx;
+                pinchMidY = my;
+                lastLocalViewportMotion = android.os.SystemClock.uptimeMillis();
+                return true;
             }
             if (directTwoFingerScrolling) {
                 if (conn != null) {
@@ -5454,19 +5547,20 @@ PerformanceOverlayView performanceOverlayView;
                 pinchMidY = my;
                 return true;
             }
-            boolean directPan = !prefConfig.touchscreenTrackpad && !zoomLocked;
+            // Keep the focal point locked under both fingers during pinch-zoom in both
+            // direct-touch and trackpad modes so natural midpoint drift does not shift the view.
+            boolean allowPanWithPinch = !zoomLocked;
             if (pinchSpan > 0 && span > 0) {
-                float anchorX = directPan ? pinchMidX : mx;
-                float anchorY = directPan ? pinchMidY : my;
-                if (directPan) {
-                    viewport.pinchAndPan(span / pinchSpan, anchorX, anchorY, mx - pinchMidX, my - pinchMidY);
+                if (allowPanWithPinch) {
+                    viewport.pinchAndPan(span / pinchSpan, pinchMidX, pinchMidY, mx - pinchMidX, my - pinchMidY);
                 } else {
-                    viewport.pinch(span / pinchSpan, anchorX, anchorY);
+                    viewport.pinch(span / pinchSpan, pinchMidX, pinchMidY);
                 }
-            } else if (directPan && viewport.isZoomed()) {
+            } else if (allowPanWithPinch && viewport.isZoomed()) {
                 viewport.pan(mx - pinchMidX, my - pinchMidY);
             }
             applyViewport();
+            lastLocalViewportMotion = android.os.SystemClock.uptimeMillis();
             pinchSpan = span;
             pinchMidX = mx;
             pinchMidY = my;

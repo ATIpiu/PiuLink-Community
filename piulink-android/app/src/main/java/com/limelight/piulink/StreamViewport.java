@@ -145,8 +145,8 @@ public final class StreamViewport {
             } else {
                 manualX = manualY = 0;
             }
-            pointerX = Float.NaN;
         }
+        pointerX = Float.NaN;
         updateFallback();
     }
 
@@ -170,6 +170,7 @@ public final class StreamViewport {
         float baseY = (keyboard && keepKeyboardZoom) ? y : manualY;
         manualX = boundFree(baseX + dx, width * zoom, left, right);
         manualY = boundFree(baseY + dy, height * zoom, top, bottom);
+        pointerX = Float.NaN;
         updateFallback();
     }
 
@@ -202,6 +203,7 @@ public final class StreamViewport {
             manualX += dx;
             manualY += dy;
         }
+        pointerX = Float.NaN;
         updateFallback();
     }
 

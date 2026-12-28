@@ -495,7 +495,12 @@ struct StreamPage {
   private netSceneLastKey: string = '';
   
   aboutToAppear(): void {
-    const params = AppNav.topParams<StreamPageParams>();
+    let params: StreamPageParams | undefined = undefined;
+    try {
+      params = AppNav.topParams<StreamPageParams>();
+    } catch (err) {
+      Logger.warn('StreamPage', `[StreamPage] 读取页面参数失败: ${err}`);
+    }
     if (params) {
       this.computerId = params.computerId;
       this.appId = params.appId;
@@ -596,7 +601,12 @@ struct StreamPage {
     this.netSceneListener = (scene: SystemNetScene): void => {
       this.handleNetworkScene(scene);
     };
-    NetworkBoostService.getInstance().addSceneListener(this.netSceneListener);
+    try {
+      NetworkBoostService.getInstance().addSceneListener(this.netSceneListener);
+    } catch (err) {
+      Logger.warn('StreamPage', `[StreamPage] NetworkBoost 监听不可用: ${err}`);
+      this.netSceneListener = null;
+    }
     
     // 初始化快捷键管理器
     this.shortcutManager.initialize(this.context);
