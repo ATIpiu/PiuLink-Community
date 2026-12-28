@@ -2,17 +2,17 @@
   "version": 1,
   "items": [
     {
-      "id": "release-0.7.13",
-      "title": "PiuLink v0.7.13 已发布（Linux 锁屏 DRM/KMS 零拷贝直连解锁、一行远程协助脚本、多端直连邀请与 iOS 同步更新）",
-      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.7.13：Linux 锁屏或登录界面自动切换为零拷贝 DRM/KMS + VA-API 硬件采集，配合 /dev/uinput 绝对光标与键盘注入可直接操作锁屏并不断流进入桌面；官网上线 Linux 远程诊断助手一行命令脚本 assist.sh；三端同步完善直连邀请、设备访问权限管理与界面交互；iOS 同步补发 0.7.13。HarmonyOS 与 macOS x64 本次小版本暂未重新构建。",
+      "id": "release-0.8.0",
+      "title": "PiuLink v0.8.0 已发布（九位远控码直连、全六端记住密码与保留信任、F1–F12 热键抢占与移动网加固）",
+      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.0：全六端支持九位远控码一步直连与双密码体系；新增全六端「记住密码」功能（Windows DPAPI / Android Keystore / iOS Keychain / macOS & Linux 私有存储 / HarmonyOS 安全存储），密码失效自动清理防循环，同时完整保留被控端「永久信任设备」管理；Windows 控制端系统键钩子新增 F1–F12 全局热键抢占，并修复移动网回环 MTU 拆片与多项跨端稳定性问题。HarmonyOS 与 macOS x64 源码已同步至 0.8.0，本次暂未重打二进制。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.7.13 Released: Linux KMS Lock-Screen Control, assist.sh & iOS Updated",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.7.13: Linux automatically falls back to zero-copy DRM/KMS + VA-API capture on lock screen / gdm-greeter with /dev/uinput absolute pointer and keyboard support so you can unlock seamlessly without disconnecting; adds one-line Linux remote assist launcher assist.sh; refines direct-invite, device access authority, and Matte UI across desktop platforms; iOS updated to 0.7.13. HarmonyOS and macOS x64 are not rebuilt in this minor release."
+          "title": "PiuLink v0.8.0 Released: 9-Digit Remote Code, Remember Password Across All 6 Platforms & F1–F12 Hotkey Capture",
+          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.0: introduces 9-digit remote code one-step connect with temp/permanent password auth; adds Remember Password across all 6 platforms (Windows DPAPI, Android Keystore AES-GCM, iOS Keychain, macOS/Linux 0600 store, HarmonyOS secure store) with automatic invalidation on rejection while preserving host-side Trusted Devices; adds F1–F12 global hotkey capture in Windows system-key hook; fixes loopback tunnel MTU packet splitting on cellular networks and multiple cross-platform stability issues. HarmonyOS and macOS x64 source are synced to 0.8.0 without new binaries in this release."
         },
         "zh-TW": {
-          "title": "PiuLink v0.7.13 已發布（Linux 鎖屏 DRM/KMS 零拷貝直連解鎖、一行遠端協助腳本、多端直連邀請與 iOS 同步更新）",
-          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.7.13：Linux 鎖屏或登入介面自動切換為零拷貝 DRM/KMS + VA-API 硬體擷取，配合 /dev/uinput 絕對游標與鍵盤注入可直接操作鎖屏並不斷流進入桌面；官網上線 Linux 遠端診斷助手一行指令腳本 assist.sh；三端同步完善直連邀請、裝置存取權限管理與介面互動；iOS 同步補發 0.7.13。HarmonyOS 與 macOS x64 本次小版本暫未重新建置。"
+          "title": "PiuLink v0.8.0 已發布（九位遠控碼直連、全六端記住密碼與保留信任、F1–F12 熱鍵搶佔與行動網路加固）",
+          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.8.0：全六端支援九位遠控碼一步直連與雙密碼體系；新增全六端「記住密碼」功能（Windows DPAPI / Android Keystore / iOS Keychain / macOS & Linux 私有儲存 / HarmonyOS 安全儲存），密碼失效自動清理防循環，同時完整保留被控端「永久信任裝置」管理；Windows 控制端系統鍵鉤子新增 F1–F12 全域熱鍵搶佔，並修復行動網路回環 MTU 拆片與多項跨端穩定性問題。HarmonyOS 與 macOS x64 原始碼已同步至 0.8.0，本次暫未重打二進位檔。"
         }
       }
     }
