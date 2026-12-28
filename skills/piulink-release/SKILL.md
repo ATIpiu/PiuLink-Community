@@ -201,7 +201,25 @@ gh release create vX.Y.Z @files -R ATIpiu/PiuLink-Community --target main --titl
      ssh atipiu-home-lan 'sudo dpkg -i /tmp/PiuLink-vX.Y.Z-linux-amd64.deb && systemctl --user restart piulink-host.service'
      ```
    - 核对已安装 deb 包版本（`dpkg-query -W -f='${Version}\n' piulink-suite`）、可执行文件版本及 `piulink-host.service` 运行态均为 `X.Y.Z`。
-5. **iOS / HarmonyOS（当期已发版且设备或模拟器已接入时）**：
-   - 同样直接取用 `unified-vX.Y.Z/` 中的同源 `.ipa` / `.hap` 执行覆盖安装，并核验应用版本与启动状态。
-6. **签收核验**：
-   - 确认所有已接入端的运行态版本号与本次 Release 标签 `vX.Y.Z`、包内校验和（`SHA256SUMS.txt`）完全一致，并在发布结论中逐端列明实际安装的包名、版本号与运行状态。
+5. **iOS（本机 M4 Mac mini iOS 模拟器必验）**：
+   - 每次包含 iOS 发版时，除产出同源无签名 `PiuLink-vX.Y.Z-ios-arm64-unsigned.ipa` 外，**必须**使用同源准备好的 Xcode 工程（`~/piulink-build/out-ios/iphone/Moonlight.xcodeproj`）编译 `iphonesimulator` 版本并在 M4 Mac mini 的 iOS 模拟器（如已启动的 `iPhone 16 Pro`）上实际安装、冷启动、核验运行态版本号与截图确认主界面正常渲染、无闪退：
+     ```bash
+     ssh mac 'set -e
+     SIM_UDID=$(xcrun simctl list devices available | grep -m1 "iPhone" | sed -E "s/.*\(([0-9A-F-]+)\).*/\1/")
+     xcrun simctl boot "$SIM_UDID" 2>/dev/null || true
+     cd ~/piulink-build/out-ios/iphone
+     xcodebuild -project Moonlight.xcodeproj -scheme Moonlight -configuration Release -sdk iphonesimulator -destination "id=$SIM_UDID" -derivedDataPath ~/piulink-build/out-ios/sim-derived CODE_SIGNING_ALLOWED=NO build
+     APP_PATH="$HOME/piulink-build/out-ios/sim-derived/Build/Products/Release-iphonesimulator/Moonlight.app"
+     BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw "$APP_PATH/Info.plist")
+     plutil -extract CFBundleShortVersionString raw "$APP_PATH/Info.plist"
+     xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" 2>/dev/null || true
+     xcrun simctl install "$SIM_UDID" "$APP_PATH"
+     xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
+     sleep 4
+     xcrun simctl io "$SIM_UDID" screenshot /tmp/ios-sim-verify.png'
+     ```
+   - 拉回 `/tmp/ios-sim-verify.png` 目视确认主界面、九位远控码/记住密码等核心交互区域渲染正常且进程存活（`launchctl list` 存在 `labs.atipiu.piulink.ios`），方可视为 iOS 验收通过。
+6. **HarmonyOS（当期已发版且设备或模拟器已接入时）**：
+   - 同样直接取用 `unified-vX.Y.Z/` 中的同源 `.hap` 执行覆盖安装，并核验应用版本与启动状态。
+7. **签收核验**：
+   - 确认所有已接入端（含 iOS 模拟器）的运行态版本号与本次 Release 标签 `vX.Y.Z`、包内校验和（`SHA256SUMS.txt`）完全一致，并在发布结论中逐端列明实际安装的包名、版本号与运行状态。
