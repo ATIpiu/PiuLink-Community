@@ -580,7 +580,8 @@ fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
                 state.completed_seq = state.completed_seq.max(seq);
                 shared.done.notify_all();
             }
-            Err(_) => {
+            Err(err) => {
+                eprintln!("PiuLink D3D11 present error: {err}");
                 shared.failed.store(true, Ordering::Release);
                 state = shared.lock_state();
                 state.completed_seq = state.completed_seq.max(seq);

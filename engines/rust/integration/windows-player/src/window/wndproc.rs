@@ -82,11 +82,9 @@ unsafe fn wndproc_inner(
         WM_NCCALCSIZE => return 0,
         WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => return 0,
         WM_NCPAINT => {
-            if Chrome::dwm_composition_enabled() {
-                let res = DefWindowProcW(window, message, wparam, lparam);
-                invalidate_title_bar(state, window);
-                return res;
-            }
+            // WM_NCCALCSIZE returns 0 (entire window is client area), so DefWindowProcW
+            // must not paint a native non-client frame/caption over our 44px custom bar.
+            invalidate_title_bar(state, window);
             return 0;
         }
         // Keep activation and the native window manager while the client paints the entire frame.

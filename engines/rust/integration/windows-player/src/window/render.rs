@@ -288,6 +288,10 @@ impl State {
             .as_ref()
             .filter(|_| frameless && self.show_toolbar.get())
             .map(|skin| skin.fullscreen_panel(viewport));
+        let restore_handle = chrome
+            .as_ref()
+            .filter(|_| frameless && !self.show_toolbar.get())
+            .map(|skin| skin.fullscreen_restore_handle(viewport));
         let hud_mode = self.controls.hud_mode_value();
         let stats_panel = hud_mode
             .is_visible()
@@ -342,7 +346,7 @@ impl State {
                 .and_then(|_| chrome.as_ref()?.toast_panel(viewport))
         }).flatten();
         let overlays = [
-            toolbar,
+            toolbar.or(restore_handle),
             None,
             mic_panel,
             drop_hover_panel.or(guide_panel).or(toast_panel),
@@ -384,6 +388,10 @@ impl State {
             .as_ref()
             .filter(|_| frameless && self.show_toolbar.get())
             .map(|skin| skin.fullscreen_panel(viewport));
+        let restore_handle = chrome
+            .as_ref()
+            .filter(|_| frameless && !self.show_toolbar.get())
+            .map(|skin| skin.fullscreen_restore_handle(viewport));
         let stats = self
             .controls
             .hud_visible()
@@ -456,7 +464,7 @@ impl State {
             None
         };
         let overlays = [
-            toolbar,
+            toolbar.or(restore_handle),
             if hud_rendered {
                 None
             } else {
@@ -545,6 +553,12 @@ impl State {
                         viewport,
                         self.hovered.get(),
                         borderless_window,
+                    );
+                } else if restore_handle.is_some() {
+                    skin.paint_fullscreen_restore_handle(
+                        dc,
+                        viewport,
+                        self.hovered.get() == crate::chrome::Button::ShowToolbar,
                     );
                 }
                 if !hud_rendered {

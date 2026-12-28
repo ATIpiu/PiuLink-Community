@@ -65,6 +65,7 @@ impl State {
                 | b'V'
                 | b'P'
                 | b'W'
+                | b'T'
                 | b'1'..=b'9'
         ) {
             return false;
@@ -87,6 +88,13 @@ impl State {
                     self.toggle_compact(window);
                 }
                 b'W' => self.toggle_view_only(window),
+                b'T' => {
+                    if self.is_frameless() {
+                        self.show_toolbar.set(!self.show_toolbar.get());
+                    } else {
+                        self.open_menu(window);
+                    }
+                }
                 b'S' => {
                     self.controls.cycle_hud_mode();
                 }

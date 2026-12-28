@@ -767,7 +767,14 @@ impl Dialog {
                 );
                 self.status("");
             }
-            Ok(Work::Uploaded(receipt)) => self.status(&format!("诊断已提交。报告编号 {receipt}")),
+            Ok(Work::Uploaded(receipt)) => {
+                let copied = crate::clipboard::write_local_text(self.hwnd, &receipt);
+                self.status(&if copied {
+                    format!("诊断已提交，已复制报告编号：{receipt}")
+                } else {
+                    format!("诊断已提交。报告编号 {receipt}")
+                });
+            }
             Ok(Work::Routes(result)) => self.routes_complete(result),
             Ok(Work::AuthorizedDevices(devices, outcome)) => {
                 self.authorized_complete(devices, outcome)

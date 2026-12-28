@@ -51,6 +51,7 @@ pub enum Button {
     Leave,
     Controls,
     ExitFullscreen,
+    ShowToolbar,
     DismissGuide,
     DisplayTab(i32),
     MoreDisplays,
@@ -297,6 +298,9 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
             }
         }
         let viewport = self.viewport(area, fullscreen);
+        if fullscreen && !loading && !show_toolbar && inside(self.fullscreen_restore_handle(viewport), x, y) {
+            return Button::ShowToolbar;
+        }
         let fs_layout =
             (fullscreen && !loading && show_toolbar).then(|| self.fullscreen_layout(viewport, screens, pending));
         let toolbar = fs_layout.as_ref().map(|layout| layout.panel);
@@ -1009,18 +1013,38 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
         }
     }
 
+    pub fn fullscreen_restore_handle(&self, area: RECT) -> RECT {
+        let width = self.s(56).min((area.right - area.left - self.s(16)).max(self.s(28)));
+        let height = self.s(6).max(4);
+        rect((area.left + area.right - width) / 2, self.s(2), width, height)
+    }
+
+    pub unsafe fn paint_fullscreen_restore_handle(&self, dc: HDC, area: RECT, hovered: bool) {
+        let handle = self.fullscreen_restore_handle(area);
+        let pill = (handle.bottom - handle.top).max(2);
+        let fill_color = if hovered { CARD_ACTIVE } else { CARD };
+        let rim = if hovered { GLACIER } else { BORDER };
+        rounded(dc, handle, pill, fill_color, Some(rim));
+    }
+
     pub fn fullscreen_hover(&self, area: RECT, (x, y): (i32, i32), shown: bool) -> bool {
         let panel = self.fullscreen_panel(area);
-        let bottom = if shown {
-            panel.bottom + self.s(8)
+        let (left, right, bottom) = if shown {
+            (panel.left, panel.right, panel.bottom + self.s(8))
         } else {
-            self.s(12)
+            let pad = self.s(24);
+            (
+                (panel.left - pad).max(area.left),
+                (panel.right + pad).min(area.right),
+                self.s(16),
+            )
         };
         inside(
             RECT {
+                left,
                 top: 0,
+                right,
                 bottom,
-                ..panel
             },
             x,
             y,
@@ -2629,6 +2653,29 @@ mod tests {
             DeleteObject(dib);
             DeleteDC(mem_dc);
         }
+    }
+
+    #[test]
+    fn fullscreen_restore_handle_hits_show_toolbar_and_hover_reveals_controls() {
+        let chrome = Chrome {
+            dpi: 96,
+            title: null_mut(),
+            body: null_mut(),
+            heading: null_mut(),
+            waiting: loading::Palette::new(true),
+            host_name: None,
+        };
+        let area = rect(0, 0, 1920, 1080);
+        let handle = chrome.fullscreen_restore_handle(area);
+        let cx = (handle.left + handle.right) / 2;
+        let cy = (handle.top + handle.bottom) / 2;
+        assert_eq!(
+            chrome.button_with_displays(area, (cx, cy), true, false, false, false, &[], None),
+            Button::ShowToolbar
+        );
+        assert!(chrome.fullscreen_hover(area, (cx, cy), false));
+        assert!(chrome.fullscreen_hover(area, (cx, 15), false));
+        assert!(!chrome.fullscreen_hover(area, (cx, 40), false));
     }
 
     #[test]

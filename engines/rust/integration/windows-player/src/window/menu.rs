@@ -101,6 +101,10 @@ impl State {
                     self.toggle_borderless_window(window);
                 }
             }
+            Button::ShowToolbar => {
+                self.show_toolbar.set(true);
+                InvalidateRect(window, null(), 0);
+            }
             Button::DismissGuide => {
                 self.dismiss_guide(window);
             }

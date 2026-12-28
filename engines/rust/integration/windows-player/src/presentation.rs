@@ -34,7 +34,7 @@ pub(crate) fn frame_latency_timeout_ms_for_fps(fps: u16) -> u32 {
 }
 
 fn format_dxgi_present_result(hr: HRESULT, blit_duration: Duration) -> Result<PresentOutcome> {
-    if hr == DXGI_STATUS_OCCLUDED_HR {
+    if hr == DXGI_STATUS_OCCLUDED_HR || hr == DXGI_ERROR_WAS_STILL_DRAWING {
         Ok(PresentOutcome::Skipped)
     } else {
         hr.ok()?;
@@ -1672,6 +1672,24 @@ mod tests {
             format_dxgi_present_result(HRESULT(0), Duration::from_millis(2)).unwrap(),
             PresentOutcome::Presented(Duration::from_millis(2))
         );
+    }
+
+    #[test]
+    fn format_dxgi_present_result_skips_occluded_and_was_still_drawing() {
+        assert_eq!(
+            format_dxgi_present_result(DXGI_STATUS_OCCLUDED_HR, Duration::from_millis(2)).unwrap(),
+            PresentOutcome::Skipped
+        );
+        assert_eq!(
+            format_dxgi_present_result(DXGI_ERROR_WAS_STILL_DRAWING, Duration::from_millis(2))
+                .unwrap(),
+            PresentOutcome::Skipped
+        );
+        assert_eq!(
+            format_dxgi_present_result(HRESULT(0), Duration::from_millis(3)).unwrap(),
+            PresentOutcome::Presented(Duration::from_millis(3))
+        );
+        assert!(format_dxgi_present_result(DXGI_ERROR_DEVICE_REMOVED, Duration::ZERO).is_err());
     }
 
     #[test]

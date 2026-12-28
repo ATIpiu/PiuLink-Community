@@ -664,7 +664,10 @@ pub(super) fn start_stream_inner(
                 });
             }
         }
-        settings::record_event(if result.is_err() { "app.error" } else { "app.event" });
+        match &result {
+            Err(err) => settings::record_event_detail("app.error", err),
+            Ok(_) => settings::record_event("app.event"),
+        }
         let _ = tx.send(UiEvent::StreamFinished { serial, result });
     });
 }

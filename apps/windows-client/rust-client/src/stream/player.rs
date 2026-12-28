@@ -406,7 +406,7 @@ impl Session {
                 break;
             }
         }
-        guard.lines.back().cloned()
+        summarize_stderr_lines(&guard.lines)
     }
 
     pub fn poll(&mut self) -> Result<Option<ExitStatus>, String> {
@@ -428,10 +428,12 @@ impl Session {
             }
         }
         if let Some(status) = status {
-            return status
-                .success()
-                .then_some(())
-                .ok_or_else(|| format!("播放器退出异常（{status}）。"));
+            return status.success().then_some(()).ok_or_else(|| {
+                match self.last_error() {
+                    Some(err) => format!("播放器退出异常（{status}：{err}）。"),
+                    None => format!("播放器退出异常（{status}）。"),
+                }
+            });
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -477,9 +479,56 @@ fn startup_notice(message: &[u8]) -> Result<StartupEvent, String> {
     }
 }
 
+fn summarize_stderr_lines(lines: &VecDeque<String>) -> Option<String> {
+    let mut end = lines.len();
+    while end > 0 {
+        let line = lines[end - 1].trim();
+        if line.is_empty() || line.starts_with("note: run with `RUST_BACKTRACE=") {
+            end -= 1;
+            continue;
+        }
+        break;
+    }
+    if end == 0 {
+        return lines.back().cloned();
+    }
+    let last = lines[end - 1].trim();
+    if end >= 2 {
+        let prev = lines[end - 2].trim();
+        if prev.contains("panicked at ") {
+            return Some(format!("{prev} | {last}"));
+        }
+    }
+    Some(last.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summarize_stderr_lines_preserves_panic_location_and_skips_backtrace_note() {
+        let mut lines = VecDeque::new();
+        lines.push_back("thread 'main' panicked at src/window/mod.rs:42:13:".to_string());
+        lines.push_back("swapchain creation failed".to_string());
+        lines.push_back(
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+                .to_string(),
+        );
+        assert_eq!(
+            summarize_stderr_lines(&lines).as_deref(),
+            Some("thread 'main' panicked at src/window/mod.rs:42:13: | swapchain creation failed")
+        );
+
+        let mut simple = VecDeque::new();
+        simple.push_back("PiuLink player: D3D11 device lost".to_string());
+        assert_eq!(
+            summarize_stderr_lines(&simple).as_deref(),
+            Some("PiuLink player: D3D11 device lost")
+        );
+
+        assert_eq!(summarize_stderr_lines(&VecDeque::new()), None);
+    }
 
     #[test]
     fn startup_requires_an_explicit_playing_first_frame_on_protocol_v1() {

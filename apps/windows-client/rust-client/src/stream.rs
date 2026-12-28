@@ -1069,7 +1069,9 @@ fn control(
                                 cleanup_staged_drop_paths(&paths);
                             });
                         } else if !paths.is_empty() {
-                            prompts.notify_toast("远端文件传输端口尚未就绪，暂无法拖入发送");
+                            let notice = "远端文件传输端口尚未就绪，暂无法拖入发送";
+                            let _ = send_toast_notice(&mut pipe, notice, cancel);
+                            prompts.notify_toast(notice);
                             cleanup_staged_drop_paths(&paths);
                         }
                     }
@@ -1181,6 +1183,21 @@ fn send_microphone_status(
             "command": "microphoneStatus",
             "microphoneState": state,
             "microphoneDetail": detail,
+        }),
+        cancel,
+    )
+}
+
+fn send_toast_notice(
+    pipe: &mut EnginePipe,
+    message: &str,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    pipe.send(
+        &json!({
+            "protocolVersion": 1,
+            "command": "toastNotice",
+            "toastMessage": message,
         }),
         cancel,
     )

@@ -371,11 +371,10 @@ impl Window {
                     }
                 },
             );
-            settings::record_event(if result.is_err() {
-                "app.error"
-            } else {
-                "app.event"
-            });
+            match &result {
+                Err(err) => settings::record_event_detail("app.error", err),
+                Ok(_) => settings::record_event("app.event"),
+            }
             let _ = sender.send(WorkerMessage::Completed(result));
             PostMessageW(window as HWND, COMPLETE, 0, 0);
         });
