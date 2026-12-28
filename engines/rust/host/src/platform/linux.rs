@@ -564,6 +564,45 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+fn is_root_owned_not_writable(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    meta.uid() == 0 && (meta.mode() & 0o022) == 0
+}
+
+fn resolve_trusted_system_ffmpeg() -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    for candidate in ["/usr/bin/ffmpeg", "/bin/ffmpeg"] {
+        let Ok(canon) = fs::canonicalize(candidate) else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&canon) else {
+            continue;
+        };
+        if !meta.is_file() || (meta.mode() & 0o111) == 0 {
+            continue;
+        }
+        let mut all_trusted = true;
+        let mut cur: Option<&Path> = Some(canon.as_path());
+        while let Some(p) = cur {
+            if !is_root_owned_not_writable(p) {
+                all_trusted = false;
+                break;
+            }
+            cur = p.parent();
+        }
+        if all_trusted {
+            return Some(canon.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 fn resolve_media_helper() -> String {
     if let Ok(explicit) = env::var("PIULINK_FFMPEG") {
         let trimmed = explicit.trim();
@@ -3479,8 +3518,22 @@ fn spawn_kmsgrab_annexb(
         detect_ffmpeg_hw_encoder(Path::new(ffmpeg), codec)
     })
     .ok()?;
+    let trusted_ffmpeg = resolve_trusted_system_ffmpeg()?;
+    if Path::new(ffmpeg) != Path::new(&trusted_ffmpeg) {
+        return None;
+    }
+    let safe_vaapi_driver = env::var("LIBVA_DRIVER_NAME")
+        .ok()
+        .filter(|v| !v.is_empty() && v.len() <= 32 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
     let fps = req.fps.max(1);
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = Command::new(&trusted_ffmpeg);
+    // Ambient capabilities across execve do NOT set AT_SECURE in ld.so(8); clear inherited
+    // environment so LD_PRELOAD / LD_LIBRARY_PATH / LIBVA_DRIVERS_PATH cannot be injected.
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+    if let Some(drv) = safe_vaapi_driver {
+        cmd.env("LIBVA_DRIVER_NAME", drv);
+    }
     cmd.args([
         "-loglevel",
         "error",
@@ -3614,10 +3667,13 @@ impl HostPlatformBackend for LinuxHostBackend {
         let use_pipewire = capture_source.eq_ignore_ascii_case("pipewire");
 
         if force_kmsgrab {
-            let ffmpeg = explicit_ffmpeg.clone().unwrap_or_else(resolve_media_helper);
-            if let Some(child) = spawn_kmsgrab_annexb(req, &ffmpeg, &preferred_enc) {
-                eprintln!("[piulink-linux] 已启用 DRM/KMS 硬件采集（kmsgrab）");
-                return Ok(child);
+            if let Some(trusted_ffmpeg) = resolve_trusted_system_ffmpeg() {
+                if let Some(child) = spawn_kmsgrab_annexb(req, &trusted_ffmpeg, &preferred_enc) {
+                    eprintln!("[piulink-linux] 已启用 DRM/KMS 硬件采集（kmsgrab）");
+                    return Ok(child);
+                }
+            } else {
+                eprintln!("[piulink-linux] 拒绝启用 kmsgrab：未找到受 root 保护的系统 /usr/bin/ffmpeg");
             }
         }
         let use_testsrc = capture_source.eq_ignore_ascii_case("testsrc")

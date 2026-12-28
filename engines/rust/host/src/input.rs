@@ -1520,6 +1520,7 @@ impl SessionInput {
                 {
                     let _ = crate::secure_input_client::send_sas();
                 }
+                #[cfg(windows)]
                 if !k.release
                     && k.code == 0x4C
                     && ((k.modifiers & 0x08) != 0 || self.keys.is_meta_held())
@@ -1532,14 +1533,16 @@ impl SessionInput {
                         let _ = send_keyboard_with(stroke, inject_fn);
                     }
                     self.keys.clear_held();
-                    #[cfg(windows)]
                     {
                         #[link(name = "user32")]
                         extern "system" {
                             fn LockWorkStation() -> i32;
                         }
-                        unsafe {
-                            let _ = LockWorkStation();
+                        let ok = unsafe { LockWorkStation() };
+                        if ok == 0 {
+                            eprintln!(
+                                "[piulink-host] LockWorkStation returned 0 (likely running in non-interactive Session 0)"
+                            );
                         }
                     }
                     return Ok(());

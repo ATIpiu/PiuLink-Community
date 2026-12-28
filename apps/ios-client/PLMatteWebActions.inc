@@ -3,6 +3,83 @@
 
 static const void *kPLMatteSettingsScopeAssocKey = &kPLMatteSettingsScopeAssocKey;
 
+static NSString *PLNormalizeInviteLocalHint(NSString *rawHint) {
+    if (![rawHint isKindOfClass:NSString.class]) return nil;
+    NSString *h = [rawHint stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!h.length || [h rangeOfString:@"%"].location != NSNotFound) return nil;
+
+    NSString *hostPart = nil;
+    NSInteger port = 0;
+    BOOL hasPort = NO;
+
+    if ([h hasPrefix:@"["]) {
+        NSRange closeBracket = [h rangeOfString:@"]"];
+        if (closeBracket.location == NSNotFound || closeBracket.location <= 1) return nil;
+        hostPart = [h substringWithRange:NSMakeRange(1, closeBracket.location - 1)];
+        NSString *rest = [h substringFromIndex:closeBracket.location + 1];
+        if (rest.length > 0) {
+            if (![rest hasPrefix:@":"] || rest.length <= 1) return nil;
+            NSString *portStr = [rest substringFromIndex:1];
+            for (NSUInteger i = 0; i < portStr.length; i++) {
+                unichar c = [portStr characterAtIndex:i];
+                if (c < '0' || c > '9') return nil;
+            }
+            port = portStr.integerValue;
+            if (port < 1024 || port > 65514) return nil;
+            hasPort = YES;
+        }
+    } else {
+        NSArray<NSString *> *parts = [h componentsSeparatedByString:@":"];
+        if (parts.count == 1) {
+            hostPart = h;
+        } else if (parts.count == 2) {
+            hostPart = parts[0];
+            NSString *portStr = parts[1];
+            if (!hostPart.length || !portStr.length) return nil;
+            for (NSUInteger i = 0; i < portStr.length; i++) {
+                unichar c = [portStr characterAtIndex:i];
+                if (c < '0' || c > '9') return nil;
+            }
+            port = portStr.integerValue;
+            if (port < 1024 || port > 65514) return nil;
+            hasPort = YES;
+        } else {
+            hostPart = h;
+        }
+    }
+
+    const char *cstr = hostPart.UTF8String;
+    if (!cstr) return nil;
+
+    struct in_addr addr4;
+    if (inet_pton(AF_INET, cstr, &addr4) == 1) {
+        uint32_t ip = ntohl(addr4.s_addr);
+        uint8_t o0 = (uint8_t)((ip >> 24) & 0xFF);
+        uint8_t o1 = (uint8_t)((ip >> 16) & 0xFF);
+        BOOL isPrivateOrCgnat = (o0 == 10) ||
+                                (o0 == 172 && o1 >= 16 && o1 <= 31) ||
+                                (o0 == 192 && o1 == 168) ||
+                                (o0 == 100 && o1 >= 64 && o1 <= 127);
+        if (!isPrivateOrCgnat) return nil;
+        return [NSString stringWithFormat:@"%s:%ld", cstr, (long)(hasPort ? port : 48989)];
+    }
+
+    struct in6_addr addr6;
+    if (inet_pton(AF_INET6, cstr, &addr6) == 1) {
+        BOOL isV4Mapped = (addr6.s6_addr[0] == 0 && addr6.s6_addr[1] == 0 &&
+                           addr6.s6_addr[2] == 0 && addr6.s6_addr[3] == 0 &&
+                           addr6.s6_addr[4] == 0 && addr6.s6_addr[5] == 0 &&
+                           addr6.s6_addr[6] == 0 && addr6.s6_addr[7] == 0 &&
+                           addr6.s6_addr[8] == 0 && addr6.s6_addr[9] == 0 &&
+                           addr6.s6_addr[10] == 0xFF && addr6.s6_addr[11] == 0xFF);
+        BOOL isUniqueLocal = !isV4Mapped && ((addr6.s6_addr[0] & 0xFE) == 0xFC);
+        if (!isUniqueLocal) return nil;
+        return [NSString stringWithFormat:@"[%s]:%ld", cstr, (long)(hasPort ? port : 48989)];
+    }
+
+    return nil;
+}
+
 static inline BOOL PLIsHex64(NSString *value) {
     if (![value isKindOfClass:NSString.class] || value.length != 64) return NO;
     static NSCharacterSet *nonHex = nil;
@@ -1157,20 +1234,15 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
                         NSString *lanHints = [json[@"lanHints"] isKindOfClass:NSString.class] ? [json[@"lanHints"] trim] : @"";
                         if (PLIsHex64(room) && [[NSUUID alloc] initWithUUIDString:hostId] != nil && PLIsHex64(hostKey)) {
                             NSMutableArray<NSString *> *normHints = [NSMutableArray array];
+                            NSUInteger totalHintLen = 0;
                             if (lanHints.length) {
                                 for (NSString *rawHint in [lanHints componentsSeparatedByString:@"~"]) {
-                                    NSString *h = [rawHint trim];
-                                    if (!h.length) continue;
-                                    if ([h rangeOfString:@":"].location == NSNotFound) {
-                                        [normHints addObject:[h stringByAppendingString:@":48989"]];
-                                    } else {
-                                        NSString *low = h.lowercaseString;
-                                        if ([low hasPrefix:@"["] || [low hasPrefix:@"fc"] || [low hasPrefix:@"fd"] || [low hasPrefix:@"fe80:"]) {
-                                            [normHints addObject:h];
-                                        } else if ([h componentsSeparatedByString:@":"].count == 2) {
-                                            [normHints addObject:h];
-                                        }
-                                    }
+                                    NSString *validHint = PLNormalizeInviteLocalHint(rawHint);
+                                    if (!validHint.length) continue;
+                                    NSUInteger addedLen = validHint.length + (normHints.count > 0 ? 1 : 0);
+                                    if (totalHintLen + addedLen > 192) break;
+                                    [normHints addObject:validHint];
+                                    totalHintLen += addedLen;
                                     if (normHints.count >= 4) break;
                                 }
                             }

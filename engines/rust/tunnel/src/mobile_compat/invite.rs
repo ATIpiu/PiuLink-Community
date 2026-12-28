@@ -900,9 +900,9 @@ pub fn start_invite(
 
     TunnelSession::start(cfg, None).map_err(|err| {
         if !details.host_key.is_empty() && peer.public_direct.as_deref() == Some("enabled") {
-            format!("主机报告公网入口已开启，但本次 P2P 打洞未成功（{err}）。请尝试切换网络，并检查当前网络是否允许 UDP")
+            format!("主机报告公网入口已开启，但本次 P2P 打洞未成功（{err}）。请尝试切换网络，并检查当前网络是否允许 UDP。如果愿意给个机会的话，请先升级到最新版本；若问题仍然存在，欢迎加 QQ 群 1132220579 @群主定向微调。")
         } else {
-            format!("本次 P2P 打洞未成功（{err}），暂时无法确认主机公网入口状态。请在被控电脑检查「允许公网直连」")
+            format!("本次 P2P 打洞未成功（{err}），暂时无法确认主机公网入口状态。请在被控电脑检查「允许公网直连」。如果愿意给个机会的话，请先升级到最新版本；若问题仍然存在，欢迎加 QQ 群 1132220579 @群主定向微调。")
         }
     })
 }

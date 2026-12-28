@@ -1353,6 +1353,9 @@ fn dispatch_api(
                         {
                             return Ok(serde_json::to_value(res)?);
                         }
+                        if res.status == "RateLimited" {
+                            return Ok(serde_json::to_value(res)?);
+                        }
                         if res.status == "PasswordRejected" || res.status == "InvalidPassword" {
                             crate::remembered_passwords::remove_password(pwd_store_dir, uuid);
                         }

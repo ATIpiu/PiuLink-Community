@@ -732,6 +732,7 @@ pub(super) fn spawn_connect_by_remote_code(
         s.progress = 0.22;
         s.error.clear();
         s.hero_auto_connect_after_save = true;
+        s.hero_pending_target = None;
         let pw_trimmed = password_input.trim();
         s.hero_pending_password = if pw_trimmed.is_empty() {
             None

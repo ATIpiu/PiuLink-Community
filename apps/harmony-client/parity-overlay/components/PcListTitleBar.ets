@@ -92,17 +92,17 @@ export struct PcListTitleBar {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-          if ((this.totalCount || this.config?.totalCount || 0) > 0) {
+          if ((this.totalCount ?? this.config?.totalCount ?? 0) > 0) {
             Row({ space: 5 }) {
               Ellipse()
                 .width(6)
                 .height(6)
                 .fill('#16BB87')
-              Text(`${this.onlineCount || this.config?.onlineCount || 0} 在线`)
+              Text(`${this.onlineCount ?? this.config?.onlineCount ?? 0} 在线`)
                 .fontSize(11)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.cLive())
-              Text(`· 共 ${this.totalCount || this.config?.totalCount || 0} 台`)
+              Text(`· 共 ${this.totalCount ?? this.config?.totalCount ?? 0} 台`)
                 .fontSize(11)
                 .fontColor(this.cSub())
             }

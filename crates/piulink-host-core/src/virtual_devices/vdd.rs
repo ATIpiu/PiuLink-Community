@@ -1015,22 +1015,78 @@ pub(super) fn vdd_release_download_urls(want_arm64: bool) -> Vec<String> {
 const MAX_VDD_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) fn download_vdd_archive_to_file(url: &str, dest_path: &Path) -> Result<u64> {
+    download_vdd_archive_to_file_checked(url, dest_path, is_allowed_vdd_download_url)
+}
+
+pub(super) fn download_vdd_archive_to_file_checked(
+    url: &str,
+    dest_path: &Path,
+    allow_url: impl Fn(&str) -> bool,
+) -> Result<u64> {
     use std::io::Read;
+
+    if !allow_url(url) {
+        bail!("拒绝非官方允许的 VDD 下载地址: {url}");
+    }
 
     let cfg = ureq::Agent::config_builder()
         .timeout_connect(Some(std::time::Duration::from_secs(15)))
         .timeout_global(Some(std::time::Duration::from_secs(60)))
-        .max_redirects(10)
+        .max_redirects(0)
         .http_status_as_error(false)
         .build();
     let agent = ureq::Agent::new_with_config(cfg);
     let user_agent = format!("PiuLink-Host/{}", env!("CARGO_PKG_VERSION"));
-    let mut resp = agent
-        .get(url)
-        .header("User-Agent", &user_agent)
-        .header("Accept", "application/octet-stream, */*")
-        .call()
-        .map_err(|err| anyhow::anyhow!("网络请求失败: {err}"))?;
+
+    let mut current_url = url.to_string();
+    let mut resp = None;
+    for _ in 0..=10 {
+        let candidate = agent
+            .get(&current_url)
+            .header("User-Agent", &user_agent)
+            .header("Accept", "application/octet-stream, */*")
+            .call()
+            .map_err(|err| anyhow::anyhow!("网络请求失败: {err}"))?;
+        let status = candidate.status();
+        if status.is_redirection() {
+            let Some(loc) = candidate
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            else {
+                bail!("HTTP {status}: 缺少 Location 重定向头");
+            };
+            let next_url = if loc.starts_with("https://") || loc.starts_with("http://") {
+                loc.to_string()
+            } else if loc.starts_with('/') {
+                let scheme = if current_url.starts_with("https://") {
+                    "https://"
+                } else if current_url.starts_with("http://") {
+                    "http://"
+                } else {
+                    bail!("无法解析重定向源站: {current_url}");
+                };
+                let origin = current_url
+                    .strip_prefix(scheme)
+                    .and_then(|r| r.split('/').next())
+                    .map(|auth| format!("{scheme}{auth}"))
+                    .ok_or_else(|| anyhow::anyhow!("无法解析重定向源站: {current_url}"))?;
+                format!("{origin}{loc}")
+            } else {
+                bail!("不支持的相对重定向路径: {loc}");
+            };
+            if !allow_url(&next_url) {
+                bail!("拒绝重定向到非官方允许域名: {next_url}");
+            }
+            current_url = next_url;
+            continue;
+        }
+        resp = Some(candidate);
+        break;
+    }
+    let mut resp = resp.ok_or_else(|| anyhow::anyhow!("下载重定向次数超过上限"))?;
     let status = resp.status();
     if !status.is_success() {
         let snippet = resp

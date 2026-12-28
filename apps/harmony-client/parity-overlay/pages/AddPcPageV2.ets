@@ -711,7 +711,7 @@ struct AddPcPageV2 {
             this.statusMessage = '正在建立 P2P 打洞直连隧道...';
             const tunnel = await this.startAuthenticatedP2pTunnel(rawInput, inviteUuid, ctx);
             if (!tunnel || !tunnel.localAddress) {
-              throw new Error('P2P 打洞直连隧道建立失败，请检查网络或确认主机在线。');
+              throw new Error('P2P 打洞直连隧道建立失败，请检查网络或确认主机在线。如果愿意给个机会的话，请先升级到最新版本；若问题仍然存在，欢迎加 QQ 群 1132220579 @群主定向微调。');
             }
             startedTunnelHandle = tunnel.handle;
             address = tunnel.localAddress;

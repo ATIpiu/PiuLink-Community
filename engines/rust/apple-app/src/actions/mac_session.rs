@@ -102,6 +102,8 @@ impl AppleAppController {
                                 if let Some(pwd) = initial_password {
                                     if initial_remember {
                                         crate::remembered_passwords::save_password(&dev_clone.id, pwd);
+                                    } else {
+                                        crate::remembered_passwords::remove_password(&dev_clone.id);
                                     }
                                 }
                                 auth.launch_permit

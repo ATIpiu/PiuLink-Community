@@ -492,15 +492,29 @@ fn download_vdd_archive_to_file_handles_success_redirect_and_http_error() {
     });
 
     let dest = dir.join("vdd.zip");
-    let written =
-        vdd::download_vdd_archive_to_file(&format!("http://{addr}/redirect"), &dest).unwrap();
+    let allow_local = |u: &str| u.starts_with(&format!("http://{addr}/"));
+    let written = vdd::download_vdd_archive_to_file_checked(
+        &format!("http://{addr}/redirect"),
+        &dest,
+        allow_local,
+    )
+    .unwrap();
     assert_eq!(written as usize, payload.len());
     assert_eq!(fs::read(&dest).unwrap(), payload);
 
-    let err = vdd::download_vdd_archive_to_file(&format!("http://{addr}/missing"), &dest)
+    let err = vdd::download_vdd_archive_to_file_checked(
+        &format!("http://{addr}/missing"),
+        &dest,
+        allow_local,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("404"), "expected HTTP 404 detail, got: {err}");
+
+    let rejected = vdd::download_vdd_archive_to_file("http://evil.example/vdd.zip", &dest)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("404"), "expected HTTP 404 detail, got: {err}");
+    assert!(rejected.contains("拒绝非官方允许"));
 
     srv.join().unwrap();
     let _ = fs::remove_dir_all(&dir);

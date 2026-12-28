@@ -350,7 +350,15 @@ pub(super) fn handle_ui_event(
                                     && !pending.prompt.status.starts_with("PasswordRejected")
                                 {
                                     let host_key = pending.prompt.host.clone();
-                                    if let Some(pwd) = s.hero_pending_password.take() {
+                                    let target_matches = s
+                                        .hero_pending_target
+                                        .as_deref()
+                                        .map_or(pending.serial == s.connect_serial, |t| {
+                                            t.eq_ignore_ascii_case(&host_key)
+                                        });
+                                    if target_matches && s.hero_pending_password.is_some() {
+                                        s.hero_pending_target = None;
+                                        let pwd = s.hero_pending_password.take().unwrap();
                                         if s.hero_remember_password && !pwd.trim().is_empty() {
                                             s.pending_remember_password = Some((host_key, Zeroizing::new(pwd.trim().to_string())));
                                         }
@@ -422,13 +430,6 @@ pub(super) fn handle_ui_event(
                                 } else {
                                     s.connection_text = msg.clone();
                                     s.progress = (s.progress + 0.14).min(0.9);
-                                    if msg != "正在等待主机确认…" {
-                                        if let Some((host_key, pwd)) = s.pending_remember_password.take() {
-                                            if let Ok(store) = crate::devices::password_store::PasswordStore::local() {
-                                                let _ = store.save(&host_key, &pwd);
-                                            }
-                                        }
-                                    }
                                     if s.modal == ModalKind::AuthPrompt
                                         && s.pending_prompt
                                             .as_ref()
@@ -680,6 +681,7 @@ pub(super) fn handle_ui_event(
                                         s.edit_error.clear();
                                         clear_host_passwords(&mut s);
                                         if auto_connect_after_save {
+                                            s.hero_pending_target = Some(target.clone());
                                             s.hero_code_input.clear();
                                             s.hero_pwd_input.zeroize();
                                         }

@@ -324,18 +324,51 @@ pub(super) fn render_script_wiring() -> String {
       heroConnectBtn.disabled = true;
       heroConnectBtn.textContent = '正在连接…';
       try {{
-        const added = await api('hosts/add', {{ address: code, name: '' }});
-        const uuid = added && (added.uuid || (added.host && added.host.uuid) || added.id);
+        const added = await api('hosts/save', {{ address: code, name: '' }});
+        const hostRec = (added && added.host) || added;
+        const uuid = hostRec && (hostRec.uuid || (added && added.uuid) || hostRec.id);
         if (!uuid) throw new Error('未能解析目标主机 UUID');
+        const heroRemEl = document.getElementById('hero-remember-password');
+        const rememberPassword = !!(heroRemEl && heroRemEl.checked);
         if (pw) {{
-          const heroRemEl = document.getElementById('hero-remember-password');
-          const rememberPassword = !!(heroRemEl && heroRemEl.checked);
-          const authRes = await api('hosts/authorize', {{ uuid, password: pw, rememberPassword }});
-          if (authRes && authRes.status && authRes.status !== 'Authorized' && authRes.status !== 'AlreadyAuthorized') {{
-            throw new Error(authRes.message || ('授权失败：' + authRes.status));
+          const authRes = await api('hosts/authorize', {{
+            uuid,
+            password: pw,
+            rememberPassword,
+            invitation: code,
+            requestApproval: false
+          }});
+          if (authRes && !authRes.readyForAppList && authRes.status !== 'Authorized' && authRes.status !== 'AlreadyAuthorized') {{
+            throw new Error(authRes.message || ('授权失败：' + (authRes.status || '未知状态')));
+          }}
+        }} else if (!hostRec || hostRec.pairState !== 'paired') {{
+          const authRes = await api('hosts/authorize', {{
+            uuid,
+            invitation: code,
+            requestApproval: true
+          }});
+          if (authRes && !authRes.readyForAppList && authRes.status !== 'Authorized' && authRes.status !== 'AlreadyAuthorized') {{
+            throw new Error(authRes.message || ('授权未完成：' + (authRes.status || '已拒绝')));
           }}
         }}
-        await api('stream/start', {{ uuid, app: 'Desktop' }});
+        let desktopApp = {{ id: 0, title: 'Desktop' }};
+        try {{
+          const appsResp = await api('hosts/apps', {{ uuid }});
+          const appItems = (appsResp && appsResp.apps) || [];
+          const matched = appItems.find(a => /^(desktop|桌面)$/i.test(String((a && a.title) || '').trim()));
+          if (matched) desktopApp = matched;
+          else if (appItems.length > 0) desktopApp = appItems[0];
+        }} catch (_) {{}}
+        const screen = typeof currentClientScreenSize === 'function'
+          ? currentClientScreenSize()
+          : {{ width: 1920, height: 1080 }};
+        await api('stream/launch', {{
+          uuid,
+          appId: Number(desktopApp.id) || 0,
+          appTitle: desktopApp.title || 'Desktop',
+          clientWidth: screen.width,
+          clientHeight: screen.height
+        }});
         toast('已启动桌面串流');
         heroCodeInp.value = '';
         if (heroPwdInp) heroPwdInp.value = '';

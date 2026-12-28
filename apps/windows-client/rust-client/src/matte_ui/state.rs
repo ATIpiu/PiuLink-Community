@@ -68,6 +68,7 @@ pub(super) struct MatteUiState {
     pub(super) hero_remember_password: bool,
     pub(super) hero_auto_connect_after_save: bool,
     pub(super) hero_pending_password: Option<Zeroizing<String>>,
+    pub(super) hero_pending_target: Option<String>,
     pub(super) pending_remember_password: Option<(String, Zeroizing<String>)>,
     pub(super) auto_tried_remembered_serial: Option<u64>,
     pub(super) host_temp_pwd_editing: bool,
@@ -380,6 +381,7 @@ impl MatteUiState {
             hero_remember_password: false,
             hero_auto_connect_after_save: false,
             hero_pending_password: None,
+            hero_pending_target: None,
             pending_remember_password: None,
             auto_tried_remembered_serial: None,
             host_temp_pwd_editing: false,
@@ -1092,6 +1094,7 @@ impl MatteUiState {
 
     pub(super) fn clear_hero_connect_state(&mut self) {
         self.hero_auto_connect_after_save = false;
+        self.hero_pending_target = None;
         if let Some(mut pwd) = self.hero_pending_password.take() {
             pwd.zeroize();
         }

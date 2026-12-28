@@ -6,6 +6,7 @@
 #import "PLAndroidTheme.h"
 #import "PLStreamGesturesGuide.h"
 #include <stdio.h>
+#include <arpa/inet.h>
 
 @class PLMatteWebHome;
 @interface PLMatteWebMessageSink : NSObject <WKScriptMessageHandler>
