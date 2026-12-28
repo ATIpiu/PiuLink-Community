@@ -2,17 +2,17 @@
   "version": 1,
   "items": [
     {
-      "id": "release-0.8.0",
-      "title": "PiuLink v0.8.0 已发布（九位远控码直连、全六端记住密码与保留信任、F1–F12 热键抢占与移动网加固）",
-      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.0：全六端支持九位远控码一步直连与双密码体系；新增全六端「记住密码」功能（Windows DPAPI / Android Keystore / iOS Keychain / macOS & Linux 私有存储 / HarmonyOS 安全存储），密码失效自动清理防循环，同时完整保留被控端「永久信任设备」管理；Windows 控制端系统键钩子新增 F1–F12 全局热键抢占，并修复移动网回环 MTU 拆片与多项跨端稳定性问题。HarmonyOS 与 macOS x64 源码已同步至 0.8.0，本次暂未重打二进制。",
+      "id": "release-0.8.1",
+      "title": "PiuLink v0.8.1 已发布（P2P 系统代理直连与光猫防黑洞、全平台剪贴板修复、多设备同控 Phase 1）",
+      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.1：全面补齐 P2P 信令系统代理直连旁路、双池/对称 NAT 穿透与家用光猫五元组预算保护（含邀请轮换主动 revoke）；修复 macOS / HarmonyOS / Windows / Linux / Web 全平台剪贴板跨端阻断与隐私过滤；Windows Host 落地多设备同时控制 Phase 1（Apollo 权限位掩码、多槽位门控、副端断连不杀主端、Neko 键鼠租约仲裁与全局手柄槽位池）；同步修复 Windows 浮条与尾帧重呈现、Linux X11 滚轮/浮条、Android 原生缩放与 IME 修饰键等专项审计问题。HarmonyOS 与 macOS x64 源码已同步至 0.8.1，本次暂未重打二进制。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.8.0 Released: 9-Digit Remote Code, Remember Password Across All 6 Platforms & F1–F12 Hotkey Capture",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.0: introduces 9-digit remote code one-step connect with temp/permanent password auth; adds Remember Password across all 6 platforms (Windows DPAPI, Android Keystore AES-GCM, iOS Keychain, macOS/Linux 0600 store, HarmonyOS secure store) with automatic invalidation on rejection while preserving host-side Trusted Devices; adds F1–F12 global hotkey capture in Windows system-key hook; fixes loopback tunnel MTU packet splitting on cellular networks and multiple cross-platform stability issues. HarmonyOS and macOS x64 source are synced to 0.8.0 without new binaries in this release."
+          "title": "PiuLink v0.8.1 Released: P2P Proxy Bypass & ONT Conntrack Protection, Cross-Platform Clipboard Fixes & Multi-Device Phase 1",
+          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.1: bypasses system proxies across all P2P signaling paths, hardens dual-pool/symmetric NAT traversal with ONT 5-tuple budgets and active invite revoke; fixes cross-platform clipboard sync and privacy filtering across macOS, HarmonyOS, Windows, Linux, and Web; ships Multi-Device Concurrent Control Phase 1 on Windows Host (Apollo permission bitmasks, multi-slot gates, non-destructive secondary disconnect, Neko KBM lease arbiter, and global gamepad slot pool); and resolves B424–B428 audit findings across Windows, Linux, Android, and HarmonyOS. HarmonyOS and macOS x64 source are synced to 0.8.1 without new binaries in this release."
         },
         "zh-TW": {
-          "title": "PiuLink v0.8.0 已發布（九位遠控碼直連、全六端記住密碼與保留信任、F1–F12 熱鍵搶佔與行動網路加固）",
-          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.8.0：全六端支援九位遠控碼一步直連與雙密碼體系；新增全六端「記住密碼」功能（Windows DPAPI / Android Keystore / iOS Keychain / macOS & Linux 私有儲存 / HarmonyOS 安全儲存），密碼失效自動清理防循環，同時完整保留被控端「永久信任裝置」管理；Windows 控制端系統鍵鉤子新增 F1–F12 全域熱鍵搶佔，並修復行動網路回環 MTU 拆片與多項跨端穩定性問題。HarmonyOS 與 macOS x64 原始碼已同步至 0.8.0，本次暫未重打二進位檔。"
+          "title": "PiuLink v0.8.1 已發布（P2P 系統代理直連與光貓防黑洞、全平台剪貼簿修復、多裝置同控 Phase 1）",
+          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.8.1：全面補齊 P2P 信令系統代理直連旁路、雙池/對稱 NAT 穿透與家用光貓五元組預算保護（含邀請輪換主動 revoke）；修復 macOS / HarmonyOS / Windows / Linux / Web 全平台剪貼簿跨端阻斷與隱私過濾；Windows Host 落地多裝置同時控制 Phase 1（Apollo 權限位遮罩、多槽位門控、副端斷連不殺主端、Neko 鍵鼠租約仲裁與全域手把槽位池）；同步修復 Windows 浮條與尾幀重呈現、Linux X11 滾輪/浮條、Android 原生縮放與 IME 修飾鍵等專項審計問題。HarmonyOS 與 macOS x64 原始碼已同步至 0.8.1，本次暫未重打二進位檔。"
         }
       }
     }
