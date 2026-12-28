@@ -12,10 +12,701 @@ use crate::diagnostics::HostDiagnosticsService;
 use crate::file_transfer::{send_file_to_paired_peers, send_text_to_paired_peers};
 use crate::official_links::VIRTUAL_DISPLAY_DRIVER_RELEASES;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+fn lock_state_with_timeout<'a>(
+    state: &'a Arc<Mutex<HostRuntimeState>>,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<std::sync::MutexGuard<'a, HostRuntimeState>, WireReply> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err(WireReply::err("Host is shutting down."));
+        }
+        match state.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(WireReply::err("Host state lock poisoned."));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(WireReply::err("Host is busy handling another request."));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 impl HostRuntimeState {
+    /// Dispatches a LocalAccess request while releasing the `HostRuntimeState` mutex across
+    /// slow OS, service, driver, diagnostics, and network operations so concurrent `status`
+    /// and control requests never fail with "Host is busy handling another request."
+    pub fn handle_request_unlocked(
+        state: &Arc<Mutex<HostRuntimeState>>,
+        req: WireRequest,
+        lock_timeout: Duration,
+        stop: &AtomicBool,
+    ) -> WireReply {
+        if req.version != 1 {
+            return WireReply::err("Unsupported LocalAccess protocol version.");
+        }
+        match req.command.as_str() {
+            "diagnostics" => {
+                let config = {
+                    let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.lock_authority().reload_from_disk();
+                    guard.config.clone()
+                };
+                let snapshot = HostDiagnosticsService::new(config).check();
+                let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    Ok(g) => g,
+                    Err(reply) => return reply,
+                };
+                let mut reply = WireReply::ok(guard.snapshot_state(false, false, None, false));
+                reply.diagnostics = Some(snapshot);
+                reply
+            }
+            "virtualDevices" => {
+                let vdev_mgr = {
+                    let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.lock_authority().reload_from_disk();
+                    guard.virtual_devices.clone()
+                };
+                let vdev = vdev_mgr.probe();
+                let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    Ok(g) => g,
+                    Err(reply) => return reply,
+                };
+                guard.cached_vdev = vdev.clone();
+                let mut reply = WireReply::ok(guard.snapshot_state(false, false, None, false));
+                reply.virtual_devices = Some(vdev);
+                reply
+            }
+            "sendFiles" => {
+                let Some(paths) = req.send_files.as_ref().filter(|p| !p.is_empty()).cloned() else {
+                    return WireReply::err("Missing sendFiles.");
+                };
+                let (ft, root_dir) = {
+                    let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.lock_authority().reload_from_disk();
+                    (guard.file_transfer.clone(), guard.config.root_dir.clone())
+                };
+                let mut sent_total = 0usize;
+                let mut staged_total = 0usize;
+                for raw in &paths {
+                    let path = std::path::Path::new(raw);
+                    if !path.is_file() {
+                        return WireReply::err(format!("File not found: {}", path.display()));
+                    }
+                    let (sent, _errs) = send_file_to_paired_peers(&ft, &root_dir, path);
+                    if sent > 0 {
+                        sent_total += 1;
+                    } else {
+                        match ft.stage_file(path) {
+                            Ok(_) => staged_total += 1,
+                            Err(err) => return WireReply::err(err.to_string()),
+                        }
+                    }
+                }
+                let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    Ok(g) => g,
+                    Err(reply) => return reply,
+                };
+                WireReply::ok_with_message(
+                    guard.snapshot_state(false, false, None, false),
+                    format!("Sent {sent_total} file(s), staged {staged_total} file(s)."),
+                )
+            }
+            "sendSharedText" => {
+                let Some(id_str) = req.shared_text_id.as_deref() else {
+                    return WireReply::err("Missing sharedTextId.");
+                };
+                let Ok(id) = Uuid::parse_str(id_str) else {
+                    return WireReply::err("Invalid sharedTextId.");
+                };
+                let (ft, root_dir) = {
+                    let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.lock_authority().reload_from_disk();
+                    (guard.file_transfer.clone(), guard.config.root_dir.clone())
+                };
+                let text = match crate::shared_text::read_shared_text(id) {
+                    Ok(t) => t,
+                    Err(err) => return WireReply::err(err.to_string()),
+                };
+                let file_name = format!("piulink-shared-text-{}.txt", id.simple());
+                let (sent, _errs) = send_text_to_paired_peers(&ft, &root_dir, &file_name, &text);
+                let msg = if sent > 0 {
+                    crate::shared_text::delete_shared_text(id);
+                    format!("Sent shared text ({} bytes) to {sent} peer(s).", text.len())
+                } else {
+                    format!(
+                        "Loaded shared text ({} bytes); retained until a paired peer is available.",
+                        text.len()
+                    )
+                };
+                let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    Ok(g) => g,
+                    Err(reply) => return reply,
+                };
+                WireReply::ok_with_message(guard.snapshot_state(false, false, None, false), msg)
+            }
+            "hostAction" => {
+                let action = req.action_name.as_deref().unwrap_or_default();
+                let is_slow_action = matches!(
+                    action,
+                    "refreshStatus"
+                        | "start"
+                        | "stop"
+                        | "restart"
+                        | "restartEngine"
+                        | "repairDesktop"
+                        | "recoverWindows"
+                        | "endStream"
+                        | "disconnectStream"
+                        | "createVdd"
+                        | "disableVdd"
+                        | "wingetVdd"
+                        | "installMic"
+                        | "enableSsh"
+                        | "disableSsh"
+                );
+                if !is_slow_action {
+                    let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    return guard.handle_request(req);
+                }
+                Self::handle_slow_host_action_unlocked(state, req, lock_timeout, stop)
+            }
+            _ => {
+                let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    Ok(g) => g,
+                    Err(reply) => return reply,
+                };
+                guard.handle_request(req)
+            }
+        }
+    }
+
+    fn handle_slow_host_action_unlocked(
+        state: &Arc<Mutex<HostRuntimeState>>,
+        req: WireRequest,
+        lock_timeout: Duration,
+        stop: &AtomicBool,
+    ) -> WireReply {
+        let action = req.action_name.as_deref().unwrap_or_default().to_string();
+        let is_privileged = matches!(
+            action.as_str(),
+            "enableSsh"
+                | "disableSsh"
+                | "disableVdd"
+                | "wingetVdd"
+                | "createVdd"
+                | "installMic"
+                | "endStream"
+                | "disconnectStream"
+                | "repairDesktop"
+                | "recoverWindows"
+        );
+        let (allow_shell, config, recovery, vdev_mgr, ssh_mgr, host_fp) = {
+            let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                Ok(g) => g,
+                Err(reply) => return reply,
+            };
+            guard.lock_authority().reload_from_disk();
+            if is_privileged {
+                if let Err(err) = guard.verify_optional_local_password(req.password.as_deref()) {
+                    return WireReply::err(err);
+                }
+            }
+            let host_fp = guard.lock_authority().host_fingerprint().to_string();
+            (
+                guard.allow_shell_launch,
+                guard.config.clone(),
+                guard.recovery.clone(),
+                guard.virtual_devices.clone(),
+                guard.ssh.clone(),
+                host_fp,
+            )
+        };
+
+        let admin_port = config.derived_ports().admin;
+        match action.as_str() {
+            "refreshStatus" => {
+                let vdev = vdev_mgr.probe();
+                let has_phys = crate::companion::has_active_physical_display();
+                let ssh = ssh_mgr.probe_status();
+                let (ts_ready, ts_ip) = Self::probe_tailscale_status();
+                let active_streams = if allow_shell {
+                    crate::stream_admin::get_stream_state_on_port(admin_port, Some(host_fp.as_str()))
+                        .map(|st| st.active_streams)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    Ok(g) => g,
+                    Err(reply) => return reply,
+                };
+                guard.cached_vdev = vdev;
+                guard.cached_has_physical_display = has_phys;
+                guard.cached_ssh = ssh;
+                guard.cached_tailscale_ready = ts_ready;
+                guard.cached_tailscale_ip = ts_ip;
+                if allow_shell {
+                    guard.active_stream_count = active_streams;
+                }
+                WireReply::ok_with_message(
+                    guard.snapshot_state(false, false, None, false),
+                    "Host status refreshed.",
+                )
+            }
+            "start" => {
+                let mut active_streams = None;
+                if allow_shell {
+                    let port = config.get_configured_http_port();
+                    if let Err(err) = crate::service_control::start_service_with_fallback(
+                        crate::service_control::RUST_STREAM_SERVICE_NAME,
+                        Some(port),
+                    ) {
+                        return WireReply::err(format!("Failed to start streaming service: {err}"));
+                    }
+                    active_streams = Some(
+                        crate::stream_admin::get_stream_state_on_port(
+                            admin_port,
+                            Some(host_fp.as_str()),
+                        )
+                        .map(|st| st.active_streams)
+                        .unwrap_or(0),
+                    );
+                }
+                let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    Ok(g) => g,
+                    Err(reply) => return reply,
+                };
+                if let Some(count) = active_streams {
+                    guard.active_stream_count = count;
+                }
+                WireReply::ok_with_message(
+                    guard.snapshot_state(false, false, None, false),
+                    "Streaming service started.",
+                )
+            }
+            "stop" => {
+                if allow_shell {
+                    if let Err(err) = crate::service_control::stop_service_with_fallback(
+                        crate::service_control::RUST_STREAM_SERVICE_NAME,
+                    ) {
+                        return WireReply::err(format!("Failed to stop streaming service: {err}"));
+                    }
+                }
+                let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    Ok(g) => g,
+                    Err(reply) => return reply,
+                };
+                if allow_shell {
+                    guard.active_stream_count = 0;
+                }
+                WireReply::ok_with_message(
+                    guard.snapshot_state(false, false, None, false),
+                    "Streaming service stopped.",
+                )
+            }
+            "restart" | "restartEngine" => {
+                let mut active_streams = None;
+                if allow_shell {
+                    let port = config.get_configured_http_port();
+                    if let Err(err) = crate::service_control::restart_service_with_fallback(
+                        crate::service_control::RUST_STREAM_SERVICE_NAME,
+                        Some(port),
+                    ) {
+                        return WireReply::err(format!(
+                            "Failed to restart streaming service: {err}"
+                        ));
+                    }
+                    active_streams = Some(
+                        crate::stream_admin::get_stream_state_on_port(
+                            admin_port,
+                            Some(host_fp.as_str()),
+                        )
+                        .map(|st| st.active_streams)
+                        .unwrap_or(0),
+                    );
+                }
+                let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    Ok(g) => g,
+                    Err(reply) => return reply,
+                };
+                if let Some(count) = active_streams {
+                    guard.active_stream_count = count;
+                }
+                WireReply::ok_with_message(
+                    guard.snapshot_state(false, false, None, false),
+                    "Streaming service restarted.",
+                )
+            }
+            "repairDesktop" => match recovery.repair_desktop() {
+                Ok(report) if report.succeeded => {
+                    let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    WireReply::ok_with_message(
+                        guard.snapshot_state(false, false, None, false),
+                        report.message,
+                    )
+                }
+                Ok(report) => WireReply::err(report.message),
+                Err(err) => WireReply::err(err.to_string()),
+            },
+            "recoverWindows" => {
+                let report = match recovery.repair_desktop() {
+                    Ok(report) => report,
+                    Err(err) => return WireReply::err(err.to_string()),
+                };
+                if !report.succeeded {
+                    return WireReply::err(report.message);
+                }
+                let msg = if allow_shell && !report.had_pending_journal {
+                    let moved = crate::display_topology::gather_windows_to_primary();
+                    format!("Recovered {moved} window(s) onto the primary display.")
+                } else {
+                    report.message
+                };
+                let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    Ok(g) => g,
+                    Err(reply) => return reply,
+                };
+                WireReply::ok_with_message(guard.snapshot_state(false, false, None, false), msg)
+            }
+            "endStream" | "disconnectStream" => {
+                let (new_count, result) = if allow_shell {
+                    match crate::stream_admin::close_active_app(Some(admin_port), None) {
+                        Ok(_) => (0u32, Ok("Streaming session disconnected.".to_string())),
+                        Err(err) => {
+                            let count =
+                                crate::stream_admin::get_stream_state_on_port(admin_port, None)
+                                    .map(|s| s.active_streams)
+                                    .unwrap_or(0);
+                            if count == 0 {
+                                (
+                                    0u32,
+                                    Ok("No active streaming session to disconnect.".to_string()),
+                                )
+                            } else {
+                                (
+                                    count,
+                                    Err(format!("Failed to disconnect streaming session: {err}")),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    (0u32, Ok("Streaming session disconnected.".to_string()))
+                };
+                let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    Ok(g) => g,
+                    Err(reply) => return reply,
+                };
+                guard.active_stream_count = new_count;
+                match result {
+                    Ok(msg) => WireReply::ok_with_message(
+                        guard.snapshot_state(false, false, None, false),
+                        msg,
+                    ),
+                    Err(err) => WireReply::err(err),
+                }
+            }
+            "createVdd" => {
+                if allow_shell {
+                    let req_id = Uuid::new_v4().to_string();
+                    let enabled_via_service =
+                        crate::stream_admin::virtual_display_enable(None, &req_id, &host_fp)
+                            .is_ok_and(|s| s.enabled);
+                    let enable_err = if !enabled_via_service {
+                        crate::virtual_devices::set_vdd_enabled_elevated(true).err()
+                    } else {
+                        None
+                    };
+                    let probed = vdev_mgr.probe();
+                    let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.cached_vdev = probed;
+                    if let Some(err) = enable_err {
+                        return WireReply::err(format!("Failed to enable virtual display: {err}"));
+                    }
+                    let msg = format!(
+                        "Virtual display enabled (live status: {}).",
+                        guard.cached_vdev.vdd_status
+                    );
+                    WireReply::ok_with_message(guard.snapshot_state(false, false, None, false), msg)
+                } else {
+                    let probed = vdev_mgr.probe();
+                    let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.cached_vdev = probed;
+                    let msg = if guard.cached_vdev.vdd_installed {
+                        format!(
+                            "Virtual display driver detected; toggling active state requires elevated driver control (live status: {}).",
+                            guard.cached_vdev.vdd_status
+                        )
+                    } else {
+                        format!(
+                            "Virtual display driver is not installed; install MttVDD first (live status: {}).",
+                            guard.cached_vdev.vdd_status
+                        )
+                    };
+                    WireReply::ok_with_message(guard.snapshot_state(false, false, None, false), msg)
+                }
+            }
+            "disableVdd" => {
+                if allow_shell {
+                    let disabled_via_service =
+                        crate::stream_admin::virtual_display_disable(None)
+                            .is_ok_and(|s| !s.enabled);
+                    let disable_err = if !disabled_via_service {
+                        crate::virtual_devices::set_vdd_enabled_elevated(false).err()
+                    } else {
+                        None
+                    };
+                    let probed = vdev_mgr.probe();
+                    let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.cached_vdev = probed;
+                    if let Some(err) = disable_err {
+                        return WireReply::err(format!("Failed to disable virtual display: {err}"));
+                    }
+                    guard.preferences.exclusive_display = false;
+                    if let Err(err) = guard.config.save_preferences(&guard.preferences) {
+                        return WireReply::err(format!(
+                            "Virtual display disabled, but failed to save preference: {err}"
+                        ));
+                    }
+                    let msg = format!(
+                        "Virtual display disabled (live status: {}).",
+                        guard.cached_vdev.vdd_status
+                    );
+                    WireReply::ok_with_message(guard.snapshot_state(false, false, None, false), msg)
+                } else {
+                    let probed = vdev_mgr.probe();
+                    let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.cached_vdev = probed;
+                    WireReply::err(format!(
+                        "Disabling virtual display requires elevated driver control (live status: {}).",
+                        guard.cached_vdev.vdd_status
+                    ))
+                }
+            }
+            "wingetVdd" => {
+                if allow_shell {
+                    let has_display_package = vdev_mgr.has_display_package();
+                    let mut direct_err: Option<String> = None;
+                    let mut vdev_now = if has_display_package {
+                        if let Err(err) =
+                            vdev_mgr.dispatch_flag_with_os("--msi-install-display", true)
+                        {
+                            direct_err = Some(err.to_string());
+                        }
+                        vdev_mgr.probe()
+                    } else {
+                        vdev_mgr.probe()
+                    };
+                    let mut install_err: Option<String> = None;
+                    if !vdev_now.vdd_installed {
+                        if has_display_package {
+                            let elevated = match std::env::current_exe() {
+                                Ok(exe) => crate::virtual_devices::run_elevated_executable(
+                                    &exe,
+                                    "--msi-install-display",
+                                    exe.parent(),
+                                    true,
+                                ),
+                                Err(err) => {
+                                    Err(anyhow::anyhow!("resolve current executable failed: {err}"))
+                                }
+                            };
+                            vdev_now = vdev_mgr.probe();
+                            match elevated {
+                                Ok(0) => {
+                                    if !vdev_now.vdd_installed {
+                                        let detail = direct_err
+                                            .map(|first| format!(" (direct attempt: {first})"))
+                                            .unwrap_or_default();
+                                        install_err = Some(format!(
+                                            "Virtual display driver installation did not register a compatible device (live status: {}){detail}.",
+                                            vdev_now.vdd_status
+                                        ));
+                                    }
+                                }
+                                Ok(code) => {
+                                    let detail = direct_err
+                                        .map(|first| format!(" (direct attempt: {first})"))
+                                        .unwrap_or_default();
+                                    install_err = Some(format!(
+                                        "Virtual display driver installation failed with elevation exit {code}{detail}."
+                                    ));
+                                }
+                                Err(err) => {
+                                    let detail = direct_err
+                                        .map(|first| format!(" (direct attempt: {first})"))
+                                        .unwrap_or_default();
+                                    install_err = Some(format!(
+                                        "Virtual display driver installation failed: {err}{detail}"
+                                    ));
+                                }
+                            }
+                        } else if let Err(err) = crate::virtual_devices::install_vdd_from_winget() {
+                            vdev_now = vdev_mgr.probe();
+                            install_err = Some(format!("{err}"));
+                        } else {
+                            vdev_now = vdev_mgr.probe();
+                        }
+                    }
+                    let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.cached_vdev = vdev_now;
+                    if let Some(err) = install_err {
+                        return WireReply::err(err);
+                    }
+                    let msg = format!(
+                        "虚拟显示器驱动已就绪（当前状态：{}）。",
+                        guard.cached_vdev.vdd_status
+                    );
+                    WireReply::ok_with_message(guard.snapshot_state(false, false, None, false), msg)
+                } else {
+                    let probed = vdev_mgr.probe();
+                    let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.cached_vdev = probed;
+                    WireReply::err(format!(
+                        "Installing Virtual Display Driver requires elevated shell launch (live status: {}).",
+                        guard.cached_vdev.vdd_status
+                    ))
+                }
+            }
+            "installMic" => {
+                if allow_shell {
+                    let direct = vdev_mgr.dispatch_flag_with_os("--msi-install-microphone", true);
+                    let mut install_err = None;
+                    if let Err(first_err) = direct {
+                        let elevated = std::env::current_exe().ok().and_then(|exe| {
+                            crate::virtual_devices::run_elevated_executable(
+                                &exe,
+                                "--msi-install-microphone",
+                                exe.parent(),
+                                true,
+                            )
+                            .ok()
+                        });
+                        if elevated != Some(0) {
+                            install_err = Some(format!(
+                                "Virtual microphone installation failed: {first_err}"
+                            ));
+                        }
+                    }
+                    let probed = vdev_mgr.probe();
+                    let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.cached_vdev = probed;
+                    if let Some(err) = install_err {
+                        return WireReply::err(err);
+                    }
+                    let msg = format!(
+                        "Virtual microphone setup completed (live status: {}).",
+                        guard.cached_vdev.mic_status
+                    );
+                    WireReply::ok_with_message(guard.snapshot_state(false, false, None, false), msg)
+                } else {
+                    let probed = vdev_mgr.probe();
+                    let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.cached_vdev = probed;
+                    WireReply::err(format!(
+                        "Virtual microphone setup requires elevated driver installation (live status: {}).",
+                        guard.cached_vdev.mic_status
+                    ))
+                }
+            }
+            "enableSsh" | "disableSsh" => {
+                let enable = action == "enableSsh";
+                if allow_shell {
+                    let ssh_err = crate::ssh::set_openssh_enabled(enable).err();
+                    let probed = ssh_mgr.probe_status();
+                    let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.cached_ssh = probed;
+                    if let Some(err) = ssh_err {
+                        let verb = if enable { "enable" } else { "disable" };
+                        return WireReply::err(format!(
+                            "Failed to {verb} OpenSSH Server: {err}"
+                        ));
+                    }
+                    let verb_past = if enable { "enabled" } else { "disabled" };
+                    let msg = format!(
+                        "OpenSSH Server {verb_past} (live status: {}).",
+                        guard.cached_ssh.status
+                    );
+                    WireReply::ok_with_message(guard.snapshot_state(false, false, None, false), msg)
+                } else {
+                    let probed = ssh_mgr.probe_status();
+                    let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.cached_ssh = probed;
+                    WireReply::err(format!(
+                        "OpenSSH service control requires elevated SCM privileges (live status: {}).",
+                        guard.cached_ssh.status
+                    ))
+                }
+            }
+            _ => {
+                let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    Ok(g) => g,
+                    Err(reply) => return reply,
+                };
+                guard.handle_request(req)
+            }
+        }
+    }
+
     fn revoke_active_sessions(&mut self, peer_fingerprint: Option<&str>) {
         if peer_fingerprint.is_none() {
             let _ = self.file_transfer.rotate_token();

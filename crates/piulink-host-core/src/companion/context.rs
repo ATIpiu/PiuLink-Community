@@ -30,6 +30,7 @@ const SESSION_DISPLAY_LEASE_TTL: Duration = Duration::from_secs(10 * 60);
 #[derive(Clone)]
 pub struct CompanionContext {
     pub host_fingerprint: String,
+    pub host_version: String,
     pub authority: Option<Arc<Mutex<DeviceAccessAuthority>>>,
     pub paired_state_path: Option<std::path::PathBuf>,
     pub recovery: Option<DisplayRecoveryJournal>,
@@ -101,6 +102,7 @@ impl CompanionContext {
         }));
         Self {
             host_fingerprint,
+            host_version: env!("CARGO_PKG_VERSION").to_string(),
             authority: None,
             paired_state_path: None,
             recovery: None,
@@ -340,6 +342,14 @@ impl CompanionContext {
             return hook();
         }
         crate::stream_admin::get_stream_state(Some(self.host_fingerprint.as_str()))
+    }
+
+    pub fn with_host_version(mut self, version: impl Into<String>) -> Self {
+        let trimmed = version.into();
+        if !trimmed.trim().is_empty() {
+            self.host_version = trimmed;
+        }
+        self
     }
 
     pub fn with_os_clipboard(mut self, enabled: bool) -> Self {

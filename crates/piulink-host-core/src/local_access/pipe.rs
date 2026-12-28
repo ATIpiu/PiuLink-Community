@@ -519,28 +519,12 @@ impl LocalAccessServer {
                         .is_ok()
                         {
                             match serde_json::from_slice::<WireRequest>(&req_bytes) {
-                                Ok(req) => {
-                                    let lock_deadline = Instant::now() + CONNECTION_READ_TIMEOUT;
-                                    loop {
-                                        if stop.load(Ordering::SeqCst) {
-                                            break WireReply::err("Host is shutting down.");
-                                        }
-                                        match state.try_lock() {
-                                            Ok(mut guard) => break guard.handle_request(req),
-                                            Err(std::sync::TryLockError::Poisoned(_)) => {
-                                                break WireReply::err("Host state lock poisoned.");
-                                            }
-                                            Err(std::sync::TryLockError::WouldBlock) => {
-                                                if Instant::now() >= lock_deadline {
-                                                    break WireReply::err(
-                                                        "Host is busy handling another request.",
-                                                    );
-                                                }
-                                                std::thread::sleep(Duration::from_millis(5));
-                                            }
-                                        }
-                                    }
-                                }
+                                Ok(req) => HostRuntimeState::handle_request_unlocked(
+                                    &state,
+                                    req,
+                                    CONNECTION_READ_TIMEOUT,
+                                    &stop,
+                                ),
                                 Err(err) => {
                                     WireReply::err(format!("Invalid JSON request: {err}"))
                                 }

@@ -281,7 +281,7 @@ pub(in crate::companion) fn handle_http_request<S: TerminalHttpStream>(
             peer_fp,
         ),
         ("POST", "/v1/diagnostics/upload") => {
-            handle_joint_diagnostics_upload_route(reader, content_length, paired_tls)
+            handle_joint_diagnostics_upload_route(ctx, reader, content_length, paired_tls)
         }
         _ => write_json_response(
             reader.into_inner(),

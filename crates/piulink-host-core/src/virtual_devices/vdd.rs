@@ -770,7 +770,11 @@ pub(super) fn is_allowed_vdd_download_url(url: &str) -> bool {
     let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
     matches!(
         host.as_str(),
-        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "piulink.atipiu.org"
+            | "atipiu.org"
     )
 }
 
@@ -998,9 +1002,68 @@ pub(super) fn vdd_release_download_urls(want_arm64: bool) -> Vec<String> {
     } else {
         "VirtualDisplayDriver-x64.Driver.Only.zip"
     };
-    vec![format!(
-        "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/{VDD_PINNED_VERSION}/{arch_asset}"
-    )]
+    vec![
+        format!(
+            "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/{VDD_PINNED_VERSION}/{arch_asset}"
+        ),
+        format!(
+            "https://piulink.atipiu.org/releases/drivers/vdd/{VDD_PINNED_VERSION}/{arch_asset}"
+        ),
+    ]
+}
+
+const MAX_VDD_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(super) fn download_vdd_archive_to_file(url: &str, dest_path: &Path) -> Result<u64> {
+    use std::io::Read;
+
+    let cfg = ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_global(Some(std::time::Duration::from_secs(60)))
+        .max_redirects(10)
+        .http_status_as_error(false)
+        .build();
+    let agent = ureq::Agent::new_with_config(cfg);
+    let user_agent = format!("PiuLink-Host/{}", env!("CARGO_PKG_VERSION"));
+    let mut resp = agent
+        .get(url)
+        .header("User-Agent", &user_agent)
+        .header("Accept", "application/octet-stream, */*")
+        .call()
+        .map_err(|err| anyhow::anyhow!("网络请求失败: {err}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let snippet = resp
+            .body_mut()
+            .read_to_string()
+            .unwrap_or_default()
+            .chars()
+            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(160)
+            .collect::<String>();
+        if snippet.is_empty() {
+            bail!("HTTP {status}");
+        }
+        bail!("HTTP {status}: {snippet}");
+    }
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut out = fs::File::create(dest_path)?;
+    let mut reader = resp.body_mut().as_reader().take(MAX_VDD_ARCHIVE_BYTES + 1);
+    let written = std::io::copy(&mut reader, &mut out)?;
+    if written == 0 {
+        let _ = fs::remove_file(dest_path);
+        bail!("下载响应体为空");
+    }
+    if written > MAX_VDD_ARCHIVE_BYTES {
+        let _ = fs::remove_file(dest_path);
+        bail!("驱动压缩包超过大小限制 ({} MiB)", MAX_VDD_ARCHIVE_BYTES / (1024 * 1024));
+    }
+    Ok(written)
 }
 
 pub(super) fn find_vdd_assets_in_dir(
@@ -1097,11 +1160,13 @@ fn download_latest_vdd_release() -> Result<(PathBuf, Option<PathBuf>)> {
         }
         let _ = fs::remove_file(&zip_path);
         let _ = fs::remove_dir_all(&ext_dir);
-        let url_lit = url.replace('\'', "''");
+        if let Err(err) = download_vdd_archive_to_file(&url, &zip_path) {
+            let _ = fs::remove_file(&zip_path);
+            errors.push(format!("{url}: {err}"));
+            continue;
+        }
         let cmd = format!(
             "$ErrorActionPreference = 'Stop'; \
-             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; \
-             Invoke-WebRequest -Uri '{url_lit}' -OutFile '{zip_lit}' -UseBasicParsing -TimeoutSec 30; \
              Add-Type -AssemblyName System.IO.Compression.FileSystem; \
              [System.IO.Directory]::CreateDirectory('{ext_lit}') | Out-Null; \
              $destFull = [IO.Path]::GetFullPath('{ext_lit}').TrimEnd('\\') + '\\'; \
@@ -1137,10 +1202,10 @@ fn download_latest_vdd_release() -> Result<(PathBuf, Option<PathBuf>)> {
             }
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                errors.push(format!("{url}: {stderr}"));
+                errors.push(format!("{url}: 解压失败: {stderr}"));
             }
             Err(err) => {
-                errors.push(format!("{url}: {err}"));
+                errors.push(format!("{url}: 解压失败: {err}"));
             }
         }
     }

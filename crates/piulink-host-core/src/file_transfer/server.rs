@@ -378,9 +378,20 @@ fn handle_tls_transfer(
 
     let conn = ServerConnection::new(tls_config)?;
     let mut tls = StreamOwned::new(conn, stream);
+    let handshake_deadline = Instant::now() + Duration::from_secs(10);
     while tls.conn.is_handshaking() {
+        let Some(remaining) = handshake_deadline.checked_duration_since(Instant::now()) else {
+            bail!("File transfer TLS handshake timed out.");
+        };
+        if remaining.is_zero() {
+            bail!("File transfer TLS handshake timed out.");
+        }
+        tls.sock.set_read_timeout(Some(remaining))?;
+        tls.sock.set_write_timeout(Some(remaining))?;
         tls.conn.complete_io(&mut tls.sock)?;
     }
+    tls.sock.set_read_timeout(Some(Duration::from_secs(10)))?;
+    tls.sock.set_write_timeout(Some(Duration::from_secs(10)))?;
     let Some(peer_cert) = tls.conn.peer_certificates().and_then(|c| c.first()) else {
         let _ = tls.write_all(&[0u8]);
         return Ok(());
@@ -601,6 +612,8 @@ fn handle_tls_transfer(
         tls.write_all(&[1u8])?;
     }
     tls.flush()?;
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
     Ok(())
 }
 

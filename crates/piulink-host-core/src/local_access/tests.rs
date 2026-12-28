@@ -466,3 +466,46 @@ fn wire_state_exposes_vigembus_installed_in_json() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn handle_request_unlocked_dispatches_slow_commands_without_busy_deadlock() {
+    let dir = std::env::temp_dir().join(format!("piulink-la-unlocked-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = HostConfig::new(dir.clone());
+    let authority = DeviceAccessAuthority::open(dir.join("device-access.json")).unwrap();
+    let recovery = DisplayRecoveryJournal::new(dir.join("recovery.json"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let rt = HostRuntimeState::new(config, authority, recovery, stop.clone());
+    let shared = Arc::new(std::sync::Mutex::new(rt));
+
+    // Concurrent status + virtualDevices + refreshStatus + diagnostics must all succeed
+    // without returning "Host is busy handling another request."
+    let timeout = std::time::Duration::from_secs(5);
+    let mut handles = Vec::new();
+    for cmd in ["status", "virtualDevices", "diagnostics"] {
+        let s = shared.clone();
+        let st = stop.clone();
+        let c = cmd.to_string();
+        handles.push(std::thread::spawn(move || {
+            HostRuntimeState::handle_request_unlocked(&s, WireRequest::simple(&c), timeout, &st)
+        }));
+    }
+    let mut refresh = WireRequest::simple("hostAction");
+    refresh.action_name = Some("refreshStatus".into());
+    let s = shared.clone();
+    let st = stop.clone();
+    handles.push(std::thread::spawn(move || {
+        HostRuntimeState::handle_request_unlocked(&s, refresh, timeout, &st)
+    }));
+
+    for h in handles {
+        let reply = h.join().unwrap();
+        assert!(
+            reply.error.is_none(),
+            "unexpected unlocked dispatch error: {:?}",
+            reply.error
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

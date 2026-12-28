@@ -493,6 +493,7 @@ pub(super) fn build_joint_diagnostics_payload(
     build_joint_diagnostics_payload_with_logs(
         now_sec,
         host_platform,
+        env!("CARGO_PKG_VERSION"),
         correlation_id,
         client_platform,
         client_report_id,
@@ -501,9 +502,10 @@ pub(super) fn build_joint_diagnostics_payload(
     )
 }
 
-fn build_joint_diagnostics_payload_with_logs(
+pub(super) fn build_joint_diagnostics_payload_with_logs(
     now_sec: u64,
     host_platform: &str,
+    host_version: &str,
     correlation_id: &str,
     client_platform: &str,
     client_report_id: &str,
@@ -524,7 +526,7 @@ fn build_joint_diagnostics_payload_with_logs(
     build_diagnostics_payload_core(
         now_sec,
         host_platform,
-        env!("CARGO_PKG_VERSION"),
+        &normalize_diag_version(host_version),
         &desc,
         &snap_detail,
         snapshot,
@@ -533,6 +535,7 @@ fn build_joint_diagnostics_payload_with_logs(
 }
 
 pub(super) fn handle_joint_diagnostics_upload_route<S: Read + Write>(
+    ctx: &crate::companion::context::CompanionContext,
     mut reader: BufReader<S>,
     content_length: usize,
     paired_tls: bool,
@@ -586,6 +589,7 @@ pub(super) fn handle_joint_diagnostics_upload_route<S: Read + Write>(
         "linux-host"
     };
     let corr_bg = correlation_id.clone();
+    let host_version_bg = ctx.host_version.clone();
     std::thread::Builder::new()
         .name("piulink-host-joint-diag".into())
         .spawn(move || {
@@ -598,6 +602,7 @@ pub(super) fn handle_joint_diagnostics_upload_route<S: Read + Write>(
             let payload = build_joint_diagnostics_payload_with_logs(
                 now_sec,
                 host_platform,
+                &host_version_bg,
                 &corr_bg,
                 &client_platform,
                 &client_report_id,

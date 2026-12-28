@@ -109,6 +109,24 @@ impl Gate {
             id.len() == 36 && uuid::Uuid::parse_str(id).is_ok(),
             "invalid display request ID"
         );
+        let action = obj["action"].as_str().unwrap_or("");
+        let output = obj["output"].as_str().filter(|s| !s.is_empty());
+        if action != "abort" {
+            if !action.is_empty() {
+                anyhow::bail!("unsupported display action");
+            }
+            if let Some(output_id) = output {
+                ensure!(
+                    obj["ready"] == true && output_id.len() <= 64,
+                    "invalid capture selection"
+                );
+                ensure!(
+                    uuid::Uuid::parse_str(output_id).is_ok(),
+                    "invalid capture selection: output is not a valid display UUID"
+                );
+                resolve_output_index_with_retry(output_id)?;
+            }
+        }
         let mut grants = self.lock();
         let now = Instant::now();
         if grants.display.as_ref().is_some_and(|l| l.expires <= now) {
@@ -118,7 +136,7 @@ impl Gate {
             .display
             .as_ref()
             .is_some_and(|l| l.id.eq_ignore_ascii_case(id) && l.owner == owner);
-        if obj["action"].as_str() == Some("abort") {
+        if action == "abort" {
             if same_id {
                 grants.display = None;
             }
@@ -131,22 +149,10 @@ impl Gate {
             .display
             .as_ref()
             .is_some_and(|l| l.owner == owner);
-        match obj["action"].as_str().unwrap_or("") {
-            "" => {}
-            _ => anyhow::bail!("unsupported display action"),
-        }
         if grants.display.is_some() && !same_owner {
             return Ok(PrepareOutcome::Conflict(
                 "another display session owns the desktop",
             ));
-        }
-        let output = obj["output"].as_str().filter(|s| !s.is_empty());
-        if let Some(id) = output {
-            ensure!(
-                obj["ready"] == true && id.len() <= 64,
-                "invalid capture selection"
-            );
-            crate::display::output_index(id)?;
         }
         let mode = obj["mode"].as_str().unwrap_or("");
         ensure!(mode.len() <= 48, "invalid display mode");
@@ -1038,6 +1044,31 @@ fn handle<R: BufRead>(
     Ok((200, json!({"status":true})).into())
 }
 
+fn resolve_output_index_with_retry(id: &str) -> Result<u32> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match crate::display::output_index(id) {
+            Ok(idx) => return Ok(idx),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 3 {
+                    thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("selected display is not available for capture")))
+}
+
+fn sanitize_admin_error_detail(err: &anyhow::Error) -> String {
+    let raw = format!("{err:#}");
+    let single_line: String = raw
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    single_line.trim().chars().take(512).collect()
+}
+
 fn serve_connection(
     host: &Host,
     socket: std::net::TcpStream,
@@ -1061,8 +1092,9 @@ fn serve_connection(
         match handle(host, tokens, &mut BufReader::new(&mut stream), restart, credentials) {
             Ok(resp) => resp,
             Err(err) => {
-                eprintln!("Host admin request rejected (400): {err:#}");
-                (400, json!({"status": false})).into()
+                let detail = sanitize_admin_error_detail(&err);
+                eprintln!("Host admin request rejected (400): {detail}");
+                (400, json!({"status": false, "error": detail, "detail": detail})).into()
             }
         }
     };
@@ -1408,6 +1440,30 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_millis(1200));
         let _ = client.join();
+    }
+
+    #[test]
+    fn prepare_rejects_non_uuid_output_fast_and_sanitizes_400_detail() {
+        let gate = Gate::default();
+        let id = uuid::Uuid::new_v4().to_string();
+        let owner = hex::encode(Sha256::digest(b"client"));
+        let err = gate
+            .prepare(
+                &json!({
+                    "requestId": id,
+                    "owner": owner,
+                    "output": "headless-fallback",
+                    "ready": true
+                }),
+                || false,
+            )
+            .unwrap_err();
+        let detail = sanitize_admin_error_detail(&err);
+        assert!(
+            detail.contains("not a valid display UUID"),
+            "expected clear non-UUID output error, got: {detail}"
+        );
+        assert!(!detail.contains('\n'));
     }
 
     #[test]

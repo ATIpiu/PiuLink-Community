@@ -201,7 +201,7 @@ fn send_admin_request(
     path: &str,
     body: Option<&serde_json::Value>,
     csrf_token: Option<&str>,
-) -> Result<(u16, serde_json::Value)> {
+) -> Result<(u16, serde_json::Value, String)> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut allowed_spkis_upper = Vec::new();
@@ -270,9 +270,34 @@ fn send_admin_request(
         .split_once("\r\n\r\n")
         .or_else(|| resp.split_once("\n\n"))
         .map(|(_, b)| b)
-        .unwrap_or("{}");
+        .unwrap_or("");
     let val: serde_json::Value = serde_json::from_str(body_str).unwrap_or(serde_json::Value::Null);
-    Ok((status_code, val))
+    Ok((status_code, val, body_str.trim().to_string()))
+}
+
+fn format_admin_http_error(path: &str, status: u16, val: &serde_json::Value, raw_body: &str) -> String {
+    let server_detail = val
+        .get("detail")
+        .or_else(|| val.get("error"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(d) = server_detail {
+        return format!("Stream admin {path} failed with HTTP {status}: {d}");
+    }
+    let compact_raw: String = raw_body
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(256)
+        .collect();
+    if !compact_raw.is_empty() {
+        format!("Stream admin {path} failed with HTTP {status}: {compact_raw}")
+    } else {
+        format!("Stream admin {path} failed with HTTP {status}")
+    }
 }
 
 fn fetch_csrf_token(
@@ -280,7 +305,7 @@ fn fetch_csrf_token(
     expected_spki_upper: Option<&str>,
     auth_header: &str,
 ) -> Option<String> {
-    let (status, val) = send_admin_request(
+    let (status, val, _) = send_admin_request(
         port,
         expected_spki_upper,
         auth_header,
@@ -329,9 +354,9 @@ fn send_admin_post_with_csrf(
     auth_header: &str,
     path: &str,
     body: Option<&serde_json::Value>,
-) -> Result<(u16, serde_json::Value)> {
+) -> Result<(u16, serde_json::Value, String)> {
     let cached = cached_csrf_token(port);
-    let (status, val) = send_admin_request(
+    let (status, val, raw_body) = send_admin_request(
         port,
         expected_spki_upper,
         auth_header,
@@ -354,7 +379,7 @@ fn send_admin_post_with_csrf(
             );
         }
     }
-    Ok((status, val))
+    Ok((status, val, raw_body))
 }
 
 fn post_admin_json_response(
@@ -364,18 +389,10 @@ fn post_admin_json_response(
     path: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value> {
-    let (status, val) =
+    let (status, val, raw_body) =
         send_admin_post_with_csrf(port, expected_spki_upper, auth_header, path, Some(body))?;
     if status != 200 {
-        let server_detail = val
-            .get("detail")
-            .or_else(|| val.get("error"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
-        match server_detail {
-            Some(d) => bail!("Stream admin {path} failed with HTTP {status}: {d}"),
-            None => bail!("Stream admin {path} failed with HTTP {status}"),
-        }
+        bail!("{}", format_admin_http_error(path, status, &val, &raw_body));
     }
     Ok(val)
 }
@@ -493,11 +510,7 @@ pub fn live_video_mode(
     peer_fp_upper: &str,
     desired: Option<(u32, u32, u32)>,
 ) -> Result<(u32, u32, u32)> {
-    let Some((user, pass)) = read_stream_admin_credentials() else {
-        bail!("Stream host admin credentials not found in Windows Credential Manager.");
-    };
-    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-    let auth_header = format!("Basic {basic}");
+    let auth_header = auth_header_from_credentials()?;
     let (action, width, height, fps) = match desired {
         Some((w, h, f)) => ("resize-video", w, h, f),
         None => ("video-size", 0, 0, 0),
@@ -711,7 +724,7 @@ fn get_stream_state_at(
     expected_spki_upper: Option<&str>,
     auth_header: &str,
 ) -> Result<StreamHostState> {
-    let (status, val) = send_admin_request(
+    let (status, val, raw_body) = send_admin_request(
         port,
         expected_spki_upper,
         auth_header,
@@ -721,7 +734,10 @@ fn get_stream_state_at(
         None,
     )?;
     if status != 200 {
-        bail!("Stream admin /api/piulink/state failed with HTTP {status}");
+        bail!(
+            "{}",
+            format_admin_http_error("/api/piulink/state", status, &val, &raw_body)
+        );
     }
     Ok(parse_stream_host_state(&val))
 }
@@ -745,10 +761,13 @@ fn close_active_app_at(
     expected_spki_upper: Option<&str>,
     auth_header: &str,
 ) -> Result<bool> {
-    let (status, val) =
+    let (status, val, raw_body) =
         send_admin_post_with_csrf(port, expected_spki_upper, auth_header, "/api/apps/close", None)?;
     if status != 200 {
-        bail!("Stream admin /api/apps/close failed with HTTP {status}");
+        bail!(
+            "{}",
+            format_admin_http_error("/api/apps/close", status, &val, &raw_body)
+        );
     }
     Ok(val.get("status").and_then(|v| v.as_bool()).unwrap_or(true))
 }
@@ -771,7 +790,7 @@ fn reset_display_device_persistence_at(
     expected_spki_upper: Option<&str>,
     auth_header: &str,
 ) -> Result<bool> {
-    let (status, val) = send_admin_post_with_csrf(
+    let (status, val, raw_body) = send_admin_post_with_csrf(
         port,
         expected_spki_upper,
         auth_header,
@@ -779,7 +798,15 @@ fn reset_display_device_persistence_at(
         None,
     )?;
     if status != 200 {
-        bail!("Stream admin /api/reset-display-device-persistence failed with HTTP {status}");
+        bail!(
+            "{}",
+            format_admin_http_error(
+                "/api/reset-display-device-persistence",
+                status,
+                &val,
+                &raw_body
+            )
+        );
     }
     Ok(val.get("status").and_then(|v| v.as_bool()).unwrap_or(true))
 }
@@ -864,7 +891,7 @@ fn check_live_session_at(
     session_id: &str,
     peer_fp_upper: &str,
 ) -> Result<bool> {
-    let (status, val) = send_admin_post_with_csrf(
+    let (status, val, raw_body) = send_admin_post_with_csrf(
         port,
         expected_spki_upper,
         auth_header,
@@ -881,7 +908,10 @@ fn check_live_session_at(
     if status == 409 {
         return Ok(false);
     }
-    bail!("Stream admin check-live-session failed with HTTP {status}");
+    bail!(
+        "{}",
+        format_admin_http_error("/api/piulink/prepared (check-live-session)", status, &val, &raw_body)
+    );
 }
 
 /// Checks whether `(session_id, peer_fp_upper)` owns an active live capture session on `48990`.
@@ -1177,6 +1207,45 @@ mod tests {
         .unwrap();
         assert_eq!(val["status"], serde_json::json!(true));
         assert!(handle.join().unwrap(), "retry POST must carry X-CSRF-Token");
+    }
+
+    #[test]
+    fn post_admin_json_surfaces_http_400_detail_and_raw_body_fallback() {
+        let (port, spki, handle) = spawn_mock_admin(
+            400,
+            serde_json::json!({ "status": false, "detail": "selected display is not available for capture" }),
+        );
+        let err = post_admin_json_response(
+            port,
+            Some(&spki),
+            "Basic dGVzdDp0ZXN0",
+            "/api/piulink/prepared",
+            &serde_json::json!({ "ready": true }),
+        )
+        .unwrap_err()
+        .to_string();
+        let _ = handle.join().unwrap();
+        assert!(err.contains("HTTP 400"), "got: {err}");
+        assert!(
+            err.contains("selected display is not available for capture"),
+            "got: {err}"
+        );
+
+        // Even when an older stream-host returns bare {"status":false}, raw body is surfaced.
+        let (port2, spki2, handle2) =
+            spawn_mock_admin(400, serde_json::json!({ "status": false }));
+        let err2 = post_admin_json_response(
+            port2,
+            Some(&spki2),
+            "Basic dGVzdDp0ZXN0",
+            "/api/piulink/prepared",
+            &serde_json::json!({ "ready": true }),
+        )
+        .unwrap_err()
+        .to_string();
+        let _ = handle2.join().unwrap();
+        assert!(err2.contains("HTTP 400"), "got: {err2}");
+        assert!(err2.contains("\"status\":false"), "got: {err2}");
     }
 
     #[test]

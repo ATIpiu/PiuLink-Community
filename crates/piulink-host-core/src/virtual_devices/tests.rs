@@ -433,17 +433,77 @@ fn vdd_instance_id_allowlist_accepts_display_and_mttvdd_roots() {
 #[test]
 fn vdd_release_download_urls_pin_official_release_and_reject_mirrors() {
     let x64_urls = vdd::vdd_release_download_urls(false);
-    assert_eq!(x64_urls.len(), 1);
+    assert_eq!(x64_urls.len(), 2);
     assert!(x64_urls[0].contains("releases/download/25.7.23/VirtualDisplayDriver-x64.Driver.Only.zip"));
-    assert!(vdd::is_allowed_vdd_download_url(&x64_urls[0]));
+    assert!(x64_urls[1].starts_with("https://piulink.atipiu.org/releases/drivers/vdd/25.7.23/"));
+    assert!(x64_urls.iter().all(|u| vdd::is_allowed_vdd_download_url(u)));
     assert!(!x64_urls.iter().any(|u| u.contains("gh-proxy.com") || u.contains("ghfast.top")));
     assert!(!vdd::is_allowed_vdd_download_url("https://gh-proxy.com/https://github.com/a/b.zip"));
     assert!(!vdd::is_allowed_vdd_download_url("http://github.com/VirtualDrivers/a.zip"));
 
     let arm64_urls = vdd::vdd_release_download_urls(true);
-    assert_eq!(arm64_urls.len(), 1);
+    assert_eq!(arm64_urls.len(), 2);
     assert!(arm64_urls[0].contains("releases/download/25.7.23/VirtualDisplayDriver-ARM64.Driver.Only.zip"));
-    assert!(vdd::is_allowed_vdd_download_url(&arm64_urls[0]));
+    assert!(arm64_urls[1].starts_with("https://piulink.atipiu.org/releases/drivers/vdd/25.7.23/"));
+    assert!(arm64_urls.iter().all(|u| vdd::is_allowed_vdd_download_url(u)));
+}
+
+#[test]
+fn download_vdd_archive_to_file_handles_success_redirect_and_http_error() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let dir = temp_dir("vdd-dl-http");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload = b"PK\x03\x04mock-vdd-zip-payload".to_vec();
+    let payload_srv = payload.clone();
+
+    let srv = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            if first_line.contains("/redirect") {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            } else if first_line.contains("/ok") {
+                assert!(req.to_ascii_lowercase().contains("user-agent: piulink-host/"));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.write_all(&payload_srv);
+            } else {
+                let body = "not found";
+                let resp = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+            let _ = sock.flush();
+        }
+    });
+
+    let dest = dir.join("vdd.zip");
+    let written =
+        vdd::download_vdd_archive_to_file(&format!("http://{addr}/redirect"), &dest).unwrap();
+    assert_eq!(written as usize, payload.len());
+    assert_eq!(fs::read(&dest).unwrap(), payload);
+
+    let err = vdd::download_vdd_archive_to_file(&format!("http://{addr}/missing"), &dest)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("404"), "expected HTTP 404 detail, got: {err}");
+
+    srv.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

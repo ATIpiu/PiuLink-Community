@@ -136,6 +136,8 @@ impl FileTransferTlsClient {
 
         let mut ack = [0u8; 1];
         tls.read_exact(&mut ack)?;
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
         if ack[0] != 1 {
             bail!("Remote receiver rejected file transfer.");
         }
@@ -185,6 +187,8 @@ impl FileTransferTlsClient {
 
         let mut ack = [0u8; 1];
         tls.read_exact(&mut ack)?;
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
         if ack[0] != 1 {
             bail!("Remote receiver rejected file transfer.");
         }
@@ -218,7 +222,10 @@ impl FileTransferTlsClient {
         tls.write_all(payload)?;
         tls.flush()?;
 
-        Self::read_v2_ack(&mut tls)
+        let meta = Self::read_v2_ack(&mut tls)?;
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+        Ok(meta)
     }
 
     /// Sends a local file using the `PIULINK2` protocol extension and returns the Host-resolved
@@ -266,7 +273,10 @@ impl FileTransferTlsClient {
         }
         tls.flush()?;
 
-        Self::read_v2_ack(&mut tls)
+        let meta = Self::read_v2_ack(&mut tls)?;
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+        Ok(meta)
     }
 
     fn read_v2_ack(tls: &mut impl Read) -> Result<TransferAckMetaV2> {
@@ -292,6 +302,15 @@ impl FileTransferTlsClient {
     }
 }
 
+fn is_valid_peer_for_outbound(peer: &super::FileTransferPeer) -> bool {
+    let fp = peer.certificate_fingerprint.trim();
+    peer.port != 0
+        && !peer.address.trim().is_empty()
+        && !peer.token.trim().is_empty()
+        && fp.len() == 64
+        && fp.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Attempts to deliver a file to all paired peers recorded in `FileTransferManager`.
 /// Returns `(sent_count, errors)`.
 pub fn send_file_to_paired_peers(
@@ -311,7 +330,7 @@ pub fn send_file_to_paired_peers(
     let mut sent = 0usize;
     let mut errors = Vec::new();
     for peer in peers {
-        if peer.port == 0 || peer.address.trim().is_empty() {
+        if !is_valid_peer_for_outbound(&peer) {
             continue;
         }
         let Ok(ip) = peer.address.parse::<std::net::IpAddr>() else {
@@ -353,7 +372,7 @@ pub fn send_text_to_paired_peers(
     let mut sent = 0usize;
     let mut errors = Vec::new();
     for peer in peers {
-        if peer.port == 0 || peer.address.trim().is_empty() {
+        if !is_valid_peer_for_outbound(&peer) {
             continue;
         }
         let Ok(ip) = peer.address.parse::<std::net::IpAddr>() else {
@@ -374,4 +393,44 @@ pub fn send_text_to_paired_peers(
         }
     }
     (sent, errors)
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+    use crate::file_transfer::FileTransferPeer;
+
+    #[test]
+    fn outbound_peer_validation_rejects_empty_or_malformed_fingerprint_and_token() {
+        let valid_fp = "A".repeat(64);
+        let base = FileTransferPeer {
+            device_id: "dev-1".into(),
+            device_name: "Laptop".into(),
+            address: "192.168.1.50".into(),
+            port: 48012,
+            certificate_fingerprint: valid_fp.clone(),
+            token: "a".repeat(48),
+        };
+        assert!(is_valid_peer_for_outbound(&base));
+
+        let mut bad_fp = base.clone();
+        bad_fp.certificate_fingerprint = String::new();
+        assert!(!is_valid_peer_for_outbound(&bad_fp));
+
+        let mut short_fp = base.clone();
+        short_fp.certificate_fingerprint = "ABCD".into();
+        assert!(!is_valid_peer_for_outbound(&short_fp));
+
+        let mut non_hex_fp = base.clone();
+        non_hex_fp.certificate_fingerprint = "Z".repeat(64);
+        assert!(!is_valid_peer_for_outbound(&non_hex_fp));
+
+        let mut empty_tok = base.clone();
+        empty_tok.token = String::new();
+        assert!(!is_valid_peer_for_outbound(&empty_tok));
+
+        let mut zero_port = base;
+        zero_port.port = 0;
+        assert!(!is_valid_peer_for_outbound(&zero_port));
+    }
 }
