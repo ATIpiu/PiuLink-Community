@@ -172,6 +172,18 @@ impl Keyboard {
         })
     }
 
+    pub fn is_meta_held(&self) -> bool {
+        self.held
+            .iter()
+            .any(|&(code, _)| matches!(self.settings.map(code), 0x5b | 0x5c))
+    }
+
+    pub fn clear_held(&mut self) {
+        self.held.clear();
+        self.shortcut_held.clear();
+        self.repeat = None;
+    }
+
     pub fn update<E>(
         &mut self,
         key: Key,
