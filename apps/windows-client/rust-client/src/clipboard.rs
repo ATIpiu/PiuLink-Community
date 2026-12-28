@@ -43,6 +43,27 @@ pub(crate) unsafe fn read_text(owner: HWND) -> Option<String> {
     read()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoCopyOutcome {
+    Copied,
+    SkippedChanged,
+    Failed,
+}
+
+pub fn sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+pub fn should_auto_copy_for_sequence(
+    expected_sequence: Option<u32>,
+    current_sequence: u32,
+) -> bool {
+    match expected_sequence {
+        Some(expected) => expected == current_sequence,
+        None => true,
+    }
+}
+
 /// Write explicit user-initiated text (e.g. log copy) to the clipboard with a higher size cap.
 pub unsafe fn write_local_text(owner: HWND, text: &str) -> bool {
     if owner.is_null() || OpenClipboard(owner) == 0 {
@@ -50,6 +71,28 @@ pub unsafe fn write_local_text(owner: HWND, text: &str) -> bool {
     }
     let _locked = ClipboardLock;
     write_bounded(text, MAXIMUM_LOCAL_COPY_UNITS)
+}
+
+/// Write text to the clipboard only if the Windows clipboard sequence number has not changed
+/// since `expected_sequence` was captured (checked inside `OpenClipboard` to avoid TOCTOU races).
+pub unsafe fn write_local_text_if_unchanged(
+    owner: HWND,
+    expected_sequence: Option<u32>,
+    text: &str,
+) -> AutoCopyOutcome {
+    if owner.is_null() || OpenClipboard(owner) == 0 {
+        return AutoCopyOutcome::Failed;
+    }
+    let _locked = ClipboardLock;
+    let current = GetClipboardSequenceNumber();
+    if !should_auto_copy_for_sequence(expected_sequence, current) {
+        return AutoCopyOutcome::SkippedChanged;
+    }
+    if write_bounded(text, MAXIMUM_LOCAL_COPY_UNITS) {
+        AutoCopyOutcome::Copied
+    } else {
+        AutoCopyOutcome::Failed
+    }
 }
 
 pub unsafe fn exchange(
@@ -224,5 +267,13 @@ mod tests {
         assert_eq!(decode(&excessive), None);
         assert!(is_history_denied(&0u32.to_le_bytes()));
         assert!(!is_history_denied(&1u32.to_le_bytes()));
+    }
+
+    #[test]
+    fn sequence_guard_prevents_overwriting_newer_clipboard_content() {
+        assert!(should_auto_copy_for_sequence(Some(42), 42));
+        assert!(!should_auto_copy_for_sequence(Some(42), 43));
+        assert!(!should_auto_copy_for_sequence(Some(u32::MAX), 0));
+        assert!(should_auto_copy_for_sequence(None, 99));
     }
 }

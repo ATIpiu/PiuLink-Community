@@ -90,7 +90,9 @@ impl State {
                 b'W' => self.toggle_view_only(window),
                 b'T' => {
                     if self.is_frameless() {
-                        self.show_toolbar.set(!self.show_toolbar.get());
+                        let next = !self.show_toolbar.get();
+                        self.show_toolbar.set(next);
+                        super::wndproc::set_toolbar_pinned(window, next);
                     } else {
                         self.open_menu(window);
                     }

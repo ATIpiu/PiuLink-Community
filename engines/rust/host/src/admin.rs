@@ -5,6 +5,7 @@ use rustls::{ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     io::{self, BufRead, BufReader, Read, Write},
     net::TcpListener,
     sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex},
@@ -18,14 +19,12 @@ use crate::windows_credentials::WindowsVault;
 mod csrf;
 
 struct Permit {
-    id: String,
     owner: [u8; 32],
     address: HostAddress,
     expires: Instant,
 }
 struct DisplayLease {
     output: Option<String>,
-    id: String,
     owner: [u8; 32],
     mode: String,
     ready: bool,
@@ -33,10 +32,19 @@ struct DisplayLease {
     expires: Instant,
 }
 
+const MAX_GRANT_SLOTS: usize = 16;
+
 #[derive(Default)]
 struct Grants {
-    permit: Option<Permit>,
-    display: Option<DisplayLease>,
+    permits: HashMap<String, Permit>,
+    displays: HashMap<String, DisplayLease>,
+}
+
+impl Grants {
+    fn prune_expired(&mut self, now: Instant) {
+        self.permits.retain(|_, p| p.expires > now);
+        self.displays.retain(|_, l| l.expires > now);
+    }
 }
 #[derive(Default)]
 pub struct Gate(Mutex<Grants>);
@@ -82,22 +90,35 @@ impl Gate {
             id.len() == 36 && uuid::Uuid::parse_str(id).is_ok() && !address.ip().is_unspecified(),
             "invalid launch binding"
         );
-        self.lock().permit = Some(Permit {
-            id: id.to_ascii_lowercase(),
-            owner,
-            address,
-            expires: Instant::now() + Duration::from_secs(60),
-        });
+        let key = id.to_ascii_lowercase();
+        let now = Instant::now();
+        let mut grants = self.lock();
+        grants.prune_expired(now);
+        if !grants.permits.contains_key(&key) && grants.permits.len() >= MAX_GRANT_SLOTS {
+            if let Some(oldest) = grants
+                .permits
+                .iter()
+                .min_by_key(|(_, p)| p.expires)
+                .map(|(k, _)| k.clone())
+            {
+                grants.permits.remove(&oldest);
+            }
+        }
+        grants.permits.insert(
+            key,
+            Permit {
+                owner,
+                address,
+                expires: now + Duration::from_secs(60),
+            },
+        );
         Ok(())
     }
     fn revoke(&self, owner: Option<[u8; 32]>) {
         let mut grants = self.lock();
-        if grants
-            .permit
-            .as_ref()
-            .is_some_and(|p| owner.is_none_or(|o| p.owner == o))
-        {
-            grants.permit = None;
+        match owner {
+            Some(o) => grants.permits.retain(|_, p| p.owner != o),
+            None => grants.permits.clear(),
         }
     }
     fn prepare(&self, obj: &Value, busy: impl FnOnce() -> bool) -> Result<PrepareOutcome> {
@@ -127,32 +148,38 @@ impl Gate {
                 resolve_output_index_with_retry(output_id)?;
             }
         }
+        let key = id.to_ascii_lowercase();
         let mut grants = self.lock();
         let now = Instant::now();
-        if grants.display.as_ref().is_some_and(|l| l.expires <= now) {
-            grants.display = None;
-        }
-        let same_id = grants
-            .display
-            .as_ref()
-            .is_some_and(|l| l.id.eq_ignore_ascii_case(id) && l.owner == owner);
+        grants.prune_expired(now);
         if action == "abort" {
-            if same_id {
-                grants.display = None;
+            if grants
+                .displays
+                .get(&key)
+                .is_some_and(|l| l.owner == owner)
+            {
+                grants.displays.remove(&key);
             }
             return Ok(PrepareOutcome::Ready);
         }
         if busy() {
             return Ok(PrepareOutcome::Conflict("stream active"));
         }
-        let same_owner = grants
-            .display
-            .as_ref()
-            .is_some_and(|l| l.owner == owner);
-        if grants.display.is_some() && !same_owner {
-            return Ok(PrepareOutcome::Conflict(
-                "another display session owns the desktop",
-            ));
+        let shared = obj["shared"] == true && output.is_none();
+        if !shared {
+            let other_exclusive = grants
+                .displays
+                .values()
+                .any(|l| l.owner != owner && !l.shared);
+            if other_exclusive {
+                return Ok(PrepareOutcome::Conflict(
+                    "another display session owns the desktop",
+                ));
+            }
+            // Supersede any stale non-shared pre-launch lease owned by the same owner.
+            grants
+                .displays
+                .retain(|k, l| k == &key || l.owner != owner || l.shared);
         }
         let mode = obj["mode"].as_str().unwrap_or("");
         ensure!(mode.len() <= 48, "invalid display mode");
@@ -162,16 +189,27 @@ impl Gate {
         // Keep unconsumed pre-launch display leases short (20s instead of 60s) so a
         // disconnected/monitor-off client never blocks reconnects with stale 409 lockouts.
         let expires = now + Duration::from_secs(20);
-        let shared = obj["shared"] == true && output.is_none();
-        grants.display = Some(DisplayLease {
-            output: output.map(str::to_owned),
-            id: id.to_ascii_lowercase(),
-            owner,
-            mode: mode.into(),
-            ready,
-            shared,
-            expires,
-        });
+        if !grants.displays.contains_key(&key) && grants.displays.len() >= MAX_GRANT_SLOTS {
+            if let Some(oldest) = grants
+                .displays
+                .iter()
+                .min_by_key(|(_, l)| l.expires)
+                .map(|(k, _)| k.clone())
+            {
+                grants.displays.remove(&oldest);
+            }
+        }
+        grants.displays.insert(
+            key,
+            DisplayLease {
+                output: output.map(str::to_owned),
+                owner,
+                mode: mode.into(),
+                ready,
+                shared,
+                expires,
+            },
+        );
         Ok(PrepareOutcome::Ready)
     }
     pub fn launch<T>(
@@ -202,8 +240,8 @@ impl Gate {
     pub fn pending_state(&self) -> (bool, bool) {
         let grants = self.lock();
         let now = Instant::now();
-        let launch_pending = grants.permit.as_ref().is_some_and(|p| p.expires > now);
-        let display_prepared = grants.display.as_ref().is_some_and(|l| l.expires > now);
+        let launch_pending = grants.permits.values().any(|p| p.expires > now);
+        let display_prepared = grants.displays.values().any(|l| l.expires > now);
         (launch_pending, display_prepared)
     }
 
@@ -227,36 +265,42 @@ impl Gate {
         mode: Option<&String>,
         start: impl FnOnce(Option<String>, bool) -> std::result::Result<Option<T>, E>,
     ) -> std::result::Result<std::result::Result<Option<T>, E>, LaunchGateRejection> {
-        let (permit, display, output, shared) = {
+        let (key, permit, display, output, shared) = {
             let mut grants = self.lock();
             let owner = <[u8; 32]>::from(Sha256::digest(cert));
             let now = Instant::now();
-            let permitted = grants.permit.as_ref().is_some_and(|p| {
-                id.is_some_and(|requested| p.id.eq_ignore_ascii_case(requested))
-                    && p.expires > now
-                    && p.owner == owner
-            });
-            let prepared = grants.display.as_ref().is_some_and(|l| {
-                id.is_some_and(|requested| l.id.eq_ignore_ascii_case(requested))
-                    && l.owner == owner
-                    && l.ready
-                    && l.expires > now
-            });
+            grants.prune_expired(now);
+            let requested_key = id.map(|s| s.to_ascii_lowercase());
+            let permitted = requested_key
+                .as_deref()
+                .and_then(|k| grants.permits.get(k))
+                .is_some_and(|p| p.expires > now && p.owner == owner);
+            let prepared = requested_key
+                .as_deref()
+                .and_then(|k| grants.displays.get(k))
+                .is_some_and(|l| l.owner == owner && l.ready && l.expires > now);
             if !permitted || !prepared {
                 let rejection = match (permitted, prepared) {
                     (false, true) => LaunchGateRejection::MissingPermit,
                     (true, false) => LaunchGateRejection::DisplayNotPrepared,
                     _ => LaunchGateRejection::MissingPermitAndDisplay,
                 };
-                let permit_address = grants.permit.as_ref().map(|p| p.address);
-                let display_mode = grants.display.as_ref().map(|l| l.mode.as_str());
+                let permit_address = requested_key
+                    .as_deref()
+                    .and_then(|k| grants.permits.get(k))
+                    .map(|p| p.address);
+                let display_mode = requested_key
+                    .as_deref()
+                    .and_then(|k| grants.displays.get(k))
+                    .map(|l| l.mode.as_str());
                 eprintln!(
                     "Host launch gate rejected (403, {}): permitted={permitted}, prepared={prepared}, request_id={id:?}, address={address:?}, permit_address={permit_address:?}, mode={mode:?}, display_mode={display_mode:?}",
                     rejection.code()
                 );
                 return Err(rejection);
             }
-            let Some(permit) = grants.permit.take() else {
+            let key = requested_key.unwrap();
+            let Some(permit) = grants.permits.remove(&key) else {
                 return Err(LaunchGateRejection::MissingPermit);
             };
             if permit.address != address {
@@ -265,23 +309,19 @@ impl Gate {
                     permit.address
                 );
             }
-            let Some(display) = grants.display.take() else {
-                grants.permit = Some(permit);
+            let Some(display) = grants.displays.remove(&key) else {
+                grants.permits.insert(key, permit);
                 return Err(LaunchGateRejection::DisplayNotPrepared);
             };
             let output = display.output.clone();
             let shared = display.shared;
-            (permit, display, output, shared)
+            (key, permit, display, output, shared)
         };
         let outcome = start(output, shared);
         if !matches!(outcome, Ok(Some(_))) {
             let mut grants = self.lock();
-            if grants.permit.is_none() {
-                grants.permit = Some(permit);
-            }
-            if grants.display.is_none() {
-                grants.display = Some(display);
-            }
+            grants.permits.entry(key.clone()).or_insert(permit);
+            grants.displays.entry(key).or_insert(display);
         }
         Ok(outcome)
     }
@@ -320,9 +360,10 @@ fn change_owned_display(
             ensure!(id.len() == 36 && uuid::Uuid::parse_str(id).is_ok(), "invalid display request ID");
             let owner = digest(obj["owner"].as_str().context("missing owner")?)?;
             let gate = host.gate.as_ref().context("device access is unavailable")?;
+            let key = id.to_ascii_lowercase();
             let grants = gate.lock();
-            if grants.display.as_ref().is_some_and(|lease|
-                lease.id == id && lease.owner == owner && lease.expires > Instant::now()) {
+            if grants.displays.get(&key).is_some_and(|lease|
+                lease.owner == owner && lease.expires > Instant::now()) {
                 ensure!(!host.sessions.display_busy(&owner), "another stream owns the desktop");
                 return client.request(action).map_err(Into::into);
             }
@@ -471,12 +512,8 @@ fn change_clients(host: &Host, change: paired_clients::Change<'_>) -> Result<Val
             .map(|cert| Sha256::digest(cert.as_ref()).into())
             .collect();
         let revoked = |owner: &[u8; 32]| clear || digests.contains(owner);
-        if grants.permit.as_ref().is_some_and(|p| revoked(&p.owner)) {
-            grants.permit = None;
-        }
-        if grants.display.as_ref().is_some_and(|lease| revoked(&lease.owner)) {
-            grants.display = None;
-        }
+        grants.permits.retain(|_, p| !revoked(&p.owner));
+        grants.displays.retain(|_, lease| !revoked(&lease.owner));
         host.sessions.stop_clients(|owner| clear || result.revoked.iter().any(|cert| cert.as_ref() == owner));
     }
     Ok(json!({"status":result.found}))
@@ -964,6 +1001,7 @@ fn handle<R: BufRead>(
                 crate::display::output_index(output)?;
                 live.select_with_mode(output, width, height, fps)
             })?;
+            host.sessions.update_active_output(id, output);
             return Ok((
                 200,
                 json!({
@@ -976,7 +1014,9 @@ fn handle<R: BufRead>(
             )
                 .into());
         } else {
-            let joined_shared = obj["shared"] == true && host.sessions.can_share_desktop();
+            let shared_requested = obj["shared"] == true
+                && obj["output"].as_str().filter(|s| !s.is_empty()).is_none();
+            let joined_shared = shared_requested && host.sessions.can_share_desktop();
             if let PrepareOutcome::Conflict(reason) = gate.prepare(&obj, || {
                 if joined_shared {
                     false
@@ -1001,11 +1041,16 @@ fn handle<R: BufRead>(
                 )
                     .into());
             }
+            let response_output = if joined_shared {
+                host.sessions.active_output().unwrap_or_default()
+            } else {
+                obj["output"].as_str().unwrap_or("").to_owned()
+            };
             return Ok((
                 200,
                 json!({
                     "status": true,
-                    "output": obj["output"].as_str().unwrap_or(""),
+                    "output": response_output,
                     "joinedShared": joined_shared,
                 }),
             )
@@ -1246,9 +1291,10 @@ mod tests {
         let owner = Sha256::digest(b"client").into();
         let peer = "192.0.2.3".parse().unwrap();
         gate.arm(&id, owner, peer).unwrap();
+        let key = id.to_ascii_lowercase();
         {
             let grants = gate.0.lock().unwrap();
-            let remaining = grants.permit.as_ref().unwrap().expires.saturating_duration_since(Instant::now());
+            let remaining = grants.permits.get(&key).unwrap().expires.saturating_duration_since(Instant::now());
             assert!(remaining > Duration::from_secs(50), "expected ~60s permit TTL, got {remaining:?}");
         }
 
@@ -1257,13 +1303,13 @@ mod tests {
         // Simulate 40s spent preparing the virtual display so only 5s remain on the initial lease.
         {
             let mut grants = gate.0.lock().unwrap();
-            grants.display.as_mut().unwrap().expires = Instant::now() + Duration::from_secs(5);
+            grants.displays.get_mut(&key).unwrap().expires = Instant::now() + Duration::from_secs(5);
         }
         display["ready"] = json!(true);
         gate.prepare(&display, || false).unwrap();
         {
             let grants = gate.0.lock().unwrap();
-            let lease = grants.display.as_ref().unwrap();
+            let lease = grants.displays.get(&key).unwrap();
             assert!(lease.ready);
             let remaining = lease.expires.saturating_duration_since(Instant::now());
             assert!(remaining > Duration::from_secs(15), "expected refreshed ~20s display TTL, got {remaining:?}");
@@ -1491,5 +1537,77 @@ mod tests {
             );
         }
         assert!(!prelogin_mutation_allowed(Some("DELETE"), Some("/api/apps/0")));
+    }
+
+    #[test]
+    fn concurrent_arm_and_prepare_for_two_clients_do_not_clobber_each_other() {
+        let gate = Gate::default();
+        let owner_a: [u8; 32] = Sha256::digest(b"client-a").into();
+        let owner_b: [u8; 32] = Sha256::digest(b"client-b").into();
+        let id_a = uuid::Uuid::new_v4().to_string();
+        let id_b = uuid::Uuid::new_v4().to_string();
+        let peer_a: HostAddress = "192.0.2.10".parse().unwrap();
+        let peer_b: HostAddress = "192.0.2.11".parse().unwrap();
+        let mode = String::from("1920x1080x60");
+
+        gate.arm(&id_a, owner_a, peer_a).unwrap();
+        gate.arm(&id_b, owner_b, peer_b).unwrap();
+
+        assert_eq!(
+            gate.prepare(
+                &json!({"requestId": id_a, "owner": hex::encode(owner_a), "mode": mode, "ready": true}),
+                || false,
+            )
+            .unwrap(),
+            PrepareOutcome::Ready
+        );
+        // Client B joins shared while Client A's lease is still pending — must NOT conflict or clobber A.
+        assert_eq!(
+            gate.prepare(
+                &json!({"requestId": id_b, "owner": hex::encode(owner_b), "mode": mode, "ready": true, "shared": true}),
+                || false,
+            )
+            .unwrap(),
+            PrepareOutcome::Ready
+        );
+
+        let launched_b: std::result::Result<std::result::Result<Option<bool>, ()>, LaunchGateRejection> =
+            gate.launch_checked_with_share_diagnosed(
+                Some(&id_b),
+                b"client-b",
+                peer_b,
+                Some(&mode),
+                |_, shared| Ok(Some(shared)),
+            );
+        assert_eq!(launched_b, Ok(Ok(Some(true))));
+
+        // Client A's permit and display lease must remain intact and launchable.
+        let launched_a: std::result::Result<std::result::Result<Option<bool>, ()>, LaunchGateRejection> =
+            gate.launch_checked_with_share_diagnosed(
+                Some(&id_a),
+                b"client-a",
+                peer_a,
+                Some(&mode),
+                |_, shared| Ok(Some(shared)),
+            );
+        assert_eq!(launched_a, Ok(Ok(Some(false))));
+
+        // Verify bounded capacity never exceeds MAX_GRANT_SLOTS.
+        for i in 0..(MAX_GRANT_SLOTS + 4) {
+            let req_id = uuid::Uuid::new_v4().to_string();
+            let owner: [u8; 32] = Sha256::digest(format!("client-{i}")).into();
+            gate.arm(&req_id, owner, peer_a).unwrap();
+            assert_eq!(
+                gate.prepare(
+                    &json!({"requestId": req_id, "owner": hex::encode(owner), "mode": mode, "ready": true, "shared": true}),
+                    || false,
+                )
+                .unwrap(),
+                PrepareOutcome::Ready
+            );
+        }
+        let grants = gate.0.lock().unwrap();
+        assert!(grants.permits.len() <= MAX_GRANT_SLOTS);
+        assert!(grants.displays.len() <= MAX_GRANT_SLOTS);
     }
 }

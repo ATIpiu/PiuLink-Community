@@ -169,55 +169,60 @@ export class InviteService {
     return offline || transientFailure || nonTlsFailure || firstFailure;
   }
 
-  private static validateLanHints(rawHints: string): string[] | null {
-    const hints = rawHints.split('~').filter((h: string) => h.length > 0);
-    if (hints.length > 4) {
-      return null;
+  private static isValidLanHint(hint: string): boolean {
+    if (!hint || hint.includes('%')) {
+      return false;
     }
-    for (let i = 0; i < hints.length; i++) {
-      const hint = hints[i];
-      const parsed = parseAddressAndPort(hint);
-      const h = parsed.host;
-      const bracketed = hint.startsWith('[');
-      const explicit = bracketed || h !== hint;
-      if (explicit) {
-        const base = h.includes(':') ? `[${h}]` : h;
-        if (!parsed.port || hint !== `${base}:${parsed.port}`) {
-          return null;
-        }
-      }
-      if (h.includes(':')) {
-        if (!/^f[cd][0-9a-f]{2}:[0-9a-f:]+$/i.test(h)) {
-          return null;
-        }
-      } else {
-        const parts = h.split('.');
-        if (parts.length !== 4) {
-          return null;
-        }
-        const bytes: number[] = [];
-        for (let j = 0; j < parts.length; j++) {
-          const part = parts[j];
-          if (!/^\d{1,3}$/.test(part)) {
-            return null;
-          }
-          const num = Number(part);
-          if (num < 0 || num > 255) {
-            return null;
-          }
-          bytes.push(num);
-        }
-        const isAllowedPrivate =
-          bytes[0] === 10 ||
-          (bytes[0] === 192 && bytes[1] === 168) ||
-          (bytes[0] === 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
-          (bytes[0] === 100 && bytes[1] >= 64 && bytes[1] <= 127);
-        if (!isAllowedPrivate) {
-          return null;
-        }
+    const parsed = parseAddressAndPort(hint);
+    const h = parsed.host;
+    const bracketed = hint.startsWith('[');
+    const explicit = bracketed || h !== hint;
+    if (explicit) {
+      const base = h.includes(':') ? `[${h}]` : h;
+      if (!parsed.port || parsed.port < 1024 || parsed.port > 65514 || hint !== `${base}:${parsed.port}`) {
+        return false;
       }
     }
-    return hints;
+    if (h.includes(':')) {
+      return /^f[cd][0-9a-f]{2}:[0-9a-f:]+$/i.test(h);
+    }
+    const parts = h.split('.');
+    if (parts.length !== 4) {
+      return false;
+    }
+    const bytes: number[] = [];
+    for (let j = 0; j < parts.length; j++) {
+      const part = parts[j];
+      if (!/^\d{1,3}$/.test(part)) {
+        return false;
+      }
+      const num = Number(part);
+      if (num < 0 || num > 255) {
+        return false;
+      }
+      bytes.push(num);
+    }
+    return (
+      bytes[0] === 10 ||
+      (bytes[0] === 192 && bytes[1] === 168) ||
+      (bytes[0] === 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
+      (bytes[0] === 100 && bytes[1] >= 64 && bytes[1] <= 127)
+    );
+  }
+
+  private static validateLanHints(rawHints: string): string[] {
+    const candidates = rawHints.split('~');
+    const kept: string[] = [];
+    for (let i = 0; i < candidates.length && kept.length < 4; i++) {
+      const hint = candidates[i].trim();
+      if (!hint || kept.includes(hint)) {
+        continue;
+      }
+      if (InviteService.isValidLanHint(hint)) {
+        kept.push(hint);
+      }
+    }
+    return kept;
   }
 
   static parseInvite(input: string): ParsedPiuLinkInvite | null {
@@ -248,9 +253,6 @@ export class InviteService {
     const fiveMatch = JOIN_5_PART_REGEX.exec(text);
     if (fiveMatch) {
       const hints = InviteService.validateLanHints(fiveMatch[6]);
-      if (hints === null) {
-        return null;
-      }
       const authority = fiveMatch[1];
       return {
         raw: text,
@@ -334,6 +336,7 @@ export class InviteService {
         extraData: '',
         expectDataType: http.HttpDataType.STRING,
         usingCache: false,
+        usingProxy: false,
         maxRedirects: 0,
         connectTimeout: 5000,
         readTimeout: 9000
@@ -446,18 +449,7 @@ export class InviteService {
     if (!rawHints) {
       return '';
     }
-    const candidates = rawHints.split('~');
-    const kept: string[] = [];
-    for (let i = 0; i < candidates.length && kept.length < 4; i++) {
-      const hint = candidates[i].trim();
-      if (!hint) {
-        continue;
-      }
-      if (InviteService.validateLanHints(hint) !== null) {
-        kept.push(hint);
-      }
-    }
-    return kept.join('~');
+    return InviteService.validateLanHints(rawHints).join('~');
   }
 
   private static buildResolveCodeServers(customServers?: string[]): string[] {
@@ -491,6 +483,7 @@ export class InviteService {
         extraData: JSON.stringify(payload),
         expectDataType: http.HttpDataType.STRING,
         usingCache: false,
+        usingProxy: false,
         maxRedirects: 0,
         connectTimeout: 5000,
         readTimeout: 8000

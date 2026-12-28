@@ -1029,13 +1029,18 @@ pub unsafe fn set_fullscreen(window: HWND, fullscreen: bool) {
 
     pub fn fullscreen_hover(&self, area: RECT, (x, y): (i32, i32), shown: bool) -> bool {
         let panel = self.fullscreen_panel(area);
+        let enter_pad = self.s(24);
         let (left, right, bottom) = if shown {
-            (panel.left, panel.right, panel.bottom + self.s(8))
-        } else {
-            let pad = self.s(24);
+            let exit_pad = enter_pad + self.s(8);
             (
-                (panel.left - pad).max(area.left),
-                (panel.right + pad).min(area.right),
+                (panel.left - exit_pad).max(area.left),
+                (panel.right + exit_pad).min(area.right),
+                (panel.bottom + self.s(8)).max(self.s(16)),
+            )
+        } else {
+            (
+                (panel.left - enter_pad).max(area.left),
+                (panel.right + enter_pad).min(area.right),
                 self.s(16),
             )
         };
@@ -2903,6 +2908,65 @@ mod tests {
         assert_eq!(hit_test_fullscreen_bar(&overlapping, 110, 20), Button::Controls);
         assert_eq!(hit_test_fullscreen_bar(&overlapping, 60, 20), Button::ExitFullscreen);
         assert_eq!(hit_test_fullscreen_bar(&overlapping, 20, 20), Button::DisplayTab(1000));
+    }
+
+    #[test]
+    fn fullscreen_hover_exit_region_strictly_contains_enter_region_without_edge_oscillation() {
+        let _guard = crate::stream_bar::DISPLAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for dpi in [96, 120, 144, 192] {
+            let chrome = Chrome {
+                dpi,
+                title: null_mut(),
+                body: null_mut(),
+                heading: null_mut(),
+                waiting: loading::Palette::new(true),
+                host_name: None,
+            };
+            for width in [800, 1920] {
+                let area = rect(0, 0, width, 900);
+                let panel = chrome.fullscreen_panel(area);
+                let enter_pad = chrome.s(24);
+                let enter_left = (panel.left - enter_pad).max(area.left);
+                let enter_right = (panel.right + enter_pad).min(area.right);
+                let enter_bottom = chrome.s(16);
+
+                // Every point in the left and right 24-lp edge bands that enters hover
+                // must remain hovered once shown (no 2-state oscillation).
+                let left_band = enter_left..panel.left;
+                let right_band = panel.right..enter_right;
+                for x in left_band.chain(right_band) {
+                    for y in [0, enter_bottom / 2, enter_bottom - 1] {
+                        let entered = chrome.fullscreen_hover(area, (x, y), false);
+                        assert!(
+                            entered,
+                            "dpi={dpi} w={width} ({x},{y}) should enter hover"
+                        );
+                        let stayed = chrome.fullscreen_hover(area, (x, y), true);
+                        assert!(
+                            stayed,
+                            "dpi={dpi} w={width} ({x},{y}) flickered: entered=true but stayed=false"
+                        );
+                    }
+                }
+
+                // Exhaustively verify hysteresis invariant across the top band:
+                // fullscreen_hover(pt, false) => fullscreen_hover(pt, true).
+                for y in 0..=(enter_bottom + 4) {
+                    let scan_left = (enter_left - 4).max(area.left);
+                    let scan_right = (enter_right + 4).min(area.right);
+                    for x in scan_left..scan_right {
+                        if chrome.fullscreen_hover(area, (x, y), false) {
+                            assert!(
+                                chrome.fullscreen_hover(area, (x, y), true),
+                                "dpi={dpi} w={width} ({x},{y}) violated hysteresis superset invariant"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

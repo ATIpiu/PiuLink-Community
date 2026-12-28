@@ -632,7 +632,24 @@ final class GameShortcutRailController {
         }
     }
 
+    void flushPendingRightDockChordRelease() {
+        if (pendingRightDockRelease == null) {
+            return;
+        }
+        if (game.streamView != null) {
+            game.streamView.removeCallbacks(pendingRightDockRelease);
+        }
+        pendingRightDockRelease = null;
+        if ("__right_dock__".equals(game.activeShortcutRailAction)) {
+            releaseActiveShortcutRailChord();
+        }
+    }
+
     void releaseActiveShortcutRailChord() {
+        if (pendingRightDockRelease != null && game.streamView != null) {
+            game.streamView.removeCallbacks(pendingRightDockRelease);
+        }
+        pendingRightDockRelease = null;
         if (game.activeShortcutRailKeyCode == KeyEvent.KEYCODE_UNKNOWN) {
             return;
         }

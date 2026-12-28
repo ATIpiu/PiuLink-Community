@@ -32,6 +32,8 @@ use zeroize::Zeroizing;
 
 const MAX_CONCURRENT_PUNCHES: usize = 4;
 const PRESENCE_RENEW_INTERVAL: Duration = Duration::from_secs(60);
+const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
+const UNREADY_SLOT_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,8 +82,10 @@ pub struct DirectSidecarStart {
 }
 
 struct ActivePunch {
+    #[allow(dead_code)]
     service_base: String,
     fingerprint: Option<String>,
+    started_at: Instant,
     cancel: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
@@ -93,6 +97,7 @@ impl ActivePunch {
         Self {
             service_base,
             fingerprint,
+            started_at: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
             ready: Arc::new(AtomicBool::new(false)),
             done: Arc::new(AtomicBool::new(false)),
@@ -109,6 +114,17 @@ impl ActivePunch {
         }
     }
 
+    fn cancel_and_kill_sync(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        self.done.store(true, Ordering::Release);
+    }
+
     fn is_done(&self) -> bool {
         self.done.load(Ordering::Acquire)
     }
@@ -116,6 +132,48 @@ impl ActivePunch {
     fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
+}
+
+/// Removes finished slots and synchronously reclaims unready probe slots that have
+/// exceeded `UNREADY_SLOT_TIMEOUT` without reaching the `ready` state.
+fn prune_slots(slots: &mut Vec<ActivePunch>) {
+    let mut kept = Vec::with_capacity(slots.len());
+    for slot in slots.drain(..) {
+        if slot.is_done() {
+            continue;
+        }
+        if !slot.is_ready() && slot.started_at.elapsed() >= UNREADY_SLOT_TIMEOUT {
+            slot.cancel_and_kill_sync();
+            continue;
+        }
+        kept.push(slot);
+    }
+    *slots = kept;
+}
+
+/// Synchronously terminates and removes any active slot belonging to `cert_fp`
+/// (case-insensitive) so reconnect retries from the same client certificate never
+/// accumulate stale slots or exhaust `MAX_CONCURRENT_PUNCHES`.
+fn reclaim_same_cert_slots(slots: &mut Vec<ActivePunch>, cert_fp: &str) -> usize {
+    if cert_fp.is_empty() {
+        return 0;
+    }
+    let mut reclaimed = 0usize;
+    let mut kept = Vec::with_capacity(slots.len());
+    for slot in slots.drain(..) {
+        if slot
+            .fingerprint
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case(cert_fp))
+        {
+            slot.cancel_and_kill_sync();
+            reclaimed += 1;
+        } else {
+            kept.push(slot);
+        }
+    }
+    *slots = kept;
+    reclaimed
 }
 
 /// Returns `true` if `v4` falls inside the RFC 2544 benchmark range `198.18.0.0/15`,
@@ -698,14 +756,47 @@ pub fn build_sidecar_start_json(
     serde_json::to_string(&payload).context("serialize piulink-direct start payload")
 }
 
+/// Returns `true` if `raw` is a valid LAN hint address (RFC 1918 private IPv4,
+/// CGNAT `100.64.0.0/10`, or IPv6 ULA `fc00::/7`), matching `piulink-host-core`
+/// and mobile invite parsers. Public IPv4 and global unicast IPv6 (`2000::/3`)
+/// are excluded from `lanHints`.
+fn is_lan_hint_addr(raw: &str) -> bool {
+    if raw.contains('%') {
+        return false;
+    }
+    let ip = match raw.parse::<IpAddr>() {
+        Ok(ip) => ip,
+        Err(_) => {
+            let Ok(sock) = raw.parse::<std::net::SocketAddr>() else {
+                return false;
+            };
+            if !(1024..=65514).contains(&sock.port()) {
+                return false;
+            }
+            sock.ip()
+        }
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private() || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => {
+            v6.to_ipv4_mapped().is_none() && (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
 /// Builds a `~`-delimited LAN hints string (up to 4 addresses, max 192 bytes)
-/// for Rendezvous `v1/publish`.
+/// for Rendezvous `v1/publish`, strictly filtered to RFC 1918 private IPv4,
+/// CGNAT `100.64.0.0/10`, and IPv6 ULA `fc00::/7`.
 pub fn build_lan_hints(addresses: &[String]) -> String {
     let mut hints = String::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut count = 0usize;
     for addr in addresses {
         let trimmed = addr.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || !is_lan_hint_addr(trimmed) || !seen.insert(trimmed) {
             continue;
         }
         let extra = if hints.is_empty() {
@@ -760,6 +851,57 @@ pub fn publish_presence(
         bail!("Rendezvous v1/publish returned HTTP {status}");
     }
     Ok(())
+}
+
+/// Actively revokes a previously published invite room (`POST {serviceBase}v1/revoke`)
+/// using a short-timeout proxy-bypassing agent so the old room and remote code are
+/// removed immediately instead of lingering until lease expiry.
+pub fn revoke_presence(service_base: &str, owner: &str, host_id: Uuid) -> Result<()> {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(REVOKE_TIMEOUT))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .proxy(None)
+        .build()
+        .new_agent();
+    revoke_presence_with_agent(&agent, service_base, owner, host_id)
+}
+
+pub fn revoke_presence_with_agent(
+    agent: &ureq::Agent,
+    service_base: &str,
+    owner: &str,
+    host_id: Uuid,
+) -> Result<()> {
+    let url = format!("{service_base}v1/revoke");
+    let body = serde_json::json!({
+        "hostId": host_id.hyphenated().to_string(),
+    });
+    let response = agent
+        .post(&url)
+        .header("Authorization", &format!("Bearer {owner}"))
+        .send_json(&body)
+        .with_context(|| format!("POST {url}"))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        bail!("Rendezvous v1/revoke returned HTTP {status}");
+    }
+    Ok(())
+}
+
+fn spawn_revoke_presence_on_servers(servers: Vec<String>, owner: String, host_id: Uuid) {
+    if servers.is_empty() || owner.is_empty() {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("piulink-linux-direct-revoke".to_string())
+        .spawn(move || {
+            for server in servers {
+                if let Err(err) = revoke_presence(&server, &owner, host_id) {
+                    eprintln!("Linux invite presence revoke failed ({server}): {err}");
+                }
+            }
+        });
 }
 
 /// Background runner polling the PiuLink Rendezvous service (`POST {serviceBase}v2/host`),
@@ -909,10 +1051,11 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
         Arc::new(Mutex::new(HashMap::new()));
     let shared_identity: Arc<Mutex<Option<CachedDirectRsaIdentity>>> = Arc::new(Mutex::new(None));
     let mut workers: HashMap<String, ServerWorkerHandle> = HashMap::new();
+    let mut last_active_invite: Option<(String, Uuid, Vec<String>)> = None;
 
     while !stop.load(Ordering::Relaxed) {
         if let Ok(mut running) = shared_running.lock() {
-            running.retain(|slot| !slot.is_done());
+            prune_slots(&mut running);
         }
 
         let desired_urls: Vec<String> = match load_invite_snapshot(&state_file) {
@@ -922,14 +1065,41 @@ fn run_poll_loop(paths: XdgPaths, direct_exe: PathBuf, stop: Arc<AtomicBool>) {
                     && snap.invite_enabled
                     && snap.owner_token.is_some() =>
             {
+                let cur_owner = snap.owner_token.clone().unwrap_or_default();
+                if let Some((old_owner, old_host_id, old_servers)) = &last_active_invite {
+                    if *old_owner != cur_owner || *old_host_id != snap.host_id {
+                        spawn_revoke_presence_on_servers(
+                            old_servers.clone(),
+                            old_owner.clone(),
+                            *old_host_id,
+                        );
+                    } else {
+                        let removed: Vec<String> = old_servers
+                            .iter()
+                            .filter(|s| !snap.service_urls.contains(*s))
+                            .cloned()
+                            .collect();
+                        if !removed.is_empty() {
+                            spawn_revoke_presence_on_servers(
+                                removed,
+                                old_owner.clone(),
+                                *old_host_id,
+                            );
+                        }
+                    }
+                }
+                last_active_invite = Some((cur_owner, snap.host_id, snap.service_urls.clone()));
                 snap.service_urls
             }
             _ => {
+                if let Some((old_owner, old_host_id, old_servers)) = last_active_invite.take() {
+                    spawn_revoke_presence_on_servers(old_servers, old_owner, old_host_id);
+                }
                 // No password configured, invite disabled, or public-direct turned off:
                 // cancel active slots and stop all server workers.
                 if let Ok(mut running) = shared_running.lock() {
                     for slot in running.iter() {
-                        slot.cancel_and_kill();
+                        slot.cancel_and_kill_sync();
                     }
                     running.clear();
                 }
@@ -1027,6 +1197,7 @@ fn run_server_worker(
         .timeout_global(Some(Duration::from_secs(35)))
         .max_redirects(0)
         .http_status_as_error(false)
+        .proxy(None)
         .build()
         .new_agent();
 
@@ -1034,7 +1205,7 @@ fn run_server_worker(
     let mut last_presence_publish: Option<Instant> = None;
     let mut next_presence_retry: Option<Instant> = None;
     let mut presence_fail_streak: u32 = 0;
-    let mut last_owner: Option<String> = None;
+    let mut last_owner: Option<(String, Uuid)> = None;
 
     while !global_stop.load(Ordering::Relaxed) && !worker_stop.load(Ordering::Relaxed) {
         let Some(snap) = load_invite_snapshot(&state_file) else {
@@ -1043,6 +1214,11 @@ fn run_server_worker(
         };
 
         if !snap.service_urls.iter().any(|u| u == &service_base) {
+            if let Some((prev_owner, prev_id)) = last_owner.take() {
+                if let Err(err) = revoke_presence(&service_base, &prev_owner, prev_id) {
+                    eprintln!("Linux invite presence revoke failed ({service_base}): {err}");
+                }
+            }
             break;
         }
 
@@ -1050,14 +1226,31 @@ fn run_server_worker(
             .owner_token
             .filter(|_| snap.has_password && snap.public_enabled && snap.invite_enabled)
         else {
+            if let Some((prev_owner, prev_id)) = last_owner.take() {
+                if let Err(err) = revoke_presence(&service_base, &prev_owner, prev_id) {
+                    eprintln!("Linux invite presence revoke failed ({service_base}): {err}");
+                }
+            }
             break;
         };
 
         let host_id = snap.host_id;
         let public_enabled = snap.public_enabled;
 
-        if last_owner.as_deref() != Some(owner.as_str()) {
-            last_owner = Some(owner.clone());
+        if last_owner
+            .as_ref()
+            .is_some_and(|(prev_owner, prev_id)| prev_owner != &owner || *prev_id != host_id)
+        {
+            if let Some((prev_owner, prev_id)) = last_owner.take() {
+                if let Err(err) = revoke_presence(&service_base, &prev_owner, prev_id) {
+                    eprintln!(
+                        "Linux invite presence revoke on rotation failed ({service_base}): {err}"
+                    );
+                }
+            }
+        }
+        if last_owner.is_none() {
+            last_owner = Some((owner.clone(), host_id));
             last_presence_publish = None;
             next_presence_retry = None;
             presence_fail_streak = 0;
@@ -1138,7 +1331,7 @@ fn run_server_worker(
 
         let at_capacity = {
             let mut running = shared_running.lock().unwrap_or_else(|e| e.into_inner());
-            running.retain(|slot| !slot.is_done());
+            prune_slots(&mut running);
             running.len() >= MAX_CONCURRENT_PUNCHES
         };
 
@@ -1202,6 +1395,18 @@ fn run_server_worker(
                             accept_offer_metadata(&service_base, &pending.offer, now, &mut seen)
                         };
                         if accepted {
+                            let room = compute_invite_room(&owner, host_id);
+                            let secret = match verify_and_unwrap_offer(
+                                &pending.offer,
+                                &room,
+                                &private_key,
+                            ) {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    eprintln!("P2P offer rejected: {err}");
+                                    continue;
+                                }
+                            };
                             let offer_fp = try_offer_fingerprint(&pending.offer.cert);
                             let slot = ActivePunch::new(service_base.clone(), offer_fp.clone());
                             let slot_cancel = slot.cancel.clone();
@@ -1209,29 +1414,30 @@ fn run_server_worker(
                             let slot_done = slot.done.clone();
                             let slot_child = slot.child.clone();
 
-                            {
+                            let pushed = {
                                 let mut running =
                                     shared_running.lock().unwrap_or_else(|e| e.into_inner());
-                                running.retain(|s| !s.is_done());
+                                prune_slots(&mut running);
                                 if let Some(ref fp) = offer_fp {
-                                    let count = running.len();
-                                    for existing in running.iter() {
-                                        if existing
-                                            .fingerprint
-                                            .as_deref()
-                                            .is_some_and(|e| e.eq_ignore_ascii_case(fp))
-                                            && ((!existing.is_ready()
-                                                && existing.service_base == service_base)
-                                                || (existing.is_ready() && count >= 3))
-                                        {
-                                            existing.cancel_and_kill();
-                                        }
+                                    let reclaimed = reclaim_same_cert_slots(&mut running, fp);
+                                    if reclaimed > 0 {
+                                        eprintln!(
+                                            "Linux P2P reclaimed {reclaimed} stale slot(s) for same client cert before offer {}",
+                                            pending.offer.id
+                                        );
                                     }
                                 }
-                                running.push(slot);
+                                if running.len() >= MAX_CONCURRENT_PUNCHES {
+                                    false
+                                } else {
+                                    running.push(slot);
+                                    true
+                                }
+                            };
+                            if !pushed {
+                                continue;
                             }
 
-                            let room = compute_invite_room(&owner, host_id);
                             let exe_clone = direct_exe.clone();
                             let service_base_clone = service_base.clone();
                             let stop_clone = global_stop.clone();
@@ -1243,9 +1449,8 @@ fn run_server_worker(
                                 .spawn(move || {
                                     serve_offer(
                                         pending,
-                                        &room,
+                                        secret,
                                         &service_base_clone,
-                                        &private_key,
                                         public_enabled,
                                         &exe_clone,
                                         &slot_cancel,
@@ -1287,9 +1492,8 @@ static MISSING_DIRECT_LOGGED: AtomicBool = AtomicBool::new(false);
 #[allow(clippy::too_many_arguments)]
 fn serve_offer(
     pending: PendingOffer,
-    room: &str,
+    secret: Zeroizing<Vec<u8>>,
     service_base: &str,
-    host_private_key: &RsaPrivateKey,
     public_enabled: bool,
     direct_exe: &Path,
     slot_cancel: &Arc<AtomicBool>,
@@ -1321,14 +1525,6 @@ fn serve_offer(
         Ok(p) => p,
         Err(err) => {
             eprintln!("P2P sidecar verification failed: {err}");
-            return;
-        }
-    };
-
-    let secret = match verify_and_unwrap_offer(&pending.offer, room, host_private_key) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("P2P offer rejected: {err}");
             return;
         }
     };
@@ -1496,6 +1692,25 @@ mod tests {
         assert!(is_candidate_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10))));
         assert!(is_candidate_ip(IpAddr::V6("fd00::1".parse().unwrap())));
         assert!(is_candidate_ip(IpAddr::V6("2001:db8::1".parse().unwrap())));
+    }
+
+    #[test]
+    fn build_lan_hints_excludes_public_v4_and_public_v6() {
+        let addresses = vec![
+            "2408:8207:1234::1".to_string(),
+            "114.242.10.20".to_string(),
+            "192.168.1.50".to_string(),
+            "100.64.0.10".to_string(),
+            "fd00::1".to_string(),
+            "fe80::1".to_string(),
+            "198.18.0.1".to_string(),
+            "10.0.0.5".to_string(),
+            "172.16.0.1".to_string(),
+        ];
+        assert_eq!(
+            build_lan_hints(&addresses),
+            "192.168.1.50~100.64.0.10~fd00::1~10.0.0.5"
+        );
     }
 
     #[test]
@@ -1673,5 +1888,134 @@ mod tests {
         assert!(!is_trusted_unix_mode(1000, 2000, 0o40775, 1000, 1000));
         // Reject foreign owner
         assert!(!is_trusted_unix_mode(2000, 2000, 0o40755, 1000, 1000));
+    }
+
+    #[test]
+    fn revoke_presence_posts_expected_bearer_and_host_id_json() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let owner = "b".repeat(64);
+        let host_id = Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 1024];
+            let mut content_length: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut buf).expect("read request");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    let needed = content_length.unwrap_or(0);
+                    if raw.len() >= end + needed {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&raw).to_string();
+            let _ = stream.write_all(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            req
+        });
+
+        let base = format!("http://{addr}/piulink/");
+        revoke_presence(&base, &owner, host_id).expect("revoke_presence should succeed on 204");
+        let raw_req = server.join().expect("server thread");
+        let lower = raw_req.to_ascii_lowercase();
+        assert!(raw_req.starts_with("POST /piulink/v1/revoke HTTP/1.1"));
+        assert!(lower.contains(&format!("authorization: bearer {owner}")));
+        let body_str = raw_req.split("\r\n\r\n").nth(1).unwrap_or("");
+        let body: serde_json::Value = serde_json::from_str(body_str).expect("valid JSON body");
+        assert_eq!(
+            body,
+            serde_json::json!({ "hostId": "11111111-2222-3333-4444-555555555555" })
+        );
+    }
+
+    #[test]
+    fn reclaim_same_cert_slots_evicts_ready_and_unready_across_servers() {
+        let mut slots = vec![
+            ActivePunch::new(
+                "https://srv-a.example:8443/piulink/".to_string(),
+                Some("AABBCC".to_string()),
+            ),
+            ActivePunch::new(
+                "https://srv-b.example:8443/piulink/".to_string(),
+                Some("aabbcc".to_string()),
+            ),
+            ActivePunch::new(
+                "https://srv-a.example:8443/piulink/".to_string(),
+                Some("DDEEFF".to_string()),
+            ),
+        ];
+        slots[1].ready.store(true, Ordering::Release);
+        let cancel_0 = slots[0].cancel.clone();
+        let cancel_1 = slots[1].cancel.clone();
+        let done_0 = slots[0].done.clone();
+        let done_1 = slots[1].done.clone();
+        let cancel_2 = slots[2].cancel.clone();
+
+        let reclaimed = reclaim_same_cert_slots(&mut slots, "AABBCC");
+        assert_eq!(reclaimed, 2);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].fingerprint.as_deref(), Some("DDEEFF"));
+        assert!(cancel_0.load(Ordering::SeqCst));
+        assert!(cancel_1.load(Ordering::SeqCst));
+        assert!(done_0.load(Ordering::Acquire));
+        assert!(done_1.load(Ordering::Acquire));
+        assert!(!cancel_2.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn prune_slots_reclaims_stale_unready_probe_slots_only() {
+        let mut stale_unready = ActivePunch::new(
+            "https://srv-a.example:8443/piulink/".to_string(),
+            Some("1111".to_string()),
+        );
+        stale_unready.started_at = Instant::now() - UNREADY_SLOT_TIMEOUT - Duration::from_secs(1);
+        let stale_cancel = stale_unready.cancel.clone();
+
+        let mut old_ready = ActivePunch::new(
+            "https://srv-a.example:8443/piulink/".to_string(),
+            Some("2222".to_string()),
+        );
+        old_ready.started_at = Instant::now() - UNREADY_SLOT_TIMEOUT - Duration::from_secs(60);
+        old_ready.ready.store(true, Ordering::Release);
+
+        let fresh_unready = ActivePunch::new(
+            "https://srv-a.example:8443/piulink/".to_string(),
+            Some("3333".to_string()),
+        );
+
+        let mut slots = vec![stale_unready, old_ready, fresh_unready];
+        prune_slots(&mut slots);
+        assert!(stale_cancel.load(Ordering::SeqCst));
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].fingerprint.as_deref(), Some("2222"));
+        assert_eq!(slots[1].fingerprint.as_deref(), Some("3333"));
     }
 }

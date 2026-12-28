@@ -1,5 +1,5 @@
 use crate::{
-    nat_probe::{NatKind, NatProfile, PortPoolHint},
+    nat_probe::{NatKind, NatProfile, PortPoolHint, SecondaryPoolAnchor},
     Role,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -78,6 +78,8 @@ pub struct StageSyncPayload {
     #[serde(default)]
     pub probe_count: usize,
     pub port_pool: PortPoolHint,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_anchors: Vec<SecondaryPoolAnchor>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -280,11 +282,13 @@ impl HttpSignalTransport {
     pub fn with_stopping(base: &str, stopping: Arc<AtomicBool>) -> Self {
         let send_agent: ureq::Agent = ureq::Agent::config_builder()
             .max_redirects(0)
+            .proxy(None)
             .timeout_global(Some(Duration::from_secs(4)))
             .build()
             .into();
         let poll_agent: ureq::Agent = ureq::Agent::config_builder()
             .max_redirects(0)
+            .proxy(None)
             .timeout_global(Some(Duration::from_secs(7)))
             .build()
             .into();
@@ -435,6 +439,7 @@ impl SignalTransport for HttpSignalTransport {
             let started = Instant::now();
             let agent: ureq::Agent = ureq::Agent::config_builder()
                 .max_redirects(0)
+                .proxy(None)
                 .timeout_global(Some(Duration::from_millis(1200)))
                 .build()
                 .into();

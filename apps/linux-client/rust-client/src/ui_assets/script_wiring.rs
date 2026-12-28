@@ -358,7 +358,16 @@ pub(super) fn render_script_wiring() -> String {
           const matched = appItems.find(a => /^(desktop|桌面)$/i.test(String((a && a.title) || '').trim()));
           if (matched) desktopApp = matched;
           else if (appItems.length > 0) desktopApp = appItems[0];
-        }} catch (_) {{}}
+        }} catch (appErr) {{
+          const errMsg = String((appErr && appErr.message) || appErr || '');
+          const isAuthOrProtocolErr = /(401|403|unauthor|forbid|not\s+paired|pair|cert|tls|handshake|protocol|invalid\s+response|token|password|密码|未授权|未配对|证书|协议|拒绝)/i.test(errMsg);
+          if (isAuthOrProtocolErr) {{
+            throw new Error(errMsg ? ('获取远程应用列表失败（授权或协议异常）：' + errMsg) : '获取远程应用列表失败：授权或协议异常');
+          }}
+          if (typeof console !== 'undefined' && console.warn) {{
+            console.warn('[PiuLink] hosts/apps failed, falling back to default Desktop:', errMsg);
+          }}
+        }}
         const screen = typeof currentClientScreenSize === 'function'
           ? currentClientScreenSize()
           : {{ width: 1920, height: 1080 }};

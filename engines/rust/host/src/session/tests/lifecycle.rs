@@ -309,7 +309,10 @@ fn launch_early_returns_do_not_deadlock_and_clear_reservation() {
     {
         let mut reg = sessions.registry.lock().unwrap();
         reg.active.push(Active {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            is_primary: true,
             lease: None,
+            output: None,
             encoder: Selection {
                 backend: crate::encoder_policy::Backend::Nvenc,
                 support: crate::codec_support::CodecSupport::AVC_ONLY,
@@ -383,4 +386,102 @@ fn launch_early_returns_do_not_deadlock_and_clear_reservation() {
         assert!(reg.launching_owner.is_none());
         assert!(!reg.launching_revoked);
     }
+}
+
+#[test]
+fn secondary_cancel_preserves_primary_and_app_and_primary_disconnect_promotes_earliest_secondary() {
+    let primary_done = Arc::new(AtomicBool::new(false));
+    let mut primary = active_session(b"owner-primary".to_vec(), primary_done.clone());
+    primary.session_id = "sess-primary".into();
+    primary.is_primary = true;
+    primary.playing.store(true, Ordering::Release);
+    let primary_stop = primary.stop.clone();
+
+    let sec1_done = Arc::new(AtomicBool::new(false));
+    let mut sec1 = active_session(b"owner-sec1".to_vec(), sec1_done.clone());
+    sec1.session_id = "sess-sec1".into();
+    sec1.is_primary = false;
+    sec1.playing.store(true, Ordering::Release);
+    let sec1_stop = sec1.stop.clone();
+
+    let sec2_done = Arc::new(AtomicBool::new(false));
+    let mut sec2 = active_session(b"owner-sec2".to_vec(), sec2_done.clone());
+    sec2.session_id = "sess-sec2".into();
+    sec2.is_primary = false;
+    sec2.playing.store(true, Ordering::Release);
+    let sec2_stop = sec2.stop.clone();
+
+    let app = ApplicationSession::new(primary.app_id, b"owner-primary", &primary_stop);
+    let sessions = test_sessions(primary);
+    {
+        let mut reg = sessions.registry.lock().unwrap();
+        reg.active.push(sec1);
+        reg.active.push(sec2);
+        reg.application = Some(app.clone());
+    }
+
+    // Secondary 2 cancels: must ONLY stop sec2; primary, sec1, and running app stay alive.
+    assert_eq!(
+        sessions.cancel_caller(b"owner-sec2", Some("sess-sec2"), Duration::ZERO),
+        CancelOutcome::StillStopping
+    );
+    assert!(sec2_stop.flag().load(Ordering::Acquire));
+    assert!(!primary_stop.flag().load(Ordering::Acquire));
+    assert!(!sec1_stop.flag().load(Ordering::Acquire));
+    assert!(!app.stop.load(Ordering::Acquire));
+    finish_active_session(&Arc::downgrade(&sessions.registry), &sec2_done);
+
+    // Primary disconnects while sec1 remains: sec1 is promoted to Primary and app stays alive.
+    assert_eq!(
+        sessions.cancel_caller(b"owner-primary", Some("sess-primary"), Duration::ZERO),
+        CancelOutcome::StillStopping
+    );
+    assert!(primary_stop.flag().load(Ordering::Acquire));
+    assert!(!sec1_stop.flag().load(Ordering::Acquire));
+    assert!(!app.stop.load(Ordering::Acquire));
+    finish_active_session(&Arc::downgrade(&sessions.registry), &primary_done);
+
+    {
+        let reg = sessions.registry.lock().unwrap();
+        assert_eq!(reg.active.len(), 1);
+        assert_eq!(reg.active[0].session_id, "sess-sec1");
+        assert!(reg.active[0].is_primary, "earliest remaining secondary must be promoted to primary");
+    }
+    assert!(sessions.is_sole_active_primary(b"owner-sec1"));
+}
+
+#[test]
+fn with_live_capture_succeeds_for_primary_when_two_sessions_active() {
+    use sha2::{Digest, Sha256};
+
+    let primary_owner = b"primary-cert".to_vec();
+    let secondary_owner = b"secondary-cert".to_vec();
+    let primary_lease = uuid::Uuid::new_v4().to_string();
+    let secondary_lease = uuid::Uuid::new_v4().to_string();
+
+    let mut primary = active_session(primary_owner.clone(), Arc::new(AtomicBool::new(false)));
+    primary.is_primary = true;
+    primary.lease = Some(primary_lease.clone());
+    primary.playing.store(true, Ordering::Release);
+
+    let mut secondary = active_session(secondary_owner.clone(), Arc::new(AtomicBool::new(false)));
+    secondary.is_primary = false;
+    secondary.lease = Some(secondary_lease.clone());
+    secondary.playing.store(true, Ordering::Release);
+
+    let sessions = test_sessions(primary);
+    sessions.registry.lock().unwrap().active.push(secondary);
+
+    let primary_digest: [u8; 32] = Sha256::digest(&primary_owner).into();
+    let secondary_digest: [u8; 32] = Sha256::digest(&secondary_owner).into();
+
+    // Primary's live capture calls must succeed even when 2 sessions are active.
+    assert!(sessions
+        .with_live_capture(&primary_lease, &primary_digest, |_| Ok(42))
+        .is_ok_and(|v| v == 42));
+
+    // Secondary must NOT pass with_live_capture (only Primary controls display topology/resize).
+    assert!(sessions
+        .with_live_capture(&secondary_lease, &secondary_digest, |_| Ok(()))
+        .is_err());
 }

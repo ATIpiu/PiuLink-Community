@@ -453,17 +453,51 @@ pub fn supports_extended_input() -> bool {
     api().is_some_and(|api| api.extended.is_some() && (unsafe { (api.probe)() } & 2) != 0)
 }
 
+thread_local! {
+    /// Per-thread monotonic session owner ID used when `DualSense::open(slot)` is called
+    /// from a per-session gamepad worker thread without an explicit `session_id`.
+    static THREAD_GAMEPAD_SESSION_ID: u64 = crate::input_arbiter::next_session_id();
+}
+
 pub struct DualSense {
     api: &'static Api,
     handle: NonNull<c_void>,
+    pool_claim: Option<(u64, usize)>,
 }
 
 impl DualSense {
     pub fn open(slot: usize) -> Result<Self> {
-        let api = api().ok_or_else(|| anyhow!("USB/IP gamepad helper unavailable"))?;
-        let handle = NonNull::new(unsafe { (api.open)(2, slot as u32) })
-            .ok_or_else(|| anyhow!("Could not attach the USB/IP DualSense"))?;
-        Ok(Self { api, handle })
+        let session_id = THREAD_GAMEPAD_SESSION_ID.with(|id| *id);
+        Self::open_for_session(session_id, slot)
+    }
+
+    pub fn open_for_session(session_id: u64, client_slot: usize) -> Result<Self> {
+        let pool = crate::input_arbiter::global_gamepad_pool();
+        let host_slot = pool.acquire(session_id, client_slot).ok_or_else(|| {
+            anyhow!(
+                "All {} USB/IP DualSense gamepad slots are in use",
+                crate::input_arbiter::GlobalGamepadPool::MAX_PADS
+            )
+        })?;
+        let api = match api() {
+            Some(api) => api,
+            None => {
+                pool.release(session_id, client_slot);
+                return Err(anyhow!("USB/IP gamepad helper unavailable"));
+            }
+        };
+        let handle = match NonNull::new(unsafe { (api.open)(2, host_slot as u32) }) {
+            Some(handle) => handle,
+            None => {
+                pool.release(session_id, client_slot);
+                return Err(anyhow!("Could not attach the USB/IP DualSense"));
+            }
+        };
+        Ok(Self {
+            api,
+            handle,
+            pool_claim: Some((session_id, client_slot)),
+        })
     }
     pub fn alive(&self) -> bool {
         unsafe { (self.api.alive)(self.handle.as_ptr()) == 1 }
@@ -541,6 +575,9 @@ impl Drop for DualSense {
     fn drop(&mut self) {
         unsafe {
             (self.api.close)(self.handle.as_ptr());
+        }
+        if let Some((session_id, client_slot)) = self.pool_claim.take() {
+            crate::input_arbiter::global_gamepad_pool().release(session_id, client_slot);
         }
     }
 }
@@ -644,6 +681,7 @@ pub(crate) mod tests {
         run(DualSense {
             api: &EXTENDED_API,
             handle: NonNull::from(&mut fixture).cast(),
+            pool_claim: None,
         });
         assert_eq!(fixture.touched, enabled.then_some((1, 19, 0.25, 0.75)));
         assert_eq!(fixture.moved, enabled.then_some((2, 3., 4., 5.)));
@@ -670,6 +708,7 @@ pub(crate) mod tests {
         let target = DualSense {
             api: &API,
             handle: NonNull::from(&mut fixture).cast(),
+            pool_claim: None,
         };
         let state = State {
             buttons: 0x12000,
@@ -695,5 +734,27 @@ pub(crate) mod tests {
         std::fs::write(&fake_dll, b"MZfake").unwrap();
         assert!(!super::is_trusted_usb_dll(&fake_dll));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dualsense_drop_releases_global_gamepad_pool_claim() {
+        let pool = crate::input_arbiter::global_gamepad_pool();
+        let session_a = crate::input_arbiter::next_session_id();
+        let session_b = crate::input_arbiter::next_session_id();
+        let slot_a = pool.acquire(session_a, 0).expect("slot a");
+        let slot_b = pool.acquire(session_b, 0).expect("slot b");
+        assert_ne!(slot_a, slot_b);
+
+        let mut fixture = Fixture::default();
+        let pad_a = DualSense {
+            api: &API,
+            handle: NonNull::from(&mut fixture).cast(),
+            pool_claim: Some((session_a, 0)),
+        };
+        drop(pad_a);
+        assert!(fixture.closed);
+        assert_eq!(pool.slot_of(session_a, 0), None);
+        assert_eq!(pool.slot_of(session_b, 0), Some(slot_b));
+        pool.release(session_b, 0);
     }
 }

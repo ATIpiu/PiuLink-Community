@@ -23,6 +23,8 @@ const RETENTION_SECS: u64 = 14 * 24 * 3600;
 const DAILY_BYTES: i64 = 8 * 1024 * 1024;
 const MONTHLY_BYTES: i64 = 64 * 1024 * 1024;
 const MAX_CONCURRENCY: usize = 8;
+const MAX_TICKET_READ_CONCURRENCY: usize = 8;
+const ALLOWED_GITHUB_ISSUE_PREFIX: &str = "https://github.com/ATIpiu/PiuLink-Community/issues/";
 const EVENT_LIST: &str = include_str!("../events.txt");
 
 fn allowed_codes() -> &'static HashSet<&'static str> {
@@ -709,7 +711,10 @@ struct Collector {
     dir: PathBuf,
     state: Mutex<CollectorState>,
     slots: Arc<Semaphore>,
+    ticket_read_slots: Arc<Semaphore>,
+    tickets_cache: Mutex<Option<Vec<u8>>>,
     read_tokens: Vec<String>,
+    ticket_write_tokens: Vec<String>,
     trusted_proxies: HashSet<IpAddr>,
 }
 
@@ -726,14 +731,16 @@ fn load_trusted_proxies_from_env() -> HashSet<IpAddr> {
     proxies
 }
 
-fn load_read_tokens_from_env() -> Vec<String> {
+fn load_tokens_from_env(env_vars: &[&str], file_var: &str) -> Vec<String> {
     let mut blocks = Vec::new();
-    if let Ok(env) = std::env::var("PIULINK_DIAGNOSTICS_READ_TOKEN") {
-        if !env.trim().is_empty() {
-            blocks.push(env);
+    for var in env_vars {
+        if let Ok(env) = std::env::var(var) {
+            if !env.trim().is_empty() {
+                blocks.push(env);
+            }
         }
     }
-    if let Ok(file_path) = std::env::var("PIULINK_DIAGNOSTICS_READ_TOKEN_FILE") {
+    if let Ok(file_path) = std::env::var(file_var) {
         let trimmed = file_path.trim();
         if !trimmed.is_empty() {
             if let Ok(data) = fs::read_to_string(trimmed) {
@@ -752,6 +759,24 @@ fn load_read_tokens_from_env() -> Vec<String> {
         }
     }
     tokens
+}
+
+fn load_read_tokens_from_env() -> Vec<String> {
+    load_tokens_from_env(
+        &["PIULINK_DIAGNOSTICS_READ_TOKEN"],
+        "PIULINK_DIAGNOSTICS_READ_TOKEN_FILE",
+    )
+}
+
+fn load_ticket_write_tokens_from_env() -> Vec<String> {
+    load_tokens_from_env(
+        &[
+            "PIULINK_DIAGNOSTICS_TICKET_WRITE_TOKEN",
+            "PIULINK_DIAGNOSTICS_TICKET_WRITE_TOKENS",
+            "PIULINK_TICKET_WRITE_TOKENS",
+        ],
+        "PIULINK_DIAGNOSTICS_TICKET_WRITE_TOKEN_FILE",
+    )
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -802,9 +827,17 @@ impl Collector {
                 peers: HashMap::new(),
             }),
             slots: Arc::new(Semaphore::new(slots)),
+            ticket_read_slots: Arc::new(Semaphore::new(MAX_TICKET_READ_CONCURRENCY)),
+            tickets_cache: Mutex::new(None),
             read_tokens,
+            ticket_write_tokens: Vec::new(),
             trusted_proxies: HashSet::new(),
         }
+    }
+
+    fn with_ticket_write_tokens(mut self, tokens: Vec<String>) -> Self {
+        self.ticket_write_tokens = tokens;
+        self
     }
 
     fn with_trusted_proxies(mut self, proxies: impl IntoIterator<Item = IpAddr>) -> Self {
@@ -981,8 +1014,8 @@ impl Collector {
         Some((rep, mtime))
     }
 
-    fn authorize_read(&self, auth_header: Option<&str>) -> bool {
-        if self.read_tokens.is_empty() {
+    fn authorize_tokens(tokens: &[String], auth_header: Option<&str>) -> bool {
+        if tokens.is_empty() {
             return false;
         }
         let Some(hdr) = auth_header else {
@@ -994,9 +1027,17 @@ impl Collector {
         if bearer.is_empty() {
             return false;
         }
-        self.read_tokens
+        tokens
             .iter()
             .any(|tok| constant_time_eq(bearer.as_bytes(), tok.as_bytes()))
+    }
+
+    fn authorize_read(&self, auth_header: Option<&str>) -> bool {
+        Self::authorize_tokens(&self.read_tokens, auth_header)
+    }
+
+    fn authorize_ticket_write(&self, auth_header: Option<&str>) -> bool {
+        Self::authorize_tokens(&self.ticket_write_tokens, auth_header)
     }
 
     fn handle_request(&self, req: &HttpRequest) -> HttpResponse {
@@ -1018,7 +1059,12 @@ impl Collector {
             return HttpResponse::empty(404);
         }
         if req.method != "POST" {
-            return HttpResponse::empty(405);
+            let allow = if self.read_tokens.is_empty() {
+                "POST"
+            } else {
+                "GET, POST"
+            };
+            return HttpResponse::empty(405).with_header("Allow", allow);
         }
         let Some(peer) = self.resolve_peer_ip(req) else {
             return HttpResponse::bad_request("missing peer header");
@@ -1065,7 +1111,11 @@ impl Collector {
 
     fn handle_read(&self, req: &HttpRequest, path_only: &str, raw_query: &str) -> HttpResponse {
         if self.read_tokens.is_empty() {
-            return HttpResponse::empty(if path_only == ROUTE_PATH { 405 } else { 404 });
+            return if path_only == ROUTE_PATH {
+                HttpResponse::empty(405).with_header("Allow", "POST")
+            } else {
+                HttpResponse::empty(404)
+            };
         }
         let Some(_slot) = self.slots.try_acquire() else {
             return HttpResponse::empty(503);
@@ -1239,14 +1289,33 @@ impl Collector {
         }
     }
 
+    fn get_cached_public_tickets_bytes(&self) -> Vec<u8> {
+        {
+            let cache = self.tickets_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref bytes) = *cache {
+                return bytes.clone();
+            }
+        }
+        let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.tickets_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref bytes) = *cache {
+            return bytes.clone();
+        }
+        let feed = self.load_public_tickets_unlocked();
+        let data = serde_json::to_vec(&feed).unwrap_or_else(|_| b"{}".to_vec());
+        *cache = Some(data.clone());
+        data
+    }
+
     fn upsert_public_ticket(&self, ticket: PublicTicket) -> io::Result<usize> {
         let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut feed = self.load_public_tickets_unlocked();
         feed.items.retain(|existing| existing.id != ticket.id);
         feed.items.push(ticket);
         feed.items.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
+            parse_rfc3339_utc(&b.updated_at)
+                .cmp(&parse_rfc3339_utc(&a.updated_at))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
                 .then_with(|| b.id.cmp(&a.id))
         });
         feed.items.truncate(MAX_PUBLIC_TICKETS);
@@ -1261,6 +1330,8 @@ impl Collector {
         let target = self.dir.join(PUBLIC_TICKETS_FILE);
         write_private_file(&tmp, &data)?;
         fs::rename(&tmp, &target)?;
+        let mut cache = self.tickets_cache.lock().unwrap_or_else(|e| e.into_inner());
+        *cache = Some(data);
         Ok(feed.items.len())
     }
 
@@ -1271,34 +1342,35 @@ impl Collector {
         if req.method == "OPTIONS" {
             return HttpResponse::empty(204)
                 .with_header("Access-Control-Allow-Origin", "*")
-                .with_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                .with_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+                .with_header("Access-Control-Allow-Methods", "GET, OPTIONS")
                 .with_header("Access-Control-Max-Age", "86400");
         }
         if req.method == "GET" {
-            let Some(_slot) = self.slots.try_acquire() else {
+            let Some(_slot) = self.ticket_read_slots.try_acquire() else {
                 return HttpResponse::empty(503);
             };
-            let feed = {
-                let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                self.load_public_tickets_unlocked()
-            };
-            let mut resp = HttpResponse::json(200, &feed);
+            let body = self.get_cached_public_tickets_bytes();
+            let mut resp = HttpResponse::json_bytes(200, body);
             resp.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Cache-Control"));
             return resp
                 .with_header("Cache-Control", "public, max-age=30")
                 .with_header("Access-Control-Allow-Origin", "*");
         }
         if req.method != "POST" {
-            return HttpResponse::empty(405);
+            let allow = if self.ticket_write_tokens.is_empty() {
+                "GET, OPTIONS"
+            } else {
+                "GET, POST, OPTIONS"
+            };
+            return HttpResponse::empty(405).with_header("Allow", allow);
         }
-        if self.read_tokens.is_empty() {
-            return HttpResponse::empty(405);
+        if self.ticket_write_tokens.is_empty() {
+            return HttpResponse::empty(405).with_header("Allow", "GET, OPTIONS");
         }
         let Some(_slot) = self.slots.try_acquire() else {
             return HttpResponse::empty(503);
         };
-        if !self.authorize_read(req.header("authorization")) {
+        if !self.authorize_ticket_write(req.header("authorization")) {
             let peer = self.resolve_peer_ip(req).unwrap_or(req.remote_ip);
             if !self.admit(peer, SystemTime::now()) {
                 return HttpResponse::empty(429).with_header("Retry-After", "60");
@@ -1456,30 +1528,98 @@ fn normalize_ticket_status(raw: &str) -> &'static str {
     }
 }
 
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse::<u32>().ok()
+}
+
+fn parse_rfc3339_utc(raw: &str) -> Option<OffsetDateTime> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.len() < 20 || b.len() > 35 {
+        return None;
+    }
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year = parse_ascii_u32(&b[0..4])? as i32;
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let month_num = parse_ascii_u32(&b[5..7])? as u8;
+    let day = parse_ascii_u32(&b[8..10])? as u8;
+    let hour = parse_ascii_u32(&b[11..13])? as u8;
+    let minute = parse_ascii_u32(&b[14..16])? as u8;
+    let second = parse_ascii_u32(&b[17..19])? as u8;
+
+    let mut idx = 19usize;
+    let mut nano = 0u32;
+    if idx < b.len() && b[idx] == b'.' {
+        idx += 1;
+        let frac_start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let frac_len = idx - frac_start;
+        if frac_len == 0 || frac_len > 9 {
+            return None;
+        }
+        let frac_val = parse_ascii_u32(&b[frac_start..idx])?;
+        nano = frac_val * 10u32.pow((9 - frac_len) as u32);
+    }
+
+    let tz = &b[idx..];
+    let offset = if tz == b"Z" || tz == b"z" {
+        time::UtcOffset::UTC
+    } else if tz.len() == 6 && matches!(tz[0], b'+' | b'-') && tz[3] == b':' {
+        let sign: i8 = if tz[0] == b'-' { -1 } else { 1 };
+        let tz_h = parse_ascii_u32(&tz[1..3])?;
+        let tz_m = parse_ascii_u32(&tz[4..6])?;
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
+        time::UtcOffset::from_hms(sign * (tz_h as i8), sign * (tz_m as i8), 0).ok()?
+    } else {
+        return None;
+    };
+
+    let month = time::Month::try_from(month_num).ok()?;
+    let date = time::Date::from_calendar_date(year, month, day).ok()?;
+    let tm = time::Time::from_hms_nano(hour, minute, second, nano).ok()?;
+    Some(
+        time::PrimitiveDateTime::new(date, tm)
+            .assume_offset(offset)
+            .to_offset(time::UtcOffset::UTC),
+    )
+}
+
 fn normalize_rfc3339(raw: &str, fallback: &str) -> String {
+    match parse_rfc3339_utc(raw).and_then(|dt| dt.format(&Rfc3339).ok()) {
+        Some(normalized) => normalized,
+        None => fallback.to_owned(),
+    }
+}
+
+fn sanitize_github_issue_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    let b = trimmed.as_bytes();
-    let valid = b.len() >= 20
-        && b.len() <= 35
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[10] == b'T'
-        && b[13] == b':'
-        && b[16] == b':'
-        && b[0..4].iter().all(|c| c.is_ascii_digit())
-        && b[5..7].iter().all(|c| c.is_ascii_digit())
-        && b[8..10].iter().all(|c| c.is_ascii_digit())
-        && b[11..13].iter().all(|c| c.is_ascii_digit())
-        && b[14..16].iter().all(|c| c.is_ascii_digit())
-        && b[17..19].iter().all(|c| c.is_ascii_digit())
-        && (trimmed.ends_with('Z')
-            || (b.len() >= 25
-                && (b[b.len() - 6] == b'+' || b[b.len() - 6] == b'-')
-                && b[b.len() - 3] == b':'));
-    if valid {
+    let Some(rest) = trimmed.strip_prefix(ALLOWED_GITHUB_ISSUE_PREFIX) else {
+        return String::new();
+    };
+    if !rest.is_empty()
+        && rest.len() <= 10
+        && !rest.starts_with('0')
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
         trimmed.to_owned()
     } else {
-        fallback.to_owned()
+        String::new()
     }
 }
 
@@ -1511,15 +1651,7 @@ impl PublicTicketInput {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .take(32)
             .collect();
-        let gh_url_trim = self.github_issue_url.trim();
-        let github_issue_url = if gh_url_trim.starts_with("https://github.com/")
-            && gh_url_trim.len() <= 200
-            && !gh_url_trim.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
-            gh_url_trim.to_owned()
-        } else {
-            String::new()
-        };
+        let github_issue_url = sanitize_github_issue_url(&self.github_issue_url);
         let created_at = normalize_rfc3339(&self.created_at, &now_str);
         let updated_at = normalize_rfc3339(&self.updated_at, &created_at);
         Ok(PublicTicket {
@@ -1636,12 +1768,16 @@ impl HttpResponse {
     }
 
     fn json<T: Serialize>(status: u16, value: &T) -> Self {
+        Self::json_bytes(status, serde_json::to_vec(value).unwrap_or_default())
+    }
+
+    fn json_bytes(status: u16, body: Vec<u8>) -> Self {
         let mut resp = Self::base(status);
         resp.headers.push((
             "Content-Type".to_owned(),
             "application/json; charset=utf-8".to_owned(),
         ));
-        resp.body = serde_json::to_vec(value).unwrap_or_default();
+        resp.body = body;
         resp
     }
 
@@ -1821,6 +1957,7 @@ fn run_unix_daemon() {
             MAX_CONCURRENCY,
             load_read_tokens_from_env(),
         )
+        .with_ticket_write_tokens(load_ticket_write_tokens_from_env())
         .with_trusted_proxies(load_trusted_proxies_from_env()),
     );
     if let Err(err) = collector.prune(SystemTime::now()) {
@@ -2285,7 +2422,8 @@ mod tests {
     #[test]
     fn public_tickets_upsert_dedup_and_caps_to_latest_10() {
         let dir = temp_dir("tickets");
-        let c = Collector::new(dir.clone(), 4, vec!["secret-token".to_owned()]);
+        let c = Collector::new(dir.clone(), 4, vec!["read-only-token".to_owned()])
+            .with_ticket_write_tokens(vec!["ticket-write-token".to_owned()]);
 
         // Empty GET returns 200 with 0 items and CORS header
         let empty_resp = c.handle_request(&HttpRequest {
@@ -2312,6 +2450,33 @@ mod tests {
         });
         assert_eq!(unauth.status, 401);
 
+        // Read-only diagnostics token must NOT be allowed to write tickets (least privilege)
+        let wrong_scope = c.handle_request(&HttpRequest {
+            method: "POST".to_owned(),
+            target: TICKETS_ROUTE_PATH.to_owned(),
+            headers: HashMap::from([
+                ("content-type".to_owned(), "application/json".to_owned()),
+                ("authorization".to_owned(), "Bearer read-only-token".to_owned()),
+            ]),
+            body: br#"{"id":1,"summary":"test"}"#.to_vec(),
+            body_too_large: false,
+            remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        });
+        assert_eq!(wrong_scope.status, 401);
+
+        // Ticket write token must NOT be allowed to read diagnostics
+        let wrong_read = c.handle_request(&HttpRequest {
+            method: "GET".to_owned(),
+            target: ROUTE_PATH.to_owned(),
+            headers: HashMap::from([
+                ("authorization".to_owned(), "Bearer ticket-write-token".to_owned()),
+            ]),
+            body: Vec::new(),
+            body_too_large: false,
+            remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        });
+        assert_eq!(wrong_read.status, 401);
+
         // Push 12 tickets -> only latest 10 retained, sorted newest first
         for i in 1u64..=12 {
             let body = format!(
@@ -2322,7 +2487,7 @@ mod tests {
                 target: TICKETS_ROUTE_PATH.to_owned(),
                 headers: HashMap::from([
                     ("content-type".to_owned(), "application/json".to_owned()),
-                    ("authorization".to_owned(), "Bearer secret-token".to_owned()),
+                    ("authorization".to_owned(), "Bearer ticket-write-token".to_owned()),
                 ]),
                 body: body.into_bytes(),
                 body_too_large: false,
@@ -2346,6 +2511,133 @@ mod tests {
         assert_eq!(feed.items[9].id, 3);
         assert!(!feed.items[0].summary.contains("192.168.1.12"));
         assert!(feed.items[0].summary.contains("[ip]"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn public_tickets_cache_isolation_cors_allow_rfc3339_and_issue_url() {
+        let dir = temp_dir("tickets-hardening");
+        let c = Collector::new(dir.clone(), 1, vec![])
+            .with_ticket_write_tokens(vec!["write-tok".to_owned()]);
+
+        // OPTIONS only exposes GET, OPTIONS (no POST, no Authorization)
+        let opts = c.handle_request(&HttpRequest {
+            method: "OPTIONS".to_owned(),
+            target: TICKETS_ROUTE_PATH.to_owned(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+            body_too_large: false,
+            remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        });
+        assert_eq!(opts.status, 204);
+        assert!(opts.headers.iter().any(|(k, v)| k == "Access-Control-Allow-Methods" && v == "GET, OPTIONS"));
+        assert!(!opts.headers.iter().any(|(k, _)| k == "Access-Control-Allow-Headers"));
+
+        // 405 on tickets includes Allow header
+        let del = c.handle_request(&HttpRequest {
+            method: "DELETE".to_owned(),
+            target: TICKETS_ROUTE_PATH.to_owned(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+            body_too_large: false,
+            remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        });
+        assert_eq!(del.status, 405);
+        assert!(del.headers.iter().any(|(k, v)| k == "Allow" && v == "GET, POST, OPTIONS"));
+
+        // 405 when ticket_write_tokens is empty includes Allow: GET, OPTIONS
+        let read_only_collector = Collector::new(dir.clone(), 1, vec!["read-tok".to_owned()]);
+        let post_disabled = read_only_collector.handle_request(&HttpRequest {
+            method: "POST".to_owned(),
+            target: TICKETS_ROUTE_PATH.to_owned(),
+            headers: HashMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+            body: br#"{"id":1,"summary":"x"}"#.to_vec(),
+            body_too_large: false,
+            remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        });
+        assert_eq!(post_disabled.status, 405);
+        assert!(post_disabled.headers.iter().any(|(k, v)| k == "Allow" && v == "GET, OPTIONS"));
+
+        // RFC3339 strict validation + UTC normalization + github_issue_url allowlist
+        assert_eq!(
+            normalize_rfc3339("2099-99-99T99:99:99Z", "2026-01-01T00:00:00Z"),
+            "2026-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            normalize_rfc3339("2026-02-30T10:00:00Z", "2026-01-01T00:00:00Z"),
+            "2026-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            normalize_rfc3339("2026-12-28T10:00:00+08:00", "fallback"),
+            "2026-12-28T02:00:00Z"
+        );
+        assert_eq!(
+            sanitize_github_issue_url("https://github.com/ATIpiu/PiuLink-Community/issues/123"),
+            "https://github.com/ATIpiu/PiuLink-Community/issues/123"
+        );
+        assert_eq!(
+            sanitize_github_issue_url("https://github.com/evil/repo/issues/123"),
+            ""
+        );
+        assert_eq!(
+            sanitize_github_issue_url("https://github.com/ATIpiu/PiuLink-Community/issues/0"),
+            ""
+        );
+        assert_eq!(
+            sanitize_github_issue_url("https://github.com/ATIpiu/PiuLink-Community/issues/12/evil"),
+            ""
+        );
+
+        // Push two tickets with different timezone offsets:
+        // Ticket 1: 2026-12-28T10:00:00+08:00 == 02:00:00Z
+        // Ticket 2: 2026-12-28T03:00:00Z (newer than Ticket 1!)
+        for (id, ts, url) in [
+            (1u64, "2026-12-28T10:00:00+08:00", "https://github.com/ATIpiu/PiuLink-Community/issues/42"),
+            (2u64, "2026-12-28T03:00:00Z", "https://github.com/other/repo/issues/99"),
+        ] {
+            let body = format!(
+                r#"{{"id":{id},"title":"T{id}","summary":"S{id}","created_at":"{ts}","updated_at":"{ts}","github_issue_url":"{url}"}}"#
+            );
+            let resp = c.handle_request(&HttpRequest {
+                method: "POST".to_owned(),
+                target: TICKETS_ROUTE_PATH.to_owned(),
+                headers: HashMap::from([
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("authorization".to_owned(), "Bearer write-tok".to_owned()),
+                ]),
+                body: body.into_bytes(),
+                body_too_large: false,
+                remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            });
+            assert_eq!(resp.status, 200);
+        }
+
+        // Exhaust diagnostics slots completely; GET /piulink/v1/tickets must still succeed
+        let _diag_slot = c.slots.try_acquire().expect("acquire sole diagnostic slot");
+        assert!(c.slots.try_acquire().is_none());
+
+        // Delete on-disk file to prove GET serves from in-memory cache
+        let _ = fs::remove_file(dir.join(PUBLIC_TICKETS_FILE));
+        let got = c.handle_request(&HttpRequest {
+            method: "GET".to_owned(),
+            target: TICKETS_ROUTE_PATH.to_owned(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+            body_too_large: false,
+            remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        });
+        assert_eq!(got.status, 200);
+        let feed: PublicTicketFeed = serde_json::from_slice(&got.body).unwrap();
+        assert_eq!(feed.items.len(), 2);
+        assert_eq!(feed.items[0].id, 2);
+        assert_eq!(feed.items[0].github_issue_url, "");
+        assert_eq!(feed.items[1].id, 1);
+        assert_eq!(feed.items[1].updated_at, "2026-12-28T02:00:00Z");
+        assert_eq!(
+            feed.items[1].github_issue_url,
+            "https://github.com/ATIpiu/PiuLink-Community/issues/42"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,5 +1,5 @@
 use super::{
-    all_v4_srflx, birthday_params, compute_dual_predict_target, compute_start_after,
+    all_v4_srflx, birthday_params, compute_dual_predict_target_for_pools, compute_start_after,
     dual_predict_socket_count, has_plausible_lan, is_hard_birthday_side, is_plausible_lan_target,
     launch_birthday_side, launch_birthday_side_with_opts, launch_cone_predict_sweep,
     launch_dual_predict_side, launch_sym_easy_side, path_bonus, refresh_for_kind, FrameKind,
@@ -7,7 +7,7 @@ use super::{
     WonCandidate,
 };
 use crate::{
-    nat_probe::{NatKind, ProbeResult},
+    nat_probe::{NatKind, ProbeResult, SecondaryPoolAnchor},
     signal_v3::{
         CandidateKind, CandidatesPayload, HelloPayload, PeerSignalEvent, PunchWinPayload,
         SignalCandidate, SignalV3Client, StageSyncPayload, SyncMode,
@@ -87,6 +87,20 @@ async fn send_stage3_sync_with_retries(
     }
 }
 
+/// Returns true when a Stage 1/2 STUN refresh suddenly times out returning `None`
+/// even though initial probing had a working STUN server and non-empty `v4_srflx`.
+/// Treats this as home ONT NAT table exhaustion (conntrack blackhole) and trips the
+/// circuit breaker so blind Stage 2 spray is skipped instead of flooding a stale anchor.
+pub(super) fn should_trip_stun_blackhole_breaker(
+    probe: &ProbeResult,
+    refreshed: Option<SocketAddr>,
+) -> bool {
+    refreshed.is_none()
+        && !probe.v4_srflx.is_empty()
+        && probe.primary_stun_v4.is_some()
+        && probe.v4_iface.is_some()
+}
+
 /// Computes how long Stage 1 waits before aborting and escalating to Stage 2.
 /// Asymmetric `PredictDelta` needs at least 900ms (plus half signaling RTT) so
 /// high-RTT / cellular peers receive `StageSync` and return predicted packets
@@ -149,6 +163,7 @@ pub(super) async fn run_punch_loop(
     let mut stage1_done = false;
     let mut stage2_done = false;
     let mut stage3_done = false;
+    let mut stun_blackhole_tripped = false;
 
     let mut best_win: Option<WonCandidate> = None;
     let mut converge_at: Option<tokio::time::Instant> = None;
@@ -436,7 +451,7 @@ pub(super) async fn run_punch_loop(
                         };
                         let peer_srflx_list = all_v4_srflx(&remote_cands);
                         let local_srflx = probe.v4_srflx.first().copied();
-                        let fresh_enough = started.elapsed() < Duration::from_millis(1500);
+                        let fresh_enough = started.elapsed() < Duration::from_millis(500);
 
                         if mode == SyncMode::PredictDelta {
                             if remote_kind.is_easy_sym() {
@@ -445,6 +460,7 @@ pub(super) async fn run_punch_loop(
                             }
                             if !local_kind.is_easy_sym()
                                 && remote_kind.is_easy_sym()
+                                && factory.is_simulated()
                                 && fresh_enough
                                 && r_hello.nat.v4_anchor.is_some()
                             {
@@ -461,6 +477,7 @@ pub(super) async fn run_punch_loop(
                                     spray_sockets: 8,
                                     probe_count: 192, // signals fast zero-RTT mode to Host
                                     port_pool: r_hello.nat.v4_port_hint,
+                                    secondary_anchors: r_hello.nat.v4_secondary_pools.clone(),
                                 };
                                 enqueue_stage_sync(&mut sig_tasks, sync);
 tokio::task::yield_now().await;
@@ -469,8 +486,9 @@ tokio::task::yield_now().await;
                                         pool.entries[sidx].sock.clone(),
                                         host_anchor,
                                         r_hello.nat.v4_delta,
+                                        &r_hello.nat.v4_secondary_pools,
                                         start_after,
-                                        96,
+                                        160,
                                         factory.is_simulated(),
                                         started,
                                         crypto,
@@ -482,42 +500,56 @@ tokio::task::yield_now().await;
                                     if fresh_enough && probe.profile.v4_anchor.is_some() {
                                         probe.profile.v4_anchor
                                     } else {
-                                        refresh_for_kind(factory.as_ref(), probe)
-                                            .await
-                                            .or(local_srflx)
+                                        let refreshed =
+                                            refresh_for_kind(factory.as_ref(), probe).await;
+                                        if should_trip_stun_blackhole_breaker(probe, refreshed) {
+                                            stun_blackhole_tripped = true;
+                                            stage2_done = true;
+                                            stage3_done = true;
+                                            None
+                                        } else {
+                                            refreshed.or(local_srflx)
+                                        }
                                     }
                                 } else {
                                     None
                                 };
-                                let start_after =
-                                    compute_start_after(local_sig_rtt, r_hello.signal_rtt_ms);
-                                let sync = StageSyncPayload {
-                                    stage: 1,
-                                    mode: SyncMode::PredictDelta,
-                                    start_after_ms: start_after,
-                                    anchor_addr: anchor,
-                                    delta: probe.profile.v4_delta,
-                                    spray_sockets: 8,
-                                    probe_count: 96,
-                                    port_pool: probe.profile.v4_port_hint,
-                                };
-                                enqueue_stage_sync(&mut sig_tasks, sync);
-tokio::task::yield_now().await;
+                                if !stun_blackhole_tripped {
+                                    let start_after =
+                                        compute_start_after(local_sig_rtt, r_hello.signal_rtt_ms);
+                                    let sync = StageSyncPayload {
+                                        stage: 1,
+                                        mode: SyncMode::PredictDelta,
+                                        start_after_ms: start_after,
+                                        anchor_addr: anchor,
+                                        delta: probe.profile.v4_delta,
+                                        spray_sockets: 8,
+                                        probe_count: 96,
+                                        port_pool: probe.profile.v4_port_hint,
+                                        secondary_anchors: if local_kind.is_easy_sym() {
+                                            probe.profile.v4_secondary_pools.clone()
+                                        } else {
+                                            Vec::new()
+                                        },
+                                    };
+                                    enqueue_stage_sync(&mut sig_tasks, sync);
+                                    tokio::task::yield_now().await;
 
-                                if local_kind.is_easy_sym() && !remote_kind.is_easy_sym() {
-                                    if !peer_srflx_list.is_empty() {
-                                        launch_sym_easy_side(
-                                            factory.as_ref(),
-                                            probe,
-                                            pool,
-                                            &mut spray_tasks,
-                                            peer_srflx_list,
-                                            start_after,
-                                            8,
-                                            v4_ttl_lock.clone(),
-                                            started,
-                                            crypto,
-                                        );
+                                    if local_kind.is_easy_sym() && !remote_kind.is_easy_sym() {
+                                        if !peer_srflx_list.is_empty() {
+                                            launch_sym_easy_side(
+                                                factory.as_ref(),
+                                                probe,
+                                                pool,
+                                                &mut spray_tasks,
+                                                peer_srflx_list,
+                                                start_after,
+                                                8,
+                                                v4_ttl_lock.clone(),
+                                                started,
+                                                crypto,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -531,18 +563,47 @@ tokio::task::yield_now().await;
                                 remote_prior_consumed_ports.saturating_add(n_sockets as i32);
                             let src_anchor = probe.profile.v4_anchor.unwrap();
                             let host_anchor = r_hello.nat.v4_anchor.unwrap();
-                            let src_target = compute_dual_predict_target(
+                            let src_pools = 1 + probe.profile.v4_secondary_pools.len();
+                            let src_target = compute_dual_predict_target_for_pools(
                                 src_anchor,
                                 probe.profile.v4_delta,
                                 n_sockets,
+                                src_pools,
                             );
-                            let host_target = compute_dual_predict_target(
+                            let src_sec_targets: Vec<SecondaryPoolAnchor> = probe
+                                .profile
+                                .v4_secondary_pools
+                                .iter()
+                                .map(|sec| {
+                                    let anchor = if sec.delta != 0 {
+                                        compute_dual_predict_target_for_pools(
+                                            sec.anchor, sec.delta, n_sockets, src_pools,
+                                        )
+                                    } else {
+                                        sec.anchor
+                                    };
+                                    SecondaryPoolAnchor { anchor, delta: 0 }
+                                })
+                                .collect();
+                            let host_pools = 1 + r_hello.nat.v4_secondary_pools.len();
+                            let mut host_targets = vec![compute_dual_predict_target_for_pools(
                                 host_anchor,
                                 r_hello.nat.v4_delta,
                                 n_sockets,
-                            );
-                            remote_prior_consumed_ports =
-                                remote_prior_consumed_ports.saturating_add(n_sockets as i32);
+                                host_pools,
+                            )];
+                            for sec in &r_hello.nat.v4_secondary_pools {
+                                let t = if sec.delta != 0 {
+                                    compute_dual_predict_target_for_pools(
+                                        sec.anchor, sec.delta, n_sockets, host_pools,
+                                    )
+                                } else {
+                                    sec.anchor
+                                };
+                                if !host_targets.contains(&t) {
+                                    host_targets.push(t);
+                                }
+                            }
                             let sync = StageSyncPayload {
                                 stage: 1,
                                 mode: SyncMode::DualPredict,
@@ -552,6 +613,7 @@ tokio::task::yield_now().await;
                                 spray_sockets: n_sockets,
                                 probe_count: 256, // signals zero-RTT DualPredict to Host
                                 port_pool: probe.profile.v4_port_hint,
+                                secondary_anchors: src_sec_targets,
                             };
                             enqueue_stage_sync(&mut sig_tasks, sync);
                             tokio::task::yield_now().await;
@@ -560,7 +622,7 @@ tokio::task::yield_now().await;
                                 probe,
                                 pool,
                                 &mut spray_tasks,
-                                host_target,
+                                host_targets,
                                 n_sockets,
                                 0,
                                 started,
@@ -568,26 +630,53 @@ tokio::task::yield_now().await;
                             );
                         } else {
                             let n_sockets = dual_predict_socket_count(factory.as_ref());
-                            remote_prior_consumed_ports =
-                                remote_prior_consumed_ports.saturating_add(n_sockets as i32);
-                            let base_anchor = refresh_for_kind(factory.as_ref(), probe)
-                                .await
-                                .or(local_srflx);
-                            let src_target = base_anchor.map(|b| {
-                                compute_dual_predict_target(b, probe.profile.v4_delta, n_sockets)
-                            });
-                            let sync = StageSyncPayload {
-                                stage: 1,
-                                mode: SyncMode::DualPredict,
-                                start_after_ms: 0,
-                                anchor_addr: src_target,
-                                delta: 0,
-                                spray_sockets: n_sockets,
-                                probe_count: 128,
-                                port_pool: probe.profile.v4_port_hint,
-                            };
-                            enqueue_stage_sync(&mut sig_tasks, sync);
-                            tokio::task::yield_now().await;
+                            let refreshed = refresh_for_kind(factory.as_ref(), probe).await;
+                            if should_trip_stun_blackhole_breaker(probe, refreshed) {
+                                stun_blackhole_tripped = true;
+                                stage2_done = true;
+                                stage3_done = true;
+                            } else {
+                                remote_prior_consumed_ports =
+                                    remote_prior_consumed_ports.saturating_add(n_sockets as i32);
+                                let base_anchor = refreshed.or(local_srflx);
+                                let src_pools = 1 + probe.profile.v4_secondary_pools.len();
+                                let src_target = base_anchor.map(|b| {
+                                    compute_dual_predict_target_for_pools(
+                                        b,
+                                        probe.profile.v4_delta,
+                                        n_sockets,
+                                        src_pools,
+                                    )
+                                });
+                                let src_sec_targets: Vec<SecondaryPoolAnchor> = probe
+                                    .profile
+                                    .v4_secondary_pools
+                                    .iter()
+                                    .map(|sec| {
+                                        let anchor = if sec.delta != 0 {
+                                            compute_dual_predict_target_for_pools(
+                                                sec.anchor, sec.delta, n_sockets, src_pools,
+                                            )
+                                        } else {
+                                            sec.anchor
+                                        };
+                                        SecondaryPoolAnchor { anchor, delta: 0 }
+                                    })
+                                    .collect();
+                                let sync = StageSyncPayload {
+                                    stage: 1,
+                                    mode: SyncMode::DualPredict,
+                                    start_after_ms: 0,
+                                    anchor_addr: src_target,
+                                    delta: 0,
+                                    spray_sockets: n_sockets,
+                                    probe_count: 128,
+                                    port_pool: probe.profile.v4_port_hint,
+                                    secondary_anchors: src_sec_targets,
+                                };
+                                enqueue_stage_sync(&mut sig_tasks, sync);
+                                tokio::task::yield_now().await;
+                            }
                         }
                         let now_after_s1 = tokio::time::Instant::now();
                         let remaining_ms = deadline
@@ -603,6 +692,7 @@ tokio::task::yield_now().await;
                         stage_timer = now_after_s1 + Duration::from_millis(stage1_wait_ms);
                     } else if (any_sym || any_multi_or_unknown)
                         && !opts.disable_sym_birthday
+                        && !stun_blackhole_tripped
                         && !stage2_done
                     {
                         stage = 2;
@@ -626,6 +716,7 @@ tokio::task::yield_now().await;
                             spray_sockets,
                             probe_count,
                             port_pool: probe.profile.v4_port_hint,
+                            secondary_anchors: Vec::new(),
                         };
                         enqueue_stage_sync(&mut sig_tasks, sync);
                         tokio::task::yield_now().await;
@@ -658,6 +749,7 @@ tokio::task::yield_now().await;
                             None => now_after_s2 + opts.total_timeout,
                         };
                     } else if !opts.disable_sym_birthday
+                        && !stun_blackhole_tripped
                         && !stage2_done
                         && !(same_public_ip && rx_packets == 0)
                         && !all_v4_srflx(&remote_cands).is_empty()
@@ -687,6 +779,7 @@ tokio::task::yield_now().await;
                             spray_sockets: gentle_sockets,
                             probe_count,
                             port_pool: probe.profile.v4_port_hint,
+                            secondary_anchors: Vec::new(),
                         };
                         enqueue_stage_sync(&mut sig_tasks, sync);
                         tokio::task::yield_now().await;
@@ -719,34 +812,68 @@ tokio::task::yield_now().await;
                             None => now_after_s2 + opts.total_timeout,
                         };
                     }
-                } else if stage == 1 && now >= stage_timer && !opts.disable_sym_birthday && !stage2_done {
+                } else if stage == 1
+                    && now >= stage_timer
+                    && !opts.disable_sym_birthday
+                    && !stun_blackhole_tripped
+                    && !stage2_done
+                {
                     stage = 2;
                     stage2_done = true;
                     abort_all(&mut spray_tasks).await;
                     if probe.profile.v4_kind.is_easy_sym() && r_hello.nat.v4_kind.is_easy_sym() {
                         let n_sockets = dual_predict_socket_count(factory.as_ref());
-                        remote_prior_consumed_ports =
-                            remote_prior_consumed_ports.saturating_add(n_sockets as i32);
-                        let base_anchor = refresh_for_kind(factory.as_ref(), probe)
-                            .await
-                            .or_else(|| probe.v4_srflx.first().copied());
-                        let src_target = base_anchor.map(|b| {
-                            compute_dual_predict_target(b, probe.profile.v4_delta, n_sockets)
-                        });
-                        let sync = StageSyncPayload {
-                            stage: 2,
-                            mode: SyncMode::DualPredict,
-                            start_after_ms: 0,
-                            anchor_addr: src_target,
-                            delta: 0,
-                            spray_sockets: n_sockets,
-                            probe_count: 128,
-                            port_pool: probe.profile.v4_port_hint,
-                        };
-                        enqueue_stage_sync(&mut sig_tasks, sync);
-                        tokio::task::yield_now().await;
-                        let stage2_wait_ms = if factory.is_simulated() { 700 } else { 850 };
-                        stage_timer = tokio::time::Instant::now() + Duration::from_millis(stage2_wait_ms);
+                        let refreshed = refresh_for_kind(factory.as_ref(), probe).await;
+                        if should_trip_stun_blackhole_breaker(probe, refreshed) {
+                            stun_blackhole_tripped = true;
+                            stage3_done = true;
+                            stage_timer = deadline;
+                        } else {
+                            remote_prior_consumed_ports =
+                                remote_prior_consumed_ports.saturating_add(n_sockets as i32);
+                            let base_anchor =
+                                refreshed.or_else(|| probe.v4_srflx.first().copied());
+                            let src_pools = 1 + probe.profile.v4_secondary_pools.len();
+                            let src_target = base_anchor.map(|b| {
+                                compute_dual_predict_target_for_pools(
+                                    b,
+                                    probe.profile.v4_delta,
+                                    n_sockets,
+                                    src_pools,
+                                )
+                            });
+                            let src_sec_targets: Vec<SecondaryPoolAnchor> = probe
+                                .profile
+                                .v4_secondary_pools
+                                .iter()
+                                .map(|sec| {
+                                    let anchor = if sec.delta != 0 {
+                                        compute_dual_predict_target_for_pools(
+                                            sec.anchor, sec.delta, n_sockets, src_pools,
+                                        )
+                                    } else {
+                                        sec.anchor
+                                    };
+                                    SecondaryPoolAnchor { anchor, delta: 0 }
+                                })
+                                .collect();
+                            let sync = StageSyncPayload {
+                                stage: 2,
+                                mode: SyncMode::DualPredict,
+                                start_after_ms: 0,
+                                anchor_addr: src_target,
+                                delta: 0,
+                                spray_sockets: n_sockets,
+                                probe_count: 128,
+                                port_pool: probe.profile.v4_port_hint,
+                                secondary_anchors: src_sec_targets,
+                            };
+                            enqueue_stage_sync(&mut sig_tasks, sync);
+                            tokio::task::yield_now().await;
+                            let stage2_wait_ms = if factory.is_simulated() { 700 } else { 850 };
+                            stage_timer =
+                                tokio::time::Instant::now() + Duration::from_millis(stage2_wait_ms);
+                        }
                     } else {
                         let (local_start_after, peer_start_after) = if !probe.profile.v4_kind.is_easy_sym()
                             && r_hello.nat.v4_kind.is_easy_sym()
@@ -773,6 +900,7 @@ tokio::task::yield_now().await;
                             spray_sockets,
                             probe_count,
                             port_pool: probe.profile.v4_port_hint,
+                            secondary_anchors: Vec::new(),
                         };
                         enqueue_stage_sync(&mut sig_tasks, sync);
 tokio::task::yield_now().await;
@@ -816,6 +944,7 @@ tokio::task::yield_now().await;
                 } else if stage == 2
                     && now >= stage_timer
                     && !opts.disable_sym_birthday
+                    && !stun_blackhole_tripped
                     && !stage3_done
                     && !(same_public_ip && rx_packets == 0)
                 {
@@ -855,6 +984,7 @@ tokio::task::yield_now().await;
                         spray_sockets: gentle_sockets,
                         probe_count,
                         port_pool: probe.profile.v4_port_hint,
+                        secondary_anchors: Vec::new(),
                     };
                     sig_tasks.push(tokio::spawn(send_stage3_sync_with_retries(
                         sig.clone(),
@@ -1221,44 +1351,66 @@ tokio::task::yield_now().await;
                                                 );
                                             }
                                         } else {
-                                            let anchor = refresh_for_kind(factory.as_ref(), probe)
-                                                .await
-                                                .or_else(|| probe.v4_srflx.first().copied());
-                                            let reply = StageSyncPayload {
-                                                stage: 1,
-                                                mode: SyncMode::PredictDelta,
-                                                start_after_ms: 40,
-                                                anchor_addr: anchor,
-                                                delta: probe.profile.v4_delta,
-                                                spray_sockets: 8,
-                                                probe_count: 96,
-                                                port_pool: probe.profile.v4_port_hint,
-                                            };
-                                            enqueue_stage_sync(&mut sig_tasks, reply);
-tokio::task::yield_now().await;
-                                            let targets = all_v4_srflx(&remote_cands);
-                                            if !targets.is_empty() {
-                                                launch_sym_easy_side(
-                                                    factory.as_ref(),
-                                                    probe,
-                                                    pool,
-                                                    &mut spray_tasks,
-                                                    targets,
-                                                    40,
-                                                    8,
-                                                    v4_ttl_lock.clone(),
-                                                    started,
-                                                    crypto,
-                                                );
+                                            let refreshed =
+                                                refresh_for_kind(factory.as_ref(), probe).await;
+                                            if should_trip_stun_blackhole_breaker(probe, refreshed)
+                                            {
+                                                stun_blackhole_tripped = true;
+                                                stage2_done = true;
+                                                stage3_done = true;
+                                            } else {
+                                                let anchor = refreshed
+                                                    .or_else(|| probe.v4_srflx.first().copied());
+                                                let reply = StageSyncPayload {
+                                                    stage: 1,
+                                                    mode: SyncMode::PredictDelta,
+                                                    start_after_ms: 40,
+                                                    anchor_addr: anchor,
+                                                    delta: probe.profile.v4_delta,
+                                                    spray_sockets: 16,
+                                                    probe_count: 160,
+                                                    port_pool: probe.profile.v4_port_hint,
+                                                    secondary_anchors: probe
+                                                        .profile
+                                                        .v4_secondary_pools
+                                                        .clone(),
+                                                };
+                                                enqueue_stage_sync(&mut sig_tasks, reply);
+                                                tokio::task::yield_now().await;
+                                                let targets = all_v4_srflx(&remote_cands);
+                                                if !targets.is_empty() {
+                                                    launch_sym_easy_side(
+                                                        factory.as_ref(),
+                                                        probe,
+                                                        pool,
+                                                        &mut spray_tasks,
+                                                        targets,
+                                                        40,
+                                                        16,
+                                                        v4_ttl_lock.clone(),
+                                                        started,
+                                                        crypto,
+                                                    );
+                                                }
                                             }
                                         }
                                     } else if let Some(anchor) = sync.anchor_addr {
                                         // Host is Cone, Source is SymEasy: open cone filter immediately.
                                         if let Some(sidx) = v4_sock_idx {
+                                            let sec_anchors: &[SecondaryPoolAnchor] =
+                                                if !sync.secondary_anchors.is_empty() {
+                                                    &sync.secondary_anchors
+                                                } else {
+                                                    remote_hello
+                                                        .as_ref()
+                                                        .map(|h| h.nat.v4_secondary_pools.as_slice())
+                                                        .unwrap_or(&[])
+                                                };
                                             launch_cone_predict_sweep(
                                                 pool.entries[sidx].sock.clone(),
                                                 anchor,
                                                 sync.delta,
+                                                sec_anchors,
                                                 0,
                                                 sync.probe_count.clamp(96, 256),
                                                 factory.is_simulated(),
@@ -1270,10 +1422,34 @@ tokio::task::yield_now().await;
                                     }
                                 } else if role == Role::Source {
                                     if let (Some(anchor), Some(sidx)) = (sync.anchor_addr, v4_sock_idx) {
+                                        if let Some(ref mut r_hello) = remote_hello {
+                                            r_hello.nat.v4_anchor = Some(anchor);
+                                        }
+                                        if stage == 1 {
+                                            let min_end = tokio::time::Instant::now()
+                                                + Duration::from_millis(if factory.is_simulated() {
+                                                    450
+                                                } else {
+                                                    1100
+                                                });
+                                            if stage_timer < min_end {
+                                                stage_timer = min_end;
+                                            }
+                                        }
+                                        let sec_anchors: &[SecondaryPoolAnchor] =
+                                            if !sync.secondary_anchors.is_empty() {
+                                                &sync.secondary_anchors
+                                            } else {
+                                                remote_hello
+                                                    .as_ref()
+                                                    .map(|h| h.nat.v4_secondary_pools.as_slice())
+                                                    .unwrap_or(&[])
+                                            };
                                         launch_cone_predict_sweep(
                                             pool.entries[sidx].sock.clone(),
                                             anchor,
                                             sync.delta,
+                                            sec_anchors,
                                             sync.start_after_ms,
                                             sync.probe_count.clamp(96, 256),
                                             factory.is_simulated(),
@@ -1286,28 +1462,43 @@ tokio::task::yield_now().await;
                             }
                             SyncMode::DualPredict => {
                                 let local_n = dual_predict_socket_count(factory.as_ref());
+                                let peer_pools = 1 + sync.secondary_anchors.len();
                                 let resolve_peer_target =
                                     |addr: SocketAddr, delta: i16| -> SocketAddr {
                                         if delta == 0 {
                                             addr
                                         } else {
-                                            compute_dual_predict_target(addr, delta, local_n)
+                                            compute_dual_predict_target_for_pools(
+                                                addr, delta, local_n, peer_pools,
+                                            )
                                         }
                                     };
+                                let build_peer_targets = || -> Vec<SocketAddr> {
+                                    let mut out = Vec::new();
+                                    if let Some(peer_addr) = sync.anchor_addr {
+                                        out.push(resolve_peer_target(peer_addr, sync.delta));
+                                    }
+                                    for sec in &sync.secondary_anchors {
+                                        let t = resolve_peer_target(sec.anchor, sec.delta);
+                                        if !out.contains(&t) {
+                                            out.push(t);
+                                        }
+                                    }
+                                    out
+                                };
                                 if role == Role::Host {
                                     stage = stage.max(sync.stage.max(1));
                                     abort_all(&mut spray_tasks).await;
                                     if sync.probe_count == 256 {
                                         // Fast zero-RTT DualPredict: both sides already have Hello anchors.
-                                        if let Some(peer_addr) = sync.anchor_addr {
-                                            let peer_target =
-                                                resolve_peer_target(peer_addr, sync.delta);
+                                        let peer_targets = build_peer_targets();
+                                        if !peer_targets.is_empty() {
                                             launch_dual_predict_side(
                                                 factory.as_ref(),
                                                 probe,
                                                 pool,
                                                 &mut spray_tasks,
-                                                peer_target,
+                                                peer_targets,
                                                 local_n,
                                                 0,
                                                 started,
@@ -1315,54 +1506,81 @@ tokio::task::yield_now().await;
                                             );
                                         }
                                     } else {
-                                        let base_anchor = refresh_for_kind(factory.as_ref(), probe)
-                                            .await
-                                            .or_else(|| probe.v4_srflx.first().copied());
-                                        let host_target = base_anchor.map(|b| {
-                                            compute_dual_predict_target(
-                                                b,
-                                                probe.profile.v4_delta,
-                                                local_n,
-                                            )
-                                        });
-                                        let reply = StageSyncPayload {
-                                            stage: sync.stage.max(1),
-                                            mode: SyncMode::DualPredict,
-                                            start_after_ms: 0,
-                                            anchor_addr: host_target,
-                                            delta: 0,
-                                            spray_sockets: local_n,
-                                            probe_count: 128,
-                                            port_pool: probe.profile.v4_port_hint,
-                                        };
-                                        enqueue_stage_sync(&mut sig_tasks, reply);
-                                        tokio::task::yield_now().await;
-                                        if let Some(peer_addr) = sync.anchor_addr {
-                                            let peer_target =
-                                                resolve_peer_target(peer_addr, sync.delta);
-                                            launch_dual_predict_side(
-                                                factory.as_ref(),
-                                                probe,
-                                                pool,
-                                                &mut spray_tasks,
-                                                peer_target,
-                                                local_n,
-                                                0,
-                                                started,
-                                                crypto,
-                                            );
+                                        let refreshed =
+                                            refresh_for_kind(factory.as_ref(), probe).await;
+                                        if should_trip_stun_blackhole_breaker(probe, refreshed) {
+                                            stun_blackhole_tripped = true;
+                                            stage2_done = true;
+                                            stage3_done = true;
+                                        } else {
+                                            let base_anchor = refreshed
+                                                .or_else(|| probe.v4_srflx.first().copied());
+                                            let local_pools =
+                                                1 + probe.profile.v4_secondary_pools.len();
+                                            let host_target = base_anchor.map(|b| {
+                                                compute_dual_predict_target_for_pools(
+                                                    b,
+                                                    probe.profile.v4_delta,
+                                                    local_n,
+                                                    local_pools,
+                                                )
+                                            });
+                                            let host_sec_targets: Vec<SecondaryPoolAnchor> = probe
+                                                .profile
+                                                .v4_secondary_pools
+                                                .iter()
+                                                .map(|sec| {
+                                                    let anchor = if sec.delta != 0 {
+                                                        compute_dual_predict_target_for_pools(
+                                                            sec.anchor,
+                                                            sec.delta,
+                                                            local_n,
+                                                            local_pools,
+                                                        )
+                                                    } else {
+                                                        sec.anchor
+                                                    };
+                                                    SecondaryPoolAnchor { anchor, delta: 0 }
+                                                })
+                                                .collect();
+                                            let reply = StageSyncPayload {
+                                                stage: sync.stage.max(1),
+                                                mode: SyncMode::DualPredict,
+                                                start_after_ms: 0,
+                                                anchor_addr: host_target,
+                                                delta: 0,
+                                                spray_sockets: local_n,
+                                                probe_count: 128,
+                                                port_pool: probe.profile.v4_port_hint,
+                                                secondary_anchors: host_sec_targets,
+                                            };
+                                            enqueue_stage_sync(&mut sig_tasks, reply);
+                                            tokio::task::yield_now().await;
+                                            let peer_targets = build_peer_targets();
+                                            if !peer_targets.is_empty() {
+                                                launch_dual_predict_side(
+                                                    factory.as_ref(),
+                                                    probe,
+                                                    pool,
+                                                    &mut spray_tasks,
+                                                    peer_targets,
+                                                    local_n,
+                                                    0,
+                                                    started,
+                                                    crypto,
+                                                );
+                                            }
                                         }
                                     }
                                 } else if role == Role::Source {
-                                    if let Some(peer_addr) = sync.anchor_addr {
-                                        let peer_target =
-                                            resolve_peer_target(peer_addr, sync.delta);
+                                    let peer_targets = build_peer_targets();
+                                    if !peer_targets.is_empty() {
                                         launch_dual_predict_side(
                                             factory.as_ref(),
                                             probe,
                                             pool,
                                             &mut spray_tasks,
-                                            peer_target,
+                                            peer_targets,
                                             local_n,
                                             0,
                                             started,
@@ -1375,6 +1593,7 @@ tokio::task::yield_now().await;
                                 let is_stage3 = sync.stage >= 3;
                                 if role == Role::Host
                                     && !opts.disable_sym_birthday
+                                    && !stun_blackhole_tripped
                                     && ((is_stage3 && !stage3_done) || (!is_stage3 && !stage2_done))
                                 {
                                     abort_all(&mut spray_tasks).await;
@@ -1421,6 +1640,7 @@ tokio::task::yield_now().await;
                                                     spray_sockets: bounded_sockets,
                                                     probe_count: bounded_probes,
                                                     port_pool: probe.profile.v4_port_hint,
+                                                    secondary_anchors: Vec::new(),
                                                 },
                                             );
                                         }
@@ -1861,8 +2081,9 @@ pub(super) fn compute_stage2_window_ms(
 
 /// Only allow Stage 3 role-swap for ambiguous `MultiWan`/`Unknown` paired with
 /// `Cone`/`Open` when the peer explicitly advertises `stage3_swap` support.
-/// True `SymHard <-> Cone` keeps the full Stage 2 birthday collision window, and
-/// older Hosts that drop Stage 3 never end up mismatched on the same role.
+/// Never swap `SymEasy`/`SymHard` into the multi-port sprayer role (on a symmetric NAT,
+/// spraying thousands of destination ports creates thousands of NAT entries and can
+/// exhaust home ONT / carrier CGNAT session tables).
 pub(super) fn should_enable_stage3_swap(
     local_kind: NatKind,
     remote_kind: NatKind,
@@ -1961,6 +2182,10 @@ mod tests {
             None
         );
         assert_eq!(
+            compute_stage2_window_ms(NatKind::Cone, NatKind::SymEasyInc, true, 12_000),
+            None
+        );
+        assert_eq!(
             compute_stage2_window_ms(NatKind::SymHard, NatKind::Cone, true, 12_000),
             None
         );
@@ -2027,6 +2252,7 @@ mod tests {
             spray_sockets: 48,
             probe_count: 1536,
             port_pool: PortPoolHint::Full,
+            secondary_anchors: Vec::new(),
         };
 
         // Case 1: Without peer ack, initial send fails then retries proceed through all intervals.
@@ -2070,6 +2296,58 @@ mod tests {
         let _ = ack_tx2.send(true);
         handle.await.unwrap();
         assert_eq!(transport2.sends.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stun_blackhole_circuit_breaker_trips_only_when_prior_stun_worked() {
+        use crate::nat_probe::{NatProfile, PortPoolHint};
+        use crate::net_iface::V4IfaceAddr;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let pub_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 40000);
+        let stun_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 3478);
+        let make_probe = |with_srflx: bool, with_stun: bool| ProbeResult {
+            profile: NatProfile {
+                v4_kind: NatKind::SymEasyInc,
+                v4_delta: 1,
+                v4_port_hint: PortPoolHint::Full,
+                v6_reachable: false,
+                upnp_mapped: false,
+                v4_anchor: with_srflx.then_some(pub_addr),
+                v4_egress: Vec::new(),
+                v4_secondary_pools: Vec::new(),
+            },
+            v4_sock: None,
+            v4_iface: Some(V4IfaceAddr {
+                name: "eth0".into(),
+                ip: Ipv4Addr::new(192, 168, 1, 10),
+                if_index: 1,
+                netmask: None,
+            }),
+            v4_local: None,
+            v4_srflx: if with_srflx { vec![pub_addr] } else { Vec::new() },
+            v4_upnp: None,
+            pending_upnp: None,
+            v6_sock: None,
+            v6_iface: None,
+            v6_local: None,
+            v6_srflx: None,
+            lan_v4: Vec::new(),
+            extra_v4_socks: Vec::new(),
+            primary_stun_v4: with_stun.then_some(stun_addr),
+            v4_samples: 2,
+            v4_s2_mapped: None,
+            v4_egress_stun_ips: HashMap::new(),
+        };
+
+        let healthy = make_probe(true, true);
+        // Sudden STUN refresh timeout (None) after initial v4_srflx succeeded -> trip breaker.
+        assert!(should_trip_stun_blackhole_breaker(&healthy, None));
+        // Successful STUN refresh -> do NOT trip breaker.
+        assert!(!should_trip_stun_blackhole_breaker(&healthy, Some(pub_addr)));
+        // No initial v4_srflx or no STUN server configured -> do NOT trip breaker.
+        assert!(!should_trip_stun_blackhole_breaker(&make_probe(false, true), None));
+        assert!(!should_trip_stun_blackhole_breaker(&make_probe(true, false), None));
     }
 
     #[test]
@@ -2150,6 +2428,7 @@ mod tests {
                 upnp_mapped: false,
                 v4_anchor: Some(local),
                 v4_egress: Vec::new(),
+                v4_secondary_pools: Vec::new(),
             },
             v4_sock: None,
             v4_iface: None,
@@ -2218,6 +2497,7 @@ mod tests {
                     upnp_mapped: false,
                     v4_anchor: Some(host_addr),
                     v4_egress: Vec::new(),
+                    v4_secondary_pools: Vec::new(),
                 },
                 signal_rtt_ms: 10,
                 candidates: Vec::new(),

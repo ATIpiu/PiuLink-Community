@@ -28,6 +28,8 @@ const MAX_CONCURRENT_PUNCHES: usize = 4;
 const PRESENCE_RENEW_INTERVAL: Duration = Duration::from_secs(60);
 const PUBLISH_BACKOFF_SECS: &[u64] = &[5, 15, 30, 60];
 const ERROR_LOG_THROTTLE: Duration = Duration::from_secs(60);
+const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
+const UNREADY_SLOT_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,8 +78,10 @@ pub struct DirectSidecarStart {
 }
 
 struct ActivePunch {
+    #[allow(dead_code)]
     service_base: String,
     fingerprint: Option<String>,
+    started_at: Instant,
     cancel: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
@@ -89,6 +93,7 @@ impl ActivePunch {
         Self {
             service_base,
             fingerprint,
+            started_at: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
             ready: Arc::new(AtomicBool::new(false)),
             done: Arc::new(AtomicBool::new(false)),
@@ -105,6 +110,17 @@ impl ActivePunch {
         }
     }
 
+    fn cancel_and_kill_sync(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        self.done.store(true, Ordering::Release);
+    }
+
     fn is_done(&self) -> bool {
         self.done.load(Ordering::Acquire)
     }
@@ -112,6 +128,48 @@ impl ActivePunch {
     fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
+}
+
+/// Removes finished slots and synchronously reclaims unready probe slots that have
+/// exceeded `UNREADY_SLOT_TIMEOUT` without reaching the `ready` state.
+fn prune_slots(slots: &mut Vec<ActivePunch>) {
+    let mut kept = Vec::with_capacity(slots.len());
+    for slot in slots.drain(..) {
+        if slot.is_done() {
+            continue;
+        }
+        if !slot.is_ready() && slot.started_at.elapsed() >= UNREADY_SLOT_TIMEOUT {
+            slot.cancel_and_kill_sync();
+            continue;
+        }
+        kept.push(slot);
+    }
+    *slots = kept;
+}
+
+/// Synchronously terminates and removes any active slot belonging to `cert_fp`
+/// (case-insensitive) so reconnect retries from the same client certificate never
+/// accumulate stale slots or exhaust `MAX_CONCURRENT_PUNCHES`.
+fn reclaim_same_cert_slots(slots: &mut Vec<ActivePunch>, cert_fp: &str) -> usize {
+    if cert_fp.is_empty() {
+        return 0;
+    }
+    let mut reclaimed = 0usize;
+    let mut kept = Vec::with_capacity(slots.len());
+    for slot in slots.drain(..) {
+        if slot
+            .fingerprint
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case(cert_fp))
+        {
+            slot.cancel_and_kill_sync();
+            reclaimed += 1;
+        } else {
+            kept.push(slot);
+        }
+    }
+    *slots = kept;
+    reclaimed
 }
 
 /// Background runner managing one concurrent worker thread per configured PiuLink
@@ -437,6 +495,66 @@ pub fn publish_presence(
     Ok(())
 }
 
+/// Actively revokes a previously published invite room (`POST {serviceBase}v1/revoke`)
+/// using a short-timeout proxy-bypassing agent so the old room and remote code are
+/// removed immediately instead of lingering until lease expiry.
+pub fn revoke_presence(service_base: &str, owner: &str, host_id: uuid::Uuid) -> Result<()> {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(REVOKE_TIMEOUT))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .proxy(None)
+        .build()
+        .new_agent();
+    revoke_presence_with_agent(&agent, service_base, owner, host_id)
+}
+
+pub fn revoke_presence_with_agent(
+    agent: &ureq::Agent,
+    service_base: &str,
+    owner: &str,
+    host_id: uuid::Uuid,
+) -> Result<()> {
+    let url = format!("{service_base}v1/revoke");
+    let body = serde_json::json!({
+        "hostId": host_id.hyphenated().to_string(),
+    });
+    let response = agent
+        .post(&url)
+        .header("Authorization", &format!("Bearer {owner}"))
+        .send_json(&body)
+        .with_context(|| format!("POST {url}"))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        bail!("Rendezvous v1/revoke returned HTTP {status}");
+    }
+    Ok(())
+}
+
+/// Fires best-effort `POST {serviceBase}v1/revoke` calls in a detached background thread
+/// for all specified rendezvous servers so callers (such as invite rotation/disable or
+/// supervisor reconciliation) never block on network I/O.
+pub fn spawn_revoke_presence_on_servers(
+    servers: Vec<String>,
+    owner: String,
+    host_id: uuid::Uuid,
+) {
+    if servers.is_empty() || owner.is_empty() {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("piulink-direct-revoke".to_string())
+        .spawn(move || {
+            for server in servers {
+                if let Err(err) = revoke_presence(&server, &owner, host_id) {
+                    eprintln!(
+                        "[piulink-host] direct invite revoke_presence failed for {server}: {err}"
+                    );
+                }
+            }
+        });
+}
+
 struct ServerWorker {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -503,26 +621,61 @@ fn run_supervisor_loop(
     let seen: Arc<Mutex<HashMap<(String, String), i64>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut workers: HashMap<String, ServerWorker> = HashMap::new();
     let mut stopping_workers: Vec<(String, ServerWorker)> = Vec::new();
+    let mut last_active_invite: Option<(String, uuid::Uuid, Vec<String>)> = None;
 
     while !global_stop.load(Ordering::Relaxed) {
-        let (desired_servers, invite_active) = {
+        let (desired_servers, active_invite) = {
             let mut guard = authority.lock().unwrap_or_else(|e| e.into_inner());
             guard.reload_from_disk();
-            let active = guard.invite_enabled()
-                && guard.has_any_password()
-                && guard.invite_owner_token().is_some();
-            (guard.rendezvous_servers(), active)
+            let servers = guard.rendezvous_servers();
+            let active = if guard.invite_enabled() && guard.has_any_password() {
+                guard
+                    .invite_owner_token()
+                    .map(|owner| (owner.to_string(), guard.host_id()))
+            } else {
+                None
+            };
+            (servers, active)
         };
 
-        if !invite_active {
-            let mut slots = running.lock().unwrap_or_else(|e| e.into_inner());
-            for slot in slots.iter() {
-                slot.cancel_and_kill();
+        match active_invite {
+            None => {
+                if let Some((old_owner, old_host_id, old_servers)) = last_active_invite.take() {
+                    spawn_revoke_presence_on_servers(old_servers, old_owner, old_host_id);
+                }
+                let mut slots = running.lock().unwrap_or_else(|e| e.into_inner());
+                for slot in slots.iter() {
+                    slot.cancel_and_kill_sync();
+                }
+                slots.clear();
             }
-            slots.clear();
-        } else {
-            let mut slots = running.lock().unwrap_or_else(|e| e.into_inner());
-            slots.retain(|slot| !slot.is_done());
+            Some((cur_owner, cur_host_id)) => {
+                if let Some((old_owner, old_host_id, old_servers)) = &last_active_invite {
+                    if *old_owner != cur_owner || *old_host_id != cur_host_id {
+                        spawn_revoke_presence_on_servers(
+                            old_servers.clone(),
+                            old_owner.clone(),
+                            *old_host_id,
+                        );
+                    } else {
+                        let removed: Vec<String> = old_servers
+                            .iter()
+                            .filter(|s| !desired_servers.contains(*s))
+                            .cloned()
+                            .collect();
+                        if !removed.is_empty() {
+                            spawn_revoke_presence_on_servers(
+                                removed,
+                                old_owner.clone(),
+                                *old_host_id,
+                            );
+                        }
+                    }
+                }
+                last_active_invite = Some((cur_owner, cur_host_id, desired_servers.clone()));
+                let mut slots = running.lock().unwrap_or_else(|e| e.into_inner());
+                prune_slots(&mut slots);
+            }
         }
 
         reap_finished_workers(&mut stopping_workers);
@@ -616,6 +769,7 @@ fn run_server_worker(
         .timeout_global(Some(Duration::from_secs(35)))
         .max_redirects(0)
         .http_status_as_error(false)
+        .proxy(None)
         .build()
         .new_agent();
 
@@ -642,12 +796,31 @@ fn run_server_worker(
         };
 
         let Some(owner) = owner_opt.filter(|_| invite_enabled && (has_password || has_any_password)) else {
-            last_publish = None;
+            if let Some((_, prev_owner, prev_id, _, _)) = last_publish.take() {
+                if let Err(err) = revoke_presence(&service_base, &prev_owner, prev_id) {
+                    eprintln!(
+                        "[piulink-host] direct invite revoke_presence failed for {service_base}: {err}"
+                    );
+                }
+            }
             publish_failures = 0;
             next_publish_retry = None;
             sleep_interruptible_dual(Duration::from_secs(1), &global_stop, &worker_stop);
             continue;
         };
+
+        if let Some((_, ref prev_owner, prev_id, _, _)) = last_publish {
+            if prev_owner != &owner || prev_id != host_id {
+                if let Err(err) = revoke_presence(&service_base, prev_owner, prev_id) {
+                    eprintln!(
+                        "[piulink-host] direct invite revoke_presence on rotation failed for {service_base}: {err}"
+                    );
+                }
+                last_publish = None;
+                publish_failures = 0;
+                next_publish_retry = None;
+            }
+        }
 
         // Publish/renew presence on `v1/publish` so clients calling `v1/resolve` find us immediately.
         let addresses = detect_lan_ipv4();
@@ -712,7 +885,7 @@ fn run_server_worker(
 
         let at_capacity = {
             let mut slots = running.lock().unwrap_or_else(|e| e.into_inner());
-            slots.retain(|slot| !slot.is_done());
+            prune_slots(&mut slots);
             slots.len() >= MAX_CONCURRENT_PUNCHES
         };
         let url = format!("{service_base}v2/host");
@@ -780,25 +953,33 @@ fn run_server_worker(
                             )
                         };
                         if accepted {
+                            let room = compute_invite_room(&owner, host_id);
+                            let secret = match verify_and_unwrap_offer(
+                                &pending.offer,
+                                &room,
+                                &private_key,
+                            ) {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    eprintln!("P2P offer rejected: {err}");
+                                    continue;
+                                }
+                            };
                             let offer_fp = try_offer_fingerprint(&pending.offer.cert);
                             let mut slots = running.lock().unwrap_or_else(|e| e.into_inner());
-                            slots.retain(|slot| !slot.is_done());
+                            prune_slots(&mut slots);
                             if let Some(ref fp) = offer_fp {
-                                let count = slots.len();
-                                for existing in slots.iter() {
-                                    if existing
-                                        .fingerprint
-                                        .as_deref()
-                                        .is_some_and(|e| e.eq_ignore_ascii_case(fp))
-                                        && ((!existing.is_ready()
-                                            && existing.service_base == service_base)
-                                            || (existing.is_ready() && count >= 3))
-                                    {
-                                        existing.cancel_and_kill();
-                                    }
+                                let reclaimed = reclaim_same_cert_slots(&mut slots, fp);
+                                if reclaimed > 0 {
+                                    eprintln!(
+                                        "[piulink-host] reclaimed {reclaimed} stale P2P slot(s) for same client cert before offer {}",
+                                        pending.offer.id
+                                    );
                                 }
                             }
-                            let room = compute_invite_room(&owner, host_id);
+                            if slots.len() >= MAX_CONCURRENT_PUNCHES {
+                                continue;
+                            }
                             let slot = ActivePunch::new(service_base.clone(), offer_fp);
                             let slot_cancel = slot.cancel.clone();
                             let slot_ready = slot.ready.clone();
@@ -814,9 +995,8 @@ fn run_server_worker(
                                 .spawn(move || {
                                     serve_offer(
                                         pending,
-                                        &room,
+                                        secret,
                                         &service_base_clone,
-                                        &private_key,
                                         public_enabled,
                                         &exe_clone,
                                         &slot_cancel,
@@ -1047,9 +1227,8 @@ fn verify_trusted_sidecar_exe(direct_exe: &Path) -> Result<PathBuf> {
 #[allow(clippy::too_many_arguments)]
 fn serve_offer(
     pending: PendingOffer,
-    room: &str,
+    secret: Zeroizing<Vec<u8>>,
     service_base: &str,
-    host_private_key: &RsaPrivateKey,
     public_enabled: bool,
     direct_exe: &Path,
     slot_cancel: &AtomicBool,
@@ -1065,14 +1244,6 @@ fn serve_offer(
     {
         return;
     }
-
-    let secret = match verify_and_unwrap_offer(&pending.offer, room, host_private_key) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("P2P offer rejected: {err}");
-            return;
-        }
-    };
 
     let start_json = match build_sidecar_start_json(
         service_base,
@@ -1368,5 +1539,132 @@ mod tests {
         let result = format_lan_hints(&[a.clone(), b.clone(), c, d.clone()]);
         assert_eq!(result, format!("{a}~{b}~{d}"));
         assert!(result.len() <= 192);
+    }
+
+    #[test]
+    fn revoke_presence_posts_expected_bearer_and_host_id_json() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let owner = "a".repeat(64);
+        let host_id = uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 1024];
+            let mut content_length: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut buf).expect("read request");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    let needed = content_length.unwrap_or(0);
+                    if raw.len() >= end + needed {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&raw).to_string();
+            let _ = stream.write_all(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            req
+        });
+
+        let base = format!("http://{addr}/piulink/");
+        revoke_presence(&base, &owner, host_id).expect("revoke_presence should succeed on 204");
+        let raw_req = server.join().expect("server thread");
+        let lower = raw_req.to_ascii_lowercase();
+        assert!(raw_req.starts_with("POST /piulink/v1/revoke HTTP/1.1"));
+        assert!(lower.contains(&format!("authorization: bearer {owner}")));
+        let body_str = raw_req.split("\r\n\r\n").nth(1).unwrap_or("");
+        let body: serde_json::Value = serde_json::from_str(body_str).expect("valid JSON body");
+        assert_eq!(body, serde_json::json!({ "hostId": "11111111-2222-3333-4444-555555555555" }));
+    }
+
+    #[test]
+    fn reclaim_same_cert_slots_evicts_ready_and_unready_across_servers() {
+        let mut slots = vec![
+            ActivePunch::new(
+                "https://srv-a.example:8443/piulink/".to_string(),
+                Some("AABBCC".to_string()),
+            ),
+            ActivePunch::new(
+                "https://srv-b.example:8443/piulink/".to_string(),
+                Some("aabbcc".to_string()),
+            ),
+            ActivePunch::new(
+                "https://srv-a.example:8443/piulink/".to_string(),
+                Some("DDEEFF".to_string()),
+            ),
+        ];
+        // Mark the second same-cert slot as already ready; it must still be reclaimed.
+        slots[1].ready.store(true, Ordering::Release);
+        let cancel_0 = slots[0].cancel.clone();
+        let cancel_1 = slots[1].cancel.clone();
+        let done_0 = slots[0].done.clone();
+        let done_1 = slots[1].done.clone();
+        let cancel_2 = slots[2].cancel.clone();
+
+        let reclaimed = reclaim_same_cert_slots(&mut slots, "AABBCC");
+        assert_eq!(reclaimed, 2);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].fingerprint.as_deref(), Some("DDEEFF"));
+        assert!(cancel_0.load(Ordering::SeqCst));
+        assert!(cancel_1.load(Ordering::SeqCst));
+        assert!(done_0.load(Ordering::Acquire));
+        assert!(done_1.load(Ordering::Acquire));
+        assert!(!cancel_2.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn prune_slots_reclaims_stale_unready_probe_slots_only() {
+        let mut stale_unready = ActivePunch::new(
+            "https://srv-a.example:8443/piulink/".to_string(),
+            Some("1111".to_string()),
+        );
+        stale_unready.started_at = Instant::now() - UNREADY_SLOT_TIMEOUT - Duration::from_secs(1);
+        let stale_cancel = stale_unready.cancel.clone();
+
+        let mut old_ready = ActivePunch::new(
+            "https://srv-a.example:8443/piulink/".to_string(),
+            Some("2222".to_string()),
+        );
+        old_ready.started_at = Instant::now() - UNREADY_SLOT_TIMEOUT - Duration::from_secs(60);
+        old_ready.ready.store(true, Ordering::Release);
+
+        let fresh_unready = ActivePunch::new(
+            "https://srv-a.example:8443/piulink/".to_string(),
+            Some("3333".to_string()),
+        );
+
+        let mut slots = vec![stale_unready, old_ready, fresh_unready];
+        prune_slots(&mut slots);
+        assert!(stale_cancel.load(Ordering::SeqCst));
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].fingerprint.as_deref(), Some("2222"));
+        assert_eq!(slots[1].fingerprint.as_deref(), Some("3333"));
     }
 }

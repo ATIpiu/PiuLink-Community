@@ -217,6 +217,37 @@ fn commit_unique_file(temp_path: &Path, dir: &Path, file_name: &str) -> io::Resu
     ))
 }
 
+fn collect_authorized_transfer_fingerprints(
+    snapshot: &CompanionServerConfig,
+    now: Instant,
+) -> (Vec<String>, bool) {
+    let active_session_fps = snapshot.active_session_authorized_fingerprints(now);
+    let had_expired = active_session_fps.len() < snapshot.session_authorized_fingerprints.len();
+    let mut paired_fps = snapshot.paired_fingerprints.clone();
+    for fp in &active_session_fps {
+        if !paired_fps
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(fp))
+        {
+            paired_fps.push(fp.clone());
+        }
+    }
+    if let Some(ref state_path) = snapshot.host_state_path {
+        for fp in load_paired_fingerprints_from_file(state_path)
+            .into_iter()
+            .flatten()
+        {
+            if !paired_fps
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&fp))
+            {
+                paired_fps.push(fp);
+            }
+        }
+    }
+    (paired_fps, had_expired)
+}
+
 fn handle_connection(
     stream: TcpStream,
     state: &Arc<RwLock<CompanionServerConfig>>,
@@ -236,17 +267,11 @@ fn handle_connection(
         .read()
         .map_err(|_| anyhow::anyhow!("state lock poisoned"))?
         .clone();
-    let mut paired_fps = snapshot.paired_fingerprints.clone();
-    for fp in &snapshot.session_authorized_fingerprints {
-        if !paired_fps.iter().any(|existing| existing.eq_ignore_ascii_case(fp)) {
-            paired_fps.push(fp.clone());
-        }
-    }
-    if let Some(ref state_path) = snapshot.host_state_path {
-        for fp in load_paired_fingerprints_from_file(state_path).into_iter().flatten() {
-            if !paired_fps.iter().any(|existing| existing.eq_ignore_ascii_case(&fp)) {
-                paired_fps.push(fp);
-            }
+    let now = Instant::now();
+    let (paired_fps, had_expired) = collect_authorized_transfer_fingerprints(&snapshot, now);
+    if had_expired {
+        if let Ok(mut guard) = state.write() {
+            guard.prune_expired_session_fingerprints(now);
         }
     }
     let peer_fp = tls
@@ -396,4 +421,36 @@ fn handle_connection(
     }
     tls.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::SESSION_AUTHORIZED_FINGERPRINT_TTL;
+
+    #[test]
+    fn transfer_server_rejects_expired_session_fingerprints_and_accepts_active() {
+        let t0 = Instant::now();
+        let active_fp = "A".repeat(64);
+        let expired_fp = "B".repeat(64);
+        let paired_fp = "C".repeat(64);
+
+        let mut cfg = CompanionServerConfig {
+            paired_fingerprints: vec![paired_fp.clone()],
+            ..Default::default()
+        };
+        cfg.insert_session_authorized_fingerprint(&expired_fp, t0);
+        cfg.insert_session_authorized_fingerprint(&active_fp, t0 + Duration::from_secs(60));
+
+        // At t0 + TTL, expired_fp has reached TTL and must be excluded while active_fp and paired_fp stay.
+        let check_at = t0 + SESSION_AUTHORIZED_FINGERPRINT_TTL;
+        let (fps, had_expired) = collect_authorized_transfer_fingerprints(&cfg, check_at);
+        assert!(had_expired, "must report expired session fingerprints for pruning");
+        assert!(fps.contains(&paired_fp));
+        assert!(fps.contains(&active_fp));
+        assert!(
+            !fps.contains(&expired_fp),
+            "expired session fingerprint must be rejected by transfer server"
+        );
+    }
 }

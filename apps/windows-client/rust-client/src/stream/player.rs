@@ -479,27 +479,52 @@ fn startup_notice(message: &[u8]) -> Result<StartupEvent, String> {
     }
 }
 
+fn is_stderr_note_line(line: &str) -> bool {
+    line.starts_with("note:")
+}
+
+fn is_backtrace_header(line: &str) -> bool {
+    line.eq_ignore_ascii_case("stack backtrace:") || line.eq_ignore_ascii_case("backtrace:")
+}
+
 fn summarize_stderr_lines(lines: &VecDeque<String>) -> Option<String> {
-    let mut end = lines.len();
-    while end > 0 {
-        let line = lines[end - 1].trim();
-        if line.is_empty() || line.starts_with("note: run with `RUST_BACKTRACE=") {
-            end -= 1;
+    if let Some(panic_idx) = lines
+        .iter()
+        .rposition(|line| line.trim().contains("panicked at "))
+    {
+        let header = lines[panic_idx].trim();
+        let mut payload = Vec::new();
+        for line in lines.iter().skip(panic_idx + 1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_backtrace_header(trimmed)
+                || is_stderr_note_line(trimmed)
+                || trimmed.contains("panicked at ")
+            {
+                break;
+            }
+            payload.push(trimmed);
+            if payload.len() >= 3 {
+                break;
+            }
+        }
+        return if payload.is_empty() {
+            Some(header.to_owned())
+        } else {
+            Some(format!("{header} | {}", payload.join(" / ")))
+        };
+    }
+
+    for line in lines.iter().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_stderr_note_line(trimmed) || is_backtrace_header(trimmed) {
             continue;
         }
-        break;
+        return Some(trimmed.to_owned());
     }
-    if end == 0 {
-        return lines.back().cloned();
-    }
-    let last = lines[end - 1].trim();
-    if end >= 2 {
-        let prev = lines[end - 2].trim();
-        if prev.contains("panicked at ") {
-            return Some(format!("{prev} | {last}"));
-        }
-    }
-    Some(last.to_owned())
+    None
 }
 
 #[cfg(test)]
@@ -508,26 +533,67 @@ mod tests {
 
     #[test]
     fn summarize_stderr_lines_preserves_panic_location_and_skips_backtrace_note() {
-        let mut lines = VecDeque::new();
-        lines.push_back("thread 'main' panicked at src/window/mod.rs:42:13:".to_string());
-        lines.push_back("swapchain creation failed".to_string());
-        lines.push_back(
-            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
-                .to_string(),
-        );
-        assert_eq!(
-            summarize_stderr_lines(&lines).as_deref(),
-            Some("thread 'main' panicked at src/window/mod.rs:42:13: | swapchain creation failed")
-        );
+        // 1. Empty stderr.
+        assert_eq!(summarize_stderr_lines(&VecDeque::new()), None);
 
-        let mut simple = VecDeque::new();
-        simple.push_back("PiuLink player: D3D11 device lost".to_string());
+        // 2. Single ordinary diagnostic line.
+        let simple = VecDeque::from(["PiuLink player: D3D11 device lost".to_string()]);
         assert_eq!(
             summarize_stderr_lines(&simple).as_deref(),
             Some("PiuLink player: D3D11 device lost")
         );
 
-        assert_eq!(summarize_stderr_lines(&VecDeque::new()), None);
+        // 3. Standard panic + RUST_BACKTRACE hint note.
+        let standard_panic = VecDeque::from([
+            "thread 'main' panicked at src/window/mod.rs:42:13:".to_string(),
+            "swapchain creation failed".to_string(),
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+                .to_string(),
+        ]);
+        assert_eq!(
+            summarize_stderr_lines(&standard_panic).as_deref(),
+            Some("thread 'main' panicked at src/window/mod.rs:42:13: | swapchain creation failed")
+        );
+
+        // 4. Panic with RUST_BACKTRACE=1 stack frames and trailing omitted-details note.
+        let backtrace_panic = VecDeque::from([
+            "thread 'main' panicked at src/d3d.rs:88:9:".to_string(),
+            "device removed: DXGI_ERROR_DEVICE_HUNG".to_string(),
+            "stack backtrace:".to_string(),
+            "   0: std::panicking::begin_panic_handler".to_string(),
+            "   1: core::panicking::panic_fmt".to_string(),
+            "note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace."
+                .to_string(),
+        ]);
+        assert_eq!(
+            summarize_stderr_lines(&backtrace_panic).as_deref(),
+            Some("thread 'main' panicked at src/d3d.rs:88:9: | device removed: DXGI_ERROR_DEVICE_HUNG")
+        );
+
+        // 5. Multi-line panic reason (e.g. assert_eq! failure) preserves full core message.
+        let multiline_panic = VecDeque::from([
+            "thread 'worker' panicked at src/render.rs:120:5:".to_string(),
+            "assertion `left == right` failed".to_string(),
+            "  left: 1920".to_string(),
+            " right: 1280".to_string(),
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+                .to_string(),
+        ]);
+        assert_eq!(
+            summarize_stderr_lines(&multiline_panic).as_deref(),
+            Some(
+                "thread 'worker' panicked at src/render.rs:120:5: | assertion `left == right` failed / left: 1920 / right: 1280"
+            )
+        );
+
+        // 6. Note-only stderr should not surface bare `note:` lines as the core error.
+        let note_only = VecDeque::from([
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+                .to_string(),
+            "note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace."
+                .to_string(),
+        ]);
+        assert_eq!(summarize_stderr_lines(&note_only), None);
     }
 
     #[test]

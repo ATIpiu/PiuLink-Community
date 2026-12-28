@@ -3,7 +3,7 @@
  * 文件传输页面 — 配对状态、文本发送到主机剪贴板、文件选择与传输日志
  */
 
-import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { abilityAccessCtrl, bundleManager, common, ConfigurationConstant, Permissions } from '@kit.AbilityKit';
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { AppNav } from '../common/AppNav';
@@ -17,12 +17,26 @@ import {
   TransferRootEntry
 } from '../service/HostCompanionService';
 import { ComputerManager } from '../service/ComputerManager';
+import { SettingsKeys } from '../service/SettingsService';
 import { PreferencesUtil } from '../utils/PreferencesUtil';
 import { StringUtil } from '../utils/StringUtil';
 import { ToastQueue } from '../utils/ToastQueue';
 
 const TAG = 'TransferPage';
 const DEFAULT_TRANSFER_PORT = 48012;
+
+function isSensitiveClipboardText(text: string): boolean {
+  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(text)) {
+    return true;
+  }
+  if (/^(ghp_|gho_|github_pat_|sk-[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})/.test(text)) {
+    return true;
+  }
+  if (/^eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$/.test(text)) {
+    return true;
+  }
+  return false;
+}
 
 export interface TransferPageParams {
   computerUuid: string;
@@ -130,7 +144,7 @@ struct TransferPage {
   @State downloadingRemotePath: string = '';
   @State downloadProgressLabel: string = '';
 
-  private clipboardSeq: number = 1;
+  private remoteClipboardSequence: number | null = null;
   private sessionId: string = StringUtil.generateUUID();
 
   aboutToAppear(): void {
@@ -402,7 +416,39 @@ struct TransferPage {
     }
   }
 
+  private async ensureClipboardPermissionGranted(): Promise<boolean> {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const atManager = abilityAccessCtrl.createAtManager();
+      const bundleInfo = await bundleManager.getBundleInfoForSelf(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION
+      );
+      const tokenId = bundleInfo.appInfo.accessTokenId;
+      const permission: Permissions = 'ohos.permission.READ_PASTEBOARD';
+
+      let granted = atManager.checkAccessTokenSync(tokenId, permission) ===
+        abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+
+      if (!granted) {
+        Logger.info(TAG, '请求剪贴板权限...');
+        const result = await atManager.requestPermissionsFromUser(ctx, [permission]);
+        granted = result.authResults.length > 0 &&
+          result.authResults[0] === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+      }
+
+      return granted;
+    } catch (err) {
+      Logger.warn(TAG, `检查剪贴板权限失败: ${(err as Error).message}`);
+      return false;
+    }
+  }
+
   private async pasteTextFromClipboard(): Promise<void> {
+    const granted = await this.ensureClipboardPermissionGranted();
+    if (!granted) {
+      ToastQueue.show({ message: '未授予剪贴板权限，无法读取剪贴板', duration: 2000 });
+      return;
+    }
     try {
       const board = pasteboard.getSystemPasteboard();
       const data = await board.getData();
@@ -427,22 +473,72 @@ struct TransferPage {
       ToastQueue.show({ message: '未找到有效主机地址', duration: 1800 });
       return;
     }
+    const privacyFilter = await PreferencesUtil.get<boolean>(SettingsKeys.CLIPBOARD_PRIVACY_FILTER, true);
+    if (privacyFilter && isSensitiveClipboardText(content)) {
+      ToastQueue.show({
+        message: '已拦截疑似敏感密钥/令牌内容（可在设置中关闭剪贴板隐私过滤）',
+        duration: 2400
+      });
+      this.appendLog('text', '已拦截敏感剪贴板文本', '隐私过滤已启用', 'error');
+      return;
+    }
     this.isSendingText = true;
     const preview = content.length > 48 ? `${content.substring(0, 48)}…` : content;
     try {
-      const seq = this.clipboardSeq++;
-      const res = await HostCompanionService.syncClipboard(
+      let expectedSeq: number | null = this.remoteClipboardSequence;
+      if (expectedSeq === null) {
+        const currentState = await HostCompanionService.syncClipboard(
+          this.host,
+          this.companionPort,
+          this.sessionId,
+          undefined,
+          undefined,
+          this.serverCert
+        );
+        if (currentState !== null && typeof currentState.sequence === 'number') {
+          this.remoteClipboardSequence = currentState.sequence;
+          expectedSeq = currentState.sequence;
+        }
+      }
+
+      if (expectedSeq === null) {
+        ToastQueue.show({ message: '无法读取主机剪贴板状态，请确认已配对并在线', duration: 2200 });
+        this.appendLog('text', '发送文本失败', '无法获取主机剪贴板 sequence', 'error');
+        return;
+      }
+
+      let res = await HostCompanionService.syncClipboard(
         this.host,
         this.companionPort,
         this.sessionId,
-        seq,
+        expectedSeq,
         content,
         this.serverCert
       );
-      if (res && res.applied !== false) {
+      if (res !== null && typeof res.sequence === 'number') {
+        this.remoteClipboardSequence = res.sequence;
+      }
+      if (res !== null && res.applied === false && typeof res.sequence === 'number') {
+        res = await HostCompanionService.syncClipboard(
+          this.host,
+          this.companionPort,
+          this.sessionId,
+          res.sequence,
+          content,
+          this.serverCert
+        );
+        if (res !== null && typeof res.sequence === 'number') {
+          this.remoteClipboardSequence = res.sequence;
+        }
+      }
+
+      if (res !== null && res.applied === true) {
         ToastQueue.show({ message: '文本已发送到主机剪贴板', duration: 1800 });
         this.appendLog('text', '发送文本到主机剪贴板', preview, 'success');
         this.textInput = '';
+      } else if (res !== null && res.applied === false) {
+        ToastQueue.show({ message: '主机剪贴板同步冲突，请重试', duration: 2200 });
+        this.appendLog('text', '发送文本冲突', '主机返回 applied=false', 'error');
       } else {
         ToastQueue.show({ message: '主机未接受剪贴板同步，请确认已配对并在线', duration: 2200 });
         this.appendLog('text', '发送文本失败', '主机未返回成功确认', 'error');

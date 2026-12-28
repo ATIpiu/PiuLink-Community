@@ -100,6 +100,14 @@ pub fn parse_binding_response(packet: &[u8], txid: &[u8; 12]) -> Option<SocketAd
     mapped_fallback
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StunBatchEntry {
+    pub target_idx: usize,
+    pub target: SocketAddr,
+    pub mapped: SocketAddr,
+    pub send_seq: u64,
+}
+
 pub async fn probe_binding(
     sock: &dyn UdpSocketLike,
     server: SocketAddr,
@@ -117,17 +125,33 @@ pub async fn probe_stun_batch(
     targets: &[SocketAddr],
     delays_ms: &[u64],
 ) -> Vec<Option<SocketAddr>> {
+    let entries = probe_stun_batch_ordered(sock, targets, delays_ms).await;
+    let mut results = vec![None; targets.len()];
+    for entry in entries {
+        if entry.target_idx < results.len() {
+            results[entry.target_idx] = Some(entry.mapped);
+        }
+    }
+    results
+}
+
+/// Probes all `targets` in parallel with micro-staggering and returns successful
+/// STUN responses sorted by the actual outbound send sequence (`send_seq`) that
+/// produced each response, preventing packet-loss retransmissions from creating
+/// false port-order inversions in downstream symmetric-NAT clustering.
+pub async fn probe_stun_batch_ordered(
+    sock: &dyn UdpSocketLike,
+    targets: &[SocketAddr],
+    delays_ms: &[u64],
+) -> Vec<StunBatchEntry> {
     if targets.is_empty() {
         return Vec::new();
     }
-    let mut txids = vec![[0u8; 12]; targets.len()];
-    {
-        let mut rng = rand::thread_rng();
-        for txid in &mut txids {
-            rng.fill_bytes(txid);
-        }
-    }
-    let mut results: Vec<Option<SocketAddr>> = vec![None; targets.len()];
+    let mut results: Vec<Option<(SocketAddr, u64)>> = vec![None; targets.len()];
+    // Track every transmitted (txid, target_idx, send_seq) across retries so each reply
+    // maps back to the exact outbound send that allocated its NAT binding.
+    let mut sent_txids: Vec<([u8; 12], usize, u64)> = Vec::with_capacity(targets.len() * delays_ms.len());
+    let mut next_send_seq: u64 = 0;
     let mut buf = [0u8; 512];
 
     let has_diff_ip_target = targets.len() >= 2
@@ -145,15 +169,20 @@ pub async fn probe_stun_batch(
             if attempt_idx == 0 && sent_any && targets.len() > 1 {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            let req = build_binding_request(txids[idx]);
+            let mut txid = [0u8; 12];
+            rand::thread_rng().fill_bytes(&mut txid);
+            let req = build_binding_request(txid);
             if sock.send_to(&req, target).await.is_ok() {
+                let seq = next_send_seq;
+                next_send_seq += 1;
+                sent_txids.push((txid, idx, seq));
                 sent_any = true;
             }
         }
         if !sent_any {
             break;
         }
-        let has_diff_ip_reply = |res: &[Option<SocketAddr>]| -> bool {
+        let has_diff_ip_reply = |res: &[Option<(SocketAddr, u64)>]| -> bool {
             let mut first_ip: Option<IpAddr> = None;
             for (i, r) in res.iter().enumerate() {
                 if r.is_some() {
@@ -167,7 +196,7 @@ pub async fn probe_stun_batch(
             }
             false
         };
-        let has_primary_and_diff_ip = |res: &[Option<SocketAddr>]| -> bool {
+        let has_primary_and_diff_ip = |res: &[Option<(SocketAddr, u64)>]| -> bool {
             res[0].is_some()
                 && res
                     .iter()
@@ -175,7 +204,7 @@ pub async fn probe_stun_batch(
                     .skip(1)
                     .any(|(i, r)| r.is_some() && targets[i].ip() != targets[0].ip())
         };
-        let has_same_ip_pair = |res: &[Option<SocketAddr>]| -> bool {
+        let has_same_ip_pair = |res: &[Option<(SocketAddr, u64)>]| -> bool {
             targets.len() >= 2 && res[0].is_some() && res[1..].iter().any(Option::is_some)
         };
         let effective_wait_ms = wait_ms;
@@ -218,14 +247,14 @@ pub async fn probe_stun_batch(
             }
             match tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await {
                 Ok(Ok((n, _src))) => {
-                    for (idx, txid) in txids.iter().enumerate() {
+                    for &(ref txid, idx, seq) in &sent_txids {
                         if results[idx].is_none() {
                             if let Some(mapped) = parse_binding_response(&buf[..n], txid) {
                                 if mapped.is_ipv6() == targets[idx].is_ipv6()
                                     && mapped.port() != 0
                                     && usable(mapped.ip())
                                 {
-                                    results[idx] = Some(mapped);
+                                    results[idx] = Some((mapped, seq));
                                     break;
                                 }
                             }
@@ -245,7 +274,21 @@ pub async fn probe_stun_batch(
             break;
         }
     }
-    results
+    let mut entries: Vec<StunBatchEntry> = results
+        .into_iter()
+        .enumerate()
+        .filter_map(|(target_idx, opt)| {
+            let (mapped, send_seq) = opt?;
+            Some(StunBatchEntry {
+                target_idx,
+                target: targets[target_idx],
+                mapped,
+                send_seq,
+            })
+        })
+        .collect();
+    entries.sort_by_key(|e| (e.send_seq, e.target_idx));
+    entries
 }
 
 fn strip_ipv6_brackets(host: &str) -> &str {

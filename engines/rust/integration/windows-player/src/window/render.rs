@@ -337,19 +337,24 @@ impl State {
             .drop_hover
             .get()
             .and_then(|_| chrome.as_ref()?.drop_hover_panel(viewport));
+        let toast_panel = drop_hover_panel
+            .is_none()
+            .then(|| {
+                crate::stream_bar::current_hot_apply_toast()
+                    .and_then(|_| chrome.as_ref()?.toast_panel(viewport))
+            })
+            .flatten();
         let guide_panel = chrome
             .as_ref()
-            .filter(|_| drop_hover_panel.is_none() && self.show_guide.get())
+            .filter(|_| {
+                drop_hover_panel.is_none() && toast_panel.is_none() && self.show_guide.get()
+            })
             .and_then(|skin| skin.guide_panel_avoiding_hud(viewport, fullscreen, toolbar, stats_panel));
-        let toast_panel = (drop_hover_panel.is_none() && guide_panel.is_none()).then(|| {
-            crate::stream_bar::current_hot_apply_toast()
-                .and_then(|_| chrome.as_ref()?.toast_panel(viewport))
-        }).flatten();
         let overlays = [
             toolbar.or(restore_handle),
             None,
             mic_panel,
-            drop_hover_panel.or(guide_panel).or(toast_panel),
+            select_bottom_overlay(drop_hover_panel, toast_panel, guide_panel),
         ];
         let layout = ChromeLayout {
             client: rect_key(rect),
@@ -446,9 +451,15 @@ impl State {
             .drop_hover
             .get()
             .and_then(|hover| Some((hover, chrome.as_ref()?.drop_hover_panel(viewport)?)));
+        let toast = if drop_hover.is_none() {
+            crate::stream_bar::current_hot_apply_toast()
+                .and_then(|msg| Some((msg, chrome.as_ref()?.toast_panel(viewport)?)))
+        } else {
+            None
+        };
         let guide_panel = chrome
             .as_ref()
-            .filter(|_| drop_hover.is_none() && self.show_guide.get())
+            .filter(|_| drop_hover.is_none() && toast.is_none() && self.show_guide.get())
             .and_then(|skin| {
                 skin.guide_panel_avoiding_hud(
                     viewport,
@@ -457,12 +468,6 @@ impl State {
                     stats.as_ref().map(|(panel, _)| *panel),
                 )
             });
-        let toast = if drop_hover.is_none() && guide_panel.is_none() {
-            crate::stream_bar::current_hot_apply_toast()
-                .and_then(|msg| Some((msg, chrome.as_ref()?.toast_panel(viewport)?)))
-        } else {
-            None
-        };
         let overlays = [
             toolbar.or(restore_handle),
             if hud_rendered {
@@ -471,10 +476,11 @@ impl State {
                 stats.as_ref().map(|(panel, _)| *panel)
             },
             microphone.map(|(_, rect)| rect),
-            drop_hover
-                .map(|(_, rect)| rect)
-                .or(guide_panel)
-                .or_else(|| toast.as_ref().map(|(_, rect)| *rect)),
+            select_bottom_overlay(
+                drop_hover.map(|(_, rect)| rect),
+                toast.as_ref().map(|(_, rect)| *rect),
+                guide_panel,
+            ),
         ];
         let now = Instant::now();
         let presenting = print_dc.is_null() && self.controls.painting.load(Ordering::Relaxed);
@@ -571,10 +577,10 @@ impl State {
                 }
                 if let Some((hover, panel)) = drop_hover {
                     skin.paint_drop_hover(dc, panel, hover.file_count);
-                } else if let Some(panel) = guide_panel {
-                    skin.paint_guide(dc, panel, fullscreen, self.hovered.get());
                 } else if let Some((msg, panel)) = toast.as_ref() {
                     skin.paint_toast(dc, *panel, msg);
+                } else if let Some(panel) = guide_panel {
+                    skin.paint_guide(dc, panel, fullscreen, self.hovered.get());
                 }
             }
             if print_dc.is_null() {
@@ -738,6 +744,14 @@ impl Bitmap {
             pixels,
         })
     }
+}
+
+fn select_bottom_overlay(
+    drop_hover: Option<RECT>,
+    toast: Option<RECT>,
+    guide: Option<RECT>,
+) -> Option<RECT> {
+    drop_hover.or(toast).or(guide)
 }
 
 fn record_present_outcome(
@@ -912,5 +926,44 @@ mod render_tests {
         // Subsequent Skipped must not increment rendered counters or alter accumulated time.
         record_present_outcome(&first_presented, &render_measurement, PresentOutcome::Skipped);
         assert_eq!(*render_measurement.lock().unwrap(), (1, blit));
+    }
+
+    #[test]
+    fn toast_takes_priority_over_onboarding_guide_while_drop_hover_stays_topmost() {
+        let drop_rect = RECT {
+            left: 10,
+            top: 10,
+            right: 200,
+            bottom: 50,
+        };
+        let toast_rect = RECT {
+            left: 20,
+            top: 600,
+            right: 380,
+            bottom: 634,
+        };
+        let guide_rect = RECT {
+            left: 30,
+            top: 60,
+            right: 570,
+            bottom: 96,
+        };
+
+        // During onboarding guide, an active toast must be selected over the guide.
+        assert_eq!(
+            select_bottom_overlay(None, Some(toast_rect), Some(guide_rect)).map(rect_key),
+            Some(rect_key(toast_rect))
+        );
+        // Once the toast expires, onboarding guide resumes.
+        assert_eq!(
+            select_bottom_overlay(None, None, Some(guide_rect)).map(rect_key),
+            Some(rect_key(guide_rect))
+        );
+        // Active file drag hover stays topmost above both toast and guide.
+        assert_eq!(
+            select_bottom_overlay(Some(drop_rect), Some(toast_rect), Some(guide_rect))
+                .map(rect_key),
+            Some(rect_key(drop_rect))
+        );
     }
 }

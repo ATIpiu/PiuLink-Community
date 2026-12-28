@@ -254,11 +254,13 @@ pub async fn rendezvous_v3_with_deps(
                 .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
             let extra = async {
                 let server = crate::stun::resolve_extra_stun_v4(&ack.extra_stun, primary).await?;
-                crate::stun::probe_binding(sock, server, &[150, 250]).await
+                let mapped = crate::stun::probe_binding(sock, server, &[150, 250]).await?;
+                Some((server, mapped))
             };
-            if let Ok(Some(addr)) = tokio::time::timeout(Duration::from_millis(800), extra).await {
+            if let Ok(Some((server, addr))) = tokio::time::timeout(Duration::from_millis(800), extra).await {
                 let already_advertised = local_cands.iter().any(|c| c.addr == addr);
-                probe.reclassify_with_extra_sample(addr, true);
+                let distinct_stun_ip = !primary.is_unspecified() && server.ip() != primary;
+                probe.reclassify_with_extra_sample_from(addr, Some(server.ip()), distinct_stun_ip);
                 if !already_advertised {
                     let candidate = SignalCandidate {
                         id: local_cands.iter().map(|candidate| candidate.id).max().unwrap_or(0) + 1,
@@ -699,6 +701,49 @@ fn build_initial_candidates(probe: &ProbeResult) -> Vec<SignalCandidate> {
                 emitted += 1;
             }
         }
+    } else if probe.profile.v4_kind.is_symmetric() {
+        // Broadcast primary anchor plus distinct secondary-pool SrflxV4 candidates (up to 4)
+        // so dual-pool symmetric NATs advertise every observed port pool even without MultiWan.
+        let mut emitted_addrs: Vec<SocketAddr> = Vec::new();
+        let mut try_push_sym = |addr: SocketAddr, check_far: bool| {
+            if emitted_addrs.len() >= 4
+                || probe.v4_upnp.as_ref().is_some_and(|u| u.external == addr)
+                || emitted_addrs.contains(&addr)
+            {
+                return;
+            }
+            if check_far
+                && emitted_addrs
+                    .iter()
+                    .any(|e| e.ip() == addr.ip() && (e.port() as i32 - addr.port() as i32).abs() <= 128)
+            {
+                return;
+            }
+            let pri = 120u32.saturating_sub(emitted_addrs.len() as u32);
+            emitted_addrs.push(addr);
+            cands.push(SignalCandidate {
+                id,
+                kind: CandidateKind::SrflxV4,
+                addr,
+                pri,
+            });
+            id += 1;
+        };
+        if let Some(anchor) = probe.profile.v4_anchor {
+            try_push_sym(anchor, false);
+        } else if let Some(&first) = probe
+            .v4_srflx
+            .iter()
+            .find(|&&s| !probe.v4_upnp.as_ref().is_some_and(|u| u.external == s))
+        {
+            try_push_sym(first, false);
+        }
+        for sec in &probe.profile.v4_secondary_pools {
+            try_push_sym(sec.anchor, false);
+        }
+        for &srflx in &probe.v4_srflx {
+            try_push_sym(srflx, true);
+        }
     } else if let Some(&srflx) = probe
         .v4_srflx
         .iter()
@@ -1015,6 +1060,7 @@ mod tests {
                 upnp_mapped: false,
                 v4_anchor: None,
                 v4_egress: Vec::new(),
+                v4_secondary_pools: Vec::new(),
             },
             signal_rtt_ms: 20,
             candidates: Vec::new(),
@@ -1272,6 +1318,7 @@ mod tests {
                 upnp_mapped: false,
                 v4_anchor: with_v4.then_some(srflx4),
                 v4_egress: Vec::new(),
+                v4_secondary_pools: Vec::new(),
             },
             v4_sock: None,
             v4_iface: None,
@@ -1310,6 +1357,62 @@ mod tests {
         let cands_v6_only = build_initial_candidates(&make_probe(false, None, false));
         assert_eq!(cands_v6_only.len(), 1);
         assert_eq!(cands_v6_only[0].kind, CandidateKind::HostV6);
+    }
+
+    #[test]
+    fn build_initial_candidates_broadcasts_secondary_pool_srflx_for_non_multiwan_sym_nat() {
+        use crate::nat_probe::{NatProfile, PortPoolHint, SecondaryPoolAnchor};
+        use std::collections::HashMap;
+        use std::net::Ipv4Addr;
+
+        let lan4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 50000);
+        let pub_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let primary = SocketAddr::new(pub_ip, 36884);
+        let secondary = SocketAddr::new(pub_ip, 22511);
+
+        let probe = ProbeResult {
+            profile: NatProfile {
+                v4_kind: NatKind::SymEasyInc,
+                v4_delta: 4,
+                v4_port_hint: PortPoolHint::High32k,
+                v6_reachable: false,
+                upnp_mapped: false,
+                v4_anchor: Some(primary),
+                v4_egress: Vec::new(),
+                v4_secondary_pools: vec![SecondaryPoolAnchor {
+                    anchor: secondary,
+                    delta: -1,
+                }],
+            },
+            v4_sock: None,
+            v4_iface: None,
+            v4_local: Some(lan4),
+            v4_srflx: vec![primary, secondary],
+            v4_upnp: None,
+            pending_upnp: None,
+            v6_sock: None,
+            v6_iface: None,
+            v6_local: None,
+            v6_srflx: None,
+            lan_v4: vec![lan4],
+            extra_v4_socks: Vec::new(),
+            primary_stun_v4: None,
+            v4_samples: 4,
+            v4_s2_mapped: None,
+            v4_egress_stun_ips: HashMap::new(),
+        };
+
+        let cands = build_initial_candidates(&probe);
+        let srflx_addrs: Vec<SocketAddr> = cands
+            .iter()
+            .filter(|c| c.kind == CandidateKind::SrflxV4)
+            .map(|c| c.addr)
+            .collect();
+        assert!(srflx_addrs.contains(&primary), "missing primary srflx: {srflx_addrs:?}");
+        assert!(
+            srflx_addrs.contains(&secondary),
+            "missing secondary pool srflx: {srflx_addrs:?}"
+        );
     }
 
     #[test]

@@ -120,12 +120,34 @@ pub fn resolve_clipboard_status(
                 warning: None,
             };
         }
+        if has_x11_display && has_xclip {
+            return ClipboardStatus {
+                backend: "xclip".to_string(),
+                available: true,
+                session_type,
+                warning: Some(
+                    "Wayland session without wl-clipboard; falling back to xclip via XWayland"
+                        .to_string(),
+                ),
+            };
+        }
+        if has_x11_display && has_xsel {
+            return ClipboardStatus {
+                backend: "xsel".to_string(),
+                available: true,
+                session_type,
+                warning: Some(
+                    "Wayland session without wl-clipboard; falling back to xsel via XWayland"
+                        .to_string(),
+                ),
+            };
+        }
         return ClipboardStatus {
             backend: "none".to_string(),
             available: false,
             session_type,
             warning: Some(
-                "Wayland session detected without wl-clipboard (wl-copy/wl-paste); install wl-clipboard for clipboard sync"
+                "Wayland session detected without wl-clipboard (wl-copy/wl-paste) or X11 xclip/xsel; install wl-clipboard for clipboard sync"
                     .to_string(),
             ),
         };
@@ -207,83 +229,34 @@ fn read_wl_clipboard_text() -> Result<String> {
     bail!("{last_err}");
 }
 
-pub fn read_clipboard_text() -> Result<String> {
-    let status = detect_clipboard_backend();
-    match status.backend.as_str() {
-        "wl-clipboard" => read_wl_clipboard_text(),
-        "xclip" => {
-            let out = Command::new("xclip")
-                .args(["-selection", "clipboard", "-o"])
-                .stdin(Stdio::null())
-                .output()?;
-            if !out.status.success() {
-                bail!("xclip exited with {}", out.status);
-            }
-            Ok(truncate_utf8_bytes(&out.stdout, MAX_CLIPBOARD_BYTES))
-        }
-        "xsel" => {
-            let out = Command::new("xsel")
-                .args(["--clipboard", "--output"])
-                .stdin(Stdio::null())
-                .output()?;
-            if !out.status.success() {
-                bail!("xsel exited with {}", out.status);
-            }
-            Ok(truncate_utf8_bytes(&out.stdout, MAX_CLIPBOARD_BYTES))
-        }
-        _ => bail!(
-            "{}",
-            status.warning.unwrap_or_else(|| {
-                "no supported Linux clipboard utility found (install wl-clipboard, xclip, or xsel)"
-                    .to_string()
-            })
-        ),
-    }
+fn is_not_found_err(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
-pub fn write_clipboard_text(text: &str) -> Result<()> {
-    let safe_text = truncate_utf8_str(text, MAX_CLIPBOARD_BYTES);
-    let status = detect_clipboard_backend();
-    if status.backend == "wl-clipboard" {
-        if safe_text.is_empty() {
-            let exit = Command::new("wl-copy")
-                .arg("--clear")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()?;
-            if !exit.success() {
-                bail!("wl-copy --clear exited with {exit}");
-            }
-            return Ok(());
-        }
-        let mut child = Command::new("wl-copy")
-            .args(["--type", "text/plain;charset=utf-8"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(safe_text.as_bytes())?;
-        }
-        let exit = child.wait()?;
-        if !exit.success() {
-            bail!("wl-copy exited with {exit}");
-        }
-        return Ok(());
+fn read_xclip_text() -> Result<String> {
+    let out = Command::new("xclip")
+        .args(["-selection", "clipboard", "-o"])
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        bail!("xclip exited with {}", out.status);
     }
+    Ok(truncate_utf8_bytes(&out.stdout, MAX_CLIPBOARD_BYTES))
+}
 
-    let (program, args): (&str, &[&str]) = match status.backend.as_str() {
-        "xclip" => ("xclip", &["-selection", "clipboard", "-i"]),
-        "xsel" => ("xsel", &["--clipboard", "--input"]),
-        _ => bail!(
-            "{}",
-            status.warning.unwrap_or_else(|| {
-                "no supported Linux clipboard utility found (install wl-clipboard, xclip, or xsel)"
-                    .to_string()
-            })
-        ),
-    };
+fn read_xsel_text() -> Result<String> {
+    let out = Command::new("xsel")
+        .args(["--clipboard", "--output"])
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        bail!("xsel exited with {}", out.status);
+    }
+    Ok(truncate_utf8_bytes(&out.stdout, MAX_CLIPBOARD_BYTES))
+}
+
+fn write_x11_clipboard_text(program: &str, args: &[&str], safe_text: &str) -> Result<()> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -298,6 +271,94 @@ pub fn write_clipboard_text(text: &str) -> Result<()> {
         bail!("{program} exited with {exit}");
     }
     Ok(())
+}
+
+pub fn read_clipboard_text() -> Result<String> {
+    let status = detect_clipboard_backend();
+    match status.backend.as_str() {
+        "wl-clipboard" => match read_wl_clipboard_text() {
+            Ok(text) => Ok(text),
+            Err(err) if is_not_found_err(&err) => {
+                read_xclip_text().or_else(|_| read_xsel_text()).or(Err(err))
+            }
+            Err(err) => Err(err),
+        },
+        "xclip" => read_xclip_text(),
+        "xsel" => read_xsel_text(),
+        _ => bail!(
+            "{}",
+            status.warning.unwrap_or_else(|| {
+                "no supported Linux clipboard utility found (install wl-clipboard, xclip, or xsel)"
+                    .to_string()
+            })
+        ),
+    }
+}
+
+pub fn write_clipboard_text(text: &str) -> Result<()> {
+    let safe_text = truncate_utf8_str(text, MAX_CLIPBOARD_BYTES);
+    let status = detect_clipboard_backend();
+    if status.backend == "wl-clipboard" {
+        let wl_res: Result<()> = if safe_text.is_empty() {
+            let exit = Command::new("wl-copy")
+                .arg("--clear")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            match exit {
+                Ok(s) if s.success() => Ok(()),
+                Ok(s) => bail!("wl-copy --clear exited with {s}"),
+                Err(e) => Err(e.into()),
+            }
+        } else {
+            match Command::new("wl-copy")
+                .args(["--type", "text/plain;charset=utf-8"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        stdin.write_all(safe_text.as_bytes())?;
+                    }
+                    let exit = child.wait()?;
+                    if !exit.success() {
+                        bail!("wl-copy exited with {exit}");
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e.into()),
+            }
+        };
+        return match wl_res {
+            Ok(()) => Ok(()),
+            Err(err) if is_not_found_err(&err) => write_x11_clipboard_text(
+                "xclip",
+                &["-selection", "clipboard", "-i"],
+                safe_text,
+            )
+            .or_else(|_| {
+                write_x11_clipboard_text("xsel", &["--clipboard", "--input"], safe_text)
+            })
+            .or(Err(err)),
+            Err(err) => Err(err),
+        };
+    }
+
+    let (program, args): (&str, &[&str]) = match status.backend.as_str() {
+        "xclip" => ("xclip", &["-selection", "clipboard", "-i"]),
+        "xsel" => ("xsel", &["--clipboard", "--input"]),
+        _ => bail!(
+            "{}",
+            status.warning.unwrap_or_else(|| {
+                "no supported Linux clipboard utility found (install wl-clipboard, xclip, or xsel)"
+                    .to_string()
+            })
+        ),
+    };
+    write_x11_clipboard_text(program, args, safe_text)
 }
 
 #[cfg(test)]
@@ -341,12 +402,30 @@ mod tests {
     }
 
     #[test]
-    fn wayland_without_wl_clipboard_does_not_fallback_to_xclip_and_warns_user() {
-        let st = resolve_clipboard_status(true, true, false, true, true);
-        assert_eq!(st.session_type, "wayland");
-        assert_eq!(st.backend, "none");
-        assert!(!st.available);
-        assert!(st
+    fn wayland_without_wl_clipboard_falls_back_to_x11_when_available() {
+        let st_xclip = resolve_clipboard_status(true, true, false, true, true);
+        assert_eq!(st_xclip.session_type, "wayland");
+        assert_eq!(st_xclip.backend, "xclip");
+        assert!(st_xclip.available);
+        assert!(st_xclip
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("xclip")));
+
+        let st_xsel = resolve_clipboard_status(true, true, false, false, true);
+        assert_eq!(st_xsel.session_type, "wayland");
+        assert_eq!(st_xsel.backend, "xsel");
+        assert!(st_xsel.available);
+        assert!(st_xsel
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("xsel")));
+
+        let st_none = resolve_clipboard_status(true, false, false, true, true);
+        assert_eq!(st_none.session_type, "wayland");
+        assert_eq!(st_none.backend, "none");
+        assert!(!st_none.available);
+        assert!(st_none
             .warning
             .as_deref()
             .is_some_and(|w| w.contains("wl-clipboard")));

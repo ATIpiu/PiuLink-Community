@@ -118,6 +118,19 @@ const STREAM_FOCUS_KEY = 'streamNavDestination';
 /** 底部独立快捷键栏持久化键 */
 const BOTTOM_SHORTCUT_BAR_PREF_KEY = 'piulink.bottomShortcutBar.visible';
 const BOTTOM_SHORTCUT_BAR_OFFSET_Y_PREF_KEY = 'piulink.bottomShortcutBar.offsetY';
+
+function isSensitiveClipboardText(text: string): boolean {
+  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(text)) {
+    return true;
+  }
+  if (/^(ghp_|gho_|github_pat_|sk-[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})/.test(text)) {
+    return true;
+  }
+  if (/^eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$/.test(text)) {
+    return true;
+  }
+  return false;
+}
 const BOTTOM_SHORTCUT_BAR_CUSTOM_PREF_KEY = 'piulink.bottomShortcutBar.customShortcuts';
 const FLOATING_HANDLE_AUTO_DIM_PREF_KEY = 'piulink.floatingHandle.autoDim';
 const FLOATING_HANDLE_HIDE_LEFT_PREF_KEY = 'piulink.floatingHandle.hideLeft';
@@ -482,7 +495,7 @@ struct StreamPage {
   private preparedRequestId: string = '';
   private hasAutoUnlockCredential: boolean = false;
   private autoUnlockAttemptedThisSession: boolean = false;
-  private clipboardSequence: number = 0;
+  private remoteClipboardSequence: number | null = null;
   private endStreamReportEnabled: boolean = false;  // 结束串流显示数据/战报开关
   private streamStartedAtMs: number = 0;  // 本次串流真正连上后的时间戳
   private pendingStreamShutdown: Promise<void> | null = null;
@@ -1746,20 +1759,73 @@ struct StreamPage {
       return;
     }
 
+    const privacyFilter = await PreferencesUtil.get<boolean>(SettingsKeys.CLIPBOARD_PRIVACY_FILTER, true);
+    if (privacyFilter && isSensitiveClipboardText(text)) {
+      ToastQueue.show({
+        message: '已拦截疑似敏感密钥/令牌内容（可在设置中关闭剪贴板隐私过滤）',
+        duration: 2400
+      });
+      return;
+    }
+
     const target = this.getCompanionTarget();
     const sessionId = this.getActiveSessionId();
     if (target && sessionId.length > 0) {
-      const resp = await HostCompanionService.syncClipboard(
-        target.host,
-        target.companionPort,
-        sessionId,
-        ++this.clipboardSequence,
-        text,
-        target.serverCert
-      );
-      if (resp !== null) {
-        ToastQueue.show({ message: '已发送剪贴板文本到主机', duration: 1800 });
-        return;
+      let expectedSeq: number | null = this.remoteClipboardSequence;
+      if (expectedSeq === null) {
+        const currentState = await HostCompanionService.syncClipboard(
+          target.host,
+          target.companionPort,
+          sessionId,
+          undefined,
+          undefined,
+          target.serverCert
+        );
+        if (currentState !== null && typeof currentState.sequence === 'number') {
+          this.remoteClipboardSequence = currentState.sequence;
+          expectedSeq = currentState.sequence;
+        }
+      }
+
+      if (expectedSeq !== null) {
+        let resp = await HostCompanionService.syncClipboard(
+          target.host,
+          target.companionPort,
+          sessionId,
+          expectedSeq,
+          text,
+          target.serverCert
+        );
+        if (resp !== null && typeof resp.sequence === 'number') {
+          this.remoteClipboardSequence = resp.sequence;
+        }
+        if (resp !== null && resp.applied === true) {
+          ToastQueue.show({ message: '已发送剪贴板文本到主机', duration: 1800 });
+          return;
+        }
+        if (resp !== null && resp.applied === false && typeof resp.sequence === 'number') {
+          const retryResp = await HostCompanionService.syncClipboard(
+            target.host,
+            target.companionPort,
+            sessionId,
+            resp.sequence,
+            text,
+            target.serverCert
+          );
+          if (retryResp !== null && typeof retryResp.sequence === 'number') {
+            this.remoteClipboardSequence = retryResp.sequence;
+          }
+          if (retryResp !== null && retryResp.applied === true) {
+            ToastQueue.show({ message: '已发送剪贴板文本到主机', duration: 1800 });
+            return;
+          }
+          ToastQueue.show({ message: '主机剪贴板同步冲突，请稍后重试', duration: 2200 });
+          return;
+        }
+        if (resp !== null) {
+          ToastQueue.show({ message: '主机未确认应用剪贴板内容，请稍后重试', duration: 2200 });
+          return;
+        }
       }
     }
 
@@ -3774,6 +3840,7 @@ struct StreamPage {
 
   private stopClipboardSync(): void {
     this.clipboardStartGeneration++;
+    this.remoteClipboardSequence = null;
     if (!this.clipboardSyncService) {
       return;
     }

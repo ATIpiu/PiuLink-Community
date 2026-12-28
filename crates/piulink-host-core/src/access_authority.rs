@@ -825,6 +825,14 @@ impl DeviceAccessAuthority {
 
     pub fn rotate_invite(&mut self) -> Result<String> {
         let _ = self.sync_runtime_host_identity();
+        let prev_revoke = if self.state.invite_enabled {
+            self.state
+                .owner_token
+                .clone()
+                .map(|old_owner| (old_owner, self.state.host_id, self.rendezvous_servers()))
+        } else {
+            None
+        };
         let mut owner_bytes = Zeroizing::new([0u8; 32]);
         rand::thread_rng().fill_bytes(&mut *owner_bytes);
         let owner_hex = hex_lower(&*owner_bytes);
@@ -842,14 +850,43 @@ impl DeviceAccessAuthority {
         self.state.invite_link = Some(link.clone());
         self.state.invitation_presentations = self.state.invitation_presentations.saturating_add(1);
         self.persist()?;
+        #[cfg(not(test))]
+        if let Some((old_owner, old_host_id, servers)) = prev_revoke {
+            crate::direct_invite::spawn_revoke_presence_on_servers(
+                servers,
+                old_owner,
+                old_host_id,
+            );
+        }
+        #[cfg(test)]
+        let _ = prev_revoke;
         Ok(link)
     }
 
     pub fn disable_invite(&mut self) -> Result<()> {
+        let prev_revoke = if self.state.invite_enabled {
+            self.state
+                .owner_token
+                .clone()
+                .map(|old_owner| (old_owner, self.state.host_id, self.rendezvous_servers()))
+        } else {
+            None
+        };
         self.state.invite_enabled = false;
         self.state.invite_link = None;
         self.state.owner_token = None;
-        self.persist()
+        self.persist()?;
+        #[cfg(not(test))]
+        if let Some((old_owner, old_host_id, servers)) = prev_revoke {
+            crate::direct_invite::spawn_revoke_presence_on_servers(
+                servers,
+                old_owner,
+                old_host_id,
+            );
+        }
+        #[cfg(test)]
+        let _ = prev_revoke;
+        Ok(())
     }
 
     pub fn pending_approval(&self) -> Option<ApprovalRequest> {

@@ -1,4 +1,5 @@
 use super::inventory::utc_rfc3339_plus_secs;
+#[cfg(not(windows))]
 use crate::clipboard::get_clipboard_text;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -266,13 +267,124 @@ pub(crate) fn is_can_include_in_clipboard_history_denied(payload: &[u8]) -> bool
 }
 
 #[cfg(windows)]
-fn is_windows_clipboard_privacy_blocked() -> bool {
+unsafe fn open_windows_clipboard_with_retry() -> bool {
+    use windows_sys::Win32::System::DataExchange::OpenClipboard;
+    for attempt in 0..5 {
+        if OpenClipboard(std::ptr::null_mut()) != 0 {
+            return true;
+        }
+        if attempt == 0 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    false
+}
+
+/// Checks Windows clipboard privacy markers while the caller ALREADY holds the
+/// Win32 `OpenClipboard` lock, eliminating any TOCTOU window between privacy
+/// inspection and reading `CF_UNICODETEXT` / `CF_HDROP`.
+#[cfg(windows)]
+unsafe fn is_windows_clipboard_privacy_blocked_locked() -> bool {
+    use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-        RegisterClipboardFormatW,
+        GetClipboardData, IsClipboardFormatAvailable, RegisterClipboardFormatW,
     };
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    struct GlobalUnlockGuard(HANDLE);
+    impl Drop for GlobalUnlockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                GlobalUnlock(self.0);
+            }
+        }
+    }
+
+    static PRESENCE_IDS: OnceLock<Vec<u32>> = OnceLock::new();
+    let presence_ids = PRESENCE_IDS.get_or_init(|| {
+        PRESENCE_ONLY_PRIVACY_FORMATS
+            .iter()
+            .filter_map(|name| {
+                let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+                let id = RegisterClipboardFormatW(wide.as_ptr());
+                (id != 0).then_some(id)
+            })
+            .collect()
+    });
+    if presence_ids
+        .iter()
+        .any(|&fmt| IsClipboardFormatAvailable(fmt) != 0)
+    {
+        return true;
+    }
+
+    static HISTORY_ID: OnceLock<u32> = OnceLock::new();
+    let history_fmt = *HISTORY_ID.get_or_init(|| {
+        let wide: Vec<u16> = CAN_INCLUDE_IN_CLIPBOARD_HISTORY_FORMAT
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        RegisterClipboardFormatW(wide.as_ptr())
+    });
+    if history_fmt == 0 || IsClipboardFormatAvailable(history_fmt) == 0 {
+        return false;
+    }
+
+    let handle = GetClipboardData(history_fmt);
+    if handle.is_null() {
+        return false;
+    }
+    let byte_size = GlobalSize(handle);
+    if byte_size == 0 {
+        return false;
+    }
+    let ptr = GlobalLock(handle) as *const u8;
+    if ptr.is_null() {
+        return false;
+    }
+    let _unlock_guard = GlobalUnlockGuard(handle);
+    let slice = std::slice::from_raw_parts(ptr, byte_size.min(16));
+    is_can_include_in_clipboard_history_denied(slice)
+}
+
+#[cfg(test)]
+mod privacy_format_tests {
+    use super::is_can_include_in_clipboard_history_denied;
+
+    #[test]
+    fn can_include_in_clipboard_history_only_blocks_dword_zero() {
+        assert!(is_can_include_in_clipboard_history_denied(&0u32.to_le_bytes()));
+        assert!(!is_can_include_in_clipboard_history_denied(&1u32.to_le_bytes()));
+        assert!(!is_can_include_in_clipboard_history_denied(&[]));
+    }
+}
+
+pub(super) fn read_os_clipboard_with_checker<P, R>(
+    is_privacy_blocked: P,
+    read_text: R,
+) -> anyhow::Result<ClipboardReadOutcome>
+where
+    P: FnOnce() -> bool,
+    R: FnOnce() -> anyhow::Result<Option<String>>,
+{
+    if is_privacy_blocked() {
+        return Ok(ClipboardReadOutcome::PrivacyBlocked);
+    }
+    read_text().map(ClipboardReadOutcome::Text)
+}
+
+#[cfg(windows)]
+pub(super) fn read_os_clipboard_with_privacy_check() -> anyhow::Result<ClipboardReadOutcome> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
 
     struct ClipboardCloseGuard;
     impl Drop for ClipboardCloseGuard {
@@ -292,84 +404,58 @@ fn is_windows_clipboard_privacy_blocked() -> bool {
         }
     }
 
-    for name in PRESENCE_ONLY_PRIVACY_FORMATS {
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        let fmt = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
-        if fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt) } != 0 {
-            return true;
-        }
-    }
-
-    let wide: Vec<u16> = CAN_INCLUDE_IN_CLIPBOARD_HISTORY_FORMAT
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let history_fmt = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
-    if history_fmt == 0 || unsafe { IsClipboardFormatAvailable(history_fmt) } == 0 {
-        return false;
-    }
-
     unsafe {
-        let mut opened = OpenClipboard(std::ptr::null_mut()) != 0;
-        if !opened {
-            std::thread::yield_now();
-            opened = OpenClipboard(std::ptr::null_mut()) != 0;
-        }
-        if !opened {
-            return true;
+        // Acquire a single OpenClipboard lock for both privacy-marker inspection and
+        // CF_UNICODETEXT read so no TOCTOU window exists between the two checks.
+        if !open_windows_clipboard_with_retry() {
+            anyhow::bail!("Failed to open Windows clipboard.");
         }
         let _close_guard = ClipboardCloseGuard;
-        let handle = GetClipboardData(history_fmt);
+
+        if is_windows_clipboard_privacy_blocked_locked() {
+            return Ok(ClipboardReadOutcome::PrivacyBlocked);
+        }
+
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+            return Ok(ClipboardReadOutcome::Text(None));
+        }
+
+        let handle = GetClipboardData(CF_UNICODETEXT);
         if handle.is_null() {
-            return false;
+            return Ok(ClipboardReadOutcome::Text(None));
         }
         let byte_size = GlobalSize(handle);
-        if byte_size == 0 {
-            return false;
+        let max_units = (byte_size / std::mem::size_of::<u16>())
+            .min(crate::clipboard::MAX_CLIPBOARD_TEXT_BYTES / 2);
+        if max_units == 0 {
+            return Ok(ClipboardReadOutcome::Text(None));
         }
-        let ptr = GlobalLock(handle) as *const u8;
+        let ptr = GlobalLock(handle) as *const u16;
         if ptr.is_null() {
-            return false;
+            return Ok(ClipboardReadOutcome::Text(None));
         }
         let _unlock_guard = GlobalUnlockGuard(handle);
-        let slice = std::slice::from_raw_parts(ptr, byte_size.min(16));
-        is_can_include_in_clipboard_history_denied(slice)
-    }
-}
 
-#[cfg(test)]
-mod privacy_format_tests {
-    use super::is_can_include_in_clipboard_history_denied;
-
-    #[test]
-    fn can_include_in_clipboard_history_only_blocks_dword_zero() {
-        assert!(is_can_include_in_clipboard_history_denied(&0u32.to_le_bytes()));
-        assert!(!is_can_include_in_clipboard_history_denied(&1u32.to_le_bytes()));
-        assert!(!is_can_include_in_clipboard_history_denied(&[]));
+        let mut len = 0usize;
+        while len < max_units && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let mut text = String::from_utf16_lossy(slice);
+        if text.len() > crate::clipboard::MAX_CLIPBOARD_TEXT_BYTES {
+            let mut end = crate::clipboard::MAX_CLIPBOARD_TEXT_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        Ok(ClipboardReadOutcome::Text(Some(text)))
     }
 }
 
 #[cfg(not(windows))]
-fn is_windows_clipboard_privacy_blocked() -> bool {
-    false
-}
-
-pub(super) fn read_os_clipboard_with_checker<P, R>(
-    is_privacy_blocked: P,
-    read_text: R,
-) -> anyhow::Result<ClipboardReadOutcome>
-where
-    P: FnOnce() -> bool,
-    R: FnOnce() -> anyhow::Result<Option<String>>,
-{
-    if is_privacy_blocked() {
-        return Ok(ClipboardReadOutcome::PrivacyBlocked);
-    }
-    read_text().map(ClipboardReadOutcome::Text)
-}
-
 pub(super) fn read_os_clipboard_with_privacy_check() -> anyhow::Result<ClipboardReadOutcome> {
-    read_os_clipboard_with_checker(is_windows_clipboard_privacy_blocked, get_clipboard_text)
+    read_os_clipboard_with_checker(|| false, get_clipboard_text)
 }
 
 #[cfg(windows)]
@@ -377,30 +463,31 @@ pub(super) fn read_os_clipboard_files() -> Vec<std::path::PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
     };
     use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
     const CF_HDROP_ID: u32 = 15;
 
-    if is_windows_clipboard_privacy_blocked() {
-        return Vec::new();
-    }
-    if unsafe { IsClipboardFormatAvailable(CF_HDROP_ID) } == 0 {
-        return Vec::new();
-    }
-    unsafe {
-        let mut opened = OpenClipboard(std::ptr::null_mut()) != 0;
-        if !opened {
-            for _ in 0..3 {
-                std::thread::sleep(Duration::from_millis(10));
-                if OpenClipboard(std::ptr::null_mut()) != 0 {
-                    opened = true;
-                    break;
-                }
+    struct ClipboardCloseGuard;
+    impl Drop for ClipboardCloseGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
             }
         }
-        if !opened {
+    }
+
+    unsafe {
+        if !open_windows_clipboard_with_retry() {
+            return Vec::new();
+        }
+        let _close_guard = ClipboardCloseGuard;
+
+        if is_windows_clipboard_privacy_blocked_locked() {
+            return Vec::new();
+        }
+        if IsClipboardFormatAvailable(CF_HDROP_ID) == 0 {
             return Vec::new();
         }
         let mut paths = Vec::new();
@@ -421,7 +508,6 @@ pub(super) fn read_os_clipboard_files() -> Vec<std::path::PathBuf> {
                 }
             }
         }
-        CloseClipboard();
         paths
     }
 }

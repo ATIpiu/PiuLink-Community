@@ -282,6 +282,204 @@ fn format_zoom_toast(zoom: ViewportZoom) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BarHitContext<'a> {
+    win_w: usize,
+    win_h: usize,
+    is_fullscreen: bool,
+    pointer_grabbed: bool,
+    show_guide: bool,
+    effective_top_bar_height: usize,
+    remote_displays: &'a [DisplayTabInfo],
+    pending_display: Option<i32>,
+    view_only: bool,
+}
+
+fn build_bar_hit_ctx<'a>(
+    win: &X11Window,
+    show_guide: bool,
+    remote_displays: &'a [DisplayTabInfo],
+    pending_display: Option<i32>,
+    view_only: bool,
+) -> BarHitContext<'a> {
+    let (win_w, win_h) = win.size();
+    BarHitContext {
+        win_w,
+        win_h,
+        is_fullscreen: win.is_fullscreen(),
+        pointer_grabbed: win.is_pointer_grabbed(),
+        show_guide,
+        effective_top_bar_height: win.effective_top_bar_height(),
+        remote_displays,
+        pending_display,
+        view_only,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseButtonOutcome {
+    Local(Option<FloatingBarAction>),
+    Remote {
+        button: i8,
+        action: i8,
+        send_position: bool,
+    },
+    Ignored,
+}
+
+#[derive(Default)]
+struct LocalPointerBarState {
+    bar_hovered: bool,
+    hovered_action: Option<FloatingBarAction>,
+    last_pointer_pos: Option<(i32, i32)>,
+    locally_consumed_buttons: std::collections::HashSet<i8>,
+    held_mouse_buttons: std::collections::HashSet<i8>,
+}
+
+impl LocalPointerBarState {
+    fn show_bar(&self, pointer_grabbed: bool, show_guide: bool) -> bool {
+        !pointer_grabbed && (show_guide || self.bar_hovered)
+    }
+
+    fn clear_local_presses(&mut self) {
+        self.locally_consumed_buttons.clear();
+    }
+
+    fn drain_held_buttons(&mut self) -> Vec<i8> {
+        self.held_mouse_buttons.drain().collect()
+    }
+
+    fn on_focus_out(&mut self) -> Vec<i8> {
+        self.locally_consumed_buttons.clear();
+        self.bar_hovered = false;
+        self.hovered_action = None;
+        self.drain_held_buttons()
+    }
+
+    fn refresh_hover_at(&mut self, ctx: &BarHitContext<'_>, x: i32, y: i32) -> bool {
+        self.last_pointer_pos = Some((x, y));
+        if ctx.pointer_grabbed {
+            self.bar_hovered = false;
+            self.hovered_action = None;
+            return false;
+        }
+        let currently_shown = self.show_bar(ctx.pointer_grabbed, ctx.show_guide);
+        self.bar_hovered = is_in_multi_display_bar_hot_zone(
+            ctx.win_w,
+            ctx.win_h,
+            x,
+            y,
+            currently_shown,
+            ctx.is_fullscreen,
+            ctx.show_guide,
+            ctx.remote_displays,
+        );
+        let active_bar = self.show_bar(ctx.pointer_grabbed, ctx.show_guide);
+        self.hovered_action = hit_test_multi_display_bar(
+            ctx.win_w,
+            ctx.win_h,
+            x,
+            y,
+            ctx.is_fullscreen,
+            active_bar,
+            ctx.show_guide,
+            ctx.remote_displays,
+            ctx.pending_display,
+        );
+        self.bar_hovered
+    }
+
+    fn refresh_hover_from_last_pos(&mut self, ctx: &BarHitContext<'_>) {
+        if ctx.pointer_grabbed {
+            self.bar_hovered = false;
+            self.hovered_action = None;
+            return;
+        }
+        if let Some((x, y)) = self.last_pointer_pos {
+            self.refresh_hover_at(ctx, x, y);
+        } else {
+            self.bar_hovered = false;
+            self.hovered_action = None;
+        }
+    }
+
+    fn handle_wheel(&mut self, ctx: &BarHitContext<'_>, x: i32, y: i32) -> bool {
+        let over_bar = self.refresh_hover_at(ctx, x, y);
+        !ctx.view_only && !over_bar
+    }
+
+    fn handle_mouse_button(
+        &mut self,
+        ctx: &BarHitContext<'_>,
+        button: i8,
+        action: i8,
+        x: i32,
+        y: i32,
+    ) -> MouseButtonOutcome {
+        if !ctx.pointer_grabbed {
+            self.last_pointer_pos = Some((x, y));
+        }
+        let show_bar = self.show_bar(ctx.pointer_grabbed, ctx.show_guide);
+        let in_docked_strip = !ctx.is_fullscreen
+            && ctx.remote_displays.len() >= 2
+            && y >= 0
+            && (y as usize) < ctx.effective_top_bar_height;
+
+        if action == BUTTON_ACTION_PRESS {
+            let hit_action = if !ctx.pointer_grabbed {
+                hit_test_multi_display_bar(
+                    ctx.win_w,
+                    ctx.win_h,
+                    x,
+                    y,
+                    ctx.is_fullscreen,
+                    show_bar,
+                    ctx.show_guide,
+                    ctx.remote_displays,
+                    ctx.pending_display,
+                )
+            } else {
+                None
+            };
+            if let Some(act) = hit_action {
+                self.locally_consumed_buttons.insert(button);
+                return MouseButtonOutcome::Local(if button == BUTTON_LEFT {
+                    Some(act)
+                } else {
+                    None
+                });
+            }
+            if in_docked_strip {
+                self.locally_consumed_buttons.insert(button);
+                return MouseButtonOutcome::Local(None);
+            }
+            self.locally_consumed_buttons.remove(&button);
+            if ctx.view_only {
+                return MouseButtonOutcome::Ignored;
+            }
+            self.held_mouse_buttons.insert(button);
+            MouseButtonOutcome::Remote {
+                button,
+                action,
+                send_position: !ctx.pointer_grabbed,
+            }
+        } else {
+            if self.held_mouse_buttons.remove(&button) {
+                self.locally_consumed_buttons.remove(&button);
+                return MouseButtonOutcome::Remote {
+                    button,
+                    action,
+                    send_position: false,
+                };
+            }
+            if self.locally_consumed_buttons.remove(&button) {
+                return MouseButtonOutcome::Local(None);
+            }
+            MouseButtonOutcome::Ignored
+        }
+    }
+}
+
 fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut ipc = cfg
         .ipc_socket
@@ -389,9 +587,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     let mut exit_code = ExitCode::SUCCESS;
     let mut guide_until: Option<Instant> = Some(Instant::now() + Duration::from_secs(6));
     let mut active_toast: Option<(String, Instant)> = None;
-    let mut bar_hovered = false;
-    let mut hovered_action: Option<FloatingBarAction> = None;
-    let mut local_press_consumed = false;
+    let mut pointer_bar = LocalPointerBarState::default();
     let mut remote_displays: Vec<DisplayTabInfo> = Vec::new();
     let mut pending_display: Option<PendingDisplaySwitch> = None;
     let mut held_keys: std::collections::HashSet<i16> = std::collections::HashSet::new();
@@ -400,7 +596,6 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         .as_deref()
         .map(KeyMappingTable::from_spec)
         .unwrap_or_default();
-    let mut held_mouse_buttons: std::collections::HashSet<i8> = std::collections::HashSet::new();
     let mut last_cursor_shape = 0i32;
     let pacing_mode = parse_frame_pacing_mode(&cfg.frame_pacing);
     let target_frame_interval = Duration::from_secs_f64(1.0 / f64::from(cfg.fps.max(1)));
@@ -513,11 +708,22 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             }
                         }
                         remote_displays = list;
+                        pointer_bar.clear_local_presses();
                         if let Some(ref mut win) = window {
                             win.set_top_bar_height(docked_top_bar_height(
                                 win.is_fullscreen(),
                                 remote_displays.len(),
                             ));
+                            let show_guide =
+                                guide_until.is_some_and(|until| Instant::now() < until);
+                            let ctx = build_bar_hit_ctx(
+                                win,
+                                show_guide,
+                                &remote_displays,
+                                pending_display.as_ref().map(|p| p.target_index),
+                                view_only,
+                            );
+                            pointer_bar.refresh_hover_from_last_pos(&ctx);
                         }
                         redraw_requested = true;
                     }
@@ -587,6 +793,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                     }
                     IpcCommand::ToggleViewOnly => {
                         view_only = !view_only;
+                        pointer_bar.clear_local_presses();
                         if let Some(ref mut win) = window {
                             win.set_view_only(view_only);
                         }
@@ -595,9 +802,21 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                 session::send_keyboard_input(vk, KEY_ACTION_UP, 0, 0);
                             }
                             key_mapping.clear_held();
-                            for btn in held_mouse_buttons.drain() {
+                            for btn in pointer_bar.drain_held_buttons() {
                                 session::send_mouse_button(BUTTON_ACTION_RELEASE, btn);
                             }
+                        }
+                        if let Some(ref win) = window {
+                            let show_guide =
+                                guide_until.is_some_and(|until| Instant::now() < until);
+                            let ctx = build_bar_hit_ctx(
+                                win,
+                                show_guide,
+                                &remote_displays,
+                                pending_display.as_ref().map(|p| p.target_index),
+                                view_only,
+                            );
+                            pointer_bar.refresh_hover_from_last_pos(&ctx);
                         }
                         active_toast = Some((
                             if view_only {
@@ -621,6 +840,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         ));
                     }
                     IpcCommand::ToggleFullscreen => {
+                        pointer_bar.clear_local_presses();
                         if let Some(ref mut win) = window {
                             win.toggle_fullscreen();
                             win.set_top_bar_height(docked_top_bar_height(
@@ -632,6 +852,15 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             } else {
                                 None
                             };
+                            let ctx = build_bar_hit_ctx(
+                                win,
+                                guide_until.is_some(),
+                                &remote_displays,
+                                pending_display.as_ref().map(|p| p.target_index),
+                                view_only,
+                            );
+                            pointer_bar.refresh_hover_from_last_pos(&ctx);
+                            redraw_requested = true;
                         }
                     }
                     IpcCommand::SetViewportZoom(percent) => {
@@ -726,11 +955,19 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
             let now_ev = Instant::now();
             if guide_until.is_some_and(|until| now_ev >= until) {
                 guide_until = None;
+                let ctx = build_bar_hit_ctx(
+                    win,
+                    false,
+                    &remote_displays,
+                    pending_display.as_ref().map(|p| p.target_index),
+                    view_only,
+                );
+                pointer_bar.refresh_hover_from_last_pos(&ctx);
+                redraw_requested = true;
             }
             for ev in win.poll_events() {
                 let show_guide = guide_until.is_some();
-                let is_fs = win.is_fullscreen();
-                let show_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
+                let cur_pending = pending_display.as_ref().map(|p| p.target_index);
                 match ev {
                     WindowEvent::CloseRequested => quit = true,
                     WindowEvent::FocusOut => {
@@ -738,11 +975,20 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             session::send_keyboard_input(vk, KEY_ACTION_UP, 0, 0);
                         }
                         key_mapping.clear_held();
-                        for btn in held_mouse_buttons.drain() {
+                        for btn in pointer_bar.on_focus_out() {
                             session::send_mouse_button(BUTTON_ACTION_RELEASE, btn);
                         }
                     }
                     WindowEvent::Resized { .. } => {
+                        pointer_bar.clear_local_presses();
+                        let ctx = build_bar_hit_ctx(
+                            win,
+                            show_guide,
+                            &remote_displays,
+                            cur_pending,
+                            view_only,
+                        );
+                        pointer_bar.refresh_hover_from_last_pos(&ctx);
                         redraw_requested = true;
                     }
                     WindowEvent::Hotkey(hk) => match hk {
@@ -761,6 +1007,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             redraw_requested = true;
                         }
                         PlayerHotkey::ToggleFullscreen => {
+                            pointer_bar.clear_local_presses();
                             win.toggle_fullscreen();
                             win.set_top_bar_height(docked_top_bar_height(
                                 win.is_fullscreen(),
@@ -771,6 +1018,14 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             } else {
                                 None
                             };
+                            let ctx = build_bar_hit_ctx(
+                                win,
+                                guide_until.is_some(),
+                                &remote_displays,
+                                cur_pending,
+                                view_only,
+                            );
+                            pointer_bar.refresh_hover_from_last_pos(&ctx);
                             redraw_requested = true;
                         }
                         PlayerHotkey::SelectDisplay(slot) => {
@@ -800,7 +1055,16 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             }
                         }
                         PlayerHotkey::ToggleMouseCapture => {
+                            pointer_bar.clear_local_presses();
                             win.toggle_mouse_capture();
+                            let ctx = build_bar_hit_ctx(
+                                win,
+                                show_guide,
+                                &remote_displays,
+                                cur_pending,
+                                view_only,
+                            );
+                            pointer_bar.refresh_hover_from_last_pos(&ctx);
                             let label = if win.is_pointer_grabbed() {
                                 "MOUSE LOCKED | CTRL+ALT+SHIFT+Z TO RELEASE"
                             } else {
@@ -862,112 +1126,109 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         }
                     }
                     WindowEvent::MouseButton { button, action, x, y } => {
-                        let (win_w, win_h) = win.size();
-                        let cur_pending = pending_display.as_ref().map(|p| p.target_index);
-                        let in_docked_strip = !is_fs
-                            && remote_displays.len() >= 2
-                            && y >= 0
-                            && (y as usize) < win.effective_top_bar_height();
-                        if button == BUTTON_LEFT && action == BUTTON_ACTION_PRESS {
-                            if let Some(act) = hit_test_multi_display_bar(
-                                win_w,
-                                win_h,
-                                x,
-                                y,
-                                is_fs,
-                                show_bar,
-                                show_guide,
-                                &remote_displays,
-                                cur_pending,
-                            ) {
-                                local_press_consumed = true;
-                                match act {
-                                    FloatingBarAction::SelectDisplay(target_idx) => {
-                                        let already_current = pending_display.is_none()
-                                            && remote_displays
-                                                .iter()
-                                                .any(|d| d.index == target_idx && d.current);
-                                        if !already_current {
-                                            if let Some(ref mut ipc_bridge) = ipc {
-                                                if ipc_bridge.send_display_select(target_idx) {
-                                                    pending_display = Some(
-                                                        PendingDisplaySwitch::new(
-                                                            target_idx,
-                                                            Instant::now(),
-                                                        ),
-                                                    );
-                                                    let slot_no = remote_displays
-                                                        .iter()
-                                                        .position(|d| d.index == target_idx)
-                                                        .map(|p| p + 1)
-                                                        .unwrap_or((target_idx + 1) as usize);
-                                                    active_toast = Some((
-                                                        format!("SWITCHING TO SCREEN #{slot_no}..."),
-                                                        Instant::now() + Duration::from_millis(2200),
-                                                    ));
-                                                    redraw_requested = true;
-                                                }
+                        let ctx = build_bar_hit_ctx(
+                            win,
+                            show_guide,
+                            &remote_displays,
+                            cur_pending,
+                            view_only,
+                        );
+                        match pointer_bar.handle_mouse_button(&ctx, button, action, x, y) {
+                            MouseButtonOutcome::Local(Some(act)) => match act {
+                                FloatingBarAction::SelectDisplay(target_idx) => {
+                                    let already_current = pending_display.is_none()
+                                        && remote_displays
+                                            .iter()
+                                            .any(|d| d.index == target_idx && d.current);
+                                    if !already_current {
+                                        if let Some(ref mut ipc_bridge) = ipc {
+                                            if ipc_bridge.send_display_select(target_idx) {
+                                                pending_display = Some(PendingDisplaySwitch::new(
+                                                    target_idx,
+                                                    Instant::now(),
+                                                ));
+                                                let slot_no = remote_displays
+                                                    .iter()
+                                                    .position(|d| d.index == target_idx)
+                                                    .map(|p| p + 1)
+                                                    .unwrap_or((target_idx + 1) as usize);
+                                                active_toast = Some((
+                                                    format!("SWITCHING TO SCREEN #{slot_no}..."),
+                                                    Instant::now() + Duration::from_millis(2200),
+                                                ));
+                                                redraw_requested = true;
                                             }
                                         }
                                     }
-                                    FloatingBarAction::ToggleFullscreen => {
-                                        win.toggle_fullscreen();
-                                        win.set_top_bar_height(docked_top_bar_height(
-                                            win.is_fullscreen(),
-                                            remote_displays.len(),
-                                        ));
-                                        guide_until = if win.is_fullscreen() {
-                                            Some(Instant::now() + Duration::from_secs(6))
-                                        } else {
-                                            None
-                                        };
-                                        redraw_requested = true;
-                                    }
-                                    FloatingBarAction::CycleZoom => {
-                                        viewport_zoom = viewport_zoom.cycle();
-                                        win.set_viewport_zoom(viewport_zoom);
-                                        active_toast = Some((
-                                            format_zoom_toast(viewport_zoom),
-                                            Instant::now() + Duration::from_millis(2200),
-                                        ));
-                                        redraw_requested = true;
-                                    }
-                                    FloatingBarAction::ToggleHud => {
-                                        hud_mode = hud_mode.next();
-                                        let label = match hud_mode {
-                                            piulink_client_app::HudMode::Off => "HUD: OFF",
-                                            piulink_client_app::HudMode::Simple => "HUD: SIMPLE",
-                                            piulink_client_app::HudMode::Detailed => "HUD: DETAIL (LOGGING ON)",
-                                        };
-                                        active_toast = Some((
-                                            label.to_string(),
-                                            Instant::now() + Duration::from_millis(2200),
-                                        ));
-                                        redraw_requested = true;
-                                    }
-                                    FloatingBarAction::Disconnect => {
-                                        quit = true;
-                                    }
-                                    FloatingBarAction::DismissGuide => {
-                                        guide_until = None;
-                                        redraw_requested = true;
-                                    }
                                 }
-                                continue;
-                            }
-                            if in_docked_strip {
-                                local_press_consumed = true;
-                                continue;
-                            }
-                        } else if button == BUTTON_LEFT && local_press_consumed {
-                            local_press_consumed = false;
-                            continue;
-                        } else if in_docked_strip && action == BUTTON_ACTION_PRESS {
-                            continue;
-                        }
-                        if action == BUTTON_ACTION_PRESS {
-                            if !view_only {
-                                if !win.is_pointer_grabbed() {
+                                FloatingBarAction::ToggleFullscreen => {
+                                    win.toggle_fullscreen();
+                                    win.set_top_bar_height(docked_top_bar_height(
+                                        win.is_fullscreen(),
+                                        remote_displays.len(),
+                                    ));
+                                    guide_until = if win.is_fullscreen() {
+                                        Some(Instant::now() + Duration::from_secs(6))
+                                    } else {
+                                        None
+                                    };
+                                    let updated_ctx = build_bar_hit_ctx(
+                                        win,
+                                        guide_until.is_some(),
+                                        &remote_displays,
+                                        pending_display.as_ref().map(|p| p.target_index),
+                                        view_only,
+                                    );
+                                    pointer_bar.refresh_hover_from_last_pos(&updated_ctx);
+                                    redraw_requested = true;
+                                }
+                                FloatingBarAction::CycleZoom => {
+                                    viewport_zoom = viewport_zoom.cycle();
+                                    win.set_viewport_zoom(viewport_zoom);
+                                    active_toast = Some((
+                                        format_zoom_toast(viewport_zoom),
+                                        Instant::now() + Duration::from_millis(2200),
+                                    ));
+                                    redraw_requested = true;
+                                }
+                                FloatingBarAction::ToggleHud => {
+                                    hud_mode = hud_mode.next();
+                                    let label = match hud_mode {
+                                        piulink_client_app::HudMode::Off => "HUD: OFF",
+                                        piulink_client_app::HudMode::Simple => "HUD: SIMPLE",
+                                        piulink_client_app::HudMode::Detailed => {
+                                            "HUD: DETAIL (LOGGING ON)"
+                                        }
+                                    };
+                                    active_toast = Some((
+                                        label.to_string(),
+                                        Instant::now() + Duration::from_millis(2200),
+                                    ));
+                                    redraw_requested = true;
+                                }
+                                FloatingBarAction::Disconnect => {
+                                    quit = true;
+                                }
+                                FloatingBarAction::DismissGuide => {
+                                    guide_until = None;
+                                    let updated_ctx = build_bar_hit_ctx(
+                                        win,
+                                        false,
+                                        &remote_displays,
+                                        pending_display.as_ref().map(|p| p.target_index),
+                                        view_only,
+                                    );
+                                    pointer_bar.refresh_hover_from_last_pos(&updated_ctx);
+                                    redraw_requested = true;
+                                }
+                            },
+                            MouseButtonOutcome::Local(None) | MouseButtonOutcome::Ignored => {}
+                            MouseButtonOutcome::Remote {
+                                button,
+                                action,
+                                send_position,
+                            } => {
+                                if send_position {
                                     let (mx, my, ref_w, ref_h) =
                                         normalize_pointer_to_zoomed_viewport(
                                             x,
@@ -976,12 +1237,6 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                         );
                                     session::send_mouse_position(mx, my, ref_w, ref_h);
                                 }
-                                held_mouse_buttons.insert(button);
-                                session::send_mouse_button(action, button);
-                            }
-                        } else {
-                            let was_held = held_mouse_buttons.remove(&button);
-                            if !view_only || was_held {
                                 session::send_mouse_button(action, button);
                             }
                         }
@@ -994,31 +1249,15 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         win_x,
                         win_y,
                     } => {
-                        let (win_w, win_h) = win.size();
-                        let cur_pending = pending_display.as_ref().map(|p| p.target_index);
-                        bar_hovered = is_in_multi_display_bar_hot_zone(
-                            win_w,
-                            win_h,
-                            win_x,
-                            win_y,
-                            show_bar,
-                            is_fs,
-                            show_guide,
-                            &remote_displays,
-                        );
-                        let active_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
-                        hovered_action = hit_test_multi_display_bar(
-                            win_w,
-                            win_h,
-                            win_x,
-                            win_y,
-                            is_fs,
-                            active_bar,
+                        let ctx = build_bar_hit_ctx(
+                            win,
                             show_guide,
                             &remote_displays,
                             cur_pending,
+                            view_only,
                         );
-                        if !view_only && !bar_hovered {
+                        let over_bar = pointer_bar.refresh_hover_at(&ctx, win_x, win_y);
+                        if !view_only && !over_bar {
                             session::send_mouse_position(x, y, ref_w, ref_h);
                         }
                     }
@@ -1027,13 +1266,27 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                             session::send_mouse_move(dx, dy);
                         }
                     }
-                    WindowEvent::ScrollVertical(delta) => {
-                        if !view_only && !bar_hovered {
+                    WindowEvent::ScrollVertical { delta, x, y } => {
+                        let ctx = build_bar_hit_ctx(
+                            win,
+                            show_guide,
+                            &remote_displays,
+                            cur_pending,
+                            view_only,
+                        );
+                        if pointer_bar.handle_wheel(&ctx, x, y) {
                             session::send_high_res_scroll(delta);
                         }
                     }
-                    WindowEvent::ScrollHorizontal(delta) => {
-                        if !view_only && !bar_hovered {
+                    WindowEvent::ScrollHorizontal { delta, x, y } => {
+                        let ctx = build_bar_hit_ctx(
+                            win,
+                            show_guide,
+                            &remote_displays,
+                            cur_pending,
+                            view_only,
+                        );
+                        if pointer_bar.handle_wheel(&ctx, x, y) {
                             session::send_high_res_hscroll(delta);
                         }
                     }
@@ -1150,7 +1403,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         );
                     }
                     let show_guide = guide_until.is_some_and(|until| Instant::now() < until);
-                    let show_bar = !win.is_pointer_grabbed() && (show_guide || bar_hovered);
+                    let show_bar = pointer_bar.show_bar(win.is_pointer_grabbed(), show_guide);
                     if hud_mode.is_visible() {
                         let rtt = current_rtt_ms();
                         let zoom_suffix = if viewport_zoom.is_zoomed() {
@@ -1219,7 +1472,7 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                         win.is_fullscreen(),
                         show_bar,
                         show_guide,
-                        hovered_action,
+                        pointer_bar.hovered_action,
                         &remote_displays,
                         cur_pending,
                         viewport_zoom.percent(),
@@ -1392,5 +1645,192 @@ mod tests {
         // Timeout fires at >= 10s even without any incoming frames.
         assert!(!pending.is_timed_out(now + Duration::from_secs(9)));
         assert!(pending.is_timed_out(now + Duration::from_secs(10)));
+    }
+
+    fn two_displays() -> Vec<DisplayTabInfo> {
+        vec![
+            DisplayTabInfo {
+                index: 0,
+                title: "Display 1".to_string(),
+                primary: true,
+                current: true,
+                ..Default::default()
+            },
+            DisplayTabInfo {
+                index: 1,
+                title: "Display 2".to_string(),
+                primary: false,
+                current: false,
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn b424_01_focus_out_after_local_bar_press_does_not_swallow_next_canvas_release() {
+        let displays = two_displays();
+        let top_h = docked_top_bar_height(false, displays.len());
+        let ctx = BarHitContext {
+            win_w: 1280,
+            win_h: 720,
+            is_fullscreen: false,
+            pointer_grabbed: false,
+            show_guide: false,
+            effective_top_bar_height: top_h,
+            remote_displays: &displays,
+            pending_display: None,
+            view_only: false,
+        };
+        let mut state = LocalPointerBarState::default();
+
+        // 1. Left press inside docked local bar is consumed locally.
+        assert!(matches!(
+            state.handle_mouse_button(&ctx, BUTTON_LEFT, BUTTON_ACTION_PRESS, 120, 16),
+            MouseButtonOutcome::Local(_)
+        ));
+        assert!(state.locally_consumed_buttons.contains(&BUTTON_LEFT));
+
+        // 2. FocusOut occurs before the matching release arrives (release lost).
+        assert!(state.on_focus_out().is_empty());
+        assert!(state.locally_consumed_buttons.is_empty());
+
+        // 3. Refocus: normal canvas press + release must emit full remote DOWN + UP.
+        assert_eq!(
+            state.handle_mouse_button(&ctx, BUTTON_LEFT, BUTTON_ACTION_PRESS, 640, 360),
+            MouseButtonOutcome::Remote {
+                button: BUTTON_LEFT,
+                action: BUTTON_ACTION_PRESS,
+                send_position: true,
+            }
+        );
+        assert_eq!(
+            state.handle_mouse_button(&ctx, BUTTON_LEFT, BUTTON_ACTION_RELEASE, 640, 360),
+            MouseButtonOutcome::Remote {
+                button: BUTTON_LEFT,
+                action: BUTTON_ACTION_RELEASE,
+                send_position: false,
+            }
+        );
+    }
+
+    #[test]
+    fn b424_02_wheel_uses_live_coordinates_after_resize_and_bar_visibility_change() {
+        let mut state = LocalPointerBarState::default();
+
+        // Single-display windowed mode: hover top-center of 800x600 window -> bar_hovered = true.
+        let small_ctx = BarHitContext {
+            win_w: 800,
+            win_h: 600,
+            is_fullscreen: false,
+            pointer_grabbed: false,
+            show_guide: false,
+            effective_top_bar_height: 0,
+            remote_displays: &[],
+            pending_display: None,
+            view_only: false,
+        };
+        assert!(state.refresh_hover_at(&small_ctx, 400, 10));
+        assert!(state.bar_hovered);
+
+        // Resize to 1600x900: centered floating bar shifts right; (400, 10) is now on canvas.
+        let wide_ctx = BarHitContext {
+            win_w: 1600,
+            win_h: 900,
+            ..small_ctx
+        };
+        // Even before any MouseAbsolute, wheel at (400, 10) recomputes live hit-testing and forwards.
+        assert!(state.handle_wheel(&wide_ctx, 400, 10));
+        assert!(!state.bar_hovered);
+
+        // Wheel directly over the live centered bar at (800, 10) is blocked locally.
+        assert!(!state.handle_wheel(&wide_ctx, 800, 10));
+        assert!(state.bar_hovered);
+
+        // Resizing back / refresh_hover_from_last_pos clears stale bar_hovered when layout moves.
+        state.refresh_hover_from_last_pos(&small_ctx);
+        assert!(!state.bar_hovered);
+
+        // Bar visibility change: docked multi-display bar -> single display removes top strip.
+        let displays = two_displays();
+        let multi_ctx = BarHitContext {
+            win_w: 1280,
+            win_h: 720,
+            is_fullscreen: false,
+            pointer_grabbed: false,
+            show_guide: false,
+            effective_top_bar_height: docked_top_bar_height(false, displays.len()),
+            remote_displays: &displays,
+            pending_display: None,
+            view_only: false,
+        };
+        assert!(state.refresh_hover_at(&multi_ctx, 100, 20));
+        assert!(state.bar_hovered);
+        assert!(!state.handle_wheel(&multi_ctx, 100, 20));
+
+        // Displays drop to 1 (no docked top strip): wheel at (100, 20) must forward remotely.
+        let single_ctx = BarHitContext {
+            effective_top_bar_height: 0,
+            remote_displays: &[],
+            ..multi_ctx
+        };
+        assert!(state.handle_wheel(&single_ctx, 100, 20));
+        assert!(!state.bar_hovered);
+    }
+
+    #[test]
+    fn b424_03_non_left_docked_strip_click_emits_zero_remote_events_and_canvas_drag_releases() {
+        use piulink_linux_player::keymap::{BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_X1};
+
+        let displays = two_displays();
+        let top_h = docked_top_bar_height(false, displays.len());
+        let ctx = BarHitContext {
+            win_w: 1280,
+            win_h: 720,
+            is_fullscreen: false,
+            pointer_grabbed: false,
+            show_guide: false,
+            effective_top_bar_height: top_h,
+            remote_displays: &displays,
+            pending_display: None,
+            view_only: false,
+        };
+        let mut state = LocalPointerBarState::default();
+
+        // Right, middle, and extra button press + release on docked strip emit 0 remote events.
+        for btn in [BUTTON_RIGHT, BUTTON_MIDDLE, BUTTON_X1] {
+            assert_eq!(
+                state.handle_mouse_button(&ctx, btn, BUTTON_ACTION_PRESS, 60, 16),
+                MouseButtonOutcome::Local(None)
+            );
+            assert_eq!(
+                state.handle_mouse_button(&ctx, btn, BUTTON_ACTION_RELEASE, 60, 16),
+                MouseButtonOutcome::Local(None)
+            );
+            // Extra unmatched release also never emits a remote UP.
+            assert_eq!(
+                state.handle_mouse_button(&ctx, btn, BUTTON_ACTION_RELEASE, 400, 400),
+                MouseButtonOutcome::Ignored
+            );
+        }
+
+        // Canvas press -> drag over docked bar -> release still emits full remote DOWN + UP.
+        for btn in [BUTTON_LEFT, BUTTON_RIGHT, BUTTON_MIDDLE] {
+            assert_eq!(
+                state.handle_mouse_button(&ctx, btn, BUTTON_ACTION_PRESS, 640, 360),
+                MouseButtonOutcome::Remote {
+                    button: btn,
+                    action: BUTTON_ACTION_PRESS,
+                    send_position: true,
+                }
+            );
+            assert_eq!(
+                state.handle_mouse_button(&ctx, btn, BUTTON_ACTION_RELEASE, 60, 16),
+                MouseButtonOutcome::Remote {
+                    button: btn,
+                    action: BUTTON_ACTION_RELEASE,
+                    send_position: false,
+                }
+            );
+        }
     }
 }

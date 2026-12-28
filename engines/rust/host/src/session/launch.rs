@@ -2,7 +2,7 @@ use super::{
     desktop::{DesktopLease, DesktopRoute, NativeDisplay},
     finish_active_session,
     transport::Transport,
-    Active, Launch, Registry, Sessions,
+    Active, Launch, Registry, Sessions, MAX_SHARED_SESSIONS,
 };
 use crate::{
     app_catalog::Application,
@@ -190,13 +190,27 @@ impl Sessions {
             .as_ref()
             .filter(|a| !a.done.load(Ordering::Acquire))
             .cloned();
+        let join_shared = q
+            .get("joinshared")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let replace_session = q
+            .get("replacesession")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let effective_allow_prepared_share = allow_prepared_share || join_shared;
         let can_share_current = || {
-            let Some(current) = registry.active().next() else {
+            if replace_session {
                 return None;
-            };
-            if should_block_prepared_share(prepared_display, allow_prepared_share)
-                || launch.is_some_and(|app| !app.desktop_only)
-                || retained.as_ref().is_some_and(|app| app.owner != owner)
+            }
+            let active_count = registry.active().count();
+            if active_count == 0 || active_count >= MAX_SHARED_SESSIONS {
+                return None;
+            }
+            let current = registry
+                .active()
+                .find(|s| s.is_primary)
+                .or_else(|| registry.active().next())?;
+            if should_block_prepared_share(prepared_display, effective_allow_prepared_share)
+                || (!join_shared && launch.is_some_and(|app| app.id != current.app_id))
                 || registry.active().any(|s| {
                     !s.playing.load(Ordering::Acquire) || s.stop.flag().load(Ordering::Acquire)
                 })
@@ -331,10 +345,15 @@ impl Sessions {
             }
         }
         let stop = Arc::new(SessionStop::new(self.teardown_watchdog.as_ref()));
-        let launch_app = launch.filter(|app| !app.desktop_only);
+        let launch_app = if joining.is_some() {
+            None
+        } else {
+            launch.filter(|app| !app.desktop_only)
+        };
         let new_app = launch_app.map(|_| ApplicationSession::new(app_id, owner, &stop));
         let application = new_app.as_ref().or(retained.as_ref());
         let output = route.output.clone();
+        let active_output = output.clone();
         let (desktop, encoder) = if let Some((lease, encoder)) = joining {
             if let Some(mode) = &lease.0._mode {
                 mode.add_viewer(&stop);
@@ -431,8 +450,17 @@ impl Sessions {
         }
         registry.local_playback = local_playback;
         registry.used_keys.insert(fingerprint);
+        let is_primary = !registry.active().any(|s| s.is_primary);
+        let lease = q.get("piulinkprepared").map(|id| id.to_ascii_lowercase());
+        let session_id = lease
+            .clone()
+            .or_else(|| q.get("sessionid").map(|id| id.to_ascii_lowercase()))
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         registry.active.push(Active {
-            lease: q.get("piulinkprepared").map(|id| id.to_ascii_lowercase()),
+            session_id,
+            is_primary,
+            lease,
+            output: active_output,
             encoder,
             live: transport.live.clone(),
             app_id,

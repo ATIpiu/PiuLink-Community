@@ -59,6 +59,87 @@ pub(super) unsafe extern "system" fn wndproc(
 const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
 const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ToolbarPinState {
+    #[default]
+    None,
+    /// Explicitly shown via Ctrl+Alt+Shift+T; stays visible across ordinary mouse moves
+    /// until toggled off or until the pointer enters and then leaves the toolbar hover zone.
+    PinnedAwaitingHover,
+    /// Pointer entered the toolbar hover zone after being explicitly pinned; leaving the
+    /// hover zone will now auto-hide the toolbar normally.
+    HoveredAfterPin,
+}
+
+std::thread_local! {
+    static TOOLBAR_PIN_STATES: std::cell::RefCell<std::collections::HashMap<usize, ToolbarPinState>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+pub(super) fn set_toolbar_pinned(window: HWND, pinned: bool) {
+    let key = window as usize;
+    TOOLBAR_PIN_STATES.with(|states| {
+        let mut map = states.borrow_mut();
+        if pinned {
+            map.insert(key, ToolbarPinState::PinnedAwaitingHover);
+        } else {
+            map.remove(&key);
+        }
+    });
+}
+
+pub(super) fn clear_toolbar_pinned(window: HWND) {
+    set_toolbar_pinned(window, false);
+}
+
+fn toolbar_pin_state(window: HWND) -> ToolbarPinState {
+    let key = window as usize;
+    TOOLBAR_PIN_STATES.with(|states| states.borrow().get(&key).copied().unwrap_or_default())
+}
+
+fn store_toolbar_pin_state(window: HWND, next: ToolbarPinState) {
+    let key = window as usize;
+    TOOLBAR_PIN_STATES.with(|states| {
+        let mut map = states.borrow_mut();
+        if next == ToolbarPinState::None {
+            map.remove(&key);
+        } else {
+            map.insert(key, next);
+        }
+    });
+}
+
+pub(super) fn resolve_toolbar_visibility(
+    playing: bool,
+    frameless: bool,
+    show_guide: bool,
+    hovering: bool,
+    pin: ToolbarPinState,
+) -> (bool, ToolbarPinState) {
+    if !playing || !frameless {
+        return (false, ToolbarPinState::None);
+    }
+    let next_pin = match pin {
+        ToolbarPinState::None => ToolbarPinState::None,
+        ToolbarPinState::PinnedAwaitingHover => {
+            if hovering {
+                ToolbarPinState::HoveredAfterPin
+            } else {
+                ToolbarPinState::PinnedAwaitingHover
+            }
+        }
+        ToolbarPinState::HoveredAfterPin => {
+            if hovering {
+                ToolbarPinState::HoveredAfterPin
+            } else {
+                ToolbarPinState::None
+            }
+        }
+    };
+    let visible = show_guide || hovering || next_pin != ToolbarPinState::None;
+    (visible, next_pin)
+}
+
 unsafe fn invalidate_title_bar(state: &State, window: HWND) {
     if !state.is_frameless() {
         let mut area = client_area(window);
@@ -312,9 +393,15 @@ unsafe fn wndproc_inner(
                             state.show_toolbar.get(),
                         )
                     });
-                if !hovering {
-                    state.show_toolbar.set(false);
-                }
+                let (visible, next_pin) = resolve_toolbar_visibility(
+                    state.playing.get(),
+                    true,
+                    false,
+                    hovering,
+                    toolbar_pin_state(window),
+                );
+                store_toolbar_pin_state(window, next_pin);
+                state.show_toolbar.set(visible);
             }
             InvalidateRect(window, null(), 0);
         }
@@ -478,6 +565,7 @@ unsafe fn wndproc_inner(
             }
         }
         WM_DESTROY => {
+            clear_toolbar_pinned(window);
             revoke_drop_target(window);
             PostQuitMessage(0);
         }
@@ -520,8 +608,15 @@ unsafe fn wndproc_inner(
             state.mouse.set(None);
             let hover_changed = state.hovered.get() != Button::Maximize
                 && state.hovered.replace(Button::None) != Button::None;
-            let keep_toolbar = state.show_guide.get() && state.is_frameless();
-            let toolbar_changed = !keep_toolbar && state.show_toolbar.replace(false);
+            let (toolbar, next_pin) = resolve_toolbar_visibility(
+                state.playing.get(),
+                state.is_frameless(),
+                state.show_guide.get(),
+                false,
+                toolbar_pin_state(window),
+            );
+            store_toolbar_pin_state(window, next_pin);
+            let toolbar_changed = state.show_toolbar.replace(toolbar) != toolbar;
             if hover_changed || toolbar_changed {
                 InvalidateRect(window, null(), 0);
             }
@@ -682,16 +777,19 @@ unsafe fn wndproc_inner(
         WM_MOUSEMOVE => {
             let point = coordinates(lparam);
             track_mouse_leave(window, 0);
-            let toolbar = state.playing.get()
+            let hovering = state.playing.get()
                 && state.is_frameless()
-                && (state.show_guide.get()
-                    || state.chrome.borrow().as_ref().is_some_and(|chrome| {
-                        chrome.fullscreen_hover(
-                            client_area(window),
-                            point,
-                            state.show_toolbar.get(),
-                        )
-                    }));
+                && state.chrome.borrow().as_ref().is_some_and(|chrome| {
+                    chrome.fullscreen_hover(client_area(window), point, state.show_toolbar.get())
+                });
+            let (toolbar, next_pin) = resolve_toolbar_visibility(
+                state.playing.get(),
+                state.is_frameless(),
+                state.show_guide.get(),
+                hovering,
+                toolbar_pin_state(window),
+            );
+            store_toolbar_pin_state(window, next_pin);
             let toolbar_changed = state.show_toolbar.replace(toolbar) != toolbar;
             let hover = state.local_button(window, point);
             if state.hovered.replace(hover) != hover || toolbar_changed {
@@ -854,5 +952,35 @@ mod wndproc_tests {
         assert!(releases_input_on_modal_message(WM_ENTERMENULOOP));
         assert!(releases_input_on_modal_message(WM_ENTERSIZEMOVE));
         assert!(!releases_input_on_modal_message(WM_PAINT));
+    }
+
+    #[test]
+    fn explicit_toolbar_pin_survives_ordinary_mouse_move_until_hover_leave_or_toggle_off() {
+        // Ctrl+Alt+Shift+T pins toolbar while pointer is outside the hover zone.
+        let pin = ToolbarPinState::PinnedAwaitingHover;
+        let (visible, pin) = resolve_toolbar_visibility(true, true, false, false, pin);
+        assert!(visible);
+        assert_eq!(pin, ToolbarPinState::PinnedAwaitingHover);
+
+        // Moving pointer into the toolbar transitions to HoveredAfterPin.
+        let (visible, pin) = resolve_toolbar_visibility(true, true, false, true, pin);
+        assert!(visible);
+        assert_eq!(pin, ToolbarPinState::HoveredAfterPin);
+
+        // Leaving the toolbar after hovering it auto-hides and clears the pin.
+        let (visible, pin) = resolve_toolbar_visibility(true, true, false, false, pin);
+        assert!(!visible);
+        assert_eq!(pin, ToolbarPinState::None);
+
+        // Exiting frameless mode always clears the pin and hides the toolbar.
+        let (visible, pin) = resolve_toolbar_visibility(
+            true,
+            false,
+            false,
+            false,
+            ToolbarPinState::PinnedAwaitingHover,
+        );
+        assert!(!visible);
+        assert_eq!(pin, ToolbarPinState::None);
     }
 }

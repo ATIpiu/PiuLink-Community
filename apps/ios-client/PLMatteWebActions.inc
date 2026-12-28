@@ -3,6 +3,9 @@
 
 static const void *kPLMatteSettingsScopeAssocKey = &kPLMatteSettingsScopeAssocKey;
 
+// Normalizes a LAN/ULA local hint from an invite URL.
+// Intentionally excludes fe80::/10 link-local IPv6 addresses (accepting only ULA fc00::/7)
+// to match engines/rust/tunnel invite.rs.
 static NSString *PLNormalizeInviteLocalHint(NSString *rawHint) {
     if (![rawHint isKindOfClass:NSString.class]) return nil;
     NSString *h = [rawHint stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -1207,6 +1210,7 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
         req.HTTPBody = bodyData;
 
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.connectionProxyDictionary = @{};
         cfg.timeoutIntervalForRequest = 6.0;
         cfg.timeoutIntervalForResource = 8.0;
         NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:[PiuLinkInvite new] delegateQueue:nil];

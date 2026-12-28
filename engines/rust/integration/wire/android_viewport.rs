@@ -111,6 +111,7 @@ impl Viewport {
 
     fn pinch(&mut self, factor: f32, anchor_x: f32, anchor_y: f32) {
         if self.width <= 0.0
+            || self.scale <= 0.0
             || factor <= 0.0
             || !factor.is_finite()
             || !anchor_x.is_finite()
@@ -137,8 +138,9 @@ impl Viewport {
                 self.manual_x = 0.0;
                 self.manual_y = 0.0;
             }
-            self.pointer_x = f32::NAN;
         }
+        self.pointer_x = f32::NAN;
+        self.pointer_y = f32::NAN;
         self.update();
     }
 
@@ -172,6 +174,8 @@ impl Viewport {
         };
         self.manual_x = bound_free(base_x + dx, self.width * self.zoom, self.left, self.right);
         self.manual_y = bound_free(base_y + dy, self.height * self.zoom, self.top, self.bottom);
+        self.pointer_x = f32::NAN;
+        self.pointer_y = f32::NAN;
         self.update();
     }
 
@@ -202,13 +206,14 @@ impl Viewport {
                     self.manual_x = 0.0;
                     self.manual_y = 0.0;
                 }
-                self.pointer_x = f32::NAN;
             }
         }
         if self.zoom > 1.0 {
             self.manual_x += dx;
             self.manual_y += dy;
         }
+        self.pointer_x = f32::NAN;
+        self.pointer_y = f32::NAN;
         self.update();
     }
 
@@ -725,5 +730,60 @@ mod tests {
         // Pinching back down to 1x resets cleanly to (0, 0).
         v.pinch(1.0 / 16.0, anchor_x, anchor_y);
         assert_eq!((v.scale, v.x, v.y), (1.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn manual_gestures_reanchor_pointer_without_snapback() {
+        // 1. pan +200px clears pointer anchor so the next absolute pointer report re-anchors
+        //    without snapping the viewport back, while move_pointer returns false until re-anchored,
+        //    and a second real pointer report resumes following.
+        let mut panned = Viewport::default();
+        panned.layout([1000., 600., 0., 0., 1000., 600.], false);
+        panned.pinch(2., 500., 300.);
+        panned.position(0.95, 0.5, false);
+        panned.pan(200., 0.);
+        let (x_after_pan, y_after_pan) = (panned.x, panned.y);
+        assert!(panned.pointer_x.is_nan() && panned.pointer_y.is_nan());
+        // move_pointer after pan must be a no-op until a fresh pointer anchor is reported.
+        assert!(!panned.move_pointer(0.05, 0.));
+        assert_eq!((panned.x, panned.y), (x_after_pan, y_after_pan));
+        // First absolute pointer report after pan only establishes a fresh anchor.
+        panned.position(0.96, 0.5, false);
+        assert_eq!((panned.x, panned.y), (x_after_pan, y_after_pan));
+        // Second real pointer report continues following normally.
+        panned.position(0.97, 0.5, false);
+        assert!(panned.x < x_after_pan);
+        assert!(panned.move_pointer(0.01, 0.));
+
+        // 2. pinch 1.25x clears pointer anchor so the next absolute pointer report does not snap back.
+        let mut pinched = Viewport::default();
+        pinched.layout([1000., 600., 0., 0., 1000., 600.], false);
+        pinched.pinch(2., 500., 300.);
+        pinched.position(0.95, 0.5, false);
+        pinched.pinch(1.25, 500., 300.);
+        let (x_after_pinch, y_after_pinch) = (pinched.x, pinched.y);
+        assert!(pinched.pointer_x.is_nan() && pinched.pointer_y.is_nan());
+        pinched.position(0.96, 0.5, false);
+        assert_eq!((pinched.x, pinched.y), (x_after_pinch, y_after_pinch));
+
+        // 3. pinch_and_pan clears pointer anchor so the next absolute pointer report does not snap back.
+        let mut combo = Viewport::default();
+        combo.layout([1000., 600., 0., 0., 1000., 600.], false);
+        combo.pinch(2., 500., 300.);
+        combo.position(0.95, 0.5, false);
+        combo.pinch_and_pan(1.25, 500., 300., 200., 0.);
+        let (x_after_combo, y_after_combo) = (combo.x, combo.y);
+        assert!(combo.pointer_x.is_nan() && combo.pointer_y.is_nan());
+        combo.position(0.96, 0.5, false);
+        assert_eq!((combo.x, combo.y), (x_after_combo, y_after_combo));
+
+        // 4. Control group (no manual op): pointer movement immediately follows.
+        let mut control = Viewport::default();
+        control.layout([1000., 600., 0., 0., 1000., 600.], false);
+        control.pinch(2., 500., 300.);
+        control.position(0.95, 0.5, false);
+        let x_before = control.x;
+        control.position(0.96, 0.5, false);
+        assert!(control.x < x_before);
     }
 }

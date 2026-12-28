@@ -1,6 +1,14 @@
-use crate::{input_batch, keyboard, media_crypto, native_pointer, pointer_geometry::Viewport, pointer_packet};
+#[cfg(test)]
+use crate::input_arbiter::InputArbiter;
+use crate::{
+    input_arbiter::{self, LeaseDecision},
+    input_batch, keyboard, media_crypto, native_pointer,
+    pointer_geometry::Viewport,
+    pointer_packet,
+};
 use anyhow::Result;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -130,7 +138,24 @@ impl PartialEq for PendingInput {
 impl Eq for PendingInput {}
 
 #[derive(Default)]
+struct SessionHeldSnapshot {
+    keys: Vec<key_state::Stroke>,
+    buttons: Vec<u8>,
+    secure_touch: bool,
+    revoked: bool,
+}
+
+fn session_held_registry() -> &'static Mutex<HashMap<u64, Arc<Mutex<SessionHeldSnapshot>>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<Mutex<SessionHeldSnapshot>>>>> =
+        OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub struct SessionInput {
+    session_id: u64,
+    is_primary: bool,
+    kbm_allowed: bool,
+    held_snapshot: Arc<Mutex<SessionHeldSnapshot>>,
     replay: Sequences,
     pending: VecDeque<PendingInput>,
     policy: policy::Policy,
@@ -157,7 +182,50 @@ pub struct SessionInput {
     unicode_pacer: UnicodePacer,
     #[cfg(test)]
     test_inject: Option<fn(&[INPUT]) -> Result<usize>>,
+    #[cfg(test)]
+    test_arbiter: Option<Arc<Mutex<InputArbiter>>>,
     pub gamepads: crate::gamepad::Gamepads,
+}
+
+impl Default for SessionInput {
+    fn default() -> Self {
+        let session_id = input_arbiter::next_session_id();
+        let held_snapshot = Arc::new(Mutex::new(SessionHeldSnapshot::default()));
+        if let Ok(mut reg) = session_held_registry().lock() {
+            reg.insert(session_id, Arc::clone(&held_snapshot));
+        }
+        Self {
+            session_id,
+            is_primary: true,
+            kbm_allowed: true,
+            held_snapshot,
+            replay: Sequences::default(),
+            pending: VecDeque::new(),
+            policy: policy::Policy::default(),
+            keys: key_state::Keyboard::default(),
+            display_shortcut: None,
+            cursor_toggled: false,
+            buttons: mouse_buttons::MouseButtons::default(),
+            target: None,
+            absolute: None,
+            absolute_position_pending: false,
+            relative_pointer: false,
+            locked_abs_anchor: None,
+            pointers: None,
+            secure_touch_id: None,
+            needs_recovery: false,
+            last_rejection: None,
+            desktop: InputDesktop::default(),
+            uipi_probe: input_uipi::UipiTargetProbe::default(),
+            uipi_diagnostics: input_uipi::UipiDiagnosticTracker::default(),
+            unicode_pacer: UnicodePacer::default(),
+            #[cfg(test)]
+            test_inject: None,
+            #[cfg(test)]
+            test_arbiter: Some(Arc::new(Mutex::new(InputArbiter::default()))),
+            gamepads: crate::gamepad::Gamepads::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1217,12 +1285,124 @@ impl SessionInput {
 
     pub fn new(settings: Settings) -> Self {
         let mut input = Self::default();
+        #[cfg(test)]
+        {
+            input.test_arbiter = None;
+        }
         input.policy = policy::Policy::new(settings.controls);
         input.keys = key_state::Keyboard::new(settings.keyboard);
         input.gamepads = crate::gamepad::Gamepads::new(settings.gamepads);
         input.pointers = settings.native_pointer.then(native_pointer::Pointers::default);
         input.desktop.follow_input();
         input
+    }
+
+    #[allow(dead_code)]
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    #[allow(dead_code)]
+    pub fn set_primary(&mut self, is_primary: bool) {
+        self.is_primary = is_primary;
+    }
+
+    #[allow(dead_code)]
+    pub fn set_kbm_allowed(&mut self, allowed: bool) {
+        self.kbm_allowed = allowed;
+    }
+
+    fn check_kbm_arbiter(&self, now: Instant) -> LeaseDecision {
+        #[cfg(test)]
+        if let Some(arbiter) = &self.test_arbiter {
+            let mut guard = arbiter.lock().unwrap_or_else(|e| e.into_inner());
+            return guard.check_kbm(self.session_id, self.is_primary, self.kbm_allowed, now);
+        }
+        let mut guard = input_arbiter::global_input_arbiter()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.check_kbm(self.session_id, self.is_primary, self.kbm_allowed, now)
+    }
+
+    fn release_arbiter_session(&self) -> bool {
+        #[cfg(test)]
+        if let Some(arbiter) = &self.test_arbiter {
+            let mut guard = arbiter.lock().unwrap_or_else(|e| e.into_inner());
+            return guard.release_session(self.session_id);
+        }
+        let mut guard = input_arbiter::global_input_arbiter()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.release_session(self.session_id)
+    }
+
+    fn sync_held_snapshot(&self) {
+        let mut snap = self.held_snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        snap.keys.clear();
+        snap.keys.extend(self.keys.releases());
+        snap.buttons.clear();
+        snap.buttons.extend(self.buttons.held());
+        snap.secure_touch = self.secure_touch_id.is_some();
+        snap.revoked = false;
+    }
+
+    fn clear_if_revoked(&mut self) -> bool {
+        let was_revoked = {
+            let mut snap = self.held_snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            if snap.revoked {
+                snap.revoked = false;
+                snap.keys.clear();
+                snap.buttons.clear();
+                snap.secure_touch = false;
+                true
+            } else {
+                false
+            }
+        };
+        if was_revoked {
+            let _ = self.unicode_pacer.cancel_pending();
+            self.keys.clear_held();
+            let _ = self.buttons.release_all(|_, _| Ok::<_, ()>(()));
+            self.locked_abs_anchor = None;
+            self.secure_touch_id = None;
+            if let Some(pointers) = &mut self.pointers {
+                pointers.cancel();
+            }
+        }
+        was_revoked
+    }
+
+    fn release_previous_session_held(
+        previous_session: u64,
+        inject_fn: fn(&[INPUT]) -> Result<usize>,
+    ) {
+        let target = {
+            let reg = session_held_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.get(&previous_session).cloned()
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let (keys, buttons, secure_touch) = {
+            let mut snap = target.lock().unwrap_or_else(|e| e.into_inner());
+            snap.revoked = true;
+            (
+                std::mem::take(&mut snap.keys),
+                std::mem::take(&mut snap.buttons),
+                std::mem::take(&mut snap.secure_touch),
+            )
+        };
+        if secure_touch {
+            let _ = send_button_with(1, true, inject_fn);
+        }
+        for stroke in keys {
+            let _ = send_keyboard_with(stroke, inject_fn);
+        }
+        for code in buttons {
+            let _ = send_button_with(code, true, inject_fn);
+        }
     }
     fn injector(&self) -> fn(&[INPUT]) -> Result<usize> {
         #[cfg(test)]
@@ -1240,6 +1420,7 @@ impl SessionInput {
         }
     }
     pub fn poll_keyboard(&mut self) -> Result<()> {
+        self.clear_if_revoked();
         self.sync_worker_failures();
         let prefer_broker = self.should_prefer_broker(Instant::now());
         let inject_fn = self.injector();
@@ -1257,6 +1438,7 @@ impl SessionInput {
         self.input_result(result).map(|_| ())
     }
     pub fn poll_mouse(&mut self) -> Result<bool> {
+        self.clear_if_revoked();
         self.sync_worker_failures();
         let prefer_broker = self.should_prefer_broker(Instant::now());
         let inject_fn = self.injector();
@@ -1464,6 +1646,8 @@ impl SessionInput {
         {
             first_err.get_or_insert(err);
         }
+        self.locked_abs_anchor = None;
+        self.sync_held_snapshot();
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),
@@ -1502,6 +1686,38 @@ impl SessionInput {
         let short = |i| i32::from(i16::from_be_bytes([body[i], body[i + 1]]));
         let prefer_broker = PREFER_SECURE_BROKER.get();
         let inject_fn = self.injector();
+        let is_kbm = matches!(
+            magic,
+            3 | 4
+                | 5
+                | 7
+                | 8
+                | 9
+                | VERTICAL_WHEEL
+                | HORIZONTAL_WHEEL
+                | 0x17
+                | pointer_packet::TOUCH
+                | pointer_packet::PEN
+        );
+        if is_kbm {
+            self.clear_if_revoked();
+            match self.check_kbm_arbiter(Instant::now()) {
+                LeaseDecision::Allow => {}
+                LeaseDecision::Deny => return Ok(()),
+                LeaseDecision::SwitchFrom { previous_session } => {
+                    if previous_session == self.session_id {
+                        let _ = self.release_held_input();
+                        self.locked_abs_anchor = None;
+                        if !self.kbm_allowed {
+                            return Ok(());
+                        }
+                    } else {
+                        Self::release_previous_session_held(previous_session, inject_fn);
+                        self.locked_abs_anchor = None;
+                    }
+                }
+            }
+        }
         match magic {
             3 | 4 => {
                 let mut k = keyboard::Key {
@@ -1561,6 +1777,7 @@ impl SessionInput {
                     Some(key_state::Shortcut::ToggleCursor) => self.cursor_toggled = !self.cursor_toggled,
                     None => {}
                 }
+                self.sync_held_snapshot();
             }
             7 => {
                 let dx = short(8);
@@ -1677,6 +1894,7 @@ impl SessionInput {
                             |c, released| send_button_with(c, released, inject_fn),
                         )?;
                     }
+                    self.sync_held_snapshot();
                 }
             }
             VERTICAL_WHEEL | HORIZONTAL_WHEEL => {
@@ -1715,6 +1933,7 @@ impl SessionInput {
                             target.with_screen_viewport(|viewport| pointers.update_screen(packet, viewport));
                         }
                     }
+                    self.sync_held_snapshot();
                 }
             }
             _ => {
@@ -1774,8 +1993,17 @@ impl SessionInput {
 }
 impl Drop for SessionInput {
     fn drop(&mut self) {
+        let already_revoked = self.clear_if_revoked();
+        if let Ok(mut reg) = session_held_registry().lock() {
+            reg.remove(&self.session_id);
+        }
+        self.release_arbiter_session();
+        input_arbiter::global_gamepad_pool().release_session(self.session_id);
         self.unicode_pacer.cancel_pending();
         self.unicode_pacer.worker.take();
+        if already_revoked {
+            return;
+        }
         let prefer_broker = Self::prefer_broker_for_uipi(
             self.desktop.is_secure(),
             crate::secure_input_client::configured(),
@@ -2541,5 +2769,100 @@ mod tests {
                 Ev::RelMove(12, -7),
             ]
         );
+    }
+
+    #[test]
+    fn kbm_switch_from_releases_previous_session_held_keys_and_buttons_before_new_input() {
+        use std::sync::Mutex;
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            Key { scan: u16, vk: u16, release: bool },
+            MouseLeft { release: bool },
+        }
+        static CAPTURED: Mutex<Vec<Ev>> = Mutex::new(Vec::new());
+        fn stub_inject(events: &[INPUT]) -> Result<usize> {
+            let mut guard = CAPTURED.lock().unwrap();
+            for ev in events {
+                unsafe {
+                    if ev.r#type == INPUT_KEYBOARD {
+                        let ki = ev.Anonymous.ki;
+                        guard.push(Ev::Key {
+                            scan: ki.wScan,
+                            vk: ki.wVk.0,
+                            release: (ki.dwFlags & KEYEVENTF_KEYUP) != KEYBD_EVENT_FLAGS(0),
+                        });
+                    } else if ev.r#type == INPUT_MOUSE {
+                        let flags = ev.Anonymous.mi.dwFlags;
+                        if (flags & MOUSEEVENTF_LEFTDOWN) != MOUSE_EVENT_FLAGS(0) {
+                            guard.push(Ev::MouseLeft { release: false });
+                        }
+                        if (flags & MOUSEEVENTF_LEFTUP) != MOUSE_EVENT_FLAGS(0) {
+                            guard.push(Ev::MouseLeft { release: true });
+                        }
+                    }
+                }
+            }
+            Ok(events.len())
+        }
+
+        CAPTURED.lock().unwrap().clear();
+        let shared_arbiter = Arc::new(Mutex::new(InputArbiter::new(
+            input_arbiter::KbmMode::ImplicitLease {
+                timeout: Duration::from_millis(30),
+            },
+        )));
+
+        let make_session = |arbiter: Arc<Mutex<InputArbiter>>| {
+            let mut input = SessionInput::default();
+            input.policy = policy::Policy::new(policy::Settings {
+                keyboard: true,
+                mouse: true,
+                high_resolution_scrolling: true,
+            });
+            input.test_inject = Some(stub_inject);
+            input.test_arbiter = Some(arbiter);
+            input
+        };
+
+        let mut session_a = make_session(Arc::clone(&shared_arbiter));
+        let mut session_b = make_session(Arc::clone(&shared_arbiter));
+        session_b.set_primary(false);
+        session_b.locked_abs_anchor = Some(([100, 100], [1920, 1080]));
+
+        // Session A holds Shift (0x10 -> mapped to Left Shift 0xA0) and LMB (button 1).
+        session_a.input(&key_packet(0x10, false)).unwrap();
+        let lmb_down = [0, 0, 0, 5, 8, 0, 0, 0, 1];
+        session_a.input(&lmb_down).unwrap();
+        assert_eq!(CAPTURED.lock().unwrap().len(), 2);
+
+        // Within lease window, Session B's key press is denied.
+        session_b.input(&key_packet(0x41, false)).unwrap();
+        assert_eq!(CAPTURED.lock().unwrap().len(), 2);
+
+        // Wait for the 30ms lease to expire, then Session B presses 'A' (0x41).
+        std::thread::sleep(Duration::from_millis(45));
+        session_b.input(&key_packet(0x41, false)).unwrap();
+        assert_eq!(session_b.locked_abs_anchor, None);
+
+        let shift_scan = unsafe { MapVirtualKeyW(0xA0, MAPVK_VK_TO_VSC) as u16 };
+        let a_scan = unsafe { MapVirtualKeyW(0x41, MAPVK_VK_TO_VSC) as u16 };
+        let expected_shift_vk = if shift_scan != 0 { 0 } else { 0xA0 };
+        let expected_a_vk = if a_scan != 0 { 0 } else { 0x41 };
+
+        // Before Session B's 'A' down is injected, Session A's Shift up and LMB up MUST be emitted.
+        assert_eq!(
+            *CAPTURED.lock().unwrap(),
+            vec![
+                Ev::Key { scan: shift_scan, vk: expected_shift_vk, release: false },
+                Ev::MouseLeft { release: false },
+                Ev::Key { scan: shift_scan, vk: expected_shift_vk, release: true },
+                Ev::MouseLeft { release: true },
+                Ev::Key { scan: a_scan, vk: expected_a_vk, release: false },
+            ]
+        );
+
+        // Dropping revoked Session A must NOT emit duplicate Shift up or LMB up.
+        drop(session_a);
+        assert_eq!(CAPTURED.lock().unwrap().len(), 5);
     }
 }

@@ -440,8 +440,16 @@ pub enum WindowEvent {
         dx: i16,
         dy: i16,
     },
-    ScrollVertical(i16),
-    ScrollHorizontal(i16),
+    ScrollVertical {
+        delta: i16,
+        x: i32,
+        y: i32,
+    },
+    ScrollHorizontal {
+        delta: i16,
+        x: i32,
+        y: i32,
+    },
     FilesDropped {
         paths: Vec<String>,
         drop_nx: f32,
@@ -1091,26 +1099,13 @@ impl X11Window {
                             let _ = self.grab_pointer();
                         }
                     }
-                    if let Some(mapped) = map_x11_button(be.button) {
-                        match mapped {
-                            X11ButtonAction::MouseButton(btn) => out.push(WindowEvent::MouseButton {
-                                button: btn,
-                                action: if ev_type == BUTTON_PRESS {
-                                    BUTTON_ACTION_PRESS
-                                } else {
-                                    BUTTON_ACTION_RELEASE
-                                },
-                                x: be.x,
-                                y: be.y,
-                            }),
-                            X11ButtonAction::ScrollVertical(delta) if ev_type == BUTTON_PRESS => {
-                                out.push(WindowEvent::ScrollVertical(delta));
-                            }
-                            X11ButtonAction::ScrollHorizontal(delta) if ev_type == BUTTON_PRESS => {
-                                out.push(WindowEvent::ScrollHorizontal(delta));
-                            }
-                            _ => {}
-                        }
+                    if let Some(event) = process_x11_button_event(
+                        ev_type == BUTTON_PRESS,
+                        be.button as u32,
+                        be.x as i32,
+                        be.y as i32,
+                    ) {
+                        out.push(event);
                     }
                 }
                 MOTION_NOTIFY => {
@@ -1540,10 +1535,62 @@ pub fn process_x11_key_event(
     })
 }
 
+/// Translates an X11 `ButtonPress`/`ButtonRelease` event into a `WindowEvent`, preserving
+/// window-relative `(x, y)` pointer coordinates on both mouse button and wheel events.
+pub fn process_x11_button_event(
+    is_press: bool,
+    button: u32,
+    x: i32,
+    y: i32,
+) -> Option<WindowEvent> {
+    match map_x11_button(button)? {
+        X11ButtonAction::MouseButton(btn) => Some(WindowEvent::MouseButton {
+            button: btn,
+            action: if is_press {
+                BUTTON_ACTION_PRESS
+            } else {
+                BUTTON_ACTION_RELEASE
+            },
+            x,
+            y,
+        }),
+        X11ButtonAction::ScrollVertical(delta) if is_press => {
+            Some(WindowEvent::ScrollVertical { delta, x, y })
+        }
+        X11ButtonAction::ScrollHorizontal(delta) if is_press => {
+            Some(WindowEvent::ScrollHorizontal { delta, x, y })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::keymap::{MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_SHIFT};
+
+    #[test]
+    fn x11_wheel_events_carry_pointer_coordinates_and_ignore_release() {
+        match process_x11_button_event(true, 4, 320, 18) {
+            Some(WindowEvent::ScrollVertical { delta: 120, x: 320, y: 18 }) => {}
+            other => panic!("expected ScrollVertical with coords, got {other:?}"),
+        }
+        match process_x11_button_event(true, 5, 640, 400) {
+            Some(WindowEvent::ScrollVertical { delta: -120, x: 640, y: 400 }) => {}
+            other => panic!("expected ScrollVertical(-120) with coords, got {other:?}"),
+        }
+        match process_x11_button_event(true, 6, 128, 22) {
+            Some(WindowEvent::ScrollHorizontal { delta: -120, x: 128, y: 22 }) => {}
+            other => panic!("expected ScrollHorizontal(-120) with coords, got {other:?}"),
+        }
+        match process_x11_button_event(true, 7, 512, 300) {
+            Some(WindowEvent::ScrollHorizontal { delta: 120, x: 512, y: 300 }) => {}
+            other => panic!("expected ScrollHorizontal(120) with coords, got {other:?}"),
+        }
+        // Wheel button releases are ignored.
+        assert!(process_x11_button_event(false, 4, 320, 18).is_none());
+        assert!(process_x11_button_event(false, 6, 128, 22).is_none());
+    }
 
     #[test]
     fn consumed_local_zoom_hotkey_swallows_paired_key_release() {

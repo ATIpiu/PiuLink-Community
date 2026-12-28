@@ -151,6 +151,36 @@ fn is_peer_disconnected(sock: &TcpStream) -> bool {
     }
 }
 
+pub(super) fn record_authorized_fingerprint(
+    config: &mut CompanionServerConfig,
+    client_fp: &str,
+    keep_trusted: bool,
+    now: Instant,
+) {
+    let normalized = client_fp.trim().to_ascii_uppercase();
+    if normalized.is_empty() {
+        return;
+    }
+    if keep_trusted {
+        if !config
+            .paired_fingerprints
+            .iter()
+            .any(|fp| fp.eq_ignore_ascii_case(&normalized))
+        {
+            config.paired_fingerprints.push(normalized);
+        }
+    } else {
+        config.insert_session_authorized_fingerprint(&normalized, now);
+    }
+}
+
+pub(super) fn revoke_replaced_fingerprint(config: &mut CompanionServerConfig, old_fp: &str) {
+    config
+        .paired_fingerprints
+        .retain(|fp| !fp.eq_ignore_ascii_case(old_fp));
+    config.remove_session_authorized_fingerprint(old_fp);
+}
+
 /// Implements PiuLink Device Access v1 (Marker `0x01`) wire-compatible with
 /// Windows Client (`apps/windows-client/rust-client/src/stream/access.rs`) and Android.
 pub(super) fn handle_device_access_v1(
@@ -407,23 +437,11 @@ pub(super) fn handle_device_access_v1(
         // Grant the authorized client live Companion session access (display inventory,
         // display selection, session routes) while persisting `trusted: keep_trusted`
         // in host-state.json so one-time authorizations still require re-auth after restart.
-        // Store in `session_authorized_fingerprints` as well so the 1s host-state.json reload
-        // loop in main.rs cannot evict an active non-trusted session before /v1/displays/select.
+        // Single-session authorizations (`keep_trusted == false`) are stored only in
+        // `session_authorized_fingerprints` (with TTL + capacity cap) so they do not pollute
+        // `paired_fingerprints` and survive the 1s host-state.json reload loop in main.rs.
         if let Ok(mut guard) = state.write() {
-            if !guard
-                .paired_fingerprints
-                .iter()
-                .any(|fp| fp.eq_ignore_ascii_case(&client_fp))
-            {
-                guard.paired_fingerprints.push(client_fp.clone());
-            }
-            if !guard
-                .session_authorized_fingerprints
-                .iter()
-                .any(|fp| fp.eq_ignore_ascii_case(&client_fp))
-            {
-                guard.session_authorized_fingerprints.push(client_fp.clone());
-            }
+            record_authorized_fingerprint(&mut guard, &client_fp, keep_trusted, Instant::now());
         }
 
         let mut replaced_cert_fp: Option<String> = None;
@@ -469,12 +487,7 @@ pub(super) fn handle_device_access_v1(
         }
         if let Some(ref old_fp) = replaced_cert_fp {
             if let Ok(mut guard) = state.write() {
-                guard
-                    .paired_fingerprints
-                    .retain(|fp| !fp.eq_ignore_ascii_case(old_fp));
-                guard
-                    .session_authorized_fingerprints
-                    .retain(|fp| !fp.eq_ignore_ascii_case(old_fp));
+                revoke_replaced_fingerprint(&mut guard, old_fp);
             }
         }
 
@@ -573,5 +586,123 @@ mod tests {
             global_limiter.try_reserve_at("ip:10.1.0.1", t0).is_none(),
             "61st global failure within 60s must be rate-limited"
         );
+    }
+
+    #[test]
+    fn single_session_authorization_does_not_pollute_paired_fingerprints() {
+        let mut cfg = CompanionServerConfig::default();
+        let t0 = Instant::now();
+        let session_fp = "a".repeat(64);
+        let trusted_fp = "b".repeat(64);
+
+        // keep_trusted == false -> only session_authorized_fingerprints, never paired_fingerprints
+        record_authorized_fingerprint(&mut cfg, &session_fp, false, t0);
+        assert!(
+            cfg.paired_fingerprints.is_empty(),
+            "keep_trusted == false must not pollute paired_fingerprints"
+        );
+        assert_eq!(
+            cfg.active_session_authorized_fingerprints(t0),
+            vec![session_fp.to_ascii_uppercase()]
+        );
+
+        // keep_trusted == true -> paired_fingerprints only, does not consume session cap
+        record_authorized_fingerprint(&mut cfg, &trusted_fp, true, t0);
+        assert_eq!(cfg.paired_fingerprints, vec![trusted_fp.to_ascii_uppercase()]);
+        assert_eq!(cfg.session_authorized_fingerprints.len(), 1);
+        assert!(
+            !cfg.session_authorized_fingerprints
+                .contains_key(&trusted_fp.to_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn replaced_cert_fp_rotation_removes_old_fingerprint_from_both_sets() {
+        let mut cfg = CompanionServerConfig::default();
+        let t0 = Instant::now();
+        let old_fp = "1".repeat(64);
+        let new_fp = "2".repeat(64);
+
+        cfg.paired_fingerprints.push(old_fp.clone());
+        cfg.insert_session_authorized_fingerprint(&old_fp, t0);
+        record_authorized_fingerprint(&mut cfg, &new_fp, false, t0);
+
+        revoke_replaced_fingerprint(&mut cfg, &old_fp.to_ascii_lowercase());
+
+        assert!(
+            !cfg.paired_fingerprints
+                .iter()
+                .any(|fp| fp.eq_ignore_ascii_case(&old_fp)),
+            "old fingerprint must be removed from paired_fingerprints"
+        );
+        assert!(
+            !cfg.session_authorized_fingerprints.contains_key(&old_fp),
+            "old fingerprint must be removed from session_authorized_fingerprints"
+        );
+        assert!(
+            cfg.session_authorized_fingerprints.contains_key(&new_fp),
+            "new fingerprint must remain authorized"
+        );
+    }
+
+    #[test]
+    fn session_authorized_fingerprints_enforce_ttl_and_capacity_eviction() {
+        use super::super::{
+            SESSION_AUTHORIZED_FINGERPRINT_MAX_ENTRIES, SESSION_AUTHORIZED_FINGERPRINT_TTL,
+        };
+
+        let mut cfg = CompanionServerConfig::default();
+        let t0 = Instant::now();
+
+        // Fill to capacity with strictly increasing timestamps.
+        for i in 0..SESSION_AUTHORIZED_FINGERPRINT_MAX_ENTRIES {
+            let fp = format!("{i:064X}");
+            cfg.insert_session_authorized_fingerprint(&fp, t0 + Duration::from_secs(i as u64));
+        }
+        assert_eq!(
+            cfg.session_authorized_fingerprints.len(),
+            SESSION_AUTHORIZED_FINGERPRINT_MAX_ENTRIES
+        );
+
+        // Refreshing an existing entry updates its timestamp without evicting anything.
+        let fp_0 = format!("{:064X}", 0usize);
+        let fp_1 = format!("{:064X}", 1usize);
+        cfg.insert_session_authorized_fingerprint(
+            &fp_0,
+            t0 + Duration::from_secs(SESSION_AUTHORIZED_FINGERPRINT_MAX_ENTRIES as u64),
+        );
+        assert_eq!(
+            cfg.session_authorized_fingerprints.len(),
+            SESSION_AUTHORIZED_FINGERPRINT_MAX_ENTRIES
+        );
+        assert!(cfg.session_authorized_fingerprints.contains_key(&fp_0));
+        assert!(cfg.session_authorized_fingerprints.contains_key(&fp_1));
+
+        // Inserting one more unique entry evicts the oldest entry (fp_1, since fp_0 was refreshed).
+        let fp_extra = format!("{:064X}", 999usize);
+        let t_extra = t0 + Duration::from_secs(SESSION_AUTHORIZED_FINGERPRINT_MAX_ENTRIES as u64 + 1);
+        cfg.insert_session_authorized_fingerprint(&fp_extra, t_extra);
+        assert_eq!(
+            cfg.session_authorized_fingerprints.len(),
+            SESSION_AUTHORIZED_FINGERPRINT_MAX_ENTRIES
+        );
+        assert!(
+            !cfg.session_authorized_fingerprints.contains_key(&fp_1),
+            "oldest entry fp_1 must be evicted on capacity overflow"
+        );
+        assert!(cfg.session_authorized_fingerprints.contains_key(&fp_0));
+        assert!(cfg.session_authorized_fingerprints.contains_key(&fp_extra));
+
+        // Just before TTL expires for fp_extra, fp_extra is still active while older entries expire.
+        let t_partial = t0 + SESSION_AUTHORIZED_FINGERPRINT_TTL + Duration::from_secs(5);
+        let active_partial = cfg.active_session_authorized_fingerprints(t_partial);
+        assert!(active_partial.contains(&fp_extra));
+        assert!(!active_partial.contains(&format!("{:064X}", 2usize)));
+
+        // After TTL expires for all entries, active list is empty and prune clears the map.
+        let t_expired = t_extra + SESSION_AUTHORIZED_FINGERPRINT_TTL;
+        assert!(cfg.active_session_authorized_fingerprints(t_expired).is_empty());
+        cfg.prune_expired_session_fingerprints(t_expired);
+        assert!(cfg.session_authorized_fingerprints.is_empty());
     }
 }

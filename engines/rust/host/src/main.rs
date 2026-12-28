@@ -115,6 +115,7 @@ mod gamestream_warning;
 mod identity;
 #[cfg(windows)]
 mod input;
+pub mod input_arbiter;
 #[cfg(windows)]
 mod unicode_input;
 #[cfg(windows)]

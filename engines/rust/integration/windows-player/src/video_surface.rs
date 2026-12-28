@@ -11,6 +11,7 @@ use std::{
 };
 
 const PRESENT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const SKIPPED_RETRY_INTERVAL: Duration = Duration::from_millis(16);
 use windows_sys::{
     core::w,
     Win32::{
@@ -128,7 +129,12 @@ impl VideoSurfaceHandle {
     }
 
     pub fn set_painting(&self, painting: bool) {
-        self.shared.painting.store(painting, Ordering::Release);
+        let was_painting = self.shared.painting.swap(painting, Ordering::AcqRel);
+        if painting && !was_painting {
+            let mut state = self.shared.lock_state();
+            state.layout_dirty = true;
+            self.shared.wake.notify_one();
+        }
     }
 
     pub fn is_failed(&self) -> bool {
@@ -509,8 +515,71 @@ impl VideoSurface {
 
 }
 
+trait PresentBackend {
+    fn set_target_fps(&mut self, fps: u16);
+    fn set_draw_viewport(&mut self, viewport: Option<(f32, f32, f32, f32)>);
+    fn configure_color_space(&mut self);
+    fn present_gpu_with_vsync(
+        &mut self,
+        gpu: &GpuFrame,
+        target_size: (u32, u32),
+        vsync: bool,
+    ) -> io::Result<PresentOutcome>;
+    fn present_with_vsync(
+        &mut self,
+        bytes: &[u8],
+        source: (u32, u32),
+        target_size: (u32, u32),
+        vsync: bool,
+    ) -> io::Result<PresentOutcome>;
+}
+
+impl PresentBackend for D3dPresenter {
+    fn set_target_fps(&mut self, fps: u16) {
+        D3dPresenter::set_target_fps(self, fps);
+    }
+
+    fn set_draw_viewport(&mut self, viewport: Option<(f32, f32, f32, f32)>) {
+        D3dPresenter::set_draw_viewport(self, viewport);
+    }
+
+    fn configure_color_space(&mut self) {
+        let _ = D3dPresenter::configure_color_space(self);
+    }
+
+    fn present_gpu_with_vsync(
+        &mut self,
+        gpu: &GpuFrame,
+        target_size: (u32, u32),
+        vsync: bool,
+    ) -> io::Result<PresentOutcome> {
+        D3dPresenter::present_gpu_with_vsync(self, gpu, target_size, vsync)
+            .map_err(io::Error::other)
+    }
+
+    fn present_with_vsync(
+        &mut self,
+        bytes: &[u8],
+        source: (u32, u32),
+        target_size: (u32, u32),
+        vsync: bool,
+    ) -> io::Result<PresentOutcome> {
+        D3dPresenter::present_with_vsync(self, bytes, source, target_size, vsync)
+            .map_err(io::Error::other)
+    }
+}
+
 fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
+    render_loop_with(shared, presenter, SKIPPED_RETRY_INTERVAL);
+}
+
+fn render_loop_with(
+    shared: &RenderShared,
+    presenter: &mut impl PresentBackend,
+    retry_interval: Duration,
+) {
     let mut last_frame: Option<PendingFrame> = None;
+    let mut retry_pending: Option<(u64, Instant)> = None;
     let mut state = shared.lock_state();
     loop {
         if state.stopped {
@@ -518,21 +587,40 @@ fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
         }
         let next_frame = state.pending.take();
         let dirty = state.layout_dirty;
+        let now = Instant::now();
+        let retry_ready = retry_pending.is_some_and(|(_, due)| now >= due);
         let frame_to_draw = if let Some(frame) = next_frame {
             last_frame = Some(frame.clone());
+            retry_pending = None;
             Some((frame, state.request_seq))
         } else if dirty {
+            retry_pending = None;
             last_frame
                 .as_ref()
                 .map(|frame| (frame.clone(), state.request_seq))
+        } else if retry_ready {
+            let seq = retry_pending
+                .take()
+                .map(|(seq, _)| seq)
+                .unwrap_or(state.request_seq);
+            last_frame.as_ref().map(|frame| (frame.clone(), seq))
         } else {
             None
         };
         let Some((frame, seq)) = frame_to_draw else {
-            state = shared
-                .wake
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((_, due)) = retry_pending {
+                let wait_for = due.saturating_duration_since(now);
+                let (next_state, _) = shared
+                    .wake
+                    .wait_timeout(state, wait_for)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next_state;
+            } else {
+                state = shared
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
             continue;
         };
         state.layout_dirty = false;
@@ -547,6 +635,7 @@ fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
         drop(state);
 
         if !painting {
+            retry_pending = None;
             state = shared.lock_state();
             state.completed_seq = state.completed_seq.max(seq);
             shared.done.notify_all();
@@ -556,7 +645,7 @@ fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
         presenter.set_target_fps(target_fps);
         presenter.set_draw_viewport(draw_viewport);
         if monitor_changed {
-            let _ = presenter.configure_color_space();
+            presenter.configure_color_space();
         }
         let present_result = if let Some(gpu) = frame.gpu.as_ref() {
             let gpu_res = presenter.present_gpu_with_vsync(gpu, target_size, vsync);
@@ -575,10 +664,16 @@ fn render_loop(shared: &RenderShared, presenter: &mut D3dPresenter) {
         };
         match present_result {
             Ok(outcome) => {
-                dispatch_present_outcome(outcome, frame.serial, on_presented.as_ref());
+                let presented =
+                    dispatch_present_outcome(outcome, frame.serial, on_presented.as_ref());
                 state = shared.lock_state();
-                state.completed_seq = state.completed_seq.max(seq);
-                shared.done.notify_all();
+                if presented {
+                    retry_pending = None;
+                    state.completed_seq = state.completed_seq.max(seq);
+                    shared.done.notify_all();
+                } else if state.pending.is_none() && !state.layout_dirty {
+                    retry_pending = Some((seq, Instant::now() + retry_interval));
+                }
             }
             Err(err) => {
                 eprintln!("PiuLink D3D11 present error: {err}");
@@ -684,6 +779,113 @@ mod tests {
             Some(&cb)
         ));
         assert_eq!(*calls.lock().unwrap(), vec![(43, elapsed)]);
+    }
+
+    struct MockPresenter {
+        outcomes: std::collections::VecDeque<io::Result<PresentOutcome>>,
+        attempts: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl PresentBackend for MockPresenter {
+        fn set_target_fps(&mut self, _fps: u16) {}
+        fn set_draw_viewport(&mut self, _viewport: Option<(f32, f32, f32, f32)>) {}
+        fn configure_color_space(&mut self) {}
+        fn present_gpu_with_vsync(
+            &mut self,
+            _gpu: &GpuFrame,
+            _target_size: (u32, u32),
+            _vsync: bool,
+        ) -> io::Result<PresentOutcome> {
+            Ok(PresentOutcome::Skipped)
+        }
+        fn present_with_vsync(
+            &mut self,
+            bytes: &[u8],
+            _source: (u32, u32),
+            _target_size: (u32, u32),
+            _vsync: bool,
+        ) -> io::Result<PresentOutcome> {
+            self.attempts
+                .lock()
+                .unwrap()
+                .push(bytes.first().copied().unwrap_or(0));
+            self.outcomes
+                .pop_front()
+                .unwrap_or(Ok(PresentOutcome::Presented(Duration::from_millis(1))))
+        }
+    }
+
+    #[test]
+    fn skipped_last_frame_is_retried_and_presented_without_firing_callback_on_skip() {
+        let shared = Arc::new(RenderShared {
+            state: Mutex::new(RenderState {
+                pending: None,
+                target_size: (128, 72),
+                draw_viewport: None,
+                target_fps: 60,
+                vsync: false,
+                monitor_changed: false,
+                layout_dirty: false,
+                stopped: false,
+                request_seq: 0,
+                completed_seq: 0,
+                on_presented: None,
+                on_failure: None,
+            }),
+            wake: Condvar::new(),
+            done: Condvar::new(),
+            failed: AtomicBool::new(false),
+            painting: AtomicBool::new(true),
+        });
+        let presented_events = Arc::new(Mutex::new(Vec::new()));
+        let cb_events = Arc::clone(&presented_events);
+        let handle = VideoSurfaceHandle {
+            shared: Arc::clone(&shared),
+        };
+        handle.set_callbacks(
+            Arc::new(move |serial, dur| {
+                cb_events.lock().unwrap().push((serial, dur));
+            }),
+            Arc::new(|| {}),
+        );
+
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let presenter_attempts = Arc::clone(&attempts);
+        let worker_shared = Arc::clone(&shared);
+        let dur = Duration::from_millis(2);
+        let worker = thread::spawn(move || {
+            let mut mock = MockPresenter {
+                outcomes: std::collections::VecDeque::from([
+                    Ok(PresentOutcome::Skipped),
+                    Ok(PresentOutcome::Presented(dur)),
+                ]),
+                attempts: presenter_attempts,
+            };
+            render_loop_with(&worker_shared, &mut mock, Duration::from_millis(5));
+        });
+
+        // Submit a single static/last frame (serial 7, marker byte 0x5A).
+        handle.submit_frame(Arc::new(vec![0x5Au8; 16]), (128, 72), 7);
+
+        // Wait for the skipped frame to be retried and presented.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut state = shared.lock_state();
+        while state.completed_seq < 1 {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("timed out waiting for skipped frame retry to present");
+            let (next, _) = shared.done.wait_timeout(state, remaining).unwrap();
+            state = next;
+        }
+        state.stopped = true;
+        shared.wake.notify_one();
+        drop(state);
+        worker.join().unwrap();
+
+        // Presenter was invoked twice (initial Skipped + automatic retry Presented),
+        // while on_presented callback fired only once (on Presented, never on Skipped).
+        assert_eq!(*attempts.lock().unwrap(), vec![0x5Au8, 0x5Au8]);
+        assert_eq!(*presented_events.lock().unwrap(), vec![(7, dur)]);
     }
 
     #[test]

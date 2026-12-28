@@ -57,6 +57,7 @@ pub(super) struct Dialog {
     pub(super) ssh: Option<Box<ssh::Panel>>,
     pub(super) stage: UpdateStage,
     pub(super) cancellation: Option<Arc<AtomicBool>>,
+    pub(super) worker_start_clipboard_seq: Option<u32>,
     pub(super) send: mpsc::Sender<Result<Work, String>>,
     pub(super) receive: mpsc::Receiver<Result<Work, String>>,
 }
@@ -120,6 +121,7 @@ impl Dialog {
             ssh,
             stage: UpdateStage::Ready,
             cancellation: None,
+            worker_start_clipboard_seq: None,
             send,
             receive,
         };
@@ -654,6 +656,7 @@ impl Dialog {
         }
         let flag = Arc::new(AtomicBool::new(false));
         self.cancellation = Some(flag.clone());
+        self.worker_start_clipboard_seq = Some(crate::clipboard::sequence_number());
         if let Some(message) = message {
             self.status(message);
             self.set_busy(true);
@@ -725,6 +728,7 @@ impl Dialog {
         let Ok(result) = self.receive.try_recv() else {
             return;
         };
+        let start_clipboard_seq = self.worker_start_clipboard_seq.take();
         self.cancellation = None;
         self.set_busy(false);
         match result {
@@ -768,11 +772,21 @@ impl Dialog {
                 self.status("");
             }
             Ok(Work::Uploaded(receipt)) => {
-                let copied = crate::clipboard::write_local_text(self.hwnd, &receipt);
-                self.status(&if copied {
-                    format!("诊断已提交，已复制报告编号：{receipt}")
-                } else {
-                    format!("诊断已提交。报告编号 {receipt}")
+                let outcome = crate::clipboard::write_local_text_if_unchanged(
+                    self.hwnd,
+                    start_clipboard_seq,
+                    &receipt,
+                );
+                self.status(&match outcome {
+                    crate::clipboard::AutoCopyOutcome::Copied => {
+                        format!("诊断已提交，已复制报告编号：{receipt}")
+                    }
+                    crate::clipboard::AutoCopyOutcome::SkippedChanged => {
+                        format!("诊断已提交，报告编号：{receipt}（剪贴板已更新，未自动覆盖）")
+                    }
+                    crate::clipboard::AutoCopyOutcome::Failed => {
+                        format!("诊断已提交。报告编号 {receipt}")
+                    }
                 });
             }
             Ok(Work::Routes(result)) => self.routes_complete(result),

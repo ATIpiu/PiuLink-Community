@@ -418,7 +418,37 @@ impl Host {
                     eprintln!("Host /cancel rejected with 403: pairing revoked ({peer:?})");
                     (403, String::new())
                 } else {
-                    match self.sessions.cancel_any(Duration::from_secs(4)) {
+                    let terminate_app = q
+                        .get("terminateapp")
+                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                    let session_id = q
+                        .get("sessionid")
+                        .or_else(|| q.get("piulinkprepared"))
+                        .map(String::as_str);
+                    let outcome = if terminate_app {
+                        let has_launch_perm = self
+                            .identity
+                            .state()
+                            .ok()
+                            .and_then(|state| {
+                                crate::paired_clients::has_perm(
+                                    &state,
+                                    client,
+                                    crate::paired_clients::Perm::LAUNCH,
+                                )
+                                .ok()
+                            })
+                            .unwrap_or(false);
+                        if has_launch_perm || self.sessions.is_sole_active_primary(client) {
+                            self.sessions.cancel_any(Duration::from_secs(4))
+                        } else {
+                            session::CancelOutcome::NotOwner
+                        }
+                    } else {
+                        self.sessions
+                            .cancel_caller(client, session_id, Duration::from_secs(4))
+                    };
+                    match outcome {
                         session::CancelOutcome::Finished => (200, "<cancel>1</cancel>".into()),
                         session::CancelOutcome::StillStopping => {
                             eprintln!("Host /cancel returned 503: session still stopping ({peer:?})");

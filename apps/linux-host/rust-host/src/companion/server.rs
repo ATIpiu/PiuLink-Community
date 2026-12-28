@@ -549,6 +549,7 @@ impl CompanionServer {
                 .into_iter()
                 .map(|fp| fp.trim().to_ascii_uppercase())
                 .collect();
+            guard.prune_expired_session_fingerprints(Instant::now());
         }
     }
 
@@ -748,13 +749,20 @@ pub(super) fn handle_tls_connection(
         Err(_) => return Ok(()),
     };
 
+    let now = Instant::now();
+    let active_session_fps = snapshot.active_session_authorized_fingerprints(now);
+    if active_session_fps.len() < snapshot.session_authorized_fingerprints.len() {
+        if let Ok(mut guard) = state.write() {
+            guard.prune_expired_session_fingerprints(now);
+        }
+    }
+
     let owner = conn
         .peer_certificates()
         .and_then(|certs| certs.first())
         .and_then(|cert| {
-            match_paired_client_cert(cert.as_ref(), &snapshot.paired_fingerprints).or_else(|| {
-                match_paired_client_cert(cert.as_ref(), &snapshot.session_authorized_fingerprints)
-            })
+            match_paired_client_cert(cert.as_ref(), &snapshot.paired_fingerprints)
+                .or_else(|| match_paired_client_cert(cert.as_ref(), &active_session_fps))
         });
 
     let mut tls_stream = rustls::Stream::new(&mut conn, &mut prefixed);
@@ -821,4 +829,123 @@ pub(super) fn handle_tls_connection(
     let _ = tls_stream.conn.send_close_notify();
     let _ = tls_stream.flush();
     Ok(())
+}
+
+#[cfg(test)]
+mod session_fingerprint_tests {
+    use super::*;
+    use super::super::SESSION_AUTHORIZED_FINGERPRINT_TTL;
+
+    #[test]
+    fn host_state_reload_preserves_active_session_fingerprints_and_prunes_expired() {
+        let now = Instant::now();
+        let active_fp = "A".repeat(64);
+        let expired_fp = "B".repeat(64);
+        let reloaded_paired_fp = "C".repeat(64);
+
+        let mut initial_sessions = HashMap::new();
+        initial_sessions.insert(active_fp.clone(), now);
+        if let Some(old_ts) = now.checked_sub(SESSION_AUTHORIZED_FINGERPRINT_TTL + Duration::from_secs(1)) {
+            initial_sessions.insert(expired_fp.clone(), old_ts);
+        }
+
+        let mut server = CompanionServer::start(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            CompanionServerConfig {
+                host_fingerprint: "D".repeat(64),
+                paired_fingerprints: vec!["E".repeat(64)],
+                session_authorized_fingerprints: initial_sessions,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Simulate the 1s host-state.json reload loop replacing paired_fingerprints.
+        server.set_paired_fingerprints(vec![reloaded_paired_fp.to_ascii_lowercase()]);
+
+        let guard = server.state.read().unwrap();
+        assert_eq!(guard.paired_fingerprints, vec![reloaded_paired_fp]);
+        assert!(
+            guard.session_authorized_fingerprints.contains_key(&active_fp),
+            "active session fingerprint must survive host-state.json reload"
+        );
+        if now
+            .checked_sub(SESSION_AUTHORIZED_FINGERPRINT_TTL + Duration::from_secs(1))
+            .is_some()
+        {
+            assert!(
+                !guard.session_authorized_fingerprints.contains_key(&expired_fp),
+                "expired session fingerprint must be pruned on reload"
+            );
+        }
+        drop(guard);
+        server.stop();
+    }
+
+    #[test]
+    fn sessions_disconnect_removes_single_and_all_session_authorized_fingerprints() {
+        let token = "1122334455667788112233445566778811223344556677881122334455667788".to_string();
+        let fp1 = "1".repeat(64);
+        let fp2 = "2".repeat(64);
+        let fp3 = "3".repeat(64);
+        let now = Instant::now();
+
+        let mut sessions = HashMap::new();
+        sessions.insert(fp1.clone(), now);
+        sessions.insert(fp2.clone(), now);
+        sessions.insert(fp3.clone(), now);
+
+        let mut server = CompanionServer::start(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            CompanionServerConfig {
+                host_fingerprint: "F".repeat(64),
+                paired_fingerprints: vec![fp1.clone()],
+                session_authorized_fingerprints: sessions,
+                local_approval_token: Some(token.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let post_disconnect = |addr: SocketAddr, body: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let req = format!(
+                "POST /v1/sessions/disconnect HTTP/1.1\r\nHost: localhost\r\nX-PiuLink-Local-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+                token,
+                body.len(),
+                body
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        };
+
+        // 1. Single-peer revoke removes fp1 from both paired and session maps, preserving fp2/fp3.
+        post_disconnect(
+            server.local_addr(),
+            &format!(r#"{{"scope":"peer","fingerprint":"{}"}}"#, fp1.to_ascii_lowercase()),
+        );
+        {
+            let guard = server.state.read().unwrap();
+            assert!(!guard.paired_fingerprints.contains(&fp1));
+            assert!(!guard.session_authorized_fingerprints.contains_key(&fp1));
+            assert!(guard.session_authorized_fingerprints.contains_key(&fp2));
+            assert!(guard.session_authorized_fingerprints.contains_key(&fp3));
+        }
+
+        // 2. Clear-all revoke removes all remaining session_authorized_fingerprints even when
+        //    host_state_path is None.
+        post_disconnect(server.local_addr(), r#"{"scope":"all"}"#);
+        {
+            let guard = server.state.read().unwrap();
+            assert!(
+                guard.session_authorized_fingerprints.is_empty(),
+                "scope=all must clear all session_authorized_fingerprints"
+            );
+        }
+
+        server.stop();
+    }
 }

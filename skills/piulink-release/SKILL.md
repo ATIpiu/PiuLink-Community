@@ -225,10 +225,10 @@ gh release create vX.Y.Z @files -R ATIpiu/PiuLink-Community --target main --titl
      [ "$INSTALLED_VERSION" = "$EXPECTED_VERSION" ] || { echo "Installed version mismatch: got $INSTALLED_VERSION, expected $EXPECTED_VERSION" >&2; exit 1; }
      xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
      sleep 4
-     xcrun simctl spawn "$SIM_UDID" launchctl list | grep labs.atipiu.piulink.ios || { echo "App process not alive in simulator" >&2; exit 1; }
+     xcrun simctl spawn "$SIM_UDID" launchctl list | awk '$1 ~ /^[0-9]+$/ && $3 ~ /labs\.atipiu\.piulink\.ios/ { found=1 } END { exit !found }' || { echo "App process not alive in simulator (no active numeric PID)" >&2; exit 1; }
      xcrun simctl io "$SIM_UDID" screenshot /tmp/ios-sim-verify.png'
      ```
-   - 确认上述版本断言与进程存活断言（`xcrun simctl spawn "$SIM_UDID" launchctl list | grep labs.atipiu.piulink.ios`）均通过后，拉回 `/tmp/ios-sim-verify.png` 作为辅助目视证据确认主界面、九位远控码/记住密码等核心交互区域渲染正常，方可视为 iOS 验收通过。
+   - 确认上述版本断言与进程存活断言（`xcrun simctl spawn "$SIM_UDID" launchctl list | awk '$1 ~ /^[0-9]+$/ && $3 ~ /labs\.atipiu\.piulink\.ios/ { found=1 } END { exit !found }'`，核验第 1 列为有效数字 PID 而非 `-`）均通过后，拉回 `/tmp/ios-sim-verify.png` 作为辅助目视证据确认主界面、九位远控码/记住密码等核心交互区域渲染正常，方可视为 iOS 验收通过。
 6. **HarmonyOS（当期已发版且设备或模拟器已接入时）**：
    - 同样直接取用 `unified-vX.Y.Z/` 中的同源 `.hap` 执行覆盖安装，并核验应用版本与启动状态。
 7. **签收核验**：

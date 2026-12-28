@@ -18,6 +18,7 @@ import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.Proxy;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -392,8 +393,8 @@ public final class HostInvite {
     List<AddressTuple> resolveFromServer(String serverBase, int defaultPort, Network boundNetwork) throws IOException {
         URL url = new URL(serverBase + "v1/resolve");
         HttpURLConnection connection = (HttpURLConnection)(boundNetwork != null
-                ? boundNetwork.openConnection(url)
-                : url.openConnection());
+                ? boundNetwork.openConnection(url, Proxy.NO_PROXY)
+                : url.openConnection(Proxy.NO_PROXY));
         try {
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);

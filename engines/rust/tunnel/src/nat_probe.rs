@@ -1,9 +1,9 @@
 use crate::{
     net_iface::{V4IfaceAddr, V6IfaceAddr},
     stun::{
-        probe_binding, probe_stun_batch, resolve_fallback_stun_v6, resolve_ipv4_addr,
-        resolve_ipv6_addr, resolve_secondary_stun_v4_many, DEFAULT_STUN_DELAYS_MS, STUN_ALT_PORT,
-        STUN_PRIMARY_PORT,
+        probe_binding, probe_stun_batch_ordered, resolve_fallback_stun_v6, resolve_ipv4_addr,
+        resolve_ipv6_addr, resolve_secondary_stun_v4_many, StunBatchEntry, DEFAULT_STUN_DELAYS_MS,
+        STUN_ALT_PORT, STUN_PRIMARY_PORT,
     },
     transport::{UdpSocketFactory, UdpSocketLike},
     upnp::{try_map_port, UpnpLease},
@@ -60,6 +60,13 @@ pub enum PortPoolHint {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SecondaryPoolAnchor {
+    pub anchor: SocketAddr,
+    pub delta: i16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EgressNatProfile {
     pub ip: IpAddr,
     pub kind: NatKind,
@@ -81,6 +88,8 @@ pub struct NatProfile {
     pub v4_anchor: Option<SocketAddr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub v4_egress: Vec<EgressNatProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub v4_secondary_pools: Vec<SecondaryPoolAnchor>,
 }
 
 pub struct ProbeResult {
@@ -164,48 +173,80 @@ impl ProbeResult {
         self.profile.v4_port_hint = hint;
         self.profile.v4_anchor = anchor;
         if kind == NatKind::MultiWan {
-            let mut ip_obs: Vec<SocketAddr> = observed
-                .iter()
-                .copied()
-                .filter(|a| a.ip() == mapped.ip())
-                .collect();
-            if !ip_obs.contains(&mapped) {
-                ip_obs.push(mapped);
+            self.profile.v4_secondary_pools.clear();
+            if self.profile.v4_egress.is_empty() {
+                // First transition into MultiWan: rebuild the complete egress list from all
+                // deduplicated v4_srflx samples so the initial primary egress IP (IP_1) is
+                // included with accurate sample counts.
+                let mut order: Vec<IpAddr> = Vec::new();
+                let mut buckets: HashMap<IpAddr, (Vec<SocketAddr>, HashSet<IpAddr>)> =
+                    HashMap::new();
+                for &addr in &self.v4_srflx {
+                    let entry = buckets.entry(addr.ip()).or_insert_with(|| {
+                        order.push(addr.ip());
+                        let stun_ips = self
+                            .v4_egress_stun_ips
+                            .get(&addr.ip())
+                            .cloned()
+                            .unwrap_or_default();
+                        (Vec::new(), stun_ips)
+                    });
+                    entry.0.push(addr);
+                }
+                self.profile.v4_egress =
+                    classify_v4_egress_profiles_inner(local, order, buckets, self.v4_s2_mapped);
+                if let Some(first) = self.profile.v4_egress.first() {
+                    self.profile.v4_anchor = Some(first.anchor);
+                }
+            } else {
+                let mut ip_obs: Vec<SocketAddr> = observed
+                    .iter()
+                    .copied()
+                    .filter(|a| a.ip() == mapped.ip())
+                    .collect();
+                if !ip_obs.contains(&mapped) {
+                    ip_obs.push(mapped);
+                }
+                let s2_for_ip = self.v4_s2_mapped.filter(|a| a.ip() == mapped.ip());
+                let egress_has_multi_ip = self
+                    .v4_egress_stun_ips
+                    .get(&mapped.ip())
+                    .is_some_and(|stun_ips| stun_ips.len() >= 2);
+                let (ip_kind, ip_delta, _) = classify_v4_nat_with_distinct_ips(
+                    local,
+                    &ip_obs,
+                    s2_for_ip,
+                    None,
+                    egress_has_multi_ip,
+                );
+                let ip_anchor = compute_v4_anchor(ip_kind, ip_delta, &ip_obs, s2_for_ip, None)
+                    .unwrap_or(mapped);
+                if let Some(entry) = self
+                    .profile
+                    .v4_egress
+                    .iter_mut()
+                    .find(|e| e.ip == mapped.ip())
+                {
+                    entry.kind = ip_kind;
+                    entry.delta = delta_or_zero(ip_kind, ip_delta);
+                    entry.anchor = ip_anchor;
+                    entry.samples = entry.samples.saturating_add(1);
+                } else if self.profile.v4_egress.len() < 4 {
+                    let samples = ip_obs.len().min(u8::MAX as usize) as u8;
+                    self.profile.v4_egress.push(EgressNatProfile {
+                        ip: mapped.ip(),
+                        kind: ip_kind,
+                        delta: delta_or_zero(ip_kind, ip_delta),
+                        anchor: ip_anchor,
+                        samples,
+                    });
+                }
             }
-            let s2_for_ip = self.v4_s2_mapped.filter(|a| a.ip() == mapped.ip());
-            let egress_has_multi_ip = self
-                .v4_egress_stun_ips
-                .get(&mapped.ip())
-                .is_some_and(|stun_ips| stun_ips.len() >= 2);
-            let (ip_kind, ip_delta, _) = classify_v4_nat_with_distinct_ips(
-                local,
-                &ip_obs,
-                s2_for_ip,
-                None,
-                egress_has_multi_ip,
-            );
-            let ip_anchor = compute_v4_anchor(ip_kind, ip_delta, &ip_obs, s2_for_ip, None)
-                .unwrap_or(mapped);
-            if let Some(entry) = self
-                .profile
-                .v4_egress
-                .iter_mut()
-                .find(|e| e.ip == mapped.ip())
-            {
-                entry.kind = ip_kind;
-                entry.delta = delta_or_zero(ip_kind, ip_delta);
-                entry.anchor = ip_anchor;
-                entry.samples = entry.samples.saturating_add(1);
-            } else if self.profile.v4_egress.len() < 4 {
-                let samples = ip_obs.len().min(u8::MAX as usize) as u8;
-                self.profile.v4_egress.push(EgressNatProfile {
-                    ip: mapped.ip(),
-                    kind: ip_kind,
-                    delta: delta_or_zero(ip_kind, ip_delta),
-                    anchor: ip_anchor,
-                    samples,
-                });
-            }
+        } else if kind.is_symmetric() {
+            self.profile.v4_secondary_pools =
+                compute_secondary_pools(&observed, self.v4_s2_mapped, anchor);
+        } else {
+            self.profile.v4_secondary_pools.clear();
         }
     }
 }
@@ -355,7 +396,7 @@ pub async fn probe_nat_profile_with_deadline(
             Arc<dyn UdpSocketLike>,
             V4IfaceAddr,
             SocketAddr,
-            Vec<Option<SocketAddr>>,
+            Vec<StunBatchEntry>,
             Option<SocketAddr>,
         )> = None;
         let mut bound_ifaces = Vec::new();
@@ -387,16 +428,17 @@ pub async fn probe_nat_profile_with_deadline(
                 let s2 = factory.bind_v4(iface.ip, 0, iface.if_index).ok();
                 let targets = stun_targets.clone();
                 set.spawn(async move {
-                    // Probe s1 alone first (with micro-stagger inside probe_stun_batch) so s1 and s2
-                    // never interleave NAT port allocations; then probe s2 against a single target
-                    // to verify cross-socket delta cleanly without burning 5 extra NAT ports.
+                    // Probe s1 alone first (with micro-stagger inside probe_stun_batch_ordered) so
+                    // s1 and s2 never interleave NAT port allocations; then probe s2 against a
+                    // single target to verify cross-socket delta cleanly without burning 5 extra
+                    // NAT ports.
                     let batch_res =
-                        probe_stun_batch(s1.as_ref(), &targets, DEFAULT_STUN_DELAYS_MS).await;
+                        probe_stun_batch_ordered(s1.as_ref(), &targets, DEFAULT_STUN_DELAYS_MS)
+                            .await;
                     let s2_res = if let Some(ref sock2) = s2 {
                         let s2_target = batch_res
-                            .iter()
-                            .enumerate()
-                            .find_map(|(i, r)| r.and_then(|_| targets.get(i).copied()))
+                            .first()
+                            .map(|e| e.target)
                             .or_else(|| targets.first().copied());
                         if let Some(target) = s2_target {
                             probe_binding(sock2.as_ref(), target, &[120, 220]).await
@@ -414,7 +456,7 @@ pub async fn probe_nat_profile_with_deadline(
                 Arc<dyn UdpSocketLike>,
                 V4IfaceAddr,
                 SocketAddr,
-                Vec<Option<SocketAddr>>,
+                Vec<StunBatchEntry>,
                 Option<SocketAddr>,
             );
             let mut best_ok: Option<V4ProbeCandidate> = None;
@@ -427,7 +469,7 @@ pub async fn probe_nat_profile_with_deadline(
                             if idx < done.len() {
                                 done[idx] = true;
                             }
-                            if batch_res.iter().any(Option::is_some) {
+                            if !batch_res.is_empty() {
                                 if best_ok.as_ref().is_none_or(|(best_idx, ..)| idx < *best_idx) {
                                     best_ok = Some((idx, s1, iface, local, batch_res, s2_res));
                                 }
@@ -472,7 +514,7 @@ pub async fn probe_nat_profile_with_deadline(
                     if let Ok(os_local) = os_s1.local_addr() {
                         let os_s2 = factory.bind_v4(Ipv4Addr::UNSPECIFIED, 0, 0).ok();
                         let os_probe = async {
-                            let os_batch = probe_stun_batch(
+                            let os_batch = probe_stun_batch_ordered(
                                 os_s1.as_ref(),
                                 &stun_targets,
                                 DEFAULT_STUN_DELAYS_MS,
@@ -480,9 +522,8 @@ pub async fn probe_nat_profile_with_deadline(
                             .await;
                             let os_s2_res = if let Some(ref sock2) = os_s2 {
                                 let s2_target = os_batch
-                                    .iter()
-                                    .enumerate()
-                                    .find_map(|(i, r)| r.and_then(|_| stun_targets.get(i).copied()))
+                                    .first()
+                                    .map(|e| e.target)
                                     .or_else(|| stun_targets.first().copied());
                                 if let Some(target) = s2_target {
                                     probe_binding(sock2.as_ref(), target, &[120, 220]).await
@@ -497,7 +538,7 @@ pub async fn probe_nat_profile_with_deadline(
                         if let Ok((os_batch, os_s2_res)) =
                             tokio::time::timeout(fallback_budget, os_probe).await
                         {
-                            if os_batch.iter().any(Option::is_some) {
+                            if !os_batch.is_empty() {
                                 best_ok = Some((
                                     total_v4,
                                     os_s1,
@@ -688,102 +729,129 @@ pub async fn probe_nat_profile_with_deadline(
     let mut v4_samples: usize = 0;
     let mut v4_s2_mapped: Option<SocketAddr> = None;
     let mut v4_egress_stun_ips: HashMap<IpAddr, HashSet<IpAddr>> = HashMap::new();
-    let (v4_sock, v4_iface, v4_local, v4_srflx, v4_kind, v4_delta, v4_port_hint, v4_anchor, v4_egress) =
-        if let Some((sock, iface, local, batch, s2_mapped)) = chosen_v4 {
-            v4_s2_mapped = s2_mapped;
-            let mut observed: Vec<SocketAddr> = Vec::new();
-            let mut target_mapped_pairs: Vec<(SocketAddr, SocketAddr)> = Vec::new();
-            let mut replied_stun_ips: HashSet<IpAddr> = HashSet::new();
-            for (idx, mapped_opt) in batch.into_iter().enumerate() {
-                if let Some(mapped) = mapped_opt {
-                    observed.push(mapped);
-                    if let Some(target) = stun_targets.get(idx) {
-                        if first_replied_stun.is_none() {
-                            first_replied_stun = Some(*target);
-                        }
-                        replied_stun_ips.insert(target.ip());
-                        v4_egress_stun_ips
-                            .entry(mapped.ip())
-                            .or_default()
-                            .insert(target.ip());
-                        target_mapped_pairs.push((*target, mapped));
-                    }
-                }
+    let (
+        v4_sock,
+        v4_iface,
+        v4_local,
+        v4_srflx,
+        v4_kind,
+        v4_delta,
+        v4_port_hint,
+        v4_anchor,
+        v4_egress,
+        v4_secondary_pools,
+    ) = if let Some((sock, iface, local, batch, s2_mapped)) = chosen_v4 {
+        v4_s2_mapped = s2_mapped;
+        let mut observed: Vec<SocketAddr> = Vec::with_capacity(batch.len());
+        let mut target_mapped_pairs: Vec<(SocketAddr, SocketAddr)> =
+            Vec::with_capacity(batch.len());
+        let mut replied_stun_ips: HashSet<IpAddr> = HashSet::new();
+        // `batch` is already sorted by actual outbound `send_seq` so packet-loss
+        // retransmissions never invert NAT port allocation order.
+        for entry in batch {
+            observed.push(entry.mapped);
+            if first_replied_stun.is_none() {
+                first_replied_stun = Some(entry.target);
             }
-            v4_samples = observed.len();
-            let has_multi_ip_stun = replied_stun_ips.len() >= 2;
-            let (kind, delta, hint) = classify_v4_nat_with_distinct_ips(
-                local,
-                &observed,
-                s2_mapped,
-                v4_upnp.as_ref(),
-                has_multi_ip_stun,
-            );
-            let egress = if kind == NatKind::MultiWan {
-                classify_v4_egress_profiles(local, &target_mapped_pairs, s2_mapped)
-            } else {
-                Vec::new()
-            };
-            let anchor = if kind == NatKind::MultiWan {
-                egress
-                    .first()
-                    .map(|e| e.anchor)
-                    .or_else(|| compute_v4_anchor(kind, delta, &observed, s2_mapped, v4_upnp.as_ref()))
-            } else {
-                compute_v4_anchor(kind, delta, &observed, s2_mapped, v4_upnp.as_ref())
-            };
-            let mut unique_srflx = Vec::new();
-            let mut seen = HashSet::new();
-            if let Some(ref u) = v4_upnp {
-                if seen.insert(u.external) {
-                    unique_srflx.push(u.external);
-                }
-            }
-            if kind == NatKind::MultiWan {
-                // Place one representative anchor per unique egress IP first so secondary WAN
-                // IPs are never pushed behind duplicate ports from the primary WAN IP.
-                for e in &egress {
-                    if seen.insert(e.anchor) {
-                        unique_srflx.push(e.anchor);
-                    }
-                }
-            }
-            for addr in observed {
-                if seen.insert(addr) {
-                    unique_srflx.push(addr);
-                }
-            }
-            if kind == NatKind::MultiWan {
-                if let Some(s2) = s2_mapped {
-                    if !unique_srflx.iter().any(|a| a.ip() == s2.ip()) && seen.insert(s2) {
-                        unique_srflx.push(s2);
-                    }
-                }
-            }
-            (
-                Some(sock),
-                Some(iface),
-                Some(local),
-                unique_srflx,
-                kind,
-                delta,
-                hint,
-                anchor,
-                egress,
-            )
+            replied_stun_ips.insert(entry.target.ip());
+            v4_egress_stun_ips
+                .entry(entry.mapped.ip())
+                .or_default()
+                .insert(entry.target.ip());
+            target_mapped_pairs.push((entry.target, entry.mapped));
+        }
+        v4_samples = observed.len();
+        let has_multi_ip_stun = replied_stun_ips.len() >= 2;
+        let (kind, delta, hint) = classify_v4_nat_with_distinct_ips(
+            local,
+            &observed,
+            s2_mapped,
+            v4_upnp.as_ref(),
+            has_multi_ip_stun,
+        );
+        let egress = if kind == NatKind::MultiWan {
+            classify_v4_egress_profiles(local, &target_mapped_pairs, s2_mapped)
         } else {
-            (
-                None,
-                None,
-                None,
-                Vec::new(),
-                NatKind::Unknown,
-                0,
-                PortPoolHint::Full,
-                None,
-                Vec::new(),
-            )
+            Vec::new()
         };
+        let anchor = if kind == NatKind::MultiWan {
+            egress
+                .first()
+                .map(|e| e.anchor)
+                .or_else(|| compute_v4_anchor(kind, delta, &observed, s2_mapped, v4_upnp.as_ref()))
+        } else {
+            compute_v4_anchor(kind, delta, &observed, s2_mapped, v4_upnp.as_ref())
+        };
+        let secondary_pools = if kind != NatKind::MultiWan && kind.is_symmetric() {
+            compute_secondary_pools(&observed, s2_mapped, anchor)
+        } else {
+            Vec::new()
+        };
+        let mut unique_srflx = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(ref u) = v4_upnp {
+            if seen.insert(u.external) {
+                unique_srflx.push(u.external);
+            }
+        }
+        if kind == NatKind::MultiWan {
+            // Place one representative anchor per unique egress IP first so secondary WAN
+            // IPs are never pushed behind duplicate ports from the primary WAN IP.
+            for e in &egress {
+                if seen.insert(e.anchor) {
+                    unique_srflx.push(e.anchor);
+                }
+            }
+        } else if kind.is_symmetric() {
+            if let Some(a) = anchor {
+                if seen.insert(a) {
+                    unique_srflx.push(a);
+                }
+            }
+            for sec in &secondary_pools {
+                if seen.insert(sec.anchor) {
+                    unique_srflx.push(sec.anchor);
+                }
+            }
+        }
+        for addr in observed {
+            if seen.insert(addr) {
+                unique_srflx.push(addr);
+            }
+        }
+        if kind == NatKind::MultiWan {
+            if let Some(s2) = s2_mapped {
+                if !unique_srflx.iter().any(|a| a.ip() == s2.ip()) && seen.insert(s2) {
+                    unique_srflx.push(s2);
+                }
+            }
+        }
+        (
+            Some(sock),
+            Some(iface),
+            Some(local),
+            unique_srflx,
+            kind,
+            delta,
+            hint,
+            anchor,
+            egress,
+            secondary_pools,
+        )
+    } else {
+        (
+            None,
+            None,
+            None,
+            Vec::new(),
+            NatKind::Unknown,
+            0,
+            PortPoolHint::Full,
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+    };
 
     let (v6_sock, v6_iface, v6_local, v6_srflx) = match chosen_v6 {
         Some((s, iface, local, srflx)) => (Some(s), Some(iface), Some(local), srflx),
@@ -802,6 +870,7 @@ pub async fn probe_nat_profile_with_deadline(
             upnp_mapped,
             v4_anchor,
             v4_egress,
+            v4_secondary_pools,
         },
         v4_sock,
         v4_iface,
@@ -822,6 +891,26 @@ pub async fn probe_nat_profile_with_deadline(
     }
 }
 
+fn wrap_aware_max_port(samples: &[SocketAddr]) -> Option<SocketAddr> {
+    samples.iter().copied().reduce(|best, cand| {
+        if signed_port_diff(best.port(), cand.port()) > 0 {
+            cand
+        } else {
+            best
+        }
+    })
+}
+
+fn wrap_aware_min_port(samples: &[SocketAddr]) -> Option<SocketAddr> {
+    samples.iter().copied().reduce(|best, cand| {
+        if signed_port_diff(best.port(), cand.port()) < 0 {
+            cand
+        } else {
+            best
+        }
+    })
+}
+
 fn compute_v4_anchor(
     kind: NatKind,
     delta: i16,
@@ -834,40 +923,106 @@ fn compute_v4_anchor(
     }
     match kind {
         NatKind::SymPortPreserve => {
-            let shifted = observed.iter().skip(1).copied();
-            if delta < 0 {
-                shifted.min_by_key(|a| a.port())
+            let shifted: Vec<SocketAddr> = observed.iter().skip(1).copied().collect();
+            let picked = if delta < 0 {
+                wrap_aware_min_port(&shifted)
             } else {
-                shifted.max_by_key(|a| a.port())
-            }
-            .or_else(|| observed.first().copied())
+                wrap_aware_max_port(&shifted)
+            };
+            picked.or_else(|| observed.first().copied())
         }
         NatKind::SymEasyInc => {
             let mut all_samples = observed.to_vec();
             if let Some(s2) = s2_mapped {
                 all_samples.push(s2);
             }
-            if let Some((NatKind::SymEasyInc, _, cluster)) =
-                dominant_sequential_cluster(&all_samples)
+            if let Some(primary) = extract_sequential_clusters(&all_samples)
+                .into_iter()
+                .find(|c| c.kind == NatKind::SymEasyInc)
             {
-                return cluster.into_iter().max_by_key(|a| a.port());
+                return Some(primary.anchor);
             }
-            all_samples.into_iter().max_by_key(|a| a.port())
+            wrap_aware_max_port(&all_samples)
         }
         NatKind::SymEasyDec => {
             let mut all_samples = observed.to_vec();
             if let Some(s2) = s2_mapped {
                 all_samples.push(s2);
             }
-            if let Some((NatKind::SymEasyDec, _, cluster)) =
-                dominant_sequential_cluster(&all_samples)
+            if let Some(primary) = extract_sequential_clusters(&all_samples)
+                .into_iter()
+                .find(|c| c.kind == NatKind::SymEasyDec)
             {
-                return cluster.into_iter().min_by_key(|a| a.port());
+                return Some(primary.anchor);
             }
-            all_samples.into_iter().min_by_key(|a| a.port())
+            wrap_aware_min_port(&all_samples)
         }
         _ => observed.first().copied(),
     }
+}
+
+/// Extracts up to 3 secondary port-pool anchors (from non-primary sequential clusters
+/// and far-away singleton pool samples) so peers can target both pools of a dual-pool
+/// symmetric NAT gateway without starving the secondary pool.
+pub fn compute_secondary_pools(
+    observed: &[SocketAddr],
+    s2_mapped: Option<SocketAddr>,
+    primary_anchor: Option<SocketAddr>,
+) -> Vec<SecondaryPoolAnchor> {
+    let mut all_samples = observed.to_vec();
+    if let Some(s2) = s2_mapped {
+        all_samples.push(s2);
+    }
+    if all_samples.len() < 2 {
+        return Vec::new();
+    }
+    let clusters = extract_sequential_clusters(&all_samples);
+    let mut out: Vec<SecondaryPoolAnchor> = Vec::new();
+    let mut covered_ports: Vec<u16> = Vec::new();
+    if let Some(pa) = primary_anchor {
+        covered_ports.push(pa.port());
+    }
+    if let Some(primary) = clusters.first() {
+        for m in &primary.members {
+            covered_ports.push(m.port());
+        }
+    }
+    for sec in clusters.into_iter().skip(1) {
+        if covered_ports
+            .iter()
+            .all(|&p| signed_port_diff(p, sec.anchor.port()).abs() > 128)
+        {
+            covered_ports.push(sec.anchor.port());
+            for m in &sec.members {
+                covered_ports.push(m.port());
+            }
+            out.push(SecondaryPoolAnchor {
+                anchor: sec.anchor,
+                delta: sec.delta,
+            });
+            if out.len() >= 3 {
+                return out;
+            }
+        }
+    }
+    // Include far-away singleton samples (e.g. a 3+1 dual-pool split where the secondary pool
+    // only received 1 STUN sample) with delta = 0 so peers still probe its neighborhood.
+    for sample in all_samples {
+        if covered_ports
+            .iter()
+            .all(|&p| signed_port_diff(p, sample.port()).abs() > 128)
+        {
+            covered_ports.push(sample.port());
+            out.push(SecondaryPoolAnchor {
+                anchor: sample,
+                delta: 0,
+            });
+            if out.len() >= 3 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn delta_or_zero(kind: NatKind, delta: i16) -> i16 {
@@ -902,6 +1057,15 @@ pub fn classify_v4_egress_profiles(
         entry.0.push(mapped);
         entry.1.insert(target.ip());
     }
+    classify_v4_egress_profiles_inner(local, order, buckets, s2_mapped)
+}
+
+fn classify_v4_egress_profiles_inner(
+    local: SocketAddr,
+    mut order: Vec<IpAddr>,
+    mut buckets: HashMap<IpAddr, (Vec<SocketAddr>, HashSet<IpAddr>)>,
+    s2_mapped: Option<SocketAddr>,
+) -> Vec<EgressNatProfile> {
     if let Some(s2) = s2_mapped {
         if !buckets.contains_key(&s2.ip()) {
             order.push(s2.ip());
@@ -996,17 +1160,23 @@ fn classify_v4_nat_with_distinct_ips(
     let p3 = observed.get(2).copied();
 
     // Port-preserving symmetric NAT: first destination preserves local port, subsequent vary.
+    // Require p3 or s2_mapped to verify post-collision port proximity so 2-sample random
+    // SymHard NATs are never misclassified as SymPortPreserve.
     if p1.port() == local.port() && p2.port() != p1.port() {
-        match p3.map(|x| signed_port_diff(p2.port(), x.port())) {
+        let post_diff = p3
+            .or(s2_mapped)
+            .map(|x| signed_port_diff(p2.port(), x.port()));
+        match post_diff {
             Some(d) if (1..=64).contains(&d) || (-64..=-1).contains(&d) => {
-                return (NatKind::SymPortPreserve, d as i16, hint);
+                let shifted_hint = infer_port_pool(&observed[1..]);
+                return (NatKind::SymPortPreserve, d as i16, shifted_hint);
             }
             Some(_) => {
-                return (NatKind::SymHard, 0, hint);
+                if all_samples.len() <= 3 {
+                    return (NatKind::SymHard, 0, hint);
+                }
             }
-            None => {
-                return (NatKind::SymPortPreserve, 1, hint);
-            }
+            None => {}
         }
     }
 
@@ -1020,13 +1190,23 @@ fn classify_v4_nat_with_distinct_ips(
             if (1..=64).contains(&d) || (-64..=-1).contains(&d) {
                 return (NatKind::SymPortPreserve, d as i16, hint);
             }
-            if let Some(ds) = dsock.filter(|&ds| (1..=64).contains(&ds) || (-64..=-1).contains(&ds)) {
+            if let Some(ds) = dsock.filter(|&ds| (1..=64).contains(&ds) || (-64..=-1).contains(&ds))
+            {
                 return (NatKind::SymPortPreserve, ds as i16, hint);
             }
         }
     }
 
-    // Relaxed sequential step detection (1..=64) to tolerate busy campus NAT background traffic.
+    // Feed ALL observed STUN samples (5-6 samples) + s2_mapped into the unified sequential
+    // clusterer before falling back to 3-sample heuristics, and infer PortPoolHint strictly
+    // from the primary sequential cluster so secondary pools cannot degrade it to Full.
+    if let Some(primary) = extract_sequential_clusters(&all_samples).into_iter().next() {
+        let cluster_hint = infer_port_pool(&primary.members);
+        return (primary.kind, primary.delta, cluster_hint);
+    }
+
+    // Fallback for noisy single-pool sequential NAT where one step jumped into 65..=128
+    // under busy campus background traffic (still respecting 2+2 tie safety).
     if (1..=64).contains(&d12) && d23.is_none_or(|d| (1..=128).contains(&d)) {
         let est = robust_pos_delta(&[
             Some(d12),
@@ -1067,24 +1247,28 @@ fn classify_v4_nat_with_distinct_ips(
         }
     }
 
-    if let Some((cluster_kind, cluster_delta, _)) = dominant_sequential_cluster(&all_samples) {
-        return (cluster_kind, cluster_delta, hint);
-    }
-
     (NatKind::SymHard, 0, hint)
 }
 
-/// Detects a sequential symmetric NAT worker pool even when an enterprise/CGNAT
-/// router interleaves multiple independent port-allocation pools or occasional
-/// outlier ports on the same public IP (e.g. Pool A decrementing around 225xx
-/// and Pool B incrementing around 368xx).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SequentialCluster {
+    kind: NatKind,
+    delta: i16,
+    members: Vec<SocketAddr>,
+    anchor: SocketAddr,
+    last_idx: usize,
+}
+
+/// Detects all sequential symmetric NAT worker pools across ALL chronological samples
+/// (`observed` + `s2_mapped`), returning valid clusters ranked by `(sample_count, last_idx)`
+/// descending.
 ///
-/// Partitions chronological samples into proximity clusters (`|a - b| <= 128`)
-/// and picks the strongest valid sequential cluster (largest sample count,
-/// tie-breaking by most recent sample).
-fn dominant_sequential_cluster(samples: &[SocketAddr]) -> Option<(NatKind, i16, Vec<SocketAddr>)> {
+/// Partitions chronological samples into proximity clusters (`|signed_port_diff(a, b)| <= 128`).
+/// When total samples <= 4 and split into a 2+2 tie, tightens the 2-point step threshold
+/// to `<= 16` to avoid SymHard false positives.
+fn extract_sequential_clusters(samples: &[SocketAddr]) -> Vec<SequentialCluster> {
     if samples.len() < 2 {
-        return None;
+        return Vec::new();
     }
     // Each cluster stores (chronological samples, last sample index in `samples`).
     let mut clusters: Vec<(Vec<SocketAddr>, usize)> = Vec::new();
@@ -1107,7 +1291,11 @@ fn dominant_sequential_cluster(samples: &[SocketAddr]) -> Option<(NatKind, i16, 
         }
     }
 
-    let mut best: Option<(usize, usize, NatKind, i16, Vec<SocketAddr>)> = None;
+    let is_small_two_two_tie = samples.len() <= 4
+        && clusters.iter().filter(|(m, _)| m.len() == 2).count() >= 2;
+    let max_step: i32 = if is_small_two_two_tie { 16 } else { 64 };
+
+    let mut valid: Vec<SequentialCluster> = Vec::new();
     for (members, last_idx) in clusters {
         if members.len() < 2 {
             continue;
@@ -1120,10 +1308,10 @@ fn dominant_sequential_cluster(samples: &[SocketAddr]) -> Option<(NatKind, i16, 
         if diffs.is_empty() {
             continue;
         }
-        let classified = if diffs.iter().all(|&d| (1..=64).contains(&d)) {
+        let classified = if diffs.iter().all(|&d| (1..=max_step).contains(&d)) {
             let opt: Vec<Option<i32>> = diffs.iter().copied().map(Some).collect();
             Some((NatKind::SymEasyInc, robust_pos_delta(&opt)))
-        } else if diffs.iter().all(|&d| (-64..=-1).contains(&d)) {
+        } else if diffs.iter().all(|&d| (-max_step..=-1).contains(&d)) {
             let opt: Vec<Option<i32>> = diffs.iter().copied().map(Some).collect();
             Some((NatKind::SymEasyDec, robust_neg_delta(&opt)))
         } else {
@@ -1132,15 +1320,24 @@ fn dominant_sequential_cluster(samples: &[SocketAddr]) -> Option<(NatKind, i16, 
         let Some((kind, delta)) = classified else {
             continue;
         };
-        let score = (members.len(), last_idx);
-        if best
-            .as_ref()
-            .is_none_or(|(b_len, b_last, ..)| score > (*b_len, *b_last))
-        {
-            best = Some((members.len(), last_idx, kind, delta, members));
+        let anchor = if kind == NatKind::SymEasyInc {
+            wrap_aware_max_port(&members)
+        } else {
+            wrap_aware_min_port(&members)
         }
+        .unwrap_or(members[members.len() - 1]);
+        valid.push(SequentialCluster {
+            kind,
+            delta,
+            members,
+            anchor,
+            last_idx,
+        });
     }
-    best.map(|(_, _, kind, delta, members)| (kind, delta, members))
+    valid.sort_by(|a, b| {
+        (b.members.len(), b.last_idx).cmp(&(a.members.len(), a.last_idx))
+    });
+    valid
 }
 
 fn robust_pos_delta(samples: &[Option<i32>]) -> i16 {
@@ -1167,8 +1364,35 @@ fn robust_neg_delta(samples: &[Option<i32>]) -> i16 {
         .clamp(-64, -1) as i16
 }
 
+/// Computes the signed port delta from `a` to `b`, accounting for ephemeral port
+/// wrap-around across 65535 <-> standard pool bases (49152, 32768, 1024).
 fn signed_port_diff(a: u16, b: u16) -> i32 {
-    b as i32 - a as i32
+    let raw = b as i32 - a as i32;
+    if raw.abs() <= 128 {
+        return raw;
+    }
+    const WRAP_BASES: [i32; 3] = [49152, 32768, 1024];
+    if a >= 65400 {
+        for base in WRAP_BASES {
+            if b as i32 >= base && (b as i32 - base) <= 128 {
+                let wrapped = (65536 - a as i32) + (b as i32 - base);
+                if (1..=128).contains(&wrapped) {
+                    return wrapped;
+                }
+            }
+        }
+    }
+    if b >= 65400 {
+        for base in WRAP_BASES {
+            if a as i32 >= base && (a as i32 - base) <= 128 {
+                let wrapped = -((a as i32 - base) + (65536 - b as i32));
+                if (-128..=-1).contains(&wrapped) {
+                    return wrapped;
+                }
+            }
+        }
+    }
+    raw
 }
 
 fn infer_port_pool(samples: &[SocketAddr]) -> PortPoolHint {
@@ -1239,6 +1463,7 @@ fn bind_v4_prefer_remembered(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stun::probe_stun_batch;
     use crate::transport::OsSocketFactory;
 
     #[tokio::test]
@@ -1571,6 +1796,7 @@ mod tests {
                 upnp_mapped: false,
                 v4_anchor: None,
                 v4_egress: Vec::new(),
+                v4_secondary_pools: Vec::new(),
             },
             v4_sock: None,
             v4_iface: None,
@@ -1602,6 +1828,7 @@ mod tests {
                 upnp_mapped: false,
                 v4_anchor: None,
                 v4_egress: Vec::new(),
+                v4_secondary_pools: Vec::new(),
             },
             v4_sock: None,
             v4_iface: None,
@@ -1662,6 +1889,7 @@ mod tests {
                         samples: 1,
                     },
                 ],
+                v4_secondary_pools: Vec::new(),
             },
             v4_sock: None,
             v4_iface: None,
@@ -1744,6 +1972,7 @@ mod tests {
                     anchor: SocketAddr::new(ip1, 40001),
                     samples: 1,
                 }],
+                v4_secondary_pools: Vec::new(),
             },
             v4_sock: None,
             v4_iface: None,
@@ -1831,5 +2060,234 @@ mod tests {
         let (kind4, delta4, _) = classify_v4_nat(local, &obs4, s2_4, None);
         assert_eq!(kind4, NatKind::SymHard);
         assert_eq!(delta4, 0);
+    }
+
+    #[test]
+    fn six_sample_dual_pool_clustering_and_primary_pool_port_hint() {
+        let local: SocketAddr = "172.16.5.4:51000".parse().unwrap();
+        let pub_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20));
+
+        // 5 observed + s2 = 6 samples split 3+3 across High49k primary pool and low secondary pool.
+        // Primary cluster is 50100..50106 (Iana49k); secondary cluster is 18200..18198 (Full).
+        let obs = vec![
+            SocketAddr::new(pub_ip, 18200),
+            SocketAddr::new(pub_ip, 50100),
+            SocketAddr::new(pub_ip, 18199),
+            SocketAddr::new(pub_ip, 50102),
+            SocketAddr::new(pub_ip, 18198),
+        ];
+        let s2 = Some(SocketAddr::new(pub_ip, 50104));
+        let (kind, delta, hint) = classify_v4_nat(local, &obs, s2, None);
+        assert_eq!(kind, NatKind::SymEasyInc);
+        assert_eq!(delta, 2);
+        // PortPoolHint must reflect primary cluster (50100..50104 => Iana49k), NOT dragged to Full by 18200!
+        assert_eq!(hint, PortPoolHint::Iana49k);
+        let anchor = compute_v4_anchor(kind, delta, &obs, s2, None).unwrap();
+        assert_eq!(anchor.port(), 50104);
+
+        let secs = compute_secondary_pools(&obs, s2, Some(anchor));
+        assert_eq!(secs.len(), 1);
+        assert_eq!(secs[0].anchor.port(), 18198);
+        assert_eq!(secs[0].delta, -1);
+
+        // 4-sample 2+2 tie with large random steps (> 16) must NOT false-positive as SymEasy.
+        let sym_hard_tie = vec![
+            SocketAddr::new(pub_ip, 12000),
+            SocketAddr::new(pub_ip, 44000),
+            SocketAddr::new(pub_ip, 12050),
+        ];
+        let s2_tie = Some(SocketAddr::new(pub_ip, 44045));
+        let (tie_kind, _, _) = classify_v4_nat(local, &sym_hard_tie, s2_tie, None);
+        assert_eq!(tie_kind, NatKind::SymHard);
+    }
+
+    #[test]
+    fn signed_port_diff_and_anchor_handle_ephemeral_wrap_around() {
+        let local: SocketAddr = "192.168.1.10:50000".parse().unwrap();
+        let pub_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 30));
+
+        assert_eq!(signed_port_diff(65534, 49153), 3);
+        assert_eq!(signed_port_diff(65535, 32768), 1);
+        assert_eq!(signed_port_diff(65535, 1024), 1);
+        assert_eq!(signed_port_diff(49152, 65535), -1);
+        assert_eq!(signed_port_diff(32769, 65534), -3);
+
+        // Incrementing NAT wrapping 65533 -> 65535 -> 49153 -> 49155
+        let obs_inc = vec![
+            SocketAddr::new(pub_ip, 65533),
+            SocketAddr::new(pub_ip, 65535),
+            SocketAddr::new(pub_ip, 49153),
+        ];
+        let s2_inc = Some(SocketAddr::new(pub_ip, 49155));
+        let (kind_inc, delta_inc, hint_inc) = classify_v4_nat(local, &obs_inc, s2_inc, None);
+        assert_eq!(kind_inc, NatKind::SymEasyInc);
+        assert_eq!(delta_inc, 2);
+        assert_eq!(hint_inc, PortPoolHint::Iana49k);
+        let anchor_inc = compute_v4_anchor(kind_inc, delta_inc, &obs_inc, s2_inc, None).unwrap();
+        assert_eq!(anchor_inc.port(), 49155);
+
+        // Decrementing NAT wrapping 32770 -> 32768 -> 65534 -> 65532
+        let obs_dec = vec![
+            SocketAddr::new(pub_ip, 32770),
+            SocketAddr::new(pub_ip, 32768),
+            SocketAddr::new(pub_ip, 65534),
+        ];
+        let s2_dec = Some(SocketAddr::new(pub_ip, 65532));
+        let (kind_dec, delta_dec, hint_dec) = classify_v4_nat(local, &obs_dec, s2_dec, None);
+        assert_eq!(kind_dec, NatKind::SymEasyDec);
+        assert_eq!(delta_dec, -2);
+        assert_eq!(hint_dec, PortPoolHint::High32k);
+        let anchor_dec = compute_v4_anchor(kind_dec, delta_dec, &obs_dec, s2_dec, None).unwrap();
+        assert_eq!(anchor_dec.port(), 65532);
+    }
+
+    #[test]
+    fn two_sample_port_preserve_requires_p3_or_s2_verification() {
+        let local: SocketAddr = "192.168.1.10:50000".parse().unwrap();
+        let pub_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 40));
+        let obs = vec![
+            SocketAddr::new(pub_ip, 50000),
+            SocketAddr::new(pub_ip, 23456),
+        ];
+
+        // Without p3 or s2_mapped, 2 samples must NOT false-positive as SymPortPreserve.
+        let (kind_no_s2, _, _) = classify_v4_nat(local, &obs, None, None);
+        assert_eq!(kind_no_s2, NatKind::SymHard);
+
+        // With proximate s2_mapped, SymPortPreserve is verified.
+        let (kind_with_s2, delta_with_s2, _) =
+            classify_v4_nat(local, &obs, Some(SocketAddr::new(pub_ip, 23458)), None);
+        assert_eq!(kind_with_s2, NatKind::SymPortPreserve);
+        assert_eq!(delta_with_s2, 2);
+    }
+
+    #[test]
+    fn incremental_first_transition_to_multiwan_backfills_primary_egress_ip1() {
+        let local: SocketAddr = "192.168.1.10:50000".parse().unwrap();
+        let ip1: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.2".parse().unwrap();
+        let stun_a: IpAddr = "192.0.2.10".parse().unwrap();
+        let stun_b: IpAddr = "192.0.2.20".parse().unwrap();
+
+        let mut probe = ProbeResult {
+            profile: NatProfile {
+                v4_kind: NatKind::Unknown,
+                v4_delta: 0,
+                v4_port_hint: PortPoolHint::Full,
+                v6_reachable: false,
+                upnp_mapped: false,
+                v4_anchor: Some(SocketAddr::new(ip1, 40001)),
+                v4_egress: Vec::new(),
+                v4_secondary_pools: Vec::new(),
+            },
+            v4_sock: None,
+            v4_iface: None,
+            v4_local: Some(local),
+            v4_srflx: vec![SocketAddr::new(ip1, 40001)],
+            v4_upnp: None,
+            pending_upnp: None,
+            v6_sock: None,
+            v6_iface: None,
+            v6_local: None,
+            v6_srflx: None,
+            lan_v4: vec![local],
+            extra_v4_socks: Vec::new(),
+            primary_stun_v4: Some(SocketAddr::new(stun_a, 3478)),
+            v4_samples: 1,
+            v4_s2_mapped: None,
+            v4_egress_stun_ips: HashMap::from([(ip1, HashSet::from([stun_a]))]),
+        };
+
+        probe.reclassify_with_extra_sample_from(
+            SocketAddr::new(ip2, 41002),
+            Some(stun_b),
+            true,
+        );
+        assert_eq!(probe.profile.v4_kind, NatKind::MultiWan);
+        assert_eq!(probe.profile.v4_egress.len(), 2);
+        let e1 = probe.profile.v4_egress.iter().find(|e| e.ip == ip1).expect("IP_1 must be backfilled");
+        let e2 = probe.profile.v4_egress.iter().find(|e| e.ip == ip2).expect("IP_2 must be present");
+        assert_eq!(e1.samples, 1);
+        assert_eq!(e1.anchor, SocketAddr::new(ip1, 40001));
+        assert_eq!(e2.samples, 1);
+        assert_eq!(e2.anchor, SocketAddr::new(ip2, 41002));
+    }
+
+    #[tokio::test]
+    async fn probe_stun_batch_ordered_sorts_by_actual_send_sequence_on_retry() {
+        use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+
+        struct RetryOrderSock {
+            target0: SocketAddr,
+            target0_attempts: AtomicUsize,
+            next_port: AtomicU16,
+            pending: tokio::sync::Mutex<Vec<(Vec<u8>, SocketAddr)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl UdpSocketLike for RetryOrderSock {
+            async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+                if buf.len() < 20 {
+                    return Ok(buf.len());
+                }
+                // Drop target0 on attempt 0 so target1 allocates port 40000 first,
+                // then target0 succeeds on attempt 1 retry with port 40001.
+                if target == self.target0 && self.target0_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Ok(buf.len());
+                }
+                let port = self.next_port.fetch_add(1, Ordering::SeqCst);
+                let mut resp = [0u8; 32];
+                resp[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
+                resp[2..4].copy_from_slice(&12u16.to_be_bytes());
+                resp[4..8].copy_from_slice(&crate::stun::STUN_MAGIC_COOKIE);
+                resp[8..20].copy_from_slice(&buf[8..20]);
+                resp[20..22].copy_from_slice(&0x0020u16.to_be_bytes());
+                resp[22..24].copy_from_slice(&8u16.to_be_bytes());
+                resp[25] = 0x01;
+                let xport = port ^ 0x2112;
+                resp[26..28].copy_from_slice(&xport.to_be_bytes());
+                let ip = Ipv4Addr::new(198, 51, 100, 99).octets();
+                for i in 0..4 {
+                    resp[28 + i] = ip[i] ^ crate::stun::STUN_MAGIC_COOKIE[i];
+                }
+                self.pending.lock().await.push((resp.to_vec(), target));
+                Ok(buf.len())
+            }
+
+            async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+                loop {
+                    if let Some((pkt, src)) = self.pending.lock().await.pop() {
+                        let n = pkt.len().min(buf.len());
+                        buf[..n].copy_from_slice(&pkt[..n]);
+                        return Ok((n, src));
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+
+            fn local_addr(&self) -> std::io::Result<SocketAddr> {
+                Ok("192.168.1.5:40000".parse().unwrap())
+            }
+
+            fn set_ttl_v4(&self, _ttl: u32) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let t0: SocketAddr = "198.51.100.1:3478".parse().unwrap();
+        let t1: SocketAddr = "203.0.113.2:3478".parse().unwrap();
+        let sock = RetryOrderSock {
+            target0: t0,
+            target0_attempts: AtomicUsize::new(0),
+            next_port: AtomicU16::new(40000),
+            pending: tokio::sync::Mutex::new(Vec::new()),
+        };
+        let entries = probe_stun_batch_ordered(&sock, &[t0, t1], &[30, 60]).await;
+        assert_eq!(entries.len(), 2);
+        // target1 succeeded on attempt 0 (port 40000), target0 on attempt 1 (port 40001).
+        // Ordered output must place 40000 BEFORE 40001 (no false inversion).
+        assert_eq!(entries[0].mapped.port(), 40000);
+        assert_eq!(entries[1].mapped.port(), 40001);
+        assert!(entries[0].send_seq < entries[1].send_seq);
     }
 }

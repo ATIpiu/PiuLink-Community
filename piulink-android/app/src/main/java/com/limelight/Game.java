@@ -2354,6 +2354,12 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     synchronized void sendOwnedKey(int device, int source, int target, short wire, boolean down, byte flags, KeyEvent event) {
+        if (device != BOTTOM_KEYS) {
+            flushPendingTouchChordRelease();
+        }
+        if (device != RAIL_KEYS && shortcutRailController != null) {
+            shortcutRailController.flushPendingRightDockChordRelease();
+        }
         byte mod = com.limelight.piulink.KeyboardCustomization.modifier(target);
         boolean send = down ? keyOwners.press(device, source, wire, mod) : keyOwners.release(device, source, wire);
         if (send) sendTrackedKeyboardInput(wire, down ? KeyboardPacket.KEY_DOWN : KeyboardPacket.KEY_UP,
@@ -2720,6 +2726,10 @@ PerformanceOverlayView performanceOverlayView;
             // The host handles normal repeats itself, but Alt+Tab is special: repeating Tab
             // while Alt remains down is what advances the Windows task switcher.
             if (event.getRepeatCount() > 0) {
+                flushPendingTouchChordRelease();
+                if (shortcutRailController != null) {
+                    shortcutRailController.flushPendingRightDockChordRelease();
+                }
                 byte modifiers = getModifierState(event);
                 if (target == KeyEvent.KEYCODE_TAB &&
                         (modifiers & KeyboardPacket.MODIFIER_ALT) != 0 &&
@@ -2830,7 +2840,7 @@ PerformanceOverlayView performanceOverlayView;
             return false;
         }
 
-        conn.sendUtf8Text(event.getCharacters());
+        handleTextInput(event.getCharacters());
         return true;
     }
 
@@ -2838,6 +2848,7 @@ PerformanceOverlayView performanceOverlayView;
     public void handleTextInput(CharSequence text) {
         if (!canSendRemoteText() || text == null) return;
         String s = text.toString();
+        if (s.isEmpty()) return;
         if (bottomStickyModifiers != 0 && s.length() == 1) {
             int mapped = mapAsciiCharToKeyCode(s.charAt(0));
             if (mapped != KeyEvent.KEYCODE_UNKNOWN) {
@@ -2848,6 +2859,9 @@ PerformanceOverlayView performanceOverlayView;
             }
         }
         conn.sendUtf8Text(s);
+        if (bottomStickyModifiers != 0) {
+            clearBottomStickyModifiers();
+        }
     }
 
     private static int mapAsciiCharToKeyCode(char ch) {
@@ -3529,7 +3543,7 @@ PerformanceOverlayView performanceOverlayView;
     private byte pendingTouchChordModifiers;
     private long touchChordSeq;
 
-    private void cancelPendingTouchChordRelease() {
+    private synchronized void cancelPendingTouchChordRelease() {
         if (pendingTouchChordRelease != null && streamView != null) {
             streamView.removeCallbacks(pendingTouchChordRelease);
         }
@@ -3538,7 +3552,7 @@ PerformanceOverlayView performanceOverlayView;
         pendingTouchChordModifiers = 0;
     }
 
-    private void flushPendingTouchChordRelease() {
+    private synchronized void flushPendingTouchChordRelease() {
         if (pendingTouchChordKeyCode == KeyEvent.KEYCODE_UNKNOWN) return;
         int prevKey = pendingTouchChordKeyCode;
         byte prevMods = pendingTouchChordModifiers;

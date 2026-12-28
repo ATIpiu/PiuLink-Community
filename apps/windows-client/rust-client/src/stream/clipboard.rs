@@ -12,7 +12,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, TrySendError},
-        Arc, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -42,6 +42,15 @@ fn is_can_include_in_clipboard_history_denied(payload: &[u8]) -> bool {
     } else {
         false
     }
+}
+
+fn evaluate_history_privacy_marker(clipboard_opened: bool, payload: Option<&[u8]>) -> bool {
+    if !clipboard_opened {
+        // Fail-closed: if CanIncludeInClipboardHistory is present and OpenClipboard fails,
+        // treat the clipboard as busy/private so we never leak potentially sensitive text.
+        return true;
+    }
+    payload.is_some_and(is_can_include_in_clipboard_history_denied)
 }
 
 fn should_gate_clipboard_sync(privacy_filter: bool, privacy_marked: bool) -> bool {
@@ -112,24 +121,24 @@ fn system_clipboard_privacy_marked() -> bool {
             opened = OpenClipboard(std::ptr::null_mut()) != 0;
         }
         if !opened {
-            return false;
+            return evaluate_history_privacy_marker(false, None);
         }
         let _close_guard = ClipboardCloseGuard;
         let handle = GetClipboardData(history_id);
         if handle.is_null() {
-            return false;
+            return evaluate_history_privacy_marker(true, None);
         }
         let byte_size = GlobalSize(handle);
         if byte_size == 0 {
-            return false;
+            return evaluate_history_privacy_marker(true, None);
         }
         let ptr = GlobalLock(handle) as *const u8;
         if ptr.is_null() {
-            return false;
+            return evaluate_history_privacy_marker(true, None);
         }
         let _unlock_guard = GlobalUnlockGuard(handle);
         let slice = std::slice::from_raw_parts(ptr, byte_size.min(16));
-        is_can_include_in_clipboard_history_denied(slice)
+        evaluate_history_privacy_marker(true, Some(slice))
     }
 }
 
@@ -169,11 +178,47 @@ impl Drop for Snapshot {
     }
 }
 
+const VIRTUAL_CLIPBOARD_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn join_thread_bounded(
+    handle: JoinHandle<()>,
+    done: &Arc<(Mutex<bool>, Condvar)>,
+    timeout: Duration,
+) -> bool {
+    let (lock, cvar) = &**done;
+    let deadline = Instant::now() + timeout;
+    let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*finished {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let (guard, wait_res) = cvar
+            .wait_timeout(finished, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        finished = guard;
+        if wait_res.timed_out() {
+            break;
+        }
+    }
+    let is_done = *finished;
+    drop(finished);
+    if is_done {
+        let _ = handle.join();
+        true
+    } else {
+        // Detach the handle instead of blocking the clipboard sync thread indefinitely.
+        drop(handle);
+        false
+    }
+}
+
 /// Owns an active Windows OLE virtual file clipboard session on a dedicated STA thread
 /// that continuously pumps Win32/COM messages (`PeekMessageW` + `DispatchMessageW`) so
 /// cross-process `OleGetClipboard` / `IDataObject::GetData` calls from Explorer never deadlock.
 struct VirtualClipboardPump {
     stop: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -185,10 +230,21 @@ impl VirtualClipboardPump {
     ) -> Result<(Self, Option<u32>), String> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_bg = Arc::clone(&done);
         let (tx, rx) = mpsc::channel::<Result<Option<u32>, String>>();
         let handle = thread::Builder::new()
             .name("piulink-ole-clip-sta".to_string())
             .spawn(move || {
+                struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for DoneSignal {
+                    fn drop(&mut self) {
+                        let (lock, cvar) = &*self.0;
+                        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        cvar.notify_all();
+                    }
+                }
+                let _done_signal = DoneSignal(done_bg);
                 match place_remote_clipboard_files(true, host, port, &files) {
                     Ok(mut session) => {
                         let seq = system_clipboard_sequence_number().map(|s| s as u32);
@@ -206,18 +262,23 @@ impl VirtualClipboardPump {
             Ok(Ok(seq)) => Ok((
                 Self {
                     stop,
+                    done,
                     thread: Some(handle),
                 },
                 seq,
             )),
             Ok(Err(err)) => {
                 stop.store(true, Ordering::Release);
-                let _ = handle.join();
+                if !join_thread_bounded(handle, &done, VIRTUAL_CLIPBOARD_JOIN_TIMEOUT) {
+                    eprintln!("[piulink-client] WARN: OLE clipboard STA thread did not exit after error; detached");
+                }
                 Err(err)
             }
             Err(_) => {
                 stop.store(true, Ordering::Release);
-                let _ = handle.join();
+                if !join_thread_bounded(handle, &done, Duration::from_millis(200)) {
+                    eprintln!("[piulink-client] WARN: OLE clipboard STA thread timed out during placement; detached");
+                }
                 Err("OLE clipboard STA thread timed out during placement".to_string())
             }
         }
@@ -228,7 +289,9 @@ impl Drop for VirtualClipboardPump {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            if !join_thread_bounded(handle, &self.done, VIRTUAL_CLIPBOARD_JOIN_TIMEOUT) {
+                eprintln!("[piulink-client] WARN: OLE clipboard STA thread did not exit on drop within {:?}; detached", VIRTUAL_CLIPBOARD_JOIN_TIMEOUT);
+            }
         }
     }
 }
@@ -455,7 +518,7 @@ fn poll(
                     eprintln!(
                         "[piulink-client] WARN: remote virtual file clipboard placement failed: {err}"
                     );
-                    Ok(None)
+                    Err(())
                 }
             }
         },
@@ -505,8 +568,17 @@ fn apply_snapshot_with_files(
             .as_deref()
             .filter(|files| virtual_file_drag && !files.is_empty());
         if let Some(files) = remote_files {
-            if let Some(seq) = apply_remote_files(files)? {
-                cursor.local = Some(seq);
+            match apply_remote_files(files) {
+                Ok(seq) => {
+                    if let Some(seq) = seq {
+                        cursor.local = Some(seq);
+                    }
+                }
+                Err(()) => {
+                    // Virtual file mounting failed: do NOT advance cursor.remote so the next
+                    // poll automatically retries mounting the remote files.
+                    return Ok(true);
+                }
             }
         } else if let Some(text) = &received.text {
             let (Some(sequence), applied) = apply_remote(text, cursor.local)? else {
@@ -782,5 +854,117 @@ mod tests {
         assert_eq!(seen_text.as_deref(), Some("fallback-text"));
         assert_eq!(cursor_disabled.local, Some(22));
         assert_eq!(cursor_disabled.remote, Some(10));
+    }
+
+    #[test]
+    fn open_clipboard_failure_during_privacy_check_fails_closed() {
+        assert!(
+            evaluate_history_privacy_marker(false, None),
+            "OpenClipboard failure must fail-closed (treat as private/busy)"
+        );
+        assert!(evaluate_history_privacy_marker(
+            true,
+            Some(&0u32.to_le_bytes())
+        ));
+        assert!(!evaluate_history_privacy_marker(
+            true,
+            Some(&1u32.to_le_bytes())
+        ));
+        assert!(!evaluate_history_privacy_marker(true, None));
+    }
+
+    #[test]
+    fn virtual_clipboard_pump_join_is_bounded_and_detaches_on_timeout() {
+        // 1. Cooperative thread joins promptly.
+        let done_ok = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_ok_bg = Arc::clone(&done_ok);
+        let h_ok = thread::spawn(move || {
+            let (lock, cvar) = &*done_ok_bg;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        });
+        assert!(join_thread_bounded(
+            h_ok,
+            &done_ok,
+            Duration::from_millis(500)
+        ));
+
+        // 2. Hung thread returns false within bounded timeout instead of deadlocking.
+        let done_hung = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_bg = Arc::clone(&release);
+        let h_hung = thread::spawn(move || {
+            let (lock, cvar) = &*release_bg;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                g = cvar.wait(g).unwrap();
+            }
+        });
+        let start = Instant::now();
+        let joined = join_thread_bounded(h_hung, &done_hung, Duration::from_millis(60));
+        let elapsed = start.elapsed();
+        assert!(!joined, "hung thread must detach after timeout");
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "bounded join took too long: {elapsed:?}"
+        );
+        // Cleanly wake the detached test thread.
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    #[test]
+    fn remote_file_mount_failure_does_not_advance_remote_cursor_and_retries() {
+        let payload = br#"{
+            "sequence": 9,
+            "text": null,
+            "files": [
+                {
+                    "path": "C:\\Users\\host\\Desktop\\retry.zip",
+                    "name": "retry.zip",
+                    "size": 1024,
+                    "modifiedUnixSecs": 1700000000
+                }
+            ],
+            "applied": false
+        }"#;
+        let snapshot: Snapshot = display::parse(payload).expect("parse snapshot");
+        let mut cursor = Cursor {
+            local: Some(20),
+            remote: Some(8),
+        };
+
+        // First attempt fails to mount virtual files -> cursor.remote must remain 8.
+        assert_eq!(
+            apply_snapshot_with_files(
+                &mut cursor,
+                None,
+                false,
+                true,
+                &snapshot,
+                |_, _| panic!("must not call text apply"),
+                |_| Err(()),
+            ),
+            Ok(true)
+        );
+        assert_eq!(cursor.remote, Some(8));
+        assert_eq!(cursor.local, Some(20));
+
+        // Next poll retries because cursor.remote (8) != snapshot.sequence (9), and succeeds.
+        assert_eq!(
+            apply_snapshot_with_files(
+                &mut cursor,
+                None,
+                false,
+                true,
+                &snapshot,
+                |_, _| panic!("must not call text apply"),
+                |_| Ok(Some(25)),
+            ),
+            Ok(true)
+        );
+        assert_eq!(cursor.remote, Some(9));
+        assert_eq!(cursor.local, Some(25));
     }
 }

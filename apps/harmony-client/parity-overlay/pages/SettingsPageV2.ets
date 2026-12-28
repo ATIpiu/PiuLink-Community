@@ -316,6 +316,7 @@ struct SettingsPageV2 {
   
   // 备份
   @State autoBackupEnabled: boolean = false;
+  @State autoBackupLoadFailed: boolean = false;
   
   // UI 设置
   @StorageLink('smallIconMode') smallIconMode: boolean = false;
@@ -796,12 +797,7 @@ struct SettingsPageV2 {
       }
       
       // 备份
-      try {
-        this.autoBackupEnabled = await SettingsBackupService.isAutoBackupEnabled();
-      } catch (err) {
-        Logger.warn('SettingsPageV2', `读取自动备份状态失败: ${err}`);
-        this.autoBackupEnabled = false;
-      }
+      await this.refreshAutoBackupStatus();
       return true;
     } catch (error) {
       Logger.error('SettingsPageV2', 'Failed to load settings:', error);
@@ -829,6 +825,18 @@ struct SettingsPageV2 {
       case 'show_menu': return '显示游戏菜单';
       case 'none': return '无动作';
       default: return '发送 Guide 键';
+    }
+  }
+
+  private async refreshAutoBackupStatus(): Promise<boolean> {
+    try {
+      this.autoBackupEnabled = await SettingsBackupService.isAutoBackupEnabled();
+      this.autoBackupLoadFailed = false;
+      return true;
+    } catch (err) {
+      Logger.warn('SettingsPageV2', `读取自动备份状态失败: ${err}`);
+      this.autoBackupLoadFailed = true;
+      return false;
     }
   }
 
@@ -2870,10 +2878,19 @@ struct SettingsPageV2 {
             items: [
               {
                 title: '自动备份',
-                subtitle: this.autoBackupEnabled ? '已开启，设置变更时自动保存' : '开启后每次修改设置自动备份到文件',
-                type: 'toggle',
+                subtitle: this.autoBackupLoadFailed
+                  ? '状态未知 / 读取失败（点击重试）'
+                  : (this.autoBackupEnabled ? '已开启，设置变更时自动保存' : '开启后每次修改设置自动备份到文件'),
+                type: this.autoBackupLoadFailed ? 'action' : 'toggle',
                 value: this.autoBackupEnabled,
                 action: async () => {
+                  if (this.autoBackupLoadFailed) {
+                    const loaded = await this.refreshAutoBackupStatus();
+                    if (!loaded) {
+                      this.showToast('读取自动备份状态失败，请稍后重试');
+                    }
+                    return;
+                  }
                   if (!this.autoBackupEnabled) {
                     const ok = await SettingsBackupService.enableAutoBackup();
                     this.autoBackupEnabled = ok;

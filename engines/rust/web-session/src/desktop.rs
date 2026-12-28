@@ -538,20 +538,45 @@ impl InputSink for DesktopInput {
                 }
             }
             "text" => {
-                let units: Vec<u16> = v.text.encode_utf16().collect();
-                if units.len() > 256 {
+                let Some(units) = sanitize_text_input_utf16(&v.text) else {
                     return;
-                }
+                };
                 for u in units {
-                    if u >= 32 {
-                        send_key(0, u, 4);
-                        send_key(0, u, 6);
+                    match u {
+                        0x0A => {
+                            physical_key(13, false);
+                            physical_key(13, true);
+                        }
+                        0x09 => {
+                            physical_key(9, false);
+                            physical_key(9, true);
+                        }
+                        _ => {
+                            send_key(0, u, 4);
+                            send_key(0, u, 6);
+                        }
                     }
                 }
             }
             _ => {}
         }
     }
+}
+
+/// Normalizes `\r\n` -> `\n`, enforces the 256 UTF-16 code-unit cap, preserves `\n` (0x0A)
+/// and `\t` (0x09), and rejects other control characters (`< 32` and `0x7F`).
+fn sanitize_text_input_utf16(text: &str) -> Option<Vec<u16>> {
+    let normalized = text.replace("\r\n", "\n");
+    let units: Vec<u16> = normalized.encode_utf16().collect();
+    if units.len() > 256 {
+        return None;
+    }
+    Some(
+        units
+            .into_iter()
+            .filter(|&u| u == 0x09 || u == 0x0A || (u >= 32 && u != 0x7f))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -593,5 +618,21 @@ mod tests {
             "DesktopInput drop blocked for {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn text_input_preserves_newlines_and_tabs_and_filters_other_controls() {
+        let input = "line1\r\n\tline2\n\x00\x07\x1b\x7f中文";
+        let units = sanitize_text_input_utf16(input).expect("within limit");
+        let decoded = String::from_utf16(&units).expect("valid utf-16");
+        assert_eq!(decoded, "line1\n\tline2\n中文");
+
+        // Standalone CR is stripped while CRLF becomes LF.
+        let cr_only = sanitize_text_input_utf16("a\rb\r\nc").unwrap();
+        assert_eq!(String::from_utf16(&cr_only).unwrap(), "ab\nc");
+
+        // Over 256 UTF-16 units is rejected.
+        let too_long = "a".repeat(257);
+        assert!(sanitize_text_input_utf16(&too_long).is_none());
     }
 }

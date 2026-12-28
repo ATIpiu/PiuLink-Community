@@ -1,12 +1,15 @@
-use super::discovery::{extract_host_from_target, format_host_port, is_self_host_address};
+use super::discovery::{
+    extract_host_from_target, format_host_port, is_self_host_address, parse_serverinfo_xml,
+};
 use super::host_ipc::append_disk_log;
 use super::paths::{app_support_dir, file_inbox_dir};
 use super::MacRuntime;
 use crate::client_companion::{
-    self, active_p2p_host_pin, call_companion_session_display, companion_transfer_download,
-    companion_transfer_list, companion_transfer_roots, companion_transfer_upload,
-    fetch_applist_via_stream_pinned, fetch_companion_displays, query_companion_display_tabs,
-    request_companion_lease, switch_companion_display_and_build_tabs, sync_companion_clipboard,
+    self, active_p2p_companion_port, active_p2p_host_pin, call_companion_session_display,
+    companion_transfer_download, companion_transfer_list, companion_transfer_roots,
+    companion_transfer_upload, fetch_applist_via_stream_pinned, fetch_companion_displays,
+    query_companion_display_tabs, request_companion_lease,
+    switch_companion_display_and_build_tabs, sync_companion_clipboard,
     sync_companion_display_tabs_with_session, CompanionDisplayItem, LiveStreamIpc,
     LiveStreamIpcSender,
 };
@@ -32,6 +35,63 @@ static NEXT_EXTERNAL_DISPLAY_SWITCH_REQ_ID: AtomicU64 = AtomicU64::new((1u64 << 
 
 fn next_external_display_switch_req_id() -> u64 {
     NEXT_EXTERNAL_DISPLAY_SWITCH_REQ_ID.fetch_add(1, Ordering::AcqRel)
+}
+
+fn parse_target_host_and_http_port(target: &str) -> (String, u16) {
+    let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(48989);
+            return (host.to_owned(), port);
+        }
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if !host.contains(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                if port > 0 {
+                    return (host.to_owned(), port);
+                }
+            }
+        }
+    }
+    (extract_host_from_target(trimmed).to_owned(), 48989)
+}
+
+fn resolve_companion_port_for_target(target: &str) -> u16 {
+    if let Some(port) = active_p2p_companion_port(target) {
+        if port > 0 {
+            return port;
+        }
+    }
+    let (host, http_port) = parse_target_host_and_http_port(target);
+    let authority = format_host_port(&host, http_port);
+    let Some(addr) = authority.to_socket_addrs().ok().and_then(|mut it| it.next()) else {
+        return 48011;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) else {
+        return 48011;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let req = format!("GET /serverinfo HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return 48011;
+    }
+    let mut buf = Vec::with_capacity(4096);
+    let _ = stream.take(16384).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    if !text.starts_with("HTTP/") {
+        return 48011;
+    }
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&text);
+    parse_serverinfo_xml(body)
+        .and_then(|info| info.companion_port)
+        .filter(|&port| port > 0)
+        .unwrap_or(48011)
 }
 
 pub struct AccessAuthOutcome {
@@ -573,6 +633,7 @@ impl MacRuntime {
         let (known_pin, host_id) = resolve_device_pin_context(device, Some(&target));
 
         let host_only = extract_host_from_target(&target).to_owned();
+        let companion_port = resolve_companion_port_for_target(&target);
         let (req_w, req_h) = stream
             .resolution
             .split_once('x')
@@ -583,7 +644,7 @@ impl MacRuntime {
         let req_disp = (!stream.display_id.is_empty()).then_some(stream.display_id.as_str());
         let lease = request_companion_lease(
             &host_only,
-            48011,
+            companion_port,
             req_disp,
             req_w,
             req_h,
@@ -667,7 +728,7 @@ impl MacRuntime {
                         thread::spawn(move || {
                             let result = switch_companion_display_and_build_tabs(
                                 &host_sw,
-                                48011,
+                                companion_port,
                                 session_id.as_deref(),
                                 disp_idx,
                                 &disp_id,
@@ -900,7 +961,7 @@ impl MacRuntime {
                     .clone();
                 if let Ok(tabs) = query_companion_display_tabs(
                     &host_init,
-                    48011,
+                    companion_port,
                     sid.as_deref(),
                     initial_pref.as_deref(),
                 ) {
@@ -918,8 +979,16 @@ impl MacRuntime {
             let cancel = Arc::new(AtomicBool::new(false));
             self.clipboard_cancel = Arc::clone(&cancel);
             let clip_host = host_only;
+            let clip_session_id = lease.clone();
+            let privacy_filter = stream.clipboard_privacy_filter;
             thread::spawn(move || {
-                sync_companion_clipboard(&clip_host, 48011, cancel);
+                sync_companion_clipboard(
+                    &clip_host,
+                    companion_port,
+                    clip_session_id.as_deref(),
+                    privacy_filter,
+                    cancel,
+                );
             });
         }
         Ok(())

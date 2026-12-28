@@ -54,8 +54,13 @@ use std::{
 #[allow(unused_imports)]
 use zeroize::Zeroizing;
 
+pub const MAX_SHARED_SESSIONS: usize = 4;
+
 struct Active {
+    session_id: String,
+    is_primary: bool,
     lease: Option<String>,
+    output: Option<String>,
     encoder: Selection,
     live: Arc<media::LiveCapture>,
     app_id: i32,
@@ -114,12 +119,22 @@ struct Registry {
 impl Registry {
     fn prune_finished_active(&mut self) -> Vec<Active> {
         let mut removed = Vec::new();
+        let mut removed_primary = false;
         let mut index = 0;
         while index < self.active.len() {
             if self.active[index].done.load(Ordering::Acquire) {
-                removed.push(self.active.swap_remove(index));
+                let item = self.active.remove(index);
+                if item.is_primary {
+                    removed_primary = true;
+                }
+                removed.push(item);
             } else {
                 index += 1;
+            }
+        }
+        if removed_primary && !self.active.iter().any(|s| s.is_primary) {
+            if let Some(first) = self.active.first_mut() {
+                first.is_primary = true;
             }
         }
         removed

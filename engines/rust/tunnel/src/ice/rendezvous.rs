@@ -720,6 +720,7 @@ async fn exchange(
     tokio::task::spawn_blocking(move || {
         let client: ureq::Agent = ureq::Agent::config_builder()
             .max_redirects(0)
+            .proxy(None)
             .timeout_global(Some(Duration::from_secs(5)))
             .build()
             .into();

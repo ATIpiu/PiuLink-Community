@@ -489,12 +489,81 @@ pub(super) fn handle_displays_microphone_route<S: TerminalHttpStream>(
         write_json_response(reader.into_inner(), 200, &ctx.microphone_capability_json())
 }
 
+fn parse_host_conf_allow_clipboard(content: &str) -> Option<bool> {
+    let mut last_valid = None;
+    for raw in content.lines() {
+        let line = raw.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("allow_clipboard") {
+            let v = val.trim().to_ascii_lowercase();
+            match v.as_str() {
+                "true" | "1" | "yes" | "on" => last_valid = Some(true),
+                "false" | "0" | "no" | "off" => last_valid = Some(false),
+                _ => {}
+            }
+        }
+    }
+    last_valid
+}
+
+fn is_host_clipboard_allowed(ctx: &CompanionContext) -> bool {
+    if let Some(dir) = &ctx.identity_dir {
+        let prefs_path = dir.join("host-prefs.json");
+        if let Ok(bytes) = std::fs::read(&prefs_path) {
+            let payload = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) {
+                if let Some(allowed) = val
+                    .get("allowClipboard")
+                    .or_else(|| val.get("allow_clipboard"))
+                    .and_then(|v| v.as_bool())
+                {
+                    if !allowed {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        let conf_path = dir.join("host.conf");
+        if let Ok(content) = std::fs::read_to_string(&conf_path) {
+            if let Some(false) = parse_host_conf_allow_clipboard(&content) {
+                return false;
+            }
+        }
+
+        if !ctx.allow_os_clipboard
+            && ctx.clipboard_reader.is_none()
+            && ctx.clipboard_writer.is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn handle_displays_clipboard_route<S: TerminalHttpStream>(
     ctx: &CompanionContext,
     method: &str,
     mut reader: BufReader<&mut S>,
     content_length: usize,
 ) -> std::io::Result<()> {
+        if !is_host_clipboard_allowed(ctx) {
+            return write_json_response(
+                reader.into_inner(),
+                403,
+                &serde_json::json!({
+                    "error": "clipboard_disabled",
+                    "available": false,
+                    "accepted": false,
+                    "applied": false,
+                }),
+            );
+        }
         if content_length > MAX_CLIPBOARD_BODY_BYTES {
             return write_json_response(
                 reader.into_inner(),
@@ -1721,5 +1790,101 @@ mod tests {
             true
         });
         assert_eq!(emitted, 2);
+    }
+
+    #[test]
+    fn clipboard_route_enforces_host_allow_clipboard_setting() {
+        let dir = temp_dir("allow-clipboard");
+
+        // 1. host-prefs.json allowClipboard: false -> 403 on both GET and POST.
+        std::fs::write(
+            dir.join("host-prefs.json"),
+            r#"{"allowClipboard": false}"#,
+        )
+        .unwrap();
+        let ctx_prefs_off = CompanionContext::new("AA".repeat(32))
+            .with_identity_dir(dir.clone())
+            .with_os_clipboard(true);
+
+        let mut get_stream = MockStream::new(&[]);
+        handle_displays_clipboard_route(
+            &ctx_prefs_off,
+            "GET",
+            BufReader::new(&mut get_stream),
+            0,
+        )
+        .unwrap();
+        let (st, json) = get_stream.parse_response();
+        assert_eq!(st, 403);
+        assert_eq!(json["error"], "clipboard_disabled");
+        assert_eq!(json["available"], false);
+
+        let post_body = br#"{"sessionId":"s1","sequence":1,"text":"secret"}"#;
+        let mut post_stream = MockStream::new(post_body);
+        handle_displays_clipboard_route(
+            &ctx_prefs_off,
+            "POST",
+            BufReader::new(&mut post_stream),
+            post_body.len(),
+        )
+        .unwrap();
+        let (st, json) = post_stream.parse_response();
+        assert_eq!(st, 403);
+        assert_eq!(json["error"], "clipboard_disabled");
+        assert_eq!(json["applied"], false);
+
+        // 2. host.conf allow_clipboard = false -> 403 on both GET and POST.
+        let _ = std::fs::remove_file(dir.join("host-prefs.json"));
+        std::fs::write(dir.join("host.conf"), "allow_clipboard = false\n").unwrap();
+        let ctx_conf_off = CompanionContext::new("AA".repeat(32))
+            .with_identity_dir(dir.clone())
+            .with_os_clipboard(true);
+        let mut get_stream2 = MockStream::new(&[]);
+        handle_displays_clipboard_route(
+            &ctx_conf_off,
+            "GET",
+            BufReader::new(&mut get_stream2),
+            0,
+        )
+        .unwrap();
+        let (st2, json2) = get_stream2.parse_response();
+        assert_eq!(st2, 403);
+        assert_eq!(json2["error"], "clipboard_disabled");
+
+        // 3. identity_dir set + with_os_clipboard(false) (no custom test hooks) -> 403.
+        let _ = std::fs::remove_file(dir.join("host.conf"));
+        let ctx_os_off = CompanionContext::new("AA".repeat(32))
+            .with_identity_dir(dir.clone())
+            .with_os_clipboard(false);
+        let mut get_stream3 = MockStream::new(&[]);
+        handle_displays_clipboard_route(
+            &ctx_os_off,
+            "GET",
+            BufReader::new(&mut get_stream3),
+            0,
+        )
+        .unwrap();
+        let (st3, json3) = get_stream3.parse_response();
+        assert_eq!(st3, 403);
+        assert_eq!(json3["error"], "clipboard_disabled");
+
+        // 4. host.conf allow_clipboard = true + custom reader -> 200 allowed.
+        std::fs::write(dir.join("host.conf"), "allow_clipboard = true\n").unwrap();
+        let ctx_allowed = CompanionContext::new("AA".repeat(32))
+            .with_identity_dir(dir.clone())
+            .with_clipboard_reader(|| Ok(ClipboardReadOutcome::Text(Some("ok".to_string()))));
+        let mut get_stream4 = MockStream::new(&[]);
+        handle_displays_clipboard_route(
+            &ctx_allowed,
+            "GET",
+            BufReader::new(&mut get_stream4),
+            0,
+        )
+        .unwrap();
+        let (st4, json4) = get_stream4.parse_response();
+        assert_eq!(st4, 200);
+        assert_eq!(json4["text"], "ok");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

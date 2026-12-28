@@ -1,6 +1,8 @@
 use super::{FrameKind, PunchCrypto, PunchFrame, SocketPool};
 use crate::{
-    nat_probe::{refresh_anchor_port, NatKind, NatProfile, PortPoolHint, ProbeResult},
+    nat_probe::{
+        refresh_anchor_port, NatKind, NatProfile, PortPoolHint, ProbeResult, SecondaryPoolAnchor,
+    },
     signal_v3::{CandidateKind, SignalCandidate},
     stun::STUN_ALT_PORT,
     transport::{UdpSocketFactory, UdpSocketLike},
@@ -110,15 +112,16 @@ pub(super) fn all_v4_srflx(cands: &[SignalCandidate]) -> Vec<SocketAddr> {
         if seen_ips.insert(c.addr.ip()) && seen_addrs.insert(c.addr) {
             out.push(c.addr);
             if out.len() >= 4 {
-                return out;
+                break;
             }
         }
     }
-    // Pass 2: fill any remaining slots with additional distinct (ip, port) entries.
+    // Pass 2: fill any remaining slots with additional distinct (ip, port) entries (up to 8)
+    // so secondary-pool anchors on dual-pool symmetric NATs are preserved alongside MultiWan IPs.
     for c in &filtered {
         if seen_addrs.insert(c.addr) {
             out.push(c.addr);
-            if out.len() >= 4 {
+            if out.len() >= 8 {
                 break;
             }
         }
@@ -163,14 +166,25 @@ pub(super) fn dual_predict_socket_count(factory: &dyn UdpSocketFactory) -> usize
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn compute_dual_predict_target(
     base_addr: SocketAddr,
     delta: i16,
     n_sockets: usize,
 ) -> SocketAddr {
+    compute_dual_predict_target_for_pools(base_addr, delta, n_sockets, 1)
+}
+
+pub(super) fn compute_dual_predict_target_for_pools(
+    base_addr: SocketAddr,
+    delta: i16,
+    n_sockets: usize,
+    pool_count: usize,
+) -> SocketAddr {
     let sign: i32 = if delta < 0 { -1 } else { 1 };
     let step = delta.unsigned_abs().max(1) as i32;
-    let half = (n_sockets / 2).max(1) as i32;
+    let pools = pool_count.max(1);
+    let half = (n_sockets / (2 * pools)).max(1) as i32;
     let target_port = (base_addr.port() as i32 + sign * (step * half)).clamp(1024, 65535) as u16;
     SocketAddr::new(base_addr.ip(), target_port)
 }
@@ -227,7 +241,8 @@ pub(super) fn launch_sym_easy_side(
     let crypto = crypto.clone();
     tasks.push(tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(start_after_ms)).await;
-        for wave in 0..3u64 {
+        let waves: u64 = 6;
+        for wave in 0..waves {
             for (i, (_, sock, is_shared)) in sock_handles.iter().enumerate() {
                 for (t_idx, &target) in targets.iter().enumerate() {
                     let frame = PunchFrame {
@@ -261,9 +276,131 @@ pub(super) fn launch_sym_easy_side(
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(if wave == 0 { 25 } else { 180 })).await;
+            if wave + 1 < waves {
+                tokio::time::sleep(Duration::from_millis(if wave == 0 { 25 } else { 180 })).await;
+            }
         }
     }));
+}
+
+/// Reuses ephemeral IPv4 sockets already opened in `pool` (excluding `probe.v4_local`
+/// and `probe.extra_v4_socks` base sockets) up to `desired`, and only binds
+/// `desired.saturating_sub(reused)` additional sockets via `factory`.
+pub(super) fn acquire_ephemeral_v4_sockets(
+    factory: &dyn UdpSocketFactory,
+    probe: &ProbeResult,
+    pool: &mut SocketPool,
+    desired: usize,
+) -> Vec<(usize, Arc<dyn UdpSocketLike>)> {
+    if desired == 0 {
+        return Vec::new();
+    }
+    let Some(ref iface) = probe.v4_iface else {
+        return Vec::new();
+    };
+    let mut reserved_locals: HashSet<SocketAddr> = HashSet::new();
+    if let Some(v4_local) = probe.v4_local {
+        reserved_locals.insert(v4_local);
+    }
+    for (_, extra_local) in &probe.extra_v4_socks {
+        reserved_locals.insert(*extra_local);
+    }
+
+    let mut out: Vec<(usize, Arc<dyn UdpSocketLike>)> = Vec::with_capacity(desired);
+    for (idx, entry) in pool.entries.iter().enumerate() {
+        if out.len() >= desired {
+            break;
+        }
+        let Ok(local) = entry.sock.local_addr() else {
+            continue;
+        };
+        if !local.is_ipv4() || reserved_locals.contains(&local) {
+            continue;
+        }
+        if !iface.ip.is_unspecified() && local.ip() != IpAddr::V4(iface.ip) {
+            continue;
+        }
+        out.push((idx, entry.sock.clone()));
+    }
+
+    let need = desired.saturating_sub(out.len());
+    if need > 0 {
+        let fresh = factory.bind_ephemeral_v4_many(iface.ip, need, iface.if_index);
+        for s in fresh {
+            if let Ok(local) = s.local_addr() {
+                let idx = pool.add(s.clone(), local);
+                out.push((idx, s));
+            }
+        }
+    }
+    out
+}
+
+/// Builds the Stage 1 Cone predict sweep target list.
+/// When `secondary_anchors` exist, splits scan budget across the primary anchor
+/// (up to 128 ports) plus up to 2 secondary anchors (48 ports each), interleaved
+/// round-robin so dual/tri-pool CGNAT gateways are probed early.
+pub(super) fn build_cone_predict_targets(
+    primary_anchor: SocketAddr,
+    primary_delta: i16,
+    secondary_anchors: &[SecondaryPoolAnchor],
+    probe_count: usize,
+) -> Vec<SocketAddr> {
+    let valid_secs: Vec<&SecondaryPoolAnchor> = secondary_anchors
+        .iter()
+        .filter(|s| s.anchor != primary_anchor && s.anchor.port() >= 1024)
+        .take(2)
+        .collect();
+
+    if valid_secs.is_empty() {
+        return build_predict_ports(primary_anchor.port(), primary_delta, probe_count)
+            .into_iter()
+            .map(|p| SocketAddr::new(primary_anchor.ip(), p))
+            .collect();
+    }
+
+    let primary_limit = probe_count.min(128);
+    let sec_limit = 48usize;
+
+    let mut per_pool: Vec<Vec<SocketAddr>> = Vec::with_capacity(1 + valid_secs.len());
+    per_pool.push(
+        build_predict_ports(primary_anchor.port(), primary_delta, primary_limit)
+            .into_iter()
+            .map(|p| SocketAddr::new(primary_anchor.ip(), p))
+            .collect(),
+    );
+    for sec in valid_secs {
+        let sec_delta = if sec.delta != 0 {
+            sec.delta
+        } else {
+            primary_delta
+        };
+        let sec_ports = build_predict_ports(sec.anchor.port(), sec_delta, sec_limit);
+        let mut addrs = Vec::with_capacity(sec_ports.len() + 1);
+        addrs.push(sec.anchor);
+        for p in sec_ports {
+            let a = SocketAddr::new(sec.anchor.ip(), p);
+            if a != sec.anchor {
+                addrs.push(a);
+            }
+        }
+        addrs.truncate(sec_limit);
+        per_pool.push(addrs);
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let max_len = per_pool.iter().map(Vec::len).max().unwrap_or(0);
+    for idx in 0..max_len {
+        for list in &per_pool {
+            if let Some(&addr) = list.get(idx) {
+                if seen.insert(addr) {
+                    out.push(addr);
+                }
+            }
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -271,6 +408,7 @@ pub(super) fn launch_cone_predict_sweep(
     sock: Arc<dyn UdpSocketLike>,
     anchor: SocketAddr,
     delta: i16,
+    secondary_anchors: &[SecondaryPoolAnchor],
     start_after_ms: u64,
     probe_count: usize,
     is_sim: bool,
@@ -278,8 +416,7 @@ pub(super) fn launch_cone_predict_sweep(
     crypto: &PunchCrypto,
     tasks: &mut Vec<JoinHandle<()>>,
 ) {
-    let ports = build_predict_ports(anchor.port(), delta, probe_count);
-    let ip = anchor.ip();
+    let targets = build_cone_predict_targets(anchor, delta, secondary_anchors, probe_count);
     let crypto = crypto.clone();
     let batch_size = if is_sim { 8 } else { 4 };
     let pacing_ms = if is_sim { 2 } else { 3 };
@@ -290,8 +427,8 @@ pub(super) fn launch_cone_predict_sweep(
             if pass > 0 {
                 tokio::time::sleep(Duration::from_millis(second_pass_delay_ms)).await;
             }
-            for (i, chunk) in ports.chunks(batch_size).enumerate() {
-                for (j, &port) in chunk.iter().enumerate() {
+            for (i, chunk) in targets.chunks(batch_size).enumerate() {
+                for (j, &dst) in chunk.iter().enumerate() {
                     let frame = PunchFrame {
                         kind: FrameKind::Ping,
                         stage: 1,
@@ -300,9 +437,7 @@ pub(super) fn launch_cone_predict_sweep(
                         cand_id: 0,
                         send_ts_ms: started.elapsed().as_millis() as u32,
                     };
-                    let _ = sock
-                        .send_to(&frame.encode(&crypto), SocketAddr::new(ip, port))
-                        .await;
+                    let _ = sock.send_to(&frame.encode(&crypto), dst).await;
                 }
                 tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
             }
@@ -344,34 +479,31 @@ fn build_predict_ports(anchor: u16, delta: i16, limit: usize) -> Vec<u16> {
 
 /// EasyTier-inspired bilateral multi-socket convergence for `SymEasy <-> SymEasy`.
 /// Both peers bind `N` ephemeral UDP sockets into `SocketPool` and repeatedly send 2 Ping
-/// packets every 100ms from all `N` sockets to the peer's single agreed convergence port
-/// `target_port = base_port + sign * (step * (N / 2))`. This is 100% immune to clock skew
-/// and strongly absorbs ±16~20 background port drift.
+/// packets every 100ms from all `N` sockets to the peer's agreed convergence port(s)
+/// `target_port = base_port + sign * (step * (N / (2 * K)))`. When `peer_targets` has
+/// multiple pools (e.g. a 50/50 dual-pool gateway), sockets are split round-robin across
+/// pools so each socket only allocates a single NAT mapping while covering every pool.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch_dual_predict_side(
     factory: &dyn UdpSocketFactory,
     probe: &ProbeResult,
     pool: &mut SocketPool,
     tasks: &mut Vec<JoinHandle<()>>,
-    peer_target: SocketAddr,
+    peer_targets: Vec<SocketAddr>,
     n_sockets: usize,
     start_after_ms: u64,
     started: Instant,
     crypto: &PunchCrypto,
 ) {
-    let Some(ref iface) = probe.v4_iface else {
+    if peer_targets.is_empty() {
         return;
-    };
-    let is_sim = factory.is_simulated();
-    let count = n_sockets.clamp(8, 64);
-    let sockets = factory.bind_ephemeral_v4_many(iface.ip, count, iface.if_index);
-    let mut sock_handles: Vec<(usize, Arc<dyn UdpSocketLike>)> = Vec::with_capacity(sockets.len());
-    for s in sockets {
-        if let Ok(local) = s.local_addr() {
-            let idx = pool.add(s.clone(), local);
-            sock_handles.push((idx, s));
-        }
     }
+    if probe.v4_iface.is_none() {
+        return;
+    }
+    let is_sim = factory.is_simulated();
+    let count = n_sockets.clamp(8, 32);
+    let sock_handles = acquire_ephemeral_v4_sockets(factory, probe, pool, count);
     if sock_handles.is_empty() {
         return;
     }
@@ -386,7 +518,8 @@ pub(super) fn launch_dual_predict_side(
         let mut tx = 30_000u64;
         for round in 0..rounds {
             let tick_start = tokio::time::Instant::now();
-            for (_, sock) in &sock_handles {
+            for (s_idx, (_, sock)) in sock_handles.iter().enumerate() {
+                let peer_target = peer_targets[s_idx % peer_targets.len()];
                 for _ in 0..2 {
                     let frame = PunchFrame {
                         kind: FrameKind::Ping,
@@ -505,26 +638,18 @@ pub(super) fn launch_birthday_side_with_opts(
     // stratified random ports + a per-user CGNAT port-block neighborhood around peer's STUN port,
     // instead of firing all sockets at a single static STUN port.
     if local_hard && remote_hard {
-        let Some(ref iface) = probe.v4_iface else {
-            return;
-        };
-        let n_socks = spray_sockets.min(64);
-        if n_socks == 0 {
+        if probe.v4_iface.is_none() {
             return;
         }
-        let ports_per_sock: usize = 64;
-        let sockets = factory.bind_ephemeral_v4_many(iface.ip, n_socks, iface.if_index);
-        let mut hard_entries = Vec::with_capacity(sockets.len());
-        for s in sockets {
-            if let Ok(local) = s.local_addr() {
-                let idx = pool.add(s.clone(), local);
-                hard_entries.push((idx, s));
-            }
+        let (n_socks, ports_per_sock) = compute_bilateral_hard_budget(spray_sockets);
+        if n_socks == 0 || ports_per_sock == 0 {
+            return;
         }
+        let hard_entries = acquire_ephemeral_v4_sockets(factory, probe, pool, n_socks);
         if hard_entries.is_empty() {
             return;
         }
-        let total_ports = hard_entries.len() * ports_per_sock;
+        let total_ports = (hard_entries.len() * ports_per_sock).min(512);
         let spray_ports = build_hard_peer_ports(target.port(), remote_nat.v4_port_hint, total_ports);
         let target_ips: Vec<IpAddr> = {
             let mut ips = Vec::new();
@@ -593,11 +718,12 @@ pub(super) fn launch_birthday_side_with_opts(
                     }
                 }
             }
-            // Staggered keepalive re-ping passes over early mappings to survive packet loss and skew
+            // Staggered keepalive re-ping passes over all opened mappings (reusing the exact same
+            // <= 512 5-tuples, zero new NAT entries) to survive packet loss and start-time skew.
             let re_ping_waits_ms: &[u64] = if is_sim { &[180, 420] } else { &[250, 600, 1100] };
             for &wait_ms in re_ping_waits_ms {
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                let keepalive_rounds = ports_per_sock.min(4);
+                let keepalive_rounds = ports_per_sock;
                 for round in 0..keepalive_rounds {
                     for (s_idx, (_, sock)) in hard_entries.iter().enumerate() {
                         let port_idx = (round * n_entries + s_idx) % spray_ports.len();
@@ -638,9 +764,9 @@ pub(super) fn launch_birthday_side_with_opts(
     let act_as_hard = if swap_roles { !base_hard } else { base_hard };
 
     if act_as_hard {
-        let Some(ref iface) = probe.v4_iface else {
+        if probe.v4_iface.is_none() {
             return;
-        };
+        }
         let effective_spray = if gentle_pacing {
             spray_sockets.min(48)
         } else {
@@ -663,13 +789,9 @@ pub(super) fn launch_birthday_side_with_opts(
             remote_nat,
             prior_consumed_ports,
         );
-        let sockets = factory.bind_ephemeral_v4_many(iface.ip, n, iface.if_index);
-        let mut hard_entries = Vec::with_capacity(sockets.len());
-        for s in sockets {
-            if let Ok(local) = s.local_addr() {
-                let idx = pool.add(s.clone(), local);
-                hard_entries.push((idx, s));
-            }
+        let hard_entries = acquire_ephemeral_v4_sockets(factory, probe, pool, n);
+        if hard_entries.is_empty() {
+            return;
         }
         let crypto = crypto.clone();
         let pkts_per_dst: usize = if target_addrs.len() <= 4 { 2 } else { 1 };
@@ -843,17 +965,12 @@ pub(super) fn launch_birthday_side_with_opts(
                 }
             }
         }
-        // Multi-round non-repeating shuffled sweep: instead of stopping after a single 2s pass
-        // and sitting idle for the remaining 13s, advance continuously along a unique shuffled
-        // port cursor across up to 5 rounds (up to 10,240 unique ports) with a brief 120ms
-        // breather every 2048 ports so campus/ONT queues stay clean.
-        let total_budget = if is_sim {
-            probe_count.saturating_mul(2).clamp(1024, 4096)
-        } else if gentle_pacing {
-            probe_count.saturating_mul(3).clamp(1536, 6144)
-        } else {
-            probe_count.saturating_mul(5).clamp(2048, 12_288)
-        };
+        // Dual-sided 5-tuple budget for single-socket port-scan side:
+        // Cap first-round burst to <= 384..512 ports and pace real-network sending at
+        // 250..333 pps so a weak home ONT on the scanning side never blows its 512-entry
+        // nf_conntrack table.
+        let scan_budget = single_socket_scan_budget(probe_count, is_sim, gentle_pacing);
+        let total_budget = scan_budget.total_budget;
         let per_ip_budgets = if remote_nat.v4_kind == NatKind::MultiWan && target_ips.len() >= 2 {
             // On MultiWan peers we don't know which ISP egress IP routes to us; split evenly.
             let even = (total_budget / target_ips.len()).max(512.min(total_budget)).min(64_512);
@@ -944,16 +1061,24 @@ pub(super) fn launch_birthday_side_with_opts(
                         if target_t > now {
                             tokio::time::sleep_until(target_t).await;
                         }
-                    } else if gentle_pacing {
-                        // Gentle ~500 pps pacing to bypass anti-flood / conntrack UDP rate limits.
-                        let target_t = pace_start + Duration::from_millis((wave_idx as u64) * 2);
-                        let now = tokio::time::Instant::now();
-                        if target_t > now {
-                            tokio::time::sleep_until(target_t).await;
+                    } else if scan_budget.inter_packet_ms > 0 {
+                        if wave_idx >= scan_budget.first_round_burst {
+                            tokio::time::sleep(Duration::from_millis(scan_budget.wave_pause_ms))
+                                .await;
+                            pace_start = tokio::time::Instant::now();
+                            wave_idx = 0;
+                        } else {
+                            let target_t = pace_start
+                                + Duration::from_millis(
+                                    (wave_idx as u64) * scan_budget.inter_packet_ms,
+                                );
+                            let now = tokio::time::Instant::now();
+                            if target_t > now {
+                                tokio::time::sleep_until(target_t).await;
+                            }
                         }
-                    } else if wave_idx % 2048 == 0 {
-                        tokio::time::sleep(Duration::from_millis(if is_sim { 30 } else { 100 }))
-                            .await;
+                    } else if wave_idx >= scan_budget.first_round_burst {
+                        tokio::time::sleep(Duration::from_millis(scan_budget.wave_pause_ms)).await;
                         pace_start = tokio::time::Instant::now();
                         wave_idx = 0;
                     } else if wave_idx % 2 == 0 {
@@ -1035,7 +1160,13 @@ fn build_hard_peer_ports(anchor_port: u16, hint: PortPoolHint, count: usize) -> 
 
     let block_lo = (anchor_port & !0x03FF).max(1024);
     let block_hi = block_lo.saturating_add(1023);
-    let block_budget = (count * 2) / 3;
+    // Under a tight <= 512 5-tuple budget, dedicate 15/16 of probes to the aligned 1024-port
+    // PBA block around anchor_port so bilateral SymHard(1k block) collisions remain reliable.
+    let block_budget = if count <= 512 {
+        (count * 15) / 16
+    } else {
+        (count * 2) / 3
+    };
     let mut block: Vec<u16> = (block_lo..=block_hi).collect();
     for _ in 0..2 {
         block.shuffle(&mut rng);
@@ -1079,54 +1210,93 @@ pub(super) fn build_birthday_spray_ports_with_offset(
     let mut ports = Vec::new();
     let mut seen = HashSet::new();
     let mut predict_window = Vec::new();
-    let mut push_predict = |p: i32| {
-        if (1024..=65535).contains(&p) {
-            let port = p as u16;
-            if seen.insert(port) {
-                predict_window.push(port);
-            }
-        }
-    };
 
     if remote_nat.v4_kind.is_easy_sym() {
-        let anchor = anchor_port as i32;
-        let delta = (remote_nat.v4_delta.unsigned_abs() as i32).clamp(1, 64);
-        let consumed = prior_consumed_ports.max(0);
-        match remote_nat.v4_kind {
-            NatKind::SymEasyInc => {
-                let shifted = anchor + consumed * delta;
-                for k in 0..=300 {
-                    push_predict(shifted + k * delta);
+        let pool_count = (1 + remote_nat.v4_secondary_pools.len()) as i32;
+        let consumed = prior_consumed_ports.max(0) / pool_count.max(1);
+
+        let build_pool_window = |base_port: u16, kind: NatKind, raw_delta: i16, span: i32| -> Vec<u16> {
+            let mut win = Vec::new();
+            let mut local_seen = HashSet::new();
+            let mut push_p = |p: i32| {
+                if (1024..=65535).contains(&p) {
+                    let port = p as u16;
+                    if local_seen.insert(port) {
+                        win.push(port);
+                    }
                 }
-                for j in -16..=64 {
-                    push_predict(shifted + j);
+            };
+            let anchor = base_port as i32;
+            let delta = (raw_delta.unsigned_abs() as i32).clamp(1, 64);
+            match kind {
+                NatKind::SymEasyInc => {
+                    let shifted = anchor + consumed * delta;
+                    for k in 0..=span {
+                        push_p(shifted + k * delta);
+                    }
+                    for j in -16..=64 {
+                        push_p(shifted + j);
+                    }
+                    if consumed > 0 {
+                        for k in 0..consumed {
+                            push_p(anchor + k * delta);
+                        }
+                    }
                 }
-                if consumed > 0 {
-                    for k in 0..consumed {
-                        push_predict(anchor + k * delta);
+                NatKind::SymEasyDec => {
+                    let shifted = anchor - consumed * delta;
+                    for k in 0..=span {
+                        push_p(shifted - k * delta);
+                    }
+                    for j in -64..=16 {
+                        push_p(shifted + j);
+                    }
+                    if consumed > 0 {
+                        for k in 0..consumed {
+                            push_p(anchor - k * delta);
+                        }
+                    }
+                }
+                _ => {
+                    push_p(anchor);
+                    for j in 1..=64 {
+                        push_p(anchor + j);
+                        push_p(anchor - j);
                     }
                 }
             }
-            NatKind::SymEasyDec => {
-                let shifted = anchor - consumed * delta;
-                for k in 0..=300 {
-                    push_predict(shifted - k * delta);
-                }
-                for j in -64..=16 {
-                    push_predict(shifted + j);
-                }
-                if consumed > 0 {
-                    for k in 0..consumed {
-                        push_predict(anchor - k * delta);
+            win
+        };
+
+        let mut pool_windows: Vec<Vec<u16>> = Vec::with_capacity(pool_count as usize);
+        pool_windows.push(build_pool_window(
+            anchor_port,
+            remote_nat.v4_kind,
+            remote_nat.v4_delta,
+            300,
+        ));
+        for sec in &remote_nat.v4_secondary_pools {
+            let sec_kind = if sec.delta > 0 {
+                NatKind::SymEasyInc
+            } else if sec.delta < 0 {
+                NatKind::SymEasyDec
+            } else {
+                NatKind::SymPortPreserve
+            };
+            pool_windows.push(build_pool_window(sec.anchor.port(), sec_kind, sec.delta, 150));
+        }
+
+        // Interleave primary and secondary pool prediction windows round-robin so dual-pool
+        // SymEasy gateways are probed evenly from the very first wave.
+        let max_len = pool_windows.iter().map(Vec::len).max().unwrap_or(0);
+        for idx in 0..max_len {
+            for win in &pool_windows {
+                if let Some(&port) = win.get(idx) {
+                    if seen.insert(port) {
+                        predict_window.push(port);
                     }
                 }
             }
-            NatKind::SymPortPreserve => {
-                for j in -64..=64 {
-                    push_predict(anchor + j);
-                }
-            }
-            _ => {}
         }
         // Scan SymEasy predicted window x2 passes before transitioning seamlessly
         // into non-repeating stratified random ports.
@@ -1134,13 +1304,30 @@ pub(super) fn build_birthday_spray_ports_with_offset(
         ports.extend_from_slice(&predict_window);
     } else if anchor_port >= 1024 {
         // For SymHard / MultiWan / Unknown / hidden-sym Cone:
-        // 1) Immediate neighborhood around STUN anchor (±32 ports, ~65ms) catches port-drifting
-        //    MultiWan or mildly shifting NATs almost instantly.
-        let anchor = anchor_port as i32;
-        push_predict(anchor);
+        // 1) Immediate neighborhood around STUN anchor (±32 ports, ~65ms) interleaved with
+        //    any secondary pool anchors catches dual-pool or mildly shifting NATs fast.
+        let mut seed_anchors: Vec<u16> = vec![anchor_port];
+        for sec in &remote_nat.v4_secondary_pools {
+            if sec.anchor.port() >= 1024 && !seed_anchors.contains(&sec.anchor.port()) {
+                seed_anchors.push(sec.anchor.port());
+            }
+        }
+        for &a in &seed_anchors {
+            if seen.insert(a) {
+                predict_window.push(a);
+            }
+        }
         for offset in 1..=32i32 {
-            push_predict(anchor + offset);
-            push_predict(anchor - offset);
+            for &a in &seed_anchors {
+                for cand in [a as i32 + offset, a as i32 - offset] {
+                    if (1024..=65535).contains(&cand) {
+                        let p = cand as u16;
+                        if seen.insert(p) {
+                            predict_window.push(p);
+                        }
+                    }
+                }
+            }
         }
         ports.extend_from_slice(&predict_window);
 
@@ -1167,10 +1354,64 @@ pub(super) fn build_birthday_spray_ports_with_offset(
     ports
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SingleSocketScanBudget {
+    pub total_budget: usize,
+    pub first_round_burst: usize,
+    pub inter_packet_ms: u64,
+    pub wave_pause_ms: u64,
+}
+
+/// Computes the single-socket port-scan budget and pacing.
+/// On real networks, caps first-round burst to `384` (gentle) or `512` (normal) ports
+/// and paces at `250..333 pps` (`4ms` / `3ms` per packet) so weak home ONTs with 512-entry
+/// `nf_conntrack` tables are never exhausted.
+pub(super) fn single_socket_scan_budget(
+    probe_count: usize,
+    is_sim: bool,
+    gentle_pacing: bool,
+) -> SingleSocketScanBudget {
+    if is_sim {
+        SingleSocketScanBudget {
+            total_budget: probe_count.saturating_mul(2).clamp(1024, 4096),
+            first_round_burst: 512,
+            inter_packet_ms: 0,
+            wave_pause_ms: 30,
+        }
+    } else if gentle_pacing {
+        // 250 pps (4ms/pkt) with 384-port first-round burst cap.
+        SingleSocketScanBudget {
+            total_budget: probe_count.clamp(384, 1536),
+            first_round_burst: 384,
+            inter_packet_ms: 4,
+            wave_pause_ms: 300,
+        }
+    } else {
+        // ~333 pps (3ms/pkt) with 512-port first-round burst cap (<= 512 nf_conntrack).
+        SingleSocketScanBudget {
+            total_budget: probe_count.clamp(512, 2048),
+            first_round_burst: 512,
+            inter_packet_ms: 3,
+            wave_pause_ms: 250,
+        }
+    }
+}
+
+/// Computes `(n_socks, ports_per_sock)` for bilateral `SymHard <-> SymHard` spray,
+/// strictly capping total 5-tuples (`n_socks * ports_per_sock <= 512`) and socket count (`<= 32`).
+pub(super) fn compute_bilateral_hard_budget(spray_sockets: usize) -> (usize, usize) {
+    let n_socks = spray_sockets.min(32);
+    if n_socks == 0 {
+        return (0, 0);
+    }
+    let ports_per_sock = (512 / n_socks).clamp(1, 32);
+    (n_socks, ports_per_sock)
+}
+
 /// Computes the ephemeral socket count for the multi-socket ("hard") side of an
 /// asymmetric birthday punch, strictly enforcing `spray_sockets` as the upper
-/// bound so mobile/macOS FD budgets (e.g. 64 under default RLIMIT_NOFILE=256)
-/// are never exceeded.
+/// bound and capping symmetric NATs in ALL scenarios (`SymEasy <= 32`,
+/// `SymHard <= 48`, bilateral `SymHard <-> SymHard <= 32`) regardless of `remote_sym`.
 pub(super) fn compute_hard_socket_count(
     spray_sockets: usize,
     local_sym: bool,
@@ -1182,11 +1423,18 @@ pub(super) fn compute_hard_socket_count(
     if spray_sockets == 0 {
         return 0;
     }
-    let desired = if local_sym && remote_sym {
-        if !local_easy && remote_easy {
-            if is_sim { 64 } else { 96 }
+    let _ = is_sim;
+    let desired = if local_easy {
+        // Easy symmetric NAT allocates contiguous ports; cap at 32 in ALL scenarios
+        // to protect home ONT / CGNAT UDP tables.
+        spray_sockets.min(32)
+    } else if local_sym {
+        if remote_sym && !remote_easy {
+            // Bilateral SymHard <-> SymHard: keep <= 32 sockets so total 5-tuples <= 512.
+            (spray_sockets / 2).max(1).min(32)
         } else {
-            (spray_sockets / 2).max(1)
+            // SymHard against Cone or SymEasy: cap at 48 in ALL scenarios.
+            spray_sockets.min(48)
         }
     } else {
         spray_sockets
@@ -1214,23 +1462,104 @@ pub(super) fn build_hard_target_addrs_with_offset(
     prior_consumed_ports: i32,
 ) -> Vec<SocketAddr> {
     if remote_nat.v4_kind.is_easy_sym() {
+        // Collect secondary pools from explicit `v4_secondary_pools` and any distant
+        // `peer_srflx_list` candidates (for backward compatibility with older peers).
+        let mut secondary_pools: Vec<(SocketAddr, i16)> = Vec::new();
+        for sec in &remote_nat.v4_secondary_pools {
+            if (sec.anchor.port() as i32 - target.port() as i32).abs() > 128
+                || sec.anchor.ip() != target.ip()
+            {
+                secondary_pools.push((sec.anchor, sec.delta));
+            }
+        }
+        for &cand in &peer_srflx_list {
+            let far_from_primary =
+                cand.ip() != target.ip() || (cand.port() as i32 - target.port() as i32).abs() > 128;
+            let far_from_secs = secondary_pools.iter().all(|(sa, _)| {
+                cand.ip() != sa.ip() || (cand.port() as i32 - sa.port() as i32).abs() > 128
+            });
+            if far_from_primary && far_from_secs && secondary_pools.len() < 3 {
+                secondary_pools.push((cand, 0));
+            }
+        }
+
+        let pool_count = (1 + secondary_pools.len()) as i32;
+        let consumed = prior_consumed_ports.max(0) / pool_count.max(1);
+
         let anchor = target.port() as i32;
         let delta = (remote_nat.v4_delta.unsigned_abs() as i32).clamp(1, 64);
-        let consumed = prior_consumed_ports.max(0);
         let shifted = match remote_nat.v4_kind {
             NatKind::SymEasyDec => anchor - consumed * delta,
             NatKind::SymEasyInc => anchor + consumed * delta,
             _ => anchor,
         };
         let count = 256i32;
-        let mut addrs = Vec::with_capacity(count as usize);
+        let mut primary_addrs = Vec::with_capacity(count as usize);
         for k in 0..count {
             let p = match remote_nat.v4_kind {
                 NatKind::SymEasyDec => shifted - k * delta,
                 _ => shifted + k * delta,
             };
             if (1024..=65535).contains(&p) {
-                addrs.push(SocketAddr::new(target.ip(), p as u16));
+                primary_addrs.push(SocketAddr::new(target.ip(), p as u16));
+            }
+        }
+
+        if secondary_pools.is_empty() {
+            if primary_addrs.is_empty() {
+                primary_addrs.push(target);
+            }
+            return primary_addrs;
+        }
+
+        let mut per_pool_lists: Vec<Vec<SocketAddr>> = Vec::with_capacity(1 + secondary_pools.len());
+        per_pool_lists.push(primary_addrs);
+        for (sec_anchor, sec_delta) in secondary_pools {
+            let mut sec_list = Vec::new();
+            let sa = sec_anchor.port() as i32;
+            if sec_delta != 0 {
+                let sd = (sec_delta.unsigned_abs() as i32).clamp(1, 64);
+                let s_shifted = if sec_delta < 0 {
+                    sa - consumed * sd
+                } else {
+                    sa + consumed * sd
+                };
+                for k in 0..128i32 {
+                    let p = if sec_delta < 0 {
+                        s_shifted - k * sd
+                    } else {
+                        s_shifted + k * sd
+                    };
+                    if (1024..=65535).contains(&p) {
+                        sec_list.push(SocketAddr::new(sec_anchor.ip(), p as u16));
+                    }
+                }
+            } else {
+                if (1024..=65535).contains(&sa) {
+                    sec_list.push(sec_anchor);
+                }
+                for off in 1..=64i32 {
+                    for p in [sa + off, sa - off] {
+                        if (1024..=65535).contains(&p) {
+                            sec_list.push(SocketAddr::new(sec_anchor.ip(), p as u16));
+                        }
+                    }
+                }
+            }
+            per_pool_lists.push(sec_list);
+        }
+
+        // Interleave primary and secondary pool target addresses round-robin.
+        let mut addrs = Vec::new();
+        let mut seen = HashSet::new();
+        let max_len = per_pool_lists.iter().map(Vec::len).max().unwrap_or(0);
+        for idx in 0..max_len {
+            for list in &per_pool_lists {
+                if let Some(&addr) = list.get(idx) {
+                    if seen.insert(addr) {
+                        addrs.push(addr);
+                    }
+                }
             }
         }
         if addrs.is_empty() {
@@ -1273,15 +1602,34 @@ pub(super) fn build_hard_target_addrs_with_offset(
                 out.push(addr);
             }
         }
+        for sec in &remote_nat.v4_secondary_pools {
+            if seen.insert(sec.anchor) {
+                out.push(sec.anchor);
+            }
+        }
         if out.is_empty() {
             vec![target]
         } else {
             out
         }
-    } else if peer_srflx_list.is_empty() {
-        vec![target]
     } else {
-        peer_srflx_list
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for addr in peer_srflx_list {
+            if seen.insert(addr) {
+                out.push(addr);
+            }
+        }
+        for sec in &remote_nat.v4_secondary_pools {
+            if seen.insert(sec.anchor) {
+                out.push(sec.anchor);
+            }
+        }
+        if out.is_empty() {
+            vec![target]
+        } else {
+            out
+        }
     }
 }
 
@@ -1384,6 +1732,7 @@ mod tests {
             upnp_mapped: false,
             v4_anchor: None,
             v4_egress: Vec::new(),
+            v4_secondary_pools: Vec::new(),
         }
     }
 
@@ -1415,21 +1764,164 @@ mod tests {
 
     #[test]
     fn hard_socket_count_respects_mobile_macos_budget() {
-        // Mobile / macOS budget = 64: must never exceed 64 in any branch.
-        assert_eq!(compute_hard_socket_count(64, true, true, false, true, false), 64);
-        assert_eq!(compute_hard_socket_count(64, true, true, false, true, true), 64);
+        // Symmetric side is capped in ALL scenarios: SymEasy <= 32, SymHard <= 48,
+        // bilateral SymHard <-> SymHard <= 32 (no !remote_sym exemption).
+        assert_eq!(compute_hard_socket_count(64, true, true, false, true, false), 48);
+        assert_eq!(compute_hard_socket_count(64, true, true, false, true, true), 48);
         assert_eq!(compute_hard_socket_count(64, true, true, false, false, false), 32);
-        assert_eq!(compute_hard_socket_count(64, true, false, false, false, false), 64);
+        // SymEasy capped at <= 32 regardless of remote_sym.
+        assert_eq!(compute_hard_socket_count(128, true, false, true, false, false), 32);
+        assert_eq!(compute_hard_socket_count(128, true, true, true, true, false), 32);
+        // SymHard capped at <= 48 against Cone and SymEasy.
+        assert_eq!(compute_hard_socket_count(128, true, false, false, false, false), 48);
+        assert_eq!(compute_hard_socket_count(64, true, false, false, false, false), 48);
+        assert_eq!(compute_hard_socket_count(128, true, true, false, true, false), 48);
+        assert_eq!(compute_hard_socket_count(128, true, true, false, true, true), 48);
+        // Bilateral SymHard <-> SymHard capped at <= 32.
+        assert_eq!(compute_hard_socket_count(128, true, true, false, false, false), 32);
 
-        // Tight custom budget = 24: must never exceed 24 even in sim or sym-sym.
+        // Tight custom budget = 24: must never exceed 24.
         assert_eq!(compute_hard_socket_count(24, true, true, false, true, true), 24);
         assert_eq!(compute_hard_socket_count(24, true, true, false, false, false), 12);
         assert_eq!(compute_hard_socket_count(0, true, true, false, true, false), 0);
+    }
 
-        // Desktop budget = 128: caps SymHard->SymEasy at 96 (64 in sim) and halves sym-sym to 64.
-        assert_eq!(compute_hard_socket_count(128, true, true, false, true, false), 96);
-        assert_eq!(compute_hard_socket_count(128, true, true, false, true, true), 64);
-        assert_eq!(compute_hard_socket_count(128, true, true, false, false, false), 64);
+    #[test]
+    fn bilateral_hard_budget_caps_total_five_tuples_at_512() {
+        for spray in [0usize, 1, 8, 16, 24, 32, 48, 64, 128] {
+            let (n_socks, ports_per_sock) = compute_bilateral_hard_budget(spray);
+            assert!(n_socks <= 32, "n_socks={n_socks} exceeded 32 for spray={spray}");
+            assert!(
+                n_socks * ports_per_sock <= 512,
+                "5-tuples {} exceeded 512 for spray={spray}",
+                n_socks * ports_per_sock
+            );
+            if spray > 0 {
+                assert!(n_socks >= 1 && ports_per_sock >= 1);
+            }
+        }
+        assert_eq!(compute_bilateral_hard_budget(128), (32, 16));
+        assert_eq!(compute_bilateral_hard_budget(16), (16, 32));
+    }
+
+    #[test]
+    fn single_socket_scan_budget_caps_first_round_and_paces_within_ont_limits() {
+        let normal = single_socket_scan_budget(2048, false, false);
+        assert!((384..=512).contains(&normal.first_round_burst));
+        // 3ms/pkt => ~333 pps (within 250..=400 pps).
+        let normal_pps = 1000 / normal.inter_packet_ms;
+        assert!((250..=400).contains(&normal_pps), "normal_pps={normal_pps}");
+
+        let gentle = single_socket_scan_budget(2048, false, true);
+        assert!((384..=512).contains(&gentle.first_round_burst));
+        let gentle_pps = 1000 / gentle.inter_packet_ms;
+        assert!((250..=400).contains(&gentle_pps), "gentle_pps={gentle_pps}");
+    }
+
+    #[test]
+    fn cone_predict_targets_splits_budget_across_primary_and_secondary_anchors() {
+        let pub_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88));
+        let primary = SocketAddr::new(pub_ip, 40000);
+        let sec1 = SecondaryPoolAnchor {
+            anchor: SocketAddr::new(pub_ip, 22000),
+            delta: 2,
+        };
+        let sec2 = SecondaryPoolAnchor {
+            anchor: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 89)), 51000),
+            delta: -1,
+        };
+        let sec3_ignored = SecondaryPoolAnchor {
+            anchor: SocketAddr::new(pub_ip, 15000),
+            delta: 1,
+        };
+
+        // Without secondary anchors: uses primary up to probe_count (160).
+        let single = build_cone_predict_targets(primary, 1, &[], 160);
+        assert_eq!(single.len(), 160);
+
+        // With 1 secondary anchor: primary (128) + sec1 (48) = 176, interleaved.
+        let dual = build_cone_predict_targets(primary, 1, &[sec1.clone()], 192);
+        assert_eq!(dual.len(), 128 + 48);
+        assert_eq!(dual[0].ip(), pub_ip);
+        assert_eq!(dual[1], sec1.anchor);
+
+        // With 3 secondary anchors: caps at 2 secondaries => primary (128) + 48 + 48 = 224.
+        let tri = build_cone_predict_targets(primary, 1, &[sec1.clone(), sec2.clone(), sec3_ignored.clone()], 192);
+        assert_eq!(tri.len(), 128 + 48 + 48);
+        assert!(tri.contains(&sec1.anchor));
+        assert!(tri.contains(&sec2.anchor));
+        assert!(!tri.contains(&sec3_ignored.anchor));
+    }
+
+    #[test]
+    fn hard_target_addrs_traverses_secondary_pools_and_peer_srflx_list_in_non_easy_modes() {
+        let ip1 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11));
+        let primary = SocketAddr::new(ip1, 40000);
+        let peer_alt = SocketAddr::new(ip2, 41000);
+        let sec_anchor = SocketAddr::new(ip1, 25000);
+
+        let mut nat = sample_nat(NatKind::SymHard, 0);
+        nat.v4_secondary_pools = vec![SecondaryPoolAnchor {
+            anchor: sec_anchor,
+            delta: 0,
+        }];
+        let addrs = build_hard_target_addrs_with_offset(primary, vec![primary, peer_alt], &nat, 0);
+        assert_eq!(addrs, vec![primary, peer_alt, sec_anchor]);
+    }
+
+    #[tokio::test]
+    async fn acquire_ephemeral_v4_sockets_reuses_stage1_pool_without_rebinding() {
+        use crate::net_iface::V4IfaceAddr;
+        use crate::transport::OsSocketFactory;
+        use tokio::sync::mpsc;
+
+        let factory = OsSocketFactory::new(None);
+        let base_sock = factory.bind_v4(Ipv4Addr::LOCALHOST, 0, 0).unwrap();
+        let base_local = base_sock.local_addr().unwrap();
+        let probe = ProbeResult {
+            profile: sample_nat(NatKind::SymEasyInc, 1),
+            v4_sock: Some(base_sock.clone()),
+            v4_iface: Some(V4IfaceAddr {
+                name: "lo".into(),
+                ip: Ipv4Addr::LOCALHOST,
+                if_index: 0,
+                netmask: None,
+            }),
+            v4_local: Some(base_local),
+            v4_srflx: vec![base_local],
+            v4_upnp: None,
+            pending_upnp: None,
+            v6_sock: None,
+            v6_iface: None,
+            v6_local: None,
+            v6_srflx: None,
+            lan_v4: vec![base_local],
+            extra_v4_socks: Vec::new(),
+            primary_stun_v4: None,
+            v4_samples: 2,
+            v4_s2_mapped: None,
+            v4_egress_stun_ips: HashMap::new(),
+        };
+
+        let crypto = PunchCrypto::new(&[1u8; 32], "00112233445566778899aabbccddeeff");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut pool = SocketPool::new(crypto, tx);
+        let base_idx = pool.add(base_sock, base_local);
+
+        // Stage 1 opens 8 ephemeral sockets.
+        let s1 = acquire_ephemeral_v4_sockets(&factory, &probe, &mut pool, 8);
+        assert_eq!(s1.len(), 8);
+        assert_eq!(pool.entries.len(), 1 + 8);
+        assert!(s1.iter().all(|(idx, _)| *idx != base_idx));
+
+        // Stage 2 requests 12 sockets: must reuse all 8 from Stage 1 and bind only 4 new ones.
+        let s2 = acquire_ephemeral_v4_sockets(&factory, &probe, &mut pool, 12);
+        assert_eq!(s2.len(), 12);
+        assert_eq!(pool.entries.len(), 1 + 12);
+        for (i, (idx, _)) in s1.iter().enumerate() {
+            assert_eq!(s2[i].0, *idx, "Stage 2 must reuse Stage 1 socket at slot {i}");
+        }
     }
 
     #[test]
@@ -1565,6 +2057,60 @@ mod tests {
 
         let spray_inc = build_birthday_spray_ports_with_offset(40000, &inc_nat, 64, 32);
         assert_eq!(spray_inc[0], 40064);
+    }
+
+    #[test]
+    fn dual_pool_sym_easy_interleaves_secondary_pools_and_scales_dual_predict() {
+        use crate::nat_probe::SecondaryPoolAnchor;
+
+        let pub_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55));
+        let primary = SocketAddr::new(pub_ip, 36884);
+        let secondary = SocketAddr::new(pub_ip, 22511);
+
+        let mut dual_nat = sample_nat(NatKind::SymEasyInc, 4);
+        dual_nat.v4_anchor = Some(primary);
+        dual_nat.v4_secondary_pools = vec![SecondaryPoolAnchor {
+            anchor: secondary,
+            delta: -1,
+        }];
+
+        // Hard-side target list must interleave primary (36884, +4) and secondary (22511, -1).
+        let hard_targets =
+            build_hard_target_addrs_with_offset(primary, vec![primary, secondary], &dual_nat, 0);
+        assert_eq!(hard_targets[0], SocketAddr::new(pub_ip, 36884));
+        assert_eq!(hard_targets[1], SocketAddr::new(pub_ip, 22511));
+        assert_eq!(hard_targets[2], SocketAddr::new(pub_ip, 36888));
+        assert_eq!(hard_targets[3], SocketAddr::new(pub_ip, 22510));
+
+        // Spray-side port list must interleave primary and secondary predicted windows.
+        let spray_ports = build_birthday_spray_ports_with_offset(36884, &dual_nat, 64, 0);
+        assert_eq!(spray_ports[0], 36884);
+        assert_eq!(spray_ports[1], 22511);
+        assert_eq!(spray_ports[2], 36888);
+        assert_eq!(spray_ports[3], 22510);
+
+        // DualPredict convergence step scales by 1 / (2 * K) = N / 4 for 2 pools.
+        let single_t = compute_dual_predict_target_for_pools(primary, 4, 32, 1);
+        let dual_t = compute_dual_predict_target_for_pools(primary, 4, 32, 2);
+        assert_eq!(single_t.port(), 36884 + 4 * 16);
+        assert_eq!(dual_t.port(), 36884 + 4 * 8);
+    }
+
+    #[test]
+    fn all_v4_srflx_retains_up_to_8_candidates_without_truncating_secondary_pools() {
+        let mut cands = Vec::new();
+        for i in 0..8u32 {
+            let ip = Ipv4Addr::new(203, 0, 113, (10 + (i % 4)) as u8);
+            let port = 30000 + (i as u16) * 2000;
+            cands.push(SignalCandidate {
+                id: i + 1,
+                kind: CandidateKind::SrflxV4,
+                addr: SocketAddr::new(IpAddr::V4(ip), port),
+                pri: 120 - i,
+            });
+        }
+        let out = all_v4_srflx(&cands);
+        assert_eq!(out.len(), 8);
     }
 
     #[test]

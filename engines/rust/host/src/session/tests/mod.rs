@@ -28,7 +28,10 @@ use std::{
 pub(super) fn active_session(owner: Vec<u8>, done: Arc<AtomicBool>) -> Active {
     let (live, _changes) = media::LiveCapture::channel();
     Active {
+        session_id: uuid::Uuid::new_v4().to_string(),
+        is_primary: true,
         lease: None,
+        output: None,
         encoder: Selection {
             backend: crate::encoder_policy::Backend::Nvenc,
             support: crate::codec_support::CodecSupport::AVC_ONLY,

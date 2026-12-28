@@ -364,19 +364,17 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                             guard
                                 .paired_fingerprints
                                 .retain(|existing| !existing.eq_ignore_ascii_case(fp));
-                            guard
-                                .session_authorized_fingerprints
-                                .retain(|existing| !existing.eq_ignore_ascii_case(fp));
+                            guard.remove_session_authorized_fingerprint(fp);
                         }
                         approvals.deny_for_fingerprint(fp);
                     } else {
-                        if let Some(ref hs_path) = snapshot.host_state_path {
-                            if let Ok(fps) = load_paired_fingerprints_from_file(hs_path) {
-                                if let Ok(mut guard) = state.write() {
+                        if let Ok(mut guard) = state.write() {
+                            if let Some(ref hs_path) = snapshot.host_state_path {
+                                if let Ok(fps) = load_paired_fingerprints_from_file(hs_path) {
                                     guard.paired_fingerprints = fps;
-                                    guard.session_authorized_fingerprints.clear();
                                 }
                             }
+                            guard.session_authorized_fingerprints.clear();
                         }
                         approvals.deny_all();
                     }
@@ -1154,47 +1152,37 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
         }
         ("POST", "/v1/displays/clipboard") => {
             let parsed = serde_json::from_slice::<serde_json::Value>(&body);
+            let expected_sequence = parsed
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("sequence"))
+                .and_then(|s| s.as_u64());
             match parsed.as_ref().ok().and_then(|v| v.get("text").and_then(|t| t.as_str())) {
-                Some(text) => match super::clipboard::write_text(text) {
-                    Ok(sequence) => {
-                        let resp = serde_json::json!({
-                            "status": "accepted",
-                            "accepted": true,
-                            "available": true,
-                            "applied": true,
-                            "sequence": sequence,
-                            "text": serde_json::Value::Null,
-                        });
-                        write_http_json(
-                            stream,
-                            200,
-                            "OK",
-                            &serde_json::to_vec(&resp).unwrap(),
-                        )?;
-                    }
-                    Err(code) => {
-                        let status = if code == "clipboard_too_large" { 413 } else { 503 };
-                        let reason = if code == "clipboard_too_large" {
-                            "Payload Too Large"
-                        } else {
-                            "Service Unavailable"
-                        };
-                        let resp = if code == "clipboard_unavailable" {
-                            serde_json::json!({
-                                "error": code,
-                                "hint": clipboard_unavailable_hint(),
-                            })
-                        } else {
-                            serde_json::json!({ "error": code })
-                        };
-                        write_http_json(
-                            stream,
-                            status,
-                            reason,
-                            &serde_json::to_vec(&resp).unwrap(),
-                        )?;
-                    }
-                },
+                Some(text) => {
+                    let raw_files = super::clipboard::read_files();
+                    let files = super::files::authorize_clipboard_files(&raw_files);
+                    let file_paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+                    let file_seq = super::clipboard::bump_sequence_if_files_changed(&file_paths);
+                    let (live_text, live_seq, live_available) = match super::clipboard::read_text() {
+                        Ok((t, seq)) => (Some(t), seq.max(file_seq), true),
+                        Err(_) => (None, file_seq, !files.is_empty()),
+                    };
+                    let (status, reason, resp) = handle_clipboard_post_cas(
+                        expected_sequence,
+                        text,
+                        live_seq,
+                        live_text,
+                        serde_json::json!(files),
+                        live_available,
+                        super::clipboard::write_text,
+                    );
+                    write_http_json(
+                        stream,
+                        status,
+                        reason,
+                        &serde_json::to_vec(&resp).unwrap(),
+                    )?;
+                }
                 None if parsed.is_ok() => {
                     let raw_files = super::clipboard::read_files();
                     let files = super::files::authorize_clipboard_files(&raw_files);
@@ -1801,6 +1789,68 @@ fn redact_diagnostic_line(line: &str) -> String {
     cleaned
 }
 
+fn handle_clipboard_post_cas<W>(
+    expected_sequence: Option<u64>,
+    incoming_text: &str,
+    live_seq: u64,
+    live_text: Option<String>,
+    live_files: serde_json::Value,
+    live_available: bool,
+    write_fn: W,
+) -> (u16, &'static str, serde_json::Value)
+where
+    W: FnOnce(&str) -> Result<u64, &'static str>,
+{
+    let sequence_matches = expected_sequence.is_none_or(|expected| expected == live_seq);
+    if !sequence_matches {
+        return (
+            200,
+            "OK",
+            serde_json::json!({
+                "status": "accepted",
+                "accepted": true,
+                "available": live_available,
+                "applied": false,
+                "sequence": live_seq,
+                "text": live_text,
+                "files": live_files,
+            }),
+        );
+    }
+
+    match write_fn(incoming_text) {
+        Ok(sequence) => (
+            200,
+            "OK",
+            serde_json::json!({
+                "status": "accepted",
+                "accepted": true,
+                "available": true,
+                "applied": true,
+                "sequence": sequence,
+                "text": serde_json::Value::Null,
+            }),
+        ),
+        Err(code) => {
+            let status = if code == "clipboard_too_large" { 413 } else { 503 };
+            let reason = if code == "clipboard_too_large" {
+                "Payload Too Large"
+            } else {
+                "Service Unavailable"
+            };
+            let resp = if code == "clipboard_unavailable" {
+                serde_json::json!({
+                    "error": code,
+                    "hint": clipboard_unavailable_hint(),
+                })
+            } else {
+                serde_json::json!({ "error": code })
+            };
+            (status, reason, resp)
+        }
+    }
+}
+
 fn clipboard_unavailable_hint_for_env(is_wayland: bool) -> &'static str {
     if is_wayland {
         "Install wl-clipboard on the Linux host (sudo apt install wl-clipboard)."
@@ -1816,7 +1866,66 @@ fn clipboard_unavailable_hint() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{clipboard_unavailable_hint_for_env, redact_diagnostic_line};
+    use super::{
+        clipboard_unavailable_hint_for_env, handle_clipboard_post_cas, redact_diagnostic_line,
+    };
+
+    #[test]
+    fn clipboard_post_cas_skips_overwrite_on_stale_sequence_and_applies_on_match() {
+        // Stale sequence must not invoke write_fn and must return applied=false + current live snapshot.
+        let mut called = false;
+        let (st, _, resp) = handle_clipboard_post_cas(
+            Some(3),
+            "stale-client-text",
+            5,
+            Some("newer-host-text".to_string()),
+            serde_json::json!([]),
+            true,
+            |_| {
+                called = true;
+                Ok(6)
+            },
+        );
+        assert_eq!(st, 200);
+        assert!(!called, "stale CAS must not touch OS clipboard");
+        assert_eq!(resp["applied"], false);
+        assert_eq!(resp["sequence"], 5);
+        assert_eq!(resp["text"], "newer-host-text");
+
+        // Matching sequence invokes write_fn and returns applied=true + bumped sequence.
+        let mut written = None;
+        let (st2, _, resp2) = handle_clipboard_post_cas(
+            Some(5),
+            "fresh-client-text",
+            5,
+            Some("newer-host-text".to_string()),
+            serde_json::json!([]),
+            true,
+            |text| {
+                written = Some(text.to_string());
+                Ok(6)
+            },
+        );
+        assert_eq!(st2, 200);
+        assert_eq!(written.as_deref(), Some("fresh-client-text"));
+        assert_eq!(resp2["applied"], true);
+        assert_eq!(resp2["sequence"], 6);
+        assert!(resp2["text"].is_null());
+
+        // Missing sequence (None) applies unconditionally.
+        let (st3, _, resp3) = handle_clipboard_post_cas(
+            None,
+            "unconditional",
+            6,
+            None,
+            serde_json::json!([]),
+            true,
+            |_| Ok(7),
+        );
+        assert_eq!(st3, 200);
+        assert_eq!(resp3["applied"], true);
+        assert_eq!(resp3["sequence"], 7);
+    }
 
     #[test]
     fn clipboard_unavailable_hint_matches_session_type() {

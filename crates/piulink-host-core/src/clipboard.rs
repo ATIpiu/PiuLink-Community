@@ -1,8 +1,125 @@
 //! Cross-platform clipboard integration (Win32 `CF_UNICODETEXT` and Linux Wayland/X11).
 
 use anyhow::{bail, Result};
+use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
 
-const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+
+/// Default suppression window for remote clipboard write echo/loop prevention.
+pub const REMOTE_WRITE_SUPPRESSION_WINDOW: Duration = Duration::from_millis(500);
+
+/// Metadata for the latest remote clipboard write applied to this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteWriteEntry {
+    pub source_peer_fp: String,
+    pub sha256_digest: [u8; 32],
+    pub written_at: Instant,
+}
+
+/// Lightweight loop-prevention cache recording the latest remote clipboard write
+/// `(source_peer_fp, sha256_digest, Instant)` with a configurable suppression window
+/// (500ms by default) so multi-client and echo writes do not loop infinitely.
+#[derive(Debug, Clone)]
+pub struct ClipboardLoopGuard {
+    latest: Option<RemoteWriteEntry>,
+    window: Duration,
+}
+
+impl Default for ClipboardLoopGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClipboardLoopGuard {
+    pub fn new() -> Self {
+        Self {
+            latest: None,
+            window: REMOTE_WRITE_SUPPRESSION_WINDOW,
+        }
+    }
+
+    pub fn with_window(window: Duration) -> Self {
+        Self {
+            latest: None,
+            window,
+        }
+    }
+
+    pub fn digest_payload(payload: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(payload);
+        let digest = hasher.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+
+    pub fn record_remote_write(&mut self, source_peer_fp: impl Into<String>, payload: &[u8]) {
+        self.record_remote_write_at(source_peer_fp, payload, Instant::now());
+    }
+
+    pub fn record_remote_write_at(
+        &mut self,
+        source_peer_fp: impl Into<String>,
+        payload: &[u8],
+        now: Instant,
+    ) {
+        self.latest = Some(RemoteWriteEntry {
+            source_peer_fp: source_peer_fp.into(),
+            sha256_digest: Self::digest_payload(payload),
+            written_at: now,
+        });
+    }
+
+    /// Returns `true` if `payload` matches the latest remote write's SHA-256 digest
+    /// within the suppression window.
+    pub fn should_suppress_echo(&self, payload: &[u8]) -> bool {
+        self.should_suppress_echo_at(payload, Instant::now())
+    }
+
+    pub fn should_suppress_echo_at(&self, payload: &[u8], now: Instant) -> bool {
+        let Some(entry) = &self.latest else {
+            return false;
+        };
+        if now.saturating_duration_since(entry.written_at) >= self.window {
+            return false;
+        }
+        entry.sha256_digest == Self::digest_payload(payload)
+    }
+
+    /// Returns `true` if broadcasting `payload` back to `target_peer_fp` should be
+    /// suppressed because it echoes the latest remote write from that same peer within
+    /// the suppression window.
+    pub fn should_suppress_for_peer(&self, target_peer_fp: &str, payload: &[u8]) -> bool {
+        self.should_suppress_for_peer_at(target_peer_fp, payload, Instant::now())
+    }
+
+    pub fn should_suppress_for_peer_at(
+        &self,
+        target_peer_fp: &str,
+        payload: &[u8],
+        now: Instant,
+    ) -> bool {
+        let Some(entry) = &self.latest else {
+            return false;
+        };
+        if now.saturating_duration_since(entry.written_at) >= self.window {
+            return false;
+        }
+        entry.source_peer_fp.eq_ignore_ascii_case(target_peer_fp)
+            && entry.sha256_digest == Self::digest_payload(payload)
+    }
+
+    pub fn latest(&self) -> Option<&RemoteWriteEntry> {
+        self.latest.as_ref()
+    }
+
+    pub fn clear(&mut self) {
+        self.latest = None;
+    }
+}
 
 /// Sets the system clipboard text.
 pub fn set_clipboard_text(text: &str) -> Result<()> {
@@ -548,5 +665,59 @@ mod tests {
 
         let headless_msg = linux_clipboard_missing_backend_message(false, false, "read");
         assert!(headless_msg.contains("No graphical Wayland/X11 display session"));
+    }
+
+    #[test]
+    fn clipboard_loop_guard_suppresses_echo_within_500ms_window_only() {
+        let mut guard = ClipboardLoopGuard::new();
+        let t0 = Instant::now();
+        assert!(!guard.should_suppress_echo_at(b"hello", t0));
+
+        guard.record_remote_write_at("AA11BB22", b"hello", t0);
+        assert_eq!(
+            guard.latest().map(|e| e.source_peer_fp.as_str()),
+            Some("AA11BB22")
+        );
+
+        // Same payload within 500ms is suppressed.
+        assert!(guard.should_suppress_echo_at(b"hello", t0 + Duration::from_millis(100)));
+        assert!(guard.should_suppress_echo_at(b"hello", t0 + Duration::from_millis(499)));
+
+        // Different payload within 500ms is NOT suppressed.
+        assert!(!guard.should_suppress_echo_at(b"world", t0 + Duration::from_millis(100)));
+
+        // Identical payload at/after 500ms window expiry is NOT suppressed.
+        assert!(!guard.should_suppress_echo_at(b"hello", t0 + Duration::from_millis(500)));
+        assert!(!guard.should_suppress_echo_at(b"hello", t0 + Duration::from_millis(750)));
+    }
+
+    #[test]
+    fn clipboard_loop_guard_peer_suppression_isolates_origin_peer() {
+        let mut guard = ClipboardLoopGuard::new();
+        let t0 = Instant::now();
+        guard.record_remote_write_at("PEER_A_FP", b"shared-text", t0);
+
+        // Origin peer (case-insensitive) is suppressed within window.
+        assert!(guard.should_suppress_for_peer_at(
+            "peer_a_fp",
+            b"shared-text",
+            t0 + Duration::from_millis(200)
+        ));
+        // Another connected peer is NOT suppressed so multi-device sync can fan out.
+        assert!(!guard.should_suppress_for_peer_at(
+            "PEER_B_FP",
+            b"shared-text",
+            t0 + Duration::from_millis(200)
+        ));
+        // After window expires, origin peer is no longer suppressed.
+        assert!(!guard.should_suppress_for_peer_at(
+            "PEER_A_FP",
+            b"shared-text",
+            t0 + Duration::from_millis(500)
+        ));
+
+        guard.clear();
+        assert!(guard.latest().is_none());
+        assert!(!guard.should_suppress_echo_at(b"shared-text", t0 + Duration::from_millis(50)));
     }
 }

@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Proxy;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
@@ -553,7 +554,7 @@ public final class DirectInviteTunnel {
      */
     private static JSONObject postOnceBound(String route, SignalingReq request, int timeoutMs, Network boundNetwork)
             throws IOException, JSONException {
-        HttpURLConnection connection = (HttpURLConnection) boundNetwork.openConnection(new URL(request.url));
+        HttpURLConnection connection = (HttpURLConnection) boundNetwork.openConnection(new URL(request.url), Proxy.NO_PROXY);
         try {
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);

@@ -216,6 +216,7 @@ fn post_rendezvous_at<T: DeserializeOwned>(
         .max_redirects(0)
         .http_status_as_error(false)
         .timeout_global(Some(DIRECTORY_TIMEOUT))
+        .proxy(None)
         .build()
         .into();
     let header_val = Zeroizing::new(format!("Bearer {room}"));

@@ -751,6 +751,7 @@ impl AndroidAppEngine {
                     .timeout_global(Some(Duration::from_millis(timeout_ms)))
                     .max_redirects(if follow_redirects { 5 } else { 0 })
                     .http_status_as_error(false)
+                    .proxy(None)
                     .build();
                 let agent = ureq::Agent::new_with_config(cfg);
 

@@ -1,8 +1,102 @@
 use anyhow::{ensure, Context, Result};
 use rustls::pki_types::CertificateDer;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use uuid::Uuid;
+
+/// Apollo-compatible paired client permission bitmask constants.
+#[allow(dead_code)]
+pub struct Perm;
+
+#[allow(dead_code)]
+impl Perm {
+    pub const INPUT_CONTROLLER: u32 = 1 << 0;
+    pub const INPUT_TOUCH: u32 = 1 << 1;
+    pub const INPUT_PEN: u32 = 1 << 2;
+    pub const INPUT_MOUSE: u32 = 1 << 3;
+    pub const INPUT_KBD: u32 = 1 << 4;
+
+    pub const CLIPBOARD_SET: u32 = 1 << 8;
+    pub const CLIPBOARD_READ: u32 = 1 << 9;
+    pub const FILE_UPLOAD: u32 = 1 << 10;
+    pub const FILE_DOWNLOAD: u32 = 1 << 11;
+    pub const SERVER_CMD: u32 = 1 << 12;
+
+    pub const LIST: u32 = 1 << 16;
+    pub const VIEW: u32 = 1 << 17;
+    pub const LAUNCH: u32 = 1 << 18;
+
+    pub const PERM_ALL: u32 = Self::INPUT_CONTROLLER
+        | Self::INPUT_TOUCH
+        | Self::INPUT_PEN
+        | Self::INPUT_MOUSE
+        | Self::INPUT_KBD
+        | Self::CLIPBOARD_SET
+        | Self::CLIPBOARD_READ
+        | Self::FILE_UPLOAD
+        | Self::FILE_DOWNLOAD
+        | Self::SERVER_CMD
+        | Self::LIST
+        | Self::VIEW
+        | Self::LAUNCH;
+}
+
+pub fn default_perm_all() -> u32 {
+    Perm::PERM_ALL
+}
+
+fn default_enabled_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedDevice {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub uuid: String,
+    #[serde(default)]
+    pub cert: String,
+    #[serde(default = "default_enabled_true")]
+    pub enabled: bool,
+    #[serde(default = "default_perm_all")]
+    pub perm: u32,
+}
+
+#[allow(dead_code)]
+impl NamedDevice {
+    pub fn has_perm(&self, perm: u32) -> bool {
+        (self.perm & perm) == perm
+    }
+}
+
+pub fn device_perm(device: &Value) -> u32 {
+    match device.get("perm") {
+        None | Some(Value::Null) => Perm::PERM_ALL,
+        Some(Value::Number(value)) => value
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(Perm::PERM_ALL),
+        Some(Value::String(value)) => value.parse::<u32>().unwrap_or(Perm::PERM_ALL),
+        _ => Perm::PERM_ALL,
+    }
+}
+
+pub fn has_perm(state: &Value, cert: &[u8], perm: u32) -> Result<bool> {
+    let mut allowed = false;
+    for device in entries(&state["root"]["named_devices"])? {
+        if device_certificate(device)?.as_ref() == cert {
+            if !enabled(device) {
+                return Ok(false);
+            }
+            if (device_perm(device) & perm) == perm {
+                allowed = true;
+            }
+        }
+    }
+    Ok(allowed)
+}
 
 pub fn certificate(pem: &[u8]) -> Result<CertificateDer<'static>> {
     let certs = rustls_pemfile::certs(&mut &pem[..]).collect::<std::io::Result<Vec<_>>>()?;
@@ -38,6 +132,7 @@ pub fn list(state: &Value) -> Result<Value> {
             "name": device["name"].as_str().context("missing pairing name")?,
             "uuid": device["uuid"].as_str().context("missing pairing ID")?,
             "enabled": enabled(device),
+            "perm": device_perm(device),
         }));
     }
     Ok(json!({"status": true, "named_certs": clients}))
@@ -213,4 +308,40 @@ pub fn migrate_legacy(state: &mut Value) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_device_perm_defaults_to_perm_all_for_legacy_json() {
+        let legacy_json = json!({
+            "name": "iPad Pro",
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "cert": "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+            "enabled": true
+        });
+        let device: NamedDevice = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert_eq!(device.perm, Perm::PERM_ALL);
+        assert!(device.has_perm(Perm::LAUNCH));
+        assert!(device.has_perm(Perm::INPUT_MOUSE | Perm::INPUT_KBD));
+        assert!(device.has_perm(Perm::PERM_ALL));
+        assert_eq!(device_perm(&legacy_json), Perm::PERM_ALL);
+
+        let view_only_json = json!({
+            "name": "Observer",
+            "uuid": "66666666-7777-8888-9999-aaaaaaaaaaaa",
+            "cert": "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+            "enabled": true,
+            "perm": Perm::LIST | Perm::VIEW
+        });
+        let observer: NamedDevice = serde_json::from_value(view_only_json.clone()).unwrap();
+        assert_eq!(observer.perm, Perm::LIST | Perm::VIEW);
+        assert!(observer.has_perm(Perm::VIEW));
+        assert!(observer.has_perm(Perm::LIST | Perm::VIEW));
+        assert!(!observer.has_perm(Perm::LAUNCH));
+        assert!(!observer.has_perm(Perm::INPUT_MOUSE));
+        assert_eq!(device_perm(&view_only_json), Perm::LIST | Perm::VIEW);
+    }
 }

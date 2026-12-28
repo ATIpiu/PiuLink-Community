@@ -133,7 +133,12 @@ impl OsSocketFactory {
             use std::os::fd::AsRawFd;
             crate::net_iface::set_apple_bound_if_v4(sock.as_raw_fd(), if_index);
         }
-        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+        #[cfg(target_os = "linux")]
+        if self.binder.is_none() {
+            use std::os::fd::AsRawFd;
+            crate::net_iface::set_linux_bound_if(sock.as_raw_fd(), if_index);
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "ios", target_os = "linux")))]
         let _ = if_index;
         Ok(())
     }
@@ -151,7 +156,12 @@ impl OsSocketFactory {
             use std::os::fd::AsRawFd;
             crate::net_iface::set_apple_bound_if_v6(sock.as_raw_fd(), if_index);
         }
-        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+        #[cfg(target_os = "linux")]
+        if self.binder.is_none() {
+            use std::os::fd::AsRawFd;
+            crate::net_iface::set_linux_bound_if(sock.as_raw_fd(), if_index);
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "ios", target_os = "linux")))]
         let _ = if_index;
         Ok(())
     }

@@ -49,9 +49,10 @@ use transport::build_tls_server_config;
 use crate::auto_unlock::AutoUnlockController;
 use crate::display::LinuxDisplay;
 use lease::ActiveDisplayLease;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MARKER_DEVICE_ACCESS: u8 = 0x01;
 pub const MARKER_FINGERPRINT: u8 = 0x02;
@@ -63,6 +64,8 @@ pub const MAX_CONNECTIONS_PER_PEER: usize = 6;
 pub const PREAMBLE_DEADLINE: Duration = Duration::from_secs(3);
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 pub const DISPLAY_LEASE_TTL: Duration = Duration::from_secs(45);
+pub const SESSION_AUTHORIZED_FINGERPRINT_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+pub const SESSION_AUTHORIZED_FINGERPRINT_MAX_ENTRIES: usize = 64;
 pub const MAX_HEADER_BYTES: usize = 8192;
 pub const MAX_BODY_BYTES: usize = 8192;
 
@@ -77,8 +80,11 @@ pub struct CompanionServerConfig {
     pub host_key_pem: Option<String>,
     pub paired_fingerprints: Vec<String>,
     /// Fingerprints authorized in-memory during this host process (e.g. via temp/access password
-    /// or one-time approval) so disk-triggered `set_paired_fingerprints` reloads cannot evict them.
-    pub session_authorized_fingerprints: Vec<String>,
+    /// or one-time approval) mapped to their authorization timestamp, bounded by
+    /// `SESSION_AUTHORIZED_FINGERPRINT_MAX_ENTRIES` and expiring after
+    /// `SESSION_AUTHORIZED_FINGERPRINT_TTL` so disk-triggered `set_paired_fingerprints` reloads
+    /// cannot evict active sessions while preventing unbounded lifetime or growth.
+    pub session_authorized_fingerprints: HashMap<String, Instant>,
     pub selected_display_id: Option<String>,
     pub display_journal_path: Option<PathBuf>,
     pub ssh_pending_path: Option<PathBuf>,
@@ -87,6 +93,61 @@ pub struct CompanionServerConfig {
     pub host_state_path: Option<PathBuf>,
     pub sunshine_state_path: Option<PathBuf>,
     pub local_approval_token: Option<String>,
+}
+
+impl CompanionServerConfig {
+    /// Removes all in-memory session-authorized fingerprints whose TTL has elapsed at `now`.
+    pub fn prune_expired_session_fingerprints(&mut self, now: Instant) {
+        self.session_authorized_fingerprints.retain(|_, granted_at| {
+            now.saturating_duration_since(*granted_at) < SESSION_AUTHORIZED_FINGERPRINT_TTL
+        });
+    }
+
+    /// Inserts or refreshes a single-session authorized fingerprint with TTL pruning and
+    /// bounded capacity (`SESSION_AUTHORIZED_FINGERPRINT_MAX_ENTRIES`, oldest-entry eviction).
+    pub fn insert_session_authorized_fingerprint(&mut self, fp: &str, now: Instant) {
+        let normalized = fp.trim().to_ascii_uppercase();
+        if normalized.is_empty() {
+            return;
+        }
+        self.prune_expired_session_fingerprints(now);
+        if !self.session_authorized_fingerprints.contains_key(&normalized) {
+            while self.session_authorized_fingerprints.len()
+                >= SESSION_AUTHORIZED_FINGERPRINT_MAX_ENTRIES
+            {
+                let Some(oldest_key) = self
+                    .session_authorized_fingerprints
+                    .iter()
+                    .min_by(|(k1, t1), (k2, t2)| t1.cmp(t2).then_with(|| k1.cmp(k2)))
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.session_authorized_fingerprints.remove(&oldest_key);
+            }
+        }
+        self.session_authorized_fingerprints.insert(normalized, now);
+    }
+
+    /// Removes a fingerprint (case-insensitively) from `session_authorized_fingerprints`.
+    pub fn remove_session_authorized_fingerprint(&mut self, fp: &str) -> bool {
+        let trimmed = fp.trim();
+        let before = self.session_authorized_fingerprints.len();
+        self.session_authorized_fingerprints
+            .retain(|existing, _| !existing.eq_ignore_ascii_case(trimmed));
+        self.session_authorized_fingerprints.len() < before
+    }
+
+    /// Returns all non-expired session-authorized fingerprints as of `now`.
+    pub fn active_session_authorized_fingerprints(&self, now: Instant) -> Vec<String> {
+        self.session_authorized_fingerprints
+            .iter()
+            .filter(|(_, granted_at)| {
+                now.saturating_duration_since(**granted_at) < SESSION_AUTHORIZED_FINGERPRINT_TTL
+            })
+            .map(|(fp, _)| fp.clone())
+            .collect()
+    }
 }
 
 type LeaseCell = Arc<Mutex<Option<ActiveDisplayLease>>>;

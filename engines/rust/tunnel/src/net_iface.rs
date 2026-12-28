@@ -43,6 +43,16 @@ pub(crate) fn usable(ip: IpAddr) -> bool {
                 && !ip.is_link_local()
                 && !(a == 198 && matches!(b, 18 | 19))
         }
+        // Exclude fc00::/7 ULA (including Mihomo IPv6 Fake-IP ranges) from WAN
+        // interface / STUN / Srflx paths; LAN ULA hints use `usable_lan` or explicit checks.
+        IpAddr::V6(ip) => is_global_ipv6(ip),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn usable_lan(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => usable(ip),
         IpAddr::V6(ip) => is_global_ipv6(ip) || ip.is_unique_local(),
     }
 }
@@ -455,6 +465,34 @@ pub(crate) fn apple_if_index(name: &str) -> u32 {
         return 0;
     };
     unsafe { libc::if_nametoindex(cstr.as_ptr()) }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_linux_bound_if(fd: libc::c_int, if_index: u32) {
+    if if_index == 0 {
+        return;
+    }
+    // Linux >= 5.7 allows unprivileged SO_BINDTODEVICE (applies to both IPv4 and IPv6
+    // unicast egress routing, bypassing TUN/policy tables). Best-effort so older kernels
+    // returning EPERM gracefully fall back to local-IP binding.
+    let mut name_buf = [0 as libc::c_char; libc::IF_NAMESIZE];
+    let name_ptr = unsafe { libc::if_indextoname(if_index, name_buf.as_mut_ptr()) };
+    if name_ptr.is_null() {
+        return;
+    }
+    let name_len = unsafe { libc::strlen(name_ptr) };
+    if name_len == 0 || name_len >= libc::IF_NAMESIZE {
+        return;
+    }
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            name_ptr.cast::<libc::c_void>(),
+            (name_len + 1) as libc::socklen_t,
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -1730,5 +1768,28 @@ enp4s0\t0002A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         assert!(apple_iface_sort_key("en0", true) < apple_iface_sort_key("pdp_ip0", true));
         // iOS: en0 (Wi-Fi) sorts ahead of pdp_ip0 (cellular).
         assert!(apple_iface_sort_key("en0", false) < apple_iface_sort_key("pdp_ip0", false));
+    }
+
+    #[test]
+    fn ula_fc00_is_filtered_from_wan_usable_but_allowed_for_lan_hints() {
+        for ula in [
+            "fc00::1",
+            "fc00:198:18::1",
+            "fd00::8",
+            "fd12:3456:789a::1",
+            "2001:2::1", // RFC 5180 benchmarking / Fake-IP
+            "fe80::1",
+        ] {
+            let ip: Ipv6Addr = ula.parse().unwrap();
+            assert!(!usable(IpAddr::V6(ip)), "WAN usable() must reject {ula}");
+        }
+        for global in ["240e:1234::1", "2001:4860:4860::8888", "2606:4700::1111"] {
+            let ip: Ipv6Addr = global.parse().unwrap();
+            assert!(usable(IpAddr::V6(ip)), "WAN usable() must accept {global}");
+            assert!(usable_lan(IpAddr::V6(ip)));
+        }
+        assert!(usable_lan(IpAddr::V6("fc00::1".parse().unwrap())));
+        assert!(usable_lan(IpAddr::V6("fd00::8".parse().unwrap())));
+        assert!(!usable_lan(IpAddr::V6("fe80::1".parse().unwrap())));
     }
 }

@@ -282,6 +282,7 @@ fn resolve_remote_code_on_bases(
 
     let client: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
+        .proxy(None)
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(10)))
         .build()
@@ -469,14 +470,36 @@ pub fn parse_access_invite(link: &str) -> Result<AccessInvite, String> {
     }
     let is_remote_code_invite = parts[3].bytes().all(|b| b == b'0');
     let mut lan_only = false;
+    let mut valid_hints: Vec<&str> = Vec::new();
     if !parts[4].is_empty() {
         for (index, hint) in parts[4].split('~').enumerate() {
-            if index >= 4 {
+            if !is_remote_code_invite && index >= 4 {
                 return Err("invalid device invitation".into());
             }
-            let explicit_port = parse_local_hint(hint).ok_or("invalid local address hint")?;
-            if !is_remote_code_invite {
-                lan_only |= explicit_port;
+            if valid_hints.len() >= 4 {
+                break;
+            }
+            let trimmed = hint.trim();
+            if trimmed.is_empty() {
+                if !is_remote_code_invite {
+                    return Err("invalid local address hint".into());
+                }
+                continue;
+            }
+            if let Some(explicit_port) = parse_local_hint(trimmed) {
+                if !is_remote_code_invite {
+                    lan_only |= explicit_port;
+                }
+                if !valid_hints.contains(&trimmed) {
+                    valid_hints.push(trimmed);
+                }
+            } else if is_remote_code_invite || trimmed.parse::<IpAddr>().is_ok() {
+                // Skip non-local bare IP hints (e.g. public IPv6 2000::/3 or public IPv4
+                // leaked by older hosts) and invalid remote-code hints instead of rejecting
+                // the entire invitation.
+                continue;
+            } else {
+                return Err("invalid local address hint".into());
             }
         }
     }
@@ -484,7 +507,7 @@ pub fn parse_access_invite(link: &str) -> Result<AccessInvite, String> {
         host_id: host_uuid.to_string(),
         host_key: parts[2].to_owned(),
         secret: parts[3].to_owned(),
-        hints: parts[4].to_owned(),
+        hints: valid_hints.join("~"),
         lan_only,
     })
 }
@@ -712,6 +735,7 @@ pub fn start_invite(
 
     let client: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
+        .proxy(None)
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(10)))
         .build()
@@ -1086,6 +1110,7 @@ mod tests {
 
         let client: ureq::Agent = ureq::Agent::config_builder()
             .max_redirects(0)
+            .proxy(None)
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(3)))
             .build()
@@ -1261,6 +1286,16 @@ mod tests {
         // Invalid room or host_id rejected.
         assert!(build_invite_url_from_resolved_code(base, "short", host_id, &host_key, "").is_err());
         assert!(build_invite_url_from_resolved_code(base, &room, "not-a-uuid", &host_key, "").is_err());
+
+        // Invalid individual lanHints (public IPv6 2000::/3, public IPv4) are skipped instead of
+        // rejecting the entire invite code.
+        let mixed_hints = "2408:8207:1234::1~192.168.1.42~114.242.10.20~fd00::5";
+        let url_mixed =
+            build_invite_url_from_resolved_code(base, &room, host_id, &host_key, mixed_hints)
+                .unwrap();
+        let parsed_mixed = parse_access_invite(&url_mixed).unwrap();
+        assert_eq!(parsed_mixed.hints, "192.168.1.42~fd00::5");
+        assert!(!parsed_mixed.lan_only);
     }
 
     #[test]

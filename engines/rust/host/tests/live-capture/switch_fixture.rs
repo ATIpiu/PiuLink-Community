@@ -88,7 +88,10 @@ fn original_session_delivers_a_b_a_when_capture_outputs_change() -> Result<()> {
     let done = Arc::new(AtomicBool::new(false));
     let registry = Arc::new(Mutex::new(Registry {
         active: vec![Active {
+            session_id: LEASE.into(),
+            is_primary: true,
             lease: Some(LEASE.into()),
+            output: Some(a.clone()),
             encoder: selection,
             live: transport.live.clone(),
             app_id: 1,

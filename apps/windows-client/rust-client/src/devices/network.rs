@@ -1333,13 +1333,22 @@ mod tests {
             invite.replace("https://", "http://"),
             invite.replace("example.org:", "example.org@elsewhere.org:"),
             invite.replace("example.org:", "example.org/path:"),
-            invite.replace("192.168.1.2", "127.0.0.1"),
-            invite.replace("192.168.1.2", "8.8.8.8"),
-            invite.replace("192.168.1.2", "::ffff:192.168.1.2"),
-            invite.replace("192.168.1.2", "192.168.1.2:80"),
-            invite.replace("192.168.1.2", "192.168.1.2:99999"),
         ] {
             assert!(Invite::parse(&bad).is_err());
+        }
+        // Non-local or invalid-port hints are skipped individually by `filter_map(parse_hint)`
+        // instead of rejecting the entire invite, preserving remaining valid hints.
+        for skipped in [
+            "127.0.0.1",
+            "8.8.8.8",
+            "::ffff:192.168.1.2",
+            "192.168.1.2:80",
+            "192.168.1.2:99999",
+        ] {
+            let mixed = invite.replace("192.168.1.2", skipped);
+            let parsed = Invite::parse(&mixed).unwrap();
+            assert_eq!(parsed.hints.len(), 1);
+            assert_eq!(parsed.hints[0].address.to_string(), "fd00::7");
         }
     }
 
