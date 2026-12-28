@@ -1023,10 +1023,33 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
                     NSString *lanHints = [json[@"lanHints"] isKindOfClass:NSString.class] ? [json[@"lanHints"] trim] : @"";
                     if (room.length && hostId.length) {
                         NSString *base = @"https://piulink.atipiu.org:8443/piulink/";
+                        // Keep local IPv4/ULA/link-local hints and normalize portless IPv4 hints
+                        // to default PiuLink HTTP port 48989 so DiscoveryManager probes 48989
+                        // directly and MobileParseAccessInvite never rejects global IPv6 hints.
+                        NSMutableArray<NSString *> *normHints = [NSMutableArray array];
+                        if (lanHints.length) {
+                            for (NSString *rawHint in [lanHints componentsSeparatedByString:@"~"]) {
+                                NSString *h = [rawHint trim];
+                                if (!h.length) continue;
+                                if ([h rangeOfString:@":"].location == NSNotFound) {
+                                    [normHints addObject:[h stringByAppendingString:@":48989"]];
+                                } else {
+                                    NSString *low = h.lowercaseString;
+                                    if ([low hasPrefix:@"["] || [low hasPrefix:@"fc"] || [low hasPrefix:@"fd"] || [low hasPrefix:@"fe80:"]) {
+                                        [normHints addObject:h];
+                                    } else if ([h componentsSeparatedByString:@":"].count == 2) {
+                                        // IPv4:port
+                                        [normHints addObject:h];
+                                    }
+                                }
+                                if (normHints.count >= 4) break;
+                            }
+                        }
+                        NSString *effectiveHints = [normHints componentsJoinedByString:@"~"];
                         if (hostKey.length == 64) {
                             NSString *zeros = @"0000000000000000000000000000000000000000000000000000000000000000";
-                            inviteUrl = lanHints.length
-                                ? [NSString stringWithFormat:@"%@join#%@.%@.%@.%@.%@", base, room, hostId, hostKey, zeros, lanHints]
+                            inviteUrl = effectiveHints.length
+                                ? [NSString stringWithFormat:@"%@join#%@.%@.%@.%@.%@", base, room, hostId, hostKey, zeros, effectiveHints]
                                 : [NSString stringWithFormat:@"%@join#%@.%@.%@.%@", base, room, hostId, hostKey, zeros];
                         } else {
                             inviteUrl = [NSString stringWithFormat:@"%@join#%@.%@", base, room, hostId];
