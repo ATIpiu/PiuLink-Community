@@ -704,6 +704,87 @@ pub(super) fn spawn_action(mut state: Signal<MatteUiState>, action: Action, stat
     });
 }
 
+pub(super) fn spawn_connect_by_remote_code(
+    mut state: Signal<MatteUiState>,
+    raw_input: String,
+    password_input: String,
+) {
+    let trimmed = raw_input.trim().to_string();
+    if trimmed.is_empty() {
+        let mut s = state.write();
+        s.error = "请输入对方 9 位远控码、邀请链接或局域网 IP".to_string();
+        return;
+    }
+    let normalized_code = piulink_tunnel::mobile_compat::normalize_remote_code(&trimmed);
+    let (tx, cancel, serial, rendezvous_servers) = {
+        let mut s = state.write();
+        if s.busy {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        s.active_cancel = Some(cancel.clone());
+        s.busy = true;
+        s.connecting = true;
+        s.progress = 0.22;
+        s.error.clear();
+        s.hero_auto_connect_after_save = true;
+        let pw_trimmed = password_input.trim();
+        s.hero_pending_password = if pw_trimmed.is_empty() {
+            None
+        } else {
+            Some(Zeroizing::new(pw_trimmed.to_string()))
+        };
+        s.connection_text = if normalized_code.is_some() {
+            "正在查询 9 位远控码并连接主机…".to_string()
+        } else {
+            "正在连接远程主机…".to_string()
+        };
+        s.connect_serial = s.connect_serial.wrapping_add(1);
+        let servers = if !s.local_host.rendezvous_servers.is_empty() {
+            s.local_host.rendezvous_servers.clone()
+        } else {
+            piulink_host_core::access_authority::default_rendezvous_servers()
+        };
+        (s.tx.clone(), cancel, s.connect_serial, servers)
+    };
+    std::thread::spawn(move || {
+        let res = if let Some(code) = normalized_code {
+            match piulink_tunnel::mobile_compat::resolve_remote_code(&rendezvous_servers, &code) {
+                Ok(resolved) => {
+                    if cancel.load(Ordering::Acquire) {
+                        Ok(Reply::Cancelled)
+                    } else {
+                        let label = format!(
+                            "远程设备 {}",
+                            piulink_tunnel::mobile_compat::format_remote_code(&code)
+                        );
+                        let prompt_tx = tx.clone();
+                        Backend::call(
+                            Action::Save(label, resolved.invite_url),
+                            &cancel,
+                            move |prompt, answer| {
+                                let _ = prompt_tx.send(UiEvent::Prompt(serial, prompt, answer));
+                            },
+                        )
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            let label = "远程设备".to_string();
+            let prompt_tx = tx.clone();
+            Backend::call(
+                Action::Save(label, trimmed),
+                &cancel,
+                move |prompt, answer| {
+                    let _ = prompt_tx.send(UiEvent::Prompt(serial, prompt, answer));
+                },
+            )
+        };
+        let _ = tx.send(UiEvent::ActionFinished(serial, res));
+    });
+}
+
 pub(super) fn spawn_save_remote_code(
     mut state: Signal<MatteUiState>,
     name_input: String,

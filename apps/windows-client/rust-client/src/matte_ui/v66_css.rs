@@ -848,6 +848,122 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     border: 1px solid rgba(255, 255, 255, .28) !important;
     height: 41px !important;
 }
+.v6-hero-chip {
+    font-size: 11.5px;
+    font-weight: 520;
+    color: rgba(235, 244, 255, .90);
+    background: rgba(255, 255, 255, .14);
+    border: 1px solid rgba(255, 255, 255, .22);
+    border-radius: 999px;
+    padding: 3px 10px;
+    backdrop-filter: blur(6px);
+}
+.v6-hero-code-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 6px;
+}
+.v6-hero-input-row,
+.v6-hero-pwd-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+.v6-hero-code-input {
+    width: 100%;
+    height: 46px;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, .28);
+    background: rgba(8, 22, 54, .34);
+    color: #ffffff;
+    padding: 0 16px;
+    font-size: 18px;
+    font-weight: 640;
+    font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+    letter-spacing: 1.2px;
+    outline: none;
+    backdrop-filter: blur(8px);
+    transition: border-color .15s ease, background .15s ease;
+}
+.v6-hero-code-input::placeholder {
+    color: rgba(226, 238, 255, .64);
+    font-family: inherit;
+    font-size: 13.5px;
+    font-weight: 450;
+    letter-spacing: 0;
+}
+.v6-hero-code-input:focus {
+    border-color: rgba(255, 255, 255, .72);
+    background: rgba(8, 22, 54, .48);
+}
+.v6-hero-pwd-wrap {
+    position: relative;
+    flex: 1;
+    display: flex;
+    align-items: center;
+}
+.v6-hero-pwd-input {
+    width: 100%;
+    height: 41px;
+    border-radius: 11px;
+    border: 1px solid rgba(255, 255, 255, .24);
+    background: rgba(8, 22, 54, .28);
+    color: #ffffff;
+    padding: 0 54px 0 14px;
+    font-size: 13.5px;
+    outline: none;
+    backdrop-filter: blur(8px);
+}
+.v6-hero-pwd-input::placeholder {
+    color: rgba(226, 238, 255, .60);
+}
+.v6-hero-pwd-input:focus {
+    border-color: rgba(255, 255, 255, .65);
+    background: rgba(8, 22, 54, .44);
+}
+.v6-hero-eye-btn {
+    position: absolute;
+    right: 6px;
+    height: 28px;
+    padding: 0 8px;
+    font-size: 11.5px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: rgba(235, 244, 255, .86);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+}
+.v6-hero-eye-btn:hover {
+    background: rgba(255, 255, 255, .14);
+    color: #ffffff;
+}
+.v6-host-temp-input {
+    flex: 1;
+    min-width: 0;
+    height: 28px;
+    border-radius: 7px;
+    border: 1px solid var(--v6-line);
+    background: var(--v6-paper);
+    color: var(--v6-ink);
+    padding: 0 8px;
+    font-size: 12.5px;
+    font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+}
+.v6-host-mini-save {
+    height: 26px !important;
+    padding: 0 10px !important;
+    font-size: 11.5px !important;
+    border-radius: 7px !important;
+}
+.v6-host-fixed-status {
+    font-size: 12.5px !important;
+    font-weight: 540 !important;
+    opacity: .85;
+}
 
 /* Empty State Card */
 #piulink-demo .p-empty {

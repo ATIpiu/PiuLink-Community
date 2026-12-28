@@ -498,6 +498,14 @@ impl<'a> Invite<'a> {
         let is_upper_hex = |byte: u8| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte);
         let (room, id, host_key, access_secret, hints) = match parts.as_slice() {
             [room, id] => (*room, *id, None, None, ""),
+            [room, id, key, secret]
+                if key.len() == 64
+                    && key.bytes().all(is_upper_hex)
+                    && secret.len() == 64
+                    && secret.bytes().all(is_upper_hex) =>
+            {
+                (*room, *id, Some(*key), Some(*secret), "")
+            }
             [room, id, key, secret, hints]
                 if key.len() == 64
                     && key.bytes().all(is_upper_hex)
@@ -511,7 +519,7 @@ impl<'a> Invite<'a> {
         if room.len() != 64
             || !room.bytes().all(is_lower_hex)
             || id.len() != 36
-            || hints.len() > 192
+            || hints.len() > 256
         {
             return Err(invalid());
         }
@@ -521,12 +529,10 @@ impl<'a> Invite<'a> {
         } else {
             hints
                 .split('~')
-                .map(|hint| parse_hint(hint).ok_or_else(invalid))
-                .collect::<Result<_, _>>()?
+                .filter_map(parse_hint)
+                .take(4)
+                .collect()
         };
-        if hints.len() > 4 {
-            return Err(invalid());
-        }
         Ok(Self {
             authority,
             room,

@@ -78,6 +78,7 @@ public final class MatteHomeController {
         void cancelConnect();
         void scanQr(Intent scanIntent);
         void addManual(String raw);
+        default void addManual(String raw, String password) { addManual(raw); }
         void refreshDiscovery();
         void openHistory();
         void openDeviceRoutes(ComputerDetails pc);
@@ -613,6 +614,104 @@ public final class MatteHomeController {
         @JavascriptInterface
         public void addManual(String raw) {
             runOnUi(() -> callbacks.addManual(raw != null ? raw : ""));
+        }
+
+        @JavascriptInterface
+        public void connectByRemoteCode(String rawCode, String password) {
+            final String input = rawCode != null ? rawCode.trim() : "";
+            if (input.isEmpty()) {
+                runOnUi(() -> evalJs("if(window.onHeroConnectError)window.onHeroConnectError(" + jsQuote("请输入 9 位远程代码或地址") + ");"));
+                return;
+            }
+            final String digits = input.replaceAll("[\\s\\-]", "");
+            if (!digits.matches("^\\d{9}$")) {
+                runOnUi(() -> callbacks.addManual(input, password != null ? password.trim() : ""));
+                return;
+            }
+            appsExecutor.execute(() -> {
+                String[] endpoints = new String[]{
+                        "https://piulink.atipiu.org:8443/piulink/v1/resolve-code",
+                        "https://47.93.41.226:8443/piulink/v1/resolve-code"
+                };
+                String lastError = "无法解析远程代码，请确认对方已开启主机服务";
+                String inviteUrl = null;
+                String resolvedHostId = null;
+                for (String ep : endpoints) {
+                    java.net.HttpURLConnection conn = null;
+                    try {
+                        java.net.URL url = new java.net.URL(ep);
+                        conn = (java.net.HttpURLConnection) url.openConnection();
+                        conn.setRequestMethod("POST");
+                        conn.setConnectTimeout(6000);
+                        conn.setReadTimeout(6000);
+                        conn.setDoOutput(true);
+                        conn.setRequestProperty("Content-Type", "application/json");
+                        byte[] body = ("{\"code\":\"" + digits + "\"}").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        try (java.io.OutputStream os = conn.getOutputStream()) {
+                            os.write(body);
+                        }
+                        int code = conn.getResponseCode();
+                        java.io.InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+                        String respBody = "";
+                        if (is != null) {
+                            try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(is, java.nio.charset.StandardCharsets.UTF_8))) {
+                                StringBuilder sb = new StringBuilder();
+                                String line;
+                                while ((line = br.readLine()) != null) sb.append(line);
+                                respBody = sb.toString();
+                            }
+                        }
+                        if (code == 404) {
+                            lastError = "未找到该 9 位远程代码，请核对对方主机是否在线";
+                            break;
+                        }
+                        if (code >= 200 && code < 300) {
+                            JSONObject obj = new JSONObject(respBody);
+                            String room = obj.optString("room", "").trim();
+                            String hostId = obj.optString("hostId", "").trim();
+                            String hostKey = obj.optString("hostKey", "").trim().toUpperCase(java.util.Locale.US);
+                            String lanHints = obj.optString("lanHints", "").trim();
+                            if (!room.isEmpty() && !hostId.isEmpty()) {
+                                resolvedHostId = hostId;
+                                String base = "https://piulink.atipiu.org:8443/piulink/";
+                                if (hostKey.length() == 64 && hostKey.matches("^[0-9A-F]{64}$")) {
+                                    String zeros = "0000000000000000000000000000000000000000000000000000000000000000";
+                                    inviteUrl = base + "join#" + room + "." + hostId + "." + hostKey + "." + zeros + (lanHints.isEmpty() ? "" : "." + lanHints);
+                                } else {
+                                    inviteUrl = base + "join#" + room + "." + hostId;
+                                }
+                                break;
+                            }
+                        } else {
+                            lastError = "远程代码服务返回 HTTP " + code;
+                        }
+                    } catch (Exception e) {
+                        LimeLog.warning("connectByRemoteCode failed on " + ep + ": " + e.getMessage());
+                        lastError = "网络异常，无法解析远程代码";
+                    } finally {
+                        if (conn != null) conn.disconnect();
+                    }
+                }
+                final String finalInvite = inviteUrl;
+                final String finalHostId = resolvedHostId;
+                final String finalErr = lastError;
+                runOnUi(() -> {
+                    if (finalInvite == null) {
+                        evalJs("if(window.onHeroConnectError)window.onHeroConnectError(" + jsQuote(finalErr) + ");");
+                        showToast(finalErr);
+                        return;
+                    }
+                    final String pwd = password != null ? password.trim() : "";
+                    ComputerDetails existing = finalHostId != null ? callbacks.findComputer(finalHostId) : null;
+                    if (pwd.isEmpty() && existing != null && existing.state == ComputerDetails.State.ONLINE
+                            && existing.pairState == PairingManager.PairState.PAIRED
+                            && existing.serverCert != null) {
+                        callbacks.connectDesktop(existing, false);
+                    } else {
+                        callbacks.addManual(finalInvite, pwd);
+                    }
+                });
+            });
         }
 
         @JavascriptInterface

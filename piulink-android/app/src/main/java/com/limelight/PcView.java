@@ -1785,8 +1785,17 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
             @Override
             public void addManual(String raw) {
-                startActivityForResult(new Intent(PcView.this, AddComputerManually.class)
-                        .putExtra(AddComputerManually.EXTRA_AUTO_ADD_HOST, raw), REQUEST_DESKTOP_ROUTE);
+                addManual(raw, null);
+            }
+
+            @Override
+            public void addManual(String raw, String password) {
+                Intent intent = new Intent(PcView.this, AddComputerManually.class)
+                        .putExtra(AddComputerManually.EXTRA_AUTO_ADD_HOST, raw);
+                if (password != null && !password.trim().isEmpty()) {
+                    intent.putExtra(AddComputerManually.EXTRA_AUTO_ADD_PASSWORD, password.trim());
+                }
+                startActivityForResult(intent, REQUEST_DESKTOP_ROUTE);
                 com.limelight.piulink.PiuLinkTransitions.applyForward(PcView.this);
             }
 

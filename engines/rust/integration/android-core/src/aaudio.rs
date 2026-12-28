@@ -241,7 +241,7 @@ mod imp {
     const DRIFT_SMOOTH_ALPHA: f64 = 0.06; // first-order smoothing per callback
 
     struct LockFreeAudioRing {
-        buf: Box<[std::cell::UnsafeCell<i16>; RING_CAP]>,
+        buf: Box<[std::sync::atomic::AtomicI16; RING_CAP]>,
         head: std::sync::atomic::AtomicUsize, // consumer reads/writes; producer may CAS-advance on hard overflow
         tail: std::sync::atomic::AtomicUsize, // producer reads/writes
         primed: std::sync::atomic::AtomicBool,
@@ -280,9 +280,9 @@ mod imp {
             let ch = channels.max(1);
             let mut vec = Vec::with_capacity(RING_CAP);
             for _ in 0..RING_CAP {
-                vec.push(std::cell::UnsafeCell::new(0i16));
+                vec.push(std::sync::atomic::AtomicI16::new(0i16));
             }
-            let boxed: Box<[std::cell::UnsafeCell<i16>; RING_CAP]> = vec
+            let boxed: Box<[std::sync::atomic::AtomicI16; RING_CAP]> = vec
                 .into_boxed_slice()
                 .try_into()
                 .unwrap_or_else(|_| unreachable!());
@@ -481,9 +481,7 @@ mod imp {
             // Always write whole frames (multiple of channels) so L/R can never swap.
             let to_write = ((aligned_len.min(free)) / self.channels) * self.channels;
             for &sample in &pcm[..to_write] {
-                unsafe {
-                    *self.buf[tail & RING_MASK].get() = sample;
-                }
+                self.buf[tail & RING_MASK].store(sample, Ordering::Relaxed);
                 tail = tail.wrapping_add(1);
             }
             self.tail.store(tail, Ordering::Release);
@@ -548,7 +546,7 @@ mod imp {
                 if ch <= 8 && max_xfade > 0 {
                     for f in 0..max_xfade {
                         for c in 0..ch {
-                            xfade_buf[f * ch + c] = unsafe { *self.buf[old_h & RING_MASK].get() };
+                            xfade_buf[f * ch + c] = self.buf[old_h & RING_MASK].load(Ordering::Relaxed);
                             old_h = old_h.wrapping_add(1);
                         }
                     }
@@ -597,7 +595,7 @@ mod imp {
                 // Fast bit-exact 1:1 path when rates match and phase is aligned.
                 to_read = (out.len().min(remaining) / ch) * ch;
                 for slot in &mut out[..to_read] {
-                    *slot = unsafe { *self.buf[head & RING_MASK].get() };
+                    *slot = self.buf[head & RING_MASK].load(Ordering::Relaxed);
                     head = head.wrapping_add(1);
                 }
                 if to_read >= ch && ch <= 2 {
@@ -620,12 +618,12 @@ mod imp {
                     let w1 = frac as i32;
                     let w0 = 65_536 - w1;
                     for c in 0..ch.min(2) {
-                        let cur_s = unsafe { *self.buf[(head + c) & RING_MASK].get() } as i32;
+                        let cur_s = self.buf[(head + c) & RING_MASK].load(Ordering::Relaxed) as i32;
                         let prev_s = prev[c] as i32;
                         out[f * ch + c] = ((prev_s * w0 + cur_s * w1) >> 16) as i16;
                     }
                     for c in 2..ch {
-                        out[f * ch + c] = unsafe { *self.buf[(head + c) & RING_MASK].get() };
+                        out[f * ch + c] = self.buf[(head + c) & RING_MASK].load(Ordering::Relaxed);
                     }
                     produced_frames = f + 1;
                     let next_pos = frac + step_q16;
@@ -636,7 +634,7 @@ mod imp {
                             break;
                         }
                         for c in 0..ch.min(2) {
-                            prev[c] = unsafe { *self.buf[(head + c) & RING_MASK].get() };
+                            prev[c] = self.buf[(head + c) & RING_MASK].load(Ordering::Relaxed);
                         }
                         head = head.wrapping_add(ch);
                     }
@@ -646,8 +644,22 @@ mod imp {
                 }
                 to_read = produced_frames * ch;
             }
-            // AND-3: Advance self.head strictly AFTER reading both crossfade_old_head and new frames.
-            self.head.store(head, Ordering::Release);
+            // AND-3 + B419-01: Monotonically advance self.head strictly AFTER reading samples so
+            // a concurrent clear() or producer overflow drop can never be rolled back.
+            loop {
+                let cur = self.head.load(Ordering::Acquire);
+                let delta = head.wrapping_sub(cur);
+                if delta == 0 || delta > RING_CAP {
+                    break;
+                }
+                if self
+                    .head
+                    .compare_exchange_weak(cur, head, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break;
+                }
+            }
 
             // Crossfade first 32 frames (~0.67 ms) when trimming extreme backlog to prevent click.
             if xfade_frames > 0 {

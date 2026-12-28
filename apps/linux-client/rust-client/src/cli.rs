@@ -889,15 +889,18 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 &configured_servers,
             )?;
             let addr = tunnel.local_address.to_string();
+            let mapped_companion = tunnel.session.local_tcp_port(DEFAULT_COMPANION_PORT);
+            let mapped_http = tunnel.session.local_tcp_port(http_port);
+            let mapped_https = tunnel.session.local_tcp_port(https_port);
             eprintln!(
-                "P2P tunnel established via {}: local={addr} lease={} alive={}",
+                "P2P tunnel established via {}: local={addr} lease={} alive={} ports=({mapped_http},{mapped_https},{mapped_companion})",
                 tunnel.service_base,
                 tunnel.lease_id,
                 tunnel.session.alive()
             );
 
             // 1. Companion 0x02 fingerprint probe over the encrypted P2P tunnel (authenticated by invite.host_key)
-            let probe = probe_companion_fingerprint(&addr, DEFAULT_COMPANION_PORT, Duration::from_secs(8))?;
+            let probe = probe_companion_fingerprint(&addr, mapped_companion, Duration::from_secs(8))?;
             let p2p_pinned_fp = access_pin_from_probe_or_invite(&probe.fingerprint, parsed.host_key.as_deref())?;
             // 2. Marker 0x01 device access over P2P tunnel (password or invite accessSecret)
             let invite_secret_b64 = parsed.access_secret.as_deref().and_then(|hex| {
@@ -912,7 +915,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             });
             let access = crate::device_access::exchange_device_access(
                 &addr,
-                DEFAULT_COMPANION_PORT,
+                mapped_companion,
                 &probe.fingerprint,
                 &identity,
                 &dev_key,
@@ -928,8 +931,8 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             // 3. Fetch displays & app list over P2P tunnel using pinned TLS
             let apps = gamestream::fetch_app_list(
                 &addr,
-                http_port,
-                https_port,
+                mapped_http,
+                mapped_https,
                 &identity,
                 Some(p2p_pinned_fp),
                 Duration::from_secs(8),
@@ -944,7 +947,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             let ui_prefs = crate::load_ui_prefs(&paths);
             let prepared_id = crate::companion::prepare_host_display_select(
                 &addr,
-                DEFAULT_COMPANION_PORT,
+                mapped_companion,
                 &identity,
                 p2p_pinned_fp,
                 &dev_key,
@@ -956,8 +959,8 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
 
             let mut cfg = gamestream::negotiate_stream_launch(
                 &addr,
-                http_port,
-                https_port,
+                mapped_http,
+                mapped_https,
                 chosen_app.id,
                 &chosen_app.title,
                 &prefs,

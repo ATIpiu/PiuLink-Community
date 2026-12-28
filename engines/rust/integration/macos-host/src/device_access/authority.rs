@@ -50,8 +50,11 @@ fn temp_password_matches(expected: &str, candidate: &str) -> bool {
     if expected.is_empty() {
         return false;
     }
-    let normalized = Zeroizing::new(candidate.trim().to_ascii_lowercase());
-    normalized.len() == expected.len() && bool::from(normalized.as_bytes().ct_eq(expected.as_bytes()))
+    let exp_norm = Zeroizing::new(expected.trim().to_ascii_lowercase());
+    let cand_norm = Zeroizing::new(candidate.trim().to_ascii_lowercase());
+    !exp_norm.is_empty()
+        && cand_norm.len() == exp_norm.len()
+        && bool::from(cand_norm.as_bytes().ct_eq(exp_norm.as_bytes()))
 }
 
 pub(crate) struct Authority {
@@ -125,7 +128,25 @@ impl Authority {
             next = generate_temp_password();
         }
         state.temp_password = next.clone();
+        state.failed_passwords.clear();
         next
+    }
+
+    pub fn set_temp_password(&self, custom: &str) -> Result<Zeroizing<String>> {
+        let trimmed = custom.trim();
+        ensure!(
+            (4..=32).contains(&trimmed.len()),
+            "临时密码长度需在 4 到 32 个字符之间。"
+        );
+        ensure!(
+            !trimmed.chars().any(|c| c.is_control()),
+            "临时密码不能包含控制字符。"
+        );
+        let next = Zeroizing::new(trimmed.to_string());
+        let mut state = self.state_lock();
+        state.temp_password = next.clone();
+        state.failed_passwords.clear();
+        Ok(next)
     }
 
     pub fn has_active_grant(&self, owner: [u8; 32], local: crate::listener::HostAddress, remote: crate::listener::HostAddress) -> bool {

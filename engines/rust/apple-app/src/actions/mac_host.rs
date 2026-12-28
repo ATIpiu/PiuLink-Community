@@ -283,6 +283,31 @@ impl AppleAppController {
                 self.state.toast = Some("已刷新临时密码".into());
                 DispatchResult::ok(action, "已刷新临时密码。")
             }
+            "host-set-temp-password" => {
+                let raw = payload
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if raw.len() < 4 || raw.len() > 32 || raw.chars().any(|c| c.is_control()) {
+                    let msg = "临时密码长度需在 4 到 32 个字符之间。".to_string();
+                    self.state.form_error = Some(msg.clone());
+                    return Some(DispatchResult::err(action, msg));
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    if let Err(err) = rt.set_temp_password(&raw, &mut self.state) {
+                        self.state.form_error = Some(err.clone());
+                        return Some(DispatchResult::err(action, err));
+                    }
+                    self.state.toast = Some("已更新临时密码".into());
+                    return Some(DispatchResult::ok(action, "已更新临时密码。"));
+                }
+                self.state.host_settings.temp_password = raw;
+                self.state.toast = Some("已更新临时密码".into());
+                DispatchResult::ok(action, "已更新临时密码。")
+            }
             "host-copy-remote-code" => {
                 let formatted =
                     piulink_tunnel::mobile_compat::format_remote_code(&self.state.host_settings.remote_code);

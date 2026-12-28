@@ -65,6 +65,21 @@ pub(super) fn render_shell_html(
 
           <div id="pl-notices-stack" class="p-notice-stack" style="display:none;"></div>
 
+          <section id="hero-remote-control" class="pl-card" style="background:linear-gradient(120deg,#102a5c 0%,#1d4696 52%,#295fd1 100%);border:none;color:#ffffff;padding:20px 24px;margin-bottom:18px;border-radius:18px;box-shadow:0 8px 24px rgba(18,54,121,.22);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;flex-wrap:wrap;">
+              <span style="font-size:13px;font-weight:560;color:rgba(240,246,255,.92);">控制远程设备 · 九位识别码直连</span>
+              <span style="font-size:11.5px;color:rgba(235,244,255,.90);background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);border-radius:999px;padding:2px 10px;">支持临时密码 / 固定密码</span>
+            </div>
+            <h2 style="margin:2px 0 12px;font-size:26px;font-weight:680;color:#ffffff;letter-spacing:-0.4px;">控制远程电脑</h2>
+            <div style="display:flex;flex-direction:column;gap:10px;">
+              <input id="hero-remote-code" class="pl-input" type="text" autocomplete="off" placeholder="输入对方 9 位远控码（或邀请链接 / 局域网 IP）" style="height:46px;font-size:18px;font-weight:640;font-family:Consolas,monospace;letter-spacing:1.2px;background:rgba(8,22,54,.36);color:#ffffff;border:1px solid rgba(255,255,255,.28);border-radius:12px;padding:0 16px;" />
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <input id="hero-remote-password" class="pl-input" type="password" autocomplete="off" placeholder="临时密码或固定密码（已授权设备可留空）" style="flex:1;min-width:200px;height:40px;background:rgba(8,22,54,.28);color:#ffffff;border:1px solid rgba(255,255,255,.24);border-radius:11px;padding:0 14px;" />
+                <button id="btn-hero-connect-code" class="p-btn p-primary" type="button" style="height:40px;padding:0 20px;background:#ffffff;color:#17305a;border:0;border-radius:11px;font-weight:640;">连接桌面 ↗</button>
+              </div>
+            </div>
+          </section>
+
           <section id="first-time-access" class="pl-card pl-banner" style="display:none;">
             <div>
               <strong data-i18n="firstTimeTitle">首次连接设备</strong>
@@ -536,7 +551,8 @@ pub(super) fn render_shell_html(
                       <small data-i18n="tempPasswordSubHint">6 位随机临时密码，可随时刷新；也可在下方设置永久访问密码</small>
                     </div>
                     <div class="pl-srow-widget">
-                      <input id="lh-temp-password" class="pl-input" type="text" readonly placeholder="------" style="max-width:130px;font-family:Consolas,monospace;font-weight:600;letter-spacing:1px;text-align:center;" />
+                      <input id="lh-temp-password" class="pl-input" type="text" placeholder="4-32 位临时密码" maxlength="32" style="max-width:140px;font-family:Consolas,monospace;font-weight:600;letter-spacing:1px;text-align:center;" />
+                      <button id="btn-lh-temp-pw-save" class="p-btn p-primary pl-mini-btn" type="button">保存</button>
                       <button id="btn-lh-temp-pw-copy" class="p-btn p-tint pl-mini-btn" type="button" data-i18n="copy">复制</button>
                       <button id="btn-lh-temp-pw-rotate" class="p-btn pl-mini-btn" type="button" data-i18n="rotateTempPassword">刷新</button>
                     </div>

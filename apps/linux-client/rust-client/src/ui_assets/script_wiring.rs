@@ -301,6 +301,80 @@ pub(super) fn render_script_wiring() -> String {
         );
       }});
     }}
+    const heroCodeInp = document.getElementById('hero-remote-code');
+    const heroPwdInp = document.getElementById('hero-remote-password');
+    const heroConnectBtn = document.getElementById('btn-hero-connect-code');
+    if (heroCodeInp) {{
+      heroCodeInp.addEventListener('input', () => {{
+        const raw = heroCodeInp.value;
+        const digits = raw.replace(/\D/g, '');
+        if (/^[\d\s-]+$/.test(raw) && digits.length > 0 && digits.length <= 9) {{
+          heroCodeInp.value = digits.replace(/(\d{{3}})(?=\d)/g, '$1 ');
+        }}
+      }});
+    }}
+    async function connectByHeroRemoteCode() {{
+      if (!heroCodeInp || !heroConnectBtn) return;
+      const code = heroCodeInp.value.trim();
+      const pw = heroPwdInp ? heroPwdInp.value.trim() : '';
+      if (!code) {{
+        toast('请输入对方 9 位远控码、邀请链接或局域网 IP', true);
+        return;
+      }}
+      heroConnectBtn.disabled = true;
+      heroConnectBtn.textContent = '正在连接…';
+      try {{
+        const added = await api('hosts/add', {{ address: code, name: '' }});
+        const uuid = added && (added.uuid || (added.host && added.host.uuid) || added.id);
+        if (!uuid) throw new Error('未能解析目标主机 UUID');
+        if (pw) {{
+          const authRes = await api('hosts/authorize', {{ uuid, password: pw }});
+          if (authRes && authRes.status && authRes.status !== 'Authorized' && authRes.status !== 'AlreadyAuthorized') {{
+            throw new Error(authRes.message || ('授权失败：' + authRes.status));
+          }}
+        }}
+        await api('stream/start', {{ uuid, app: 'Desktop' }});
+        toast('已启动桌面串流');
+        heroCodeInp.value = '';
+        if (heroPwdInp) heroPwdInp.value = '';
+        if (typeof refreshHosts === 'function') await refreshHosts();
+      }} catch (e) {{
+        toast(e.message || String(e), true);
+      }} finally {{
+        heroConnectBtn.disabled = false;
+        heroConnectBtn.textContent = '连接桌面 ↗';
+      }}
+    }}
+    if (heroConnectBtn) {{
+      heroConnectBtn.addEventListener('click', connectByHeroRemoteCode);
+    }}
+    if (heroCodeInp) {{
+      heroCodeInp.addEventListener('keydown', (e) => {{ if (e.key === 'Enter') connectByHeroRemoteCode(); }});
+    }}
+    if (heroPwdInp) {{
+      heroPwdInp.addEventListener('keydown', (e) => {{ if (e.key === 'Enter') connectByHeroRemoteCode(); }});
+    }}
+
+    const btnTempPwSave = document.getElementById('btn-lh-temp-pw-save');
+    if (btnTempPwSave) {{
+      btnTempPwSave.addEventListener('click', async () => {{
+        const isZh = CURRENT_LANG.startsWith('zh');
+        const inp = document.getElementById('lh-temp-password');
+        const pw = inp ? inp.value.trim() : '';
+        if (pw.length < 4 || pw.length > 32) {{
+          toast(isZh ? '临时密码长度需在 4 到 32 位之间' : 'Temp password must be 4-32 chars', true);
+          return;
+        }}
+        btnTempPwSave.disabled = true;
+        try {{
+          const res = await api('local-host/set-temp-password', {{ password: pw }});
+          if (res && res.tempPassword && inp) inp.value = res.tempPassword;
+          toast(isZh ? '临时密码已修改并生效' : 'Temporary password updated');
+          await refreshLocalHost();
+        }} catch (e) {{ toast(e.message, true); }}
+        finally {{ btnTempPwSave.disabled = false; }}
+      }});
+    }}
     const btnTempPwCopy = document.getElementById('btn-lh-temp-pw-copy');
     if (btnTempPwCopy) {{
       btnTempPwCopy.addEventListener('click', () => {{

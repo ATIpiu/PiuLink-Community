@@ -236,6 +236,22 @@ pub(crate) fn rotate_local_temp_password(
         .map(LocalHostSummary::from_state)
 }
 
+pub(crate) fn set_local_temp_password(
+    executable: &Path,
+    password: String,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    target
+        .request(
+            access::Command::SetTempPassword(zeroize::Zeroizing::new(password)),
+            stop,
+        )
+        .map(LocalHostSummary::from_state)
+}
+
 pub(crate) fn set_local_rendezvous_servers(
     executable: &Path,
     servers: Vec<String>,

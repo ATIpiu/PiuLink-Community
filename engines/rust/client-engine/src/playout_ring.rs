@@ -692,8 +692,23 @@ impl AudioPlayoutRing {
             }
         }
 
-        // Publish updated head strictly AFTER all ring reads (including crossfade_old_head).
-        self.head.store(head, Ordering::Release);
+        // Publish updated head monotonically strictly AFTER all ring reads (including crossfade_old_head),
+        // so a concurrent clear() or producer overflow drop can never be rolled back.
+        let cap = self.buf.len();
+        loop {
+            let cur = self.head.load(Ordering::Acquire);
+            let delta = head.wrapping_sub(cur);
+            if delta == 0 || delta > cap {
+                break;
+            }
+            if self
+                .head
+                .compare_exchange_weak(cur, head, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
 
         if to_read < out.len() {
             // Smooth per-channel fade-out on the silence tail to prevent click, clear `prev_frame`

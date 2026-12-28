@@ -116,6 +116,7 @@ pub(super) enum Command {
     Enable,
     Rotate,
     RotateTempPassword,
+    SetTempPassword(Zeroizing<String>),
     Disable,
     Approve(uuid::Uuid),
     RejectApproval(uuid::Uuid),
@@ -688,6 +689,13 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
         Command::Enable => "enableInvite",
         Command::Rotate => "rotateInvite",
         Command::RotateTempPassword => "rotateTempPassword",
+        Command::SetTempPassword(password) => {
+            if password.trim().is_empty() {
+                return Err("请输入新的临时密码（4-32 位）。".into());
+            }
+            request.new_password = Some(password.as_str());
+            "setTempPassword"
+        }
         Command::Disable => "disableInvite",
         Command::Approve(id) => {
             if id.is_nil() {

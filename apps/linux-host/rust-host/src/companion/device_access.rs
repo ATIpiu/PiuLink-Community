@@ -276,20 +276,17 @@ pub(super) fn handle_device_access_v1(
         // on Paired Devices when `has_password_configured == true`.
         let keep_trusted = already_paired && has_password_configured && !from_approval;
 
-        if keep_trusted {
-            if let Ok(mut guard) = state.write() {
-                if !guard
-                    .paired_fingerprints
-                    .iter()
-                    .any(|fp| fp.eq_ignore_ascii_case(&client_fp))
-                {
-                    guard.paired_fingerprints.push(client_fp.clone());
-                }
-            }
-        } else if let Ok(mut guard) = state.write() {
-            guard
+        // Grant the authorized client live Companion session access (display inventory,
+        // display selection, session routes) while persisting `trusted: keep_trusted`
+        // in host-state.json so one-time authorizations still require re-auth after restart.
+        if let Ok(mut guard) = state.write() {
+            if !guard
                 .paired_fingerprints
-                .retain(|fp| !fp.eq_ignore_ascii_case(&client_fp));
+                .iter()
+                .any(|fp| fp.eq_ignore_ascii_case(&client_fp))
+            {
+                guard.paired_fingerprints.push(client_fp.clone());
+            }
         }
 
         let mut replaced_cert_fp: Option<String> = None;

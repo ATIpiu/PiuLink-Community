@@ -138,7 +138,8 @@ impl Host {
                     | "device-access-decide"
                     | "device-access-grant-trust"
                     | "device-access-revoke-trust"
-                    | "rotate-temp-password"),
+                    | "rotate-temp-password"
+                    | "set-temp-password"),
                 ) => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         let payload = command_payload(&line, command, request);
@@ -319,6 +320,16 @@ impl Host {
             "device-access" if payload.is_empty() => (),
             "rotate-temp-password" if payload.is_empty() => {
                 let _ = self.authority.rotate_temp_password();
+            }
+            "set-temp-password" => {
+                ensure!(payload.len() <= 512, "Invalid temp password payload");
+                #[derive(Deserialize)]
+                struct TempPwPayload {
+                    password: String,
+                }
+                let parsed: TempPwPayload = serde_json::from_str(payload)
+                    .map_err(|_| anyhow::anyhow!("Invalid temp password payload"))?;
+                let _ = self.authority.set_temp_password(&parsed.password)?;
             }
             "device-access-reveal-password" if payload.is_empty() => {
                 let current = self.authority.current_password();

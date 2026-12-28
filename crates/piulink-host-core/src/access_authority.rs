@@ -223,6 +223,8 @@ struct PersistedAuthorityState {
     password_salt: Option<String>,
     password_hash: Option<String>,
     #[serde(default)]
+    temp_password: Option<String>,
+    #[serde(default)]
     invite_enabled: bool,
     #[serde(default)]
     invite_link: Option<String>,
@@ -315,11 +317,27 @@ impl DeviceAccessAuthority {
             atomic_write(&path, &serde_json::to_vec_pretty(&fresh)?)?;
             fresh
         };
+        let mut state = state;
+        let mut need_persist_temp = false;
+        let temp_password = match state
+            .temp_password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(existing) => Zeroizing::new(existing.to_string()),
+            None => {
+                let generated = generate_temp_password();
+                state.temp_password = Some((*generated).clone());
+                need_persist_temp = true;
+                generated
+            }
+        };
         let mut authority = Self {
             path,
             state,
             session_password: None,
-            temp_password: generate_temp_password(),
+            temp_password,
             failed_attempts: Mutex::new(HashMap::new()),
             pending_approval: None,
             pending_approval_fingerprint: None,
@@ -327,6 +345,9 @@ impl DeviceAccessAuthority {
             revocation_epoch: Arc::new(AtomicU64::new(0)),
             password_epoch: Arc::new(AtomicU64::new(0)),
         };
+        if need_persist_temp {
+            let _ = authority.persist();
+        }
         let _ = authority.sync_runtime_host_identity();
         Ok(authority)
     }
@@ -390,6 +411,7 @@ impl DeviceAccessAuthority {
             host_fingerprint: fp,
             password_salt: None,
             password_hash: None,
+            temp_password: Some((*generate_temp_password()).clone()),
             invite_enabled: false,
             invite_link: None,
             owner_token: None,
@@ -427,8 +449,34 @@ impl DeviceAccessAuthority {
     }
 
     pub fn rotate_temp_password(&mut self) -> String {
-        self.temp_password = generate_temp_password();
+        let mut next = generate_temp_password();
+        if next.as_str() == self.temp_password.as_str() {
+            next = generate_temp_password();
+        }
+        self.temp_password = next;
+        self.state.temp_password = Some((*self.temp_password).clone());
+        let _ = self.persist();
+        if let Ok(mut map) = self.failed_attempts.lock() {
+            map.clear();
+        }
         (*self.temp_password).clone()
+    }
+
+    pub fn set_temp_password(&mut self, custom: &str) -> Result<String> {
+        let trimmed = custom.trim();
+        if trimmed.len() < 4 || trimmed.len() > 32 {
+            bail!("临时密码长度需在 4 到 32 个字符之间。");
+        }
+        if trimmed.chars().any(|c| c.is_control()) {
+            bail!("临时密码不能包含控制字符。");
+        }
+        self.temp_password = Zeroizing::new(trimmed.to_string());
+        self.state.temp_password = Some(trimmed.to_string());
+        self.persist()?;
+        if let Ok(mut map) = self.failed_attempts.lock() {
+            map.clear();
+        }
+        Ok(trimmed.to_string())
     }
 
     pub fn host_fingerprint(&self) -> &str {
@@ -460,6 +508,14 @@ impl DeviceAccessAuthority {
     pub fn reload_from_disk(&mut self) {
         if let Ok(raw) = fs::read_to_string(&self.path) {
             if let Ok(parsed) = serde_json::from_str::<PersistedAuthorityState>(&raw) {
+                if let Some(tp) = parsed
+                    .temp_password
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.temp_password = Zeroizing::new(tp.to_string());
+                }
                 self.state = parsed;
             }
         }
@@ -530,10 +586,8 @@ impl DeviceAccessAuthority {
 
         let temp_matched: bool = if has_temp {
             let normalized = Zeroizing::new(candidate.trim().to_ascii_lowercase());
-            normalized
-                .as_bytes()
-                .ct_eq(self.temp_password.as_bytes())
-                .into()
+            let expected = Zeroizing::new(self.temp_password.trim().to_ascii_lowercase());
+            normalized.as_bytes().ct_eq(expected.as_bytes()).into()
         } else {
             false
         };

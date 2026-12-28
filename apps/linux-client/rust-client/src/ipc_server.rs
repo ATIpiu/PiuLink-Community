@@ -1716,6 +1716,10 @@ fn dispatch_api(
             local_host::local_host_access_password(action, pw)
         }
         "local-host/rotate-temp-password" => local_host::rotate_local_host_temp_password(),
+        "local-host/set-temp-password" => {
+            let pw = body.get("password").and_then(Value::as_str).unwrap_or("");
+            local_host::set_local_host_temp_password(pw)
+        }
         "local-host/ssh-approve" => {
             let id = body["id"].as_str().unwrap_or("");
             let fp = body["fingerprint"].as_str().unwrap_or("");

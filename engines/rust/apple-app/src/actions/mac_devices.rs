@@ -107,6 +107,81 @@ impl AppleAppController {
                 self.state.status = "已添加设备。".into();
                 DispatchResult::ok(action, "已添加设备。")
             }
+            "connect-remote-code" => {
+                let raw_addr = payload
+                    .get("code")
+                    .or_else(|| payload.get("address"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let password = payload
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if raw_addr.is_empty() {
+                    let msg = "请输入对方 9 位远控码、邀请链接或局域网 IP。".to_string();
+                    self.state.form_error = Some(msg.clone());
+                    return Some(DispatchResult::err(action, msg));
+                }
+                let (formatted, resolved_host_id, display_name) =
+                    if let Some(code) = piulink_tunnel::mobile_compat::normalize_remote_code(raw_addr) {
+                        match piulink_tunnel::mobile_compat::resolve_remote_code(
+                            &self.state.rendezvous_servers,
+                            &code,
+                        ) {
+                            Ok(resolved) => (
+                                resolved.invite_url,
+                                Some(resolved.host_id),
+                                format!(
+                                    "远程设备 {}",
+                                    piulink_tunnel::mobile_compat::format_remote_code(&code)
+                                ),
+                            ),
+                            Err(err) => {
+                                self.state.form_error = Some(err.clone());
+                                return Some(DispatchResult::err(action, err));
+                            }
+                        }
+                    } else {
+                        let f = Self::format_manual_address(raw_addr, "");
+                        let label = if f.contains("://") {
+                            "远程设备".to_string()
+                        } else {
+                            Endpoint::parse(&f)
+                                .map(|ep| ep.host)
+                                .unwrap_or_else(|_| f.clone())
+                        };
+                        (f, None, label)
+                    };
+                let is_invite = formatted.contains("://");
+                if is_invite {
+                    if !Self::valid_invite_url(&formatted) {
+                        let msg = "邀请链接格式无效。".to_string();
+                        self.state.form_error = Some(msg.clone());
+                        return Some(DispatchResult::err(action, msg));
+                    }
+                } else if Endpoint::parse(&formatted).is_err() {
+                    let msg = "请输入有效的 9 位远控码、邀请链接或局域网 IP。".to_string();
+                    self.state.form_error = Some(msg.clone());
+                    return Some(DispatchResult::err(action, msg));
+                }
+                let id = self.upsert_saved_device(
+                    resolved_host_id.as_deref(),
+                    display_name,
+                    formatted,
+                    is_invite,
+                );
+                self.state.selected_device_id = Some(id);
+                self.state.modal = None;
+                self.state.menu = None;
+                self.state.form_error = None;
+                let connect_payload = serde_json::json!({
+                    "app": "Desktop",
+                    "password": password,
+                });
+                return self.try_dispatch_mac_session("connect", &connect_payload);
+            }
             "save-new" => {
                 let name = payload
                     .get("name")

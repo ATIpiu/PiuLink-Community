@@ -886,6 +886,10 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
 }
 
 - (void)plWebDiscoverEnteredHost:(NSString *)route {
+    [self plWebDiscoverEnteredHost:route autoConnect:NO];
+}
+
+- (void)plWebDiscoverEnteredHost:(NSString *)route autoConnect:(BOOL)autoConnect {
     if (!route.length || _plResolvingRoute || _plWebConnectID.length) return;
     NSString *inviteHostID = [PiuLinkInvite hostID:route];
     BOOL isInvite = inviteHostID.length > 0;
@@ -942,8 +946,8 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
                 }
                 owner->_plHostToReveal = [stored.uuid copy];
                 [owner updateHosts];
-                if (stored.pairState != PairStatePaired || !stored.serverCert.length) {
-                    // Seamlessly transition the open Matte modal in-place to waiting + password authorization.
+                if (autoConnect || stored.pairState != PairStatePaired || !stored.serverCert.length) {
+                    // Seamlessly transition the open Matte modal in-place to waiting + password authorization or stream launch.
                     [owner plWebConnectOnlineHost:stored];
                 } else {
                     [owner plCompleteWebConnection];
@@ -951,6 +955,103 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
                 }
             });
         }];
+    });
+}
+
+- (void)plWebConnectByRemoteCode:(NSString *)rawCode password:(NSString *)password {
+    NSString *trimmed = [rawCode isKindOfClass:NSString.class] ? [rawCode trim] : @"";
+    if (!trimmed.length) {
+        [_plMatteWeb evaluateJavaScript:@"if(window.onHeroConnectError)window.onHeroConnectError('请输入 9 位远程代码或地址');" completionHandler:nil];
+        return;
+    }
+    NSMutableString *digits = [NSMutableString string];
+    for (NSUInteger i = 0; i < trimmed.length; i++) {
+        unichar c = [trimmed characterAtIndex:i];
+        if (c == ' ' || c == '-' || c == '\t') continue;
+        if (c >= '0' && c <= '9') [digits appendFormat:@"%C", c];
+        else { digits = nil; break; }
+    }
+    if (!digits || digits.length != 9) {
+        if ([self plIsDirectRoute:trimmed] || [PiuLinkInvite hostID:trimmed].length) {
+            [self plWebDiscoverEnteredHost:trimmed autoConnect:YES];
+        } else {
+            [_plMatteWeb evaluateJavaScript:@"if(window.onHeroConnectError)window.onHeroConnectError('请输入有效的 9 位远程代码、IP 或邀请链接');" completionHandler:nil];
+        }
+        return;
+    }
+    NSArray<NSString *> *endpoints = @[
+        @"https://piulink.atipiu.org:8443/piulink/v1/resolve-code",
+        @"https://47.93.41.226:8443/piulink/v1/resolve-code"
+    ];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *inviteUrl = nil;
+        NSString *lastErr = @"无法解析远程代码，请确认对方已开启主机服务";
+        NSData *bodyData = [[NSString stringWithFormat:@"{\"code\":\"%@\"}", digits] dataUsingEncoding:NSUTF8StringEncoding];
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 6.0;
+        cfg.timeoutIntervalForResource = 8.0;
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+        for (NSString *ep in endpoints) {
+            NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:ep]];
+            req.HTTPMethod = @"POST";
+            [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+            req.HTTPBody = bodyData;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block NSData *respData = nil;
+            __block NSInteger statusCode = 0;
+            __block NSError *reqErr = nil;
+            [[session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                respData = data;
+                reqErr = error;
+                if ([response isKindOfClass:NSHTTPURLResponse.class]) {
+                    statusCode = ((NSHTTPURLResponse *)response).statusCode;
+                }
+                dispatch_semaphore_signal(sem);
+            }] resume];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)));
+            if (statusCode == 404) {
+                lastErr = @"未找到该 9 位远程代码，请核对对方主机是否在线";
+                break;
+            }
+            if (!reqErr && statusCode >= 200 && statusCode < 300 && respData.length) {
+                NSDictionary *json = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+                if ([json isKindOfClass:NSDictionary.class]) {
+                    NSString *room = [json[@"room"] isKindOfClass:NSString.class] ? [json[@"room"] trim] : @"";
+                    NSString *hostId = [json[@"hostId"] isKindOfClass:NSString.class] ? [json[@"hostId"] trim] : @"";
+                    NSString *hostKey = [json[@"hostKey"] isKindOfClass:NSString.class] ? [[json[@"hostKey"] trim] uppercaseString] : @"";
+                    NSString *lanHints = [json[@"lanHints"] isKindOfClass:NSString.class] ? [json[@"lanHints"] trim] : @"";
+                    if (room.length && hostId.length) {
+                        NSString *base = @"https://piulink.atipiu.org:8443/piulink/";
+                        if (hostKey.length == 64) {
+                            NSString *zeros = @"0000000000000000000000000000000000000000000000000000000000000000";
+                            inviteUrl = lanHints.length
+                                ? [NSString stringWithFormat:@"%@join#%@.%@.%@.%@.%@", base, room, hostId, hostKey, zeros, lanHints]
+                                : [NSString stringWithFormat:@"%@join#%@.%@.%@.%@", base, room, hostId, hostKey, zeros];
+                        } else {
+                            inviteUrl = [NSString stringWithFormat:@"%@join#%@.%@", base, room, hostId];
+                        }
+                        break;
+                    }
+                }
+            } else if (statusCode > 0) {
+                lastErr = [NSString stringWithFormat:@"远程代码服务返回 HTTP %ld", (long)statusCode];
+            } else {
+                lastErr = @"网络异常，无法解析远程代码";
+            }
+        }
+        [session invalidateAndCancel];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MainFrameViewController *owner = weakSelf;
+            if (!owner) return;
+            if (!inviteUrl.length) {
+                NSString *js = [NSString stringWithFormat:@"if(window.onHeroConnectError)window.onHeroConnectError(%@);", PLWebJSONString(lastErr)];
+                [owner->_plMatteWeb evaluateJavaScript:js completionHandler:nil];
+                [owner->_plMatteWeb toast:lastErr];
+                return;
+            }
+            [owner plWebDiscoverEnteredHost:inviteUrl autoConnect:YES];
+        });
     });
 }
 
@@ -1002,6 +1103,12 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
                 [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
             }
         }
+        return;
+    }
+    if ([command isEqualToString:@"connectByRemoteCode"]) {
+        NSString *code = (args.count > 0 && [args[0] isKindOfClass:NSString.class]) ? args[0] : @"";
+        NSString *pwd = (args.count > 1 && [args[1] isKindOfClass:NSString.class]) ? args[1] : @"";
+        [self plWebConnectByRemoteCode:code password:pwd];
         return;
     }
     if ([command isEqualToString:@"addManual"]) {

@@ -79,8 +79,14 @@ impl AppleAppController {
                 #[cfg(target_os = "macos")]
                 let effective_stream = self.effective_stream_for(&dev_clone.id);
                 #[cfg(target_os = "macos")]
+                let initial_password = payload
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
-                    let permit: Option<String> = match rt.authorize_stream_host(&dev_clone, None, false) {
+                    let permit: Option<String> = match rt.authorize_stream_host(&dev_clone, initial_password, false) {
                         Ok(auth) => match auth.status.as_str() {
                             "Authorized" => auth.launch_permit,
                             "PasswordRequired" | "ApprovalRequired" | "InvalidPassword" => {

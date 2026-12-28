@@ -346,6 +346,23 @@ pub(super) fn handle_ui_event(
                                 if let Some(reply) = pending.reply.take() { let _ = reply.send(answer); }
                             } else {
                                 let mut s = state.write();
+                                if pending.prompt.kind == "authorize"
+                                    && !pending.prompt.status.starts_with("PasswordRejected")
+                                {
+                                    if let Some(pwd) = s.hero_pending_password.take() {
+                                        if let Some(reply) = pending.reply.take() {
+                                            let _ = reply.send(Answer {
+                                                id: pending.prompt.id,
+                                                decision: "password",
+                                                password: Some(pwd.to_string()),
+                                                sequence: None,
+                                                text: None,
+                                                applied: false,
+                                            });
+                                            return;
+                                        }
+                                    }
+                                }
                                 s.pending_prompt = Some(pending);
                                 s.navigate_to_modal(ModalKind::AuthPrompt);
                             }
@@ -601,7 +618,7 @@ pub(super) fn handle_ui_event(
                                         } else {
                                             s.devices.push(device);
                                         }
-                                        s.selected_id = target;
+                                        s.selected_id = target.clone();
                                         s.sync_draft_from_selected();
                                         s.new_invite_input.clear();
                                         s.new_manual_port.clear();
@@ -611,8 +628,25 @@ pub(super) fn handle_ui_event(
                                         s.new_addr_error.clear();
                                         s.edit_error.clear();
                                         clear_host_passwords(&mut s);
+                                        let auto_connect = s.hero_auto_connect_after_save;
+                                        s.hero_auto_connect_after_save = false;
+                                        if auto_connect {
+                                            s.hero_code_input.clear();
+                                            s.hero_pwd_input.clear();
+                                        }
                                         s.navigate_back_home();
                                         refresh_devices = true;
+                                        if auto_connect {
+                                            drop(s);
+                                            start_stream(
+                                                state,
+                                                target,
+                                                "Desktop".to_string(),
+                                                None,
+                                                None,
+                                            );
+                                            return;
+                                        }
                                         toast_msg = Some("设备已保存".to_string());
                                     }
                                     Ok(Reply::Configured(device)) => {

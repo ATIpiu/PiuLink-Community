@@ -61,6 +61,15 @@ pub(super) struct MatteUiState {
     pub(super) route_op_serial: u64,
     pub(super) route_op_cancel: Option<Arc<AtomicBool>>,
 
+    // Home Hero 9-digit remote control inputs
+    pub(super) hero_code_input: String,
+    pub(super) hero_pwd_input: String,
+    pub(super) hero_pwd_visible: bool,
+    pub(super) hero_auto_connect_after_save: bool,
+    pub(super) hero_pending_password: Option<Zeroizing<String>>,
+    pub(super) host_temp_pwd_editing: bool,
+    pub(super) host_temp_pwd_draft: String,
+
     // Add / Edit inputs
     pub(super) new_conn_tab: NewConnTab,
     pub(super) new_invite_input: String,
@@ -362,6 +371,13 @@ impl MatteUiState {
             route_op_busy: false,
             route_op_serial: 0,
             route_op_cancel: None,
+            hero_code_input: String::new(),
+            hero_pwd_input: String::new(),
+            hero_pwd_visible: false,
+            hero_auto_connect_after_save: false,
+            hero_pending_password: None,
+            host_temp_pwd_editing: false,
+            host_temp_pwd_draft: String::new(),
             new_conn_tab: NewConnTab::Invite,
             new_invite_input: String::new(),
             new_manual_port: String::new(),

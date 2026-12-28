@@ -42,6 +42,21 @@ impl HostRuntimeState {
                 self.lock_authority().rotate_temp_password();
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
+            "setTempPassword" => {
+                let Some(new_pwd) = req
+                    .new_password
+                    .as_deref()
+                    .or(req.password.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return WireReply::err("请输入新的临时密码（4-32 位）。");
+                };
+                match self.lock_authority().set_temp_password(new_pwd) {
+                    Ok(_) => WireReply::ok(self.snapshot_state(false, false, None, false)),
+                    Err(err) => WireReply::err(err.to_string()),
+                }
+            }
             "revealPassword" => {
                 if !self.lock_authority().has_password() {
                     return WireReply::err("No host password is configured.");

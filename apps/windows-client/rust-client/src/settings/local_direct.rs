@@ -88,6 +88,17 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
             }
             Ok(build_state())
         }
+        Command::SetTempPassword(pw) => {
+            let auth_arc = shared_authority()?;
+            {
+                let mut auth = auth_arc
+                    .lock()
+                    .map_err(|_| "本机邀请状态锁已损坏。".to_string())?;
+                auth.reload_from_disk();
+                auth.set_temp_password(pw).map_err(|e| e.to_string())?;
+            }
+            Ok(build_state())
+        }
         Command::Disable => {
             disable_invite_link()?;
             Ok(build_state())

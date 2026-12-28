@@ -131,6 +131,16 @@ impl DesktopSource {
                 .take_stdout_stdio()
                 .context("missing desktop pixel pipe")?,
         );
+        // B415-01: Drain the raw capture helper's piped stderr so diagnostic log bursts
+        // can never fill the 64 KiB Windows anonymous pipe and stall frame production.
+        if let Some(mut helper_stderr) = worker.0.take_stderr() {
+            let _ = std::thread::Builder::new()
+                .name("piulink-capture-stderr-drain".into())
+                .spawn(move || {
+                    let mut sink = io::sink();
+                    let _ = io::copy(&mut helper_stderr, &mut sink);
+                });
+        }
         command.args([
             "-f",
             "rawvideo",

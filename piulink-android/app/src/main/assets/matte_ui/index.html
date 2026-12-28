@@ -567,10 +567,223 @@ html, body {
 }
 .p-hero-card-mobile {
   padding: 20px 20px 22px;
-  border-radius: 16px;
+  border-radius: 18px;
   background: var(--piu-surface);
   border: 1px solid var(--line);
   box-shadow: var(--piu-shadow);
+}
+.p-hero-alpine {
+  position: relative;
+  overflow: hidden;
+  border-radius: 20px;
+  padding: 22px 20px 20px;
+  background:
+    radial-gradient(circle at 82% 24%, rgba(255, 224, 178, 0.24) 0%, rgba(255, 224, 178, 0.04) 26%, transparent 52%),
+    linear-gradient(150deg, #1b3670 0%, #14254f 52%, #0e1936 100%);
+  border: 1px solid rgba(148, 183, 255, 0.22);
+  box-shadow: 0 14px 36px rgba(10, 18, 40, 0.28);
+  color: #f4f7ff;
+}
+.p-hero-alpine-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  opacity: 0.9;
+}
+.p-hero-alpine-body {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.p-hero-alpine-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(214, 228, 255, 0.86);
+  letter-spacing: 0.02em;
+}
+.p-hero-alpine-title {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+}
+.p-hero-alpine-sub {
+  margin: -6px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: rgba(214, 228, 255, 0.78);
+}
+.p-hero-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.p-hero-input-row {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+@media (min-width: 560px) {
+  .p-hero-input-row {
+    grid-template-columns: 1.2fr 1fr;
+  }
+}
+.p-hero-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.p-hero-input {
+  width: 100%;
+  min-height: 46px;
+  padding: 10px 14px;
+  border-radius: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(10, 19, 42, 0.46);
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 500;
+  outline: none;
+  box-sizing: border-box;
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+.p-hero-input::placeholder {
+  color: rgba(206, 220, 248, 0.56);
+  font-weight: 400;
+}
+.p-hero-input:focus {
+  border-color: rgba(148, 183, 255, 0.78);
+  background: rgba(10, 19, 42, 0.64);
+}
+.p-hero-code-input {
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+}
+.p-hero-pwd-input {
+  padding-right: 44px;
+}
+.p-hero-pwd-toggle {
+  position: absolute;
+  right: 8px;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(214, 228, 255, 0.78);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.p-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+@media (max-width: 440px) {
+  .p-hero-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 9px;
+  }
+  #piulink-app .p-hero-submit {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+  #piulink-app .p-hero-ghost-btn {
+    width: 100%;
+  }
+}
+#piulink-app .p-hero-submit {
+  flex: 1 1 160px;
+  min-height: 46px;
+  padding: 11px 20px;
+  border-radius: 14px;
+  border: none;
+  background: #ffffff;
+  color: #132245;
+  font-size: 15px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  box-shadow: 0 8px 20px rgba(7, 14, 34, 0.28);
+}
+#piulink-app .p-hero-submit:active { transform: scale(0.985); }
+#piulink-app .p-hero-submit:disabled { opacity: 0.65; }
+#piulink-app .p-hero-ghost-btn {
+  min-height: 46px;
+  padding: 0 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.1);
+  color: #eef4ff;
+  font-size: 13.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.p-hero-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(220, 68, 76, 0.24);
+  border: 1px solid rgba(255, 148, 154, 0.35);
+  color: #ffd5d8;
+  font-size: 12.5px;
+}
+.p-hero-connecting-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #eef4ff;
+  font-size: 13px;
+}
+.p-device-connect-pill {
+  flex: none;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--piu-glass-edge);
+  background: var(--tint);
+  color: var(--blue);
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.p-empty-devices-note {
+  text-align: center;
+  padding: 18px 14px;
+  border-radius: 14px;
+  border: 1px dashed var(--line);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
 }
 #piulink-app .p-secondary {
   background: var(--piu-card-bg);
@@ -1501,6 +1714,12 @@ const state = {
   actionUuid: '',
   addressInput: '',
   addressError: '',
+  heroCode: '',
+  heroPassword: '',
+  heroShowPwd: false,
+  heroPendingPassword: '',
+  heroError: '',
+  heroBusy: false,
   accessPasswordInput: '',
   pairing: { active: false, mode: '', hostName: '', fingerprint: '', error: '', expectedUuid: '', waitingHost: true, busy: false, showPwd: false },
   apps: { loading: false, error: '', items: [], search: '', uuid: '' },
@@ -1673,6 +1892,14 @@ window.onComputersUpdated = function(jsonStr) {
 window.onConnectingState = function(active, text, uuid) {
   state.connectingUuid = active ? (uuid || state.selectedUuid) : '';
   state.connectingText = text || '';
+  if (!active) state.heroBusy = false;
+  renderHome();
+};
+
+window.onHeroConnectError = function(msg) {
+  state.heroBusy = false;
+  state.heroPendingPassword = '';
+  state.heroError = msg || '连接失败，请检查远程代码或网络。';
   renderHome();
 };
 
@@ -1685,6 +1912,8 @@ window.onPairingEvent = function(jsonStr) {
       state.pairing.error = '';
       state.pairing.showPwd = false;
       state.accessPasswordInput = '';
+      state.heroPendingPassword = '';
+      state.heroBusy = false;
       if (state.modal === 'pairing') closeModal();
       return;
     }
@@ -1692,9 +1921,10 @@ window.onPairingEvent = function(jsonStr) {
     if (!wasOpen || evt.clearPassword) {
       state.accessPasswordInput = '';
     }
+    const mode = evt.mode || 'access';
     state.pairing = {
       active: true,
-      mode: evt.mode || 'access',
+      mode: mode,
       hostName: evt.hostName || evt.title || '连接确认',
       fingerprint: evt.fingerprint || '',
       statusText: evt.statusText || '',
@@ -1704,6 +1934,20 @@ window.onPairingEvent = function(jsonStr) {
       busy: !!evt.busy,
       showPwd: wasOpen ? !!state.pairing.showPwd : false
     };
+    if (mode !== 'connecting' && !evt.error && !evt.busy && state.heroPendingPassword && native() && native().submitAccessPassword) {
+      const pendingPwd = state.heroPendingPassword;
+      state.heroPendingPassword = '';
+      state.accessPasswordInput = pendingPwd;
+      state.pairing.busy = true;
+      state.pairing.statusText = '正在使用输入的密码验证连接…';
+      openModal('pairing');
+      setTimeout(() => {
+        if (native() && native().submitAccessPassword) {
+          native().submitAccessPassword(pendingPwd);
+        }
+      }, 60);
+      return;
+    }
     openModal('pairing');
     if (evt.clearPassword) {
       setTimeout(() => {
@@ -1905,54 +2149,87 @@ function noticesBannerHtml() {
   return html;
 }
 
-function renderHome() {
-  const root = document.getElementById('home-root');
-  const noticesHtml = noticesBannerHtml();
-  const primary = activeDevice();
-  if (!primary) {
-    root.innerHTML = `
-      ${noticesHtml}
-      <div class="p-empty">
-        <div class="p-device-art">
-          <div class="p-display-object">
-            <div class="p-glass-screen"><div class="p-glass-mark">${PIULINK_MARK}</div></div>
-            <div class="p-glass-neck"></div>
-            <div class="p-glass-foot"></div>
-          </div>
-        </div>
-        <h1>连接第一台电脑</h1>
-        <p>点击右上角 + 或下方按钮，即可扫码、发现或直连电脑。</p>
-        <div class="p-empty-actions">
-          <button class="p-btn p-primary pl-interactive" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新建连接</span></button>
-          <button class="p-btn p-secondary pl-interactive" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫描二维码</span></button>
-        </div>
-        <button id="home-scroll-cue" class="p-scroll-cue is-hidden" type="button" onclick="scrollHomeToLower()">向下滑动查看更多 ↓</button>
-        <div class="p-mobile-feedback-row">
-          <button class="p-btn p-secondary p-feedback-pill pl-interactive" type="button" onclick="if(native()) native().openLogs();">${ico('upload', 15)}<span>上传日志反馈</span></button>
-        </div>
-      </div>`;
-    requestAnimationFrame(updateHomeScrollCue);
+function formatRemoteCodeDisplay(raw) {
+  const trimmed = String(raw || '');
+  const digits = trimmed.replace(/[\s\-]/g, '');
+  if (/^\d+$/.test(digits) && digits.length <= 9) {
+    return digits.replace(/(\d{3})(?=\d)/g, '$1 ');
+  }
+  return trimmed;
+}
+
+function onHeroCodeInput(el) {
+  if (!el) return;
+  const formatted = formatRemoteCodeDisplay(el.value);
+  state.heroCode = formatted;
+  state.heroError = '';
+  if (el.value !== formatted) {
+    el.value = formatted;
+  }
+}
+
+function onHeroPwdInput(el) {
+  if (!el) return;
+  state.heroPassword = el.value;
+  state.heroError = '';
+}
+
+function toggleHeroPwdVisible() {
+  state.heroShowPwd = !state.heroShowPwd;
+  renderHome();
+  setTimeout(() => {
+    const el = document.getElementById('hero-remote-pwd');
+    if (el) el.focus();
+  }, 0);
+}
+
+function submitHeroRemoteCode() {
+  if (state.heroBusy || state.connectingUuid) return;
+  const codeEl = document.getElementById('hero-remote-code');
+  const pwdEl = document.getElementById('hero-remote-pwd');
+  const rawCode = ((codeEl ? codeEl.value : state.heroCode) || '').trim();
+  const pwd = ((pwdEl ? pwdEl.value : state.heroPassword) || '').trim();
+  state.heroCode = rawCode;
+  state.heroPassword = pwd;
+  if (!rawCode) {
+    state.heroError = '请输入 9 位远程代码、IP 或邀请链接';
+    renderHome();
+    setTimeout(() => {
+      const el = document.getElementById('hero-remote-code');
+      if (el) el.focus();
+    }, 0);
     return;
   }
+  state.heroError = '';
+  state.heroBusy = true;
+  state.heroPendingPassword = pwd;
+  renderHome();
+  if (native() && typeof native().connectByRemoteCode === 'function') {
+    native().connectByRemoteCode(rawCode, pwd);
+  } else if (native() && typeof native().addManual === 'function') {
+    native().addManual(rawCode);
+  } else {
+    state.heroBusy = false;
+    renderHome();
+  }
+}
 
-  const st = statusMeta(primary);
-  const isConn = !!state.connectingUuid && state.connectingUuid === primary.uuid;
-  const displayName = primary.remark || primary.name || '未命名电脑';
-  let primaryBtnLabel = '连接电脑';
-  if (isConn) primaryBtnLabel = '正在连接…';
-  else if (!primary.online) primaryBtnLabel = primary.hasInvite ? '重连 / 唤醒' : '检查与唤醒';
-  else if (!primary.paired) primaryBtnLabel = '配对并连接';
-  else if (primary.runningGameId && primary.runningGameId !== 0) primaryBtnLabel = '恢复串流';
-  else primaryBtnLabel = '进入桌面';
+function renderHome() {
+  const root = document.getElementById('home-root');
+  const activeEl = document.activeElement;
+  const editingHero = activeEl && (activeEl.id === 'hero-remote-code' || activeEl.id === 'hero-remote-pwd');
+  const noticesHtml = noticesBannerHtml();
+  const isConn = !!state.connectingUuid || !!state.heroBusy;
 
-  const others = state.devices.filter(d => d.uuid !== primary.uuid);
-  const othersHtml = others.length ? `
-    <div class="p-other-section">
-      <div class="p-section-head"><span>其他设备</span></div>
+  const devicesHtml = state.devices.length ? `
+    <div class="p-other-section" id="home-devices-section">
+      <div class="p-section-head"><span>我的设备 (${state.devices.length})</span></div>
       <div class="p-device-group">
-        ${others.map(d => {
+        ${state.devices.map(d => {
           const os = statusMeta(d);
           const oname = d.remark || d.name || '未命名电脑';
+          const isThisConn = !!state.connectingUuid && state.connectingUuid === d.uuid;
+          const btnText = isThisConn ? '连接中…' : (d.runningGameId && d.runningGameId !== 0 ? '恢复' : '连接');
           return `
             <div class="p-device-row">
               <button class="p-device-main" type="button" data-act="select-connect" data-uuid="${esc(d.uuid)}">
@@ -1960,65 +2237,84 @@ function renderHome() {
                 <span class="p-device-name">${esc(oname)}</span>
                 <span class="p-device-meta"><span class="p-dot ${os.dot}${os.dot === 'online' ? ' pl-status-dot-live' : ''}"></span><span>${esc(os.text)}</span></span>
               </button>
+              <button class="p-device-connect-pill pl-interactive" type="button" data-act="select-connect" data-uuid="${esc(d.uuid)}">${esc(btnText)}</button>
               <button class="p-icon-button" type="button" aria-label="更多操作" data-act="device-actions" data-uuid="${esc(d.uuid)}">${ico('ellipsis', 18)}</button>
             </div>`;
         }).join('')}
       </div>
-    </div>` : '';
+    </div>` : `
+    <div class="p-other-section" id="home-devices-section">
+      <div class="p-section-head"><span>我的设备</span></div>
+      <div class="p-empty-devices-note">暂无已保存电脑。在上方输入 9 位远程代码，或点击「扫码」「附近」即可添加并连接。</div>
+    </div>`;
 
-  let heroSub = '';
-  if (isConn) heroSub = state.connectingText || '正在检测最优路线…';
-  else if (!primary.paired) heroSub = '首次连接需在电脑端完成连接密码或访问授权。';
+  if (editingHero) {
+    const existingDevices = document.getElementById('home-devices-section');
+    if (existingDevices) {
+      existingDevices.outerHTML = devicesHtml;
+      requestAnimationFrame(updateHomeScrollCue);
+      return;
+    }
+  }
 
-  const otherApps = (primary.online && primary.paired) ? otherAppsFor(primary.uuid) : [];
-  const runningApp = (primary.online && primary.paired) ? runningAppFor(primary) : null;
-  const showTargetPill = !isConn && primary.online && primary.paired && (otherApps.length > 0 || !!runningApp);
-  const targetPillHtml = showTargetPill
-    ? `<button class="p-target-pill ${runningApp ? 'is-running' : ''}" type="button" aria-label="切换启动目标" data-act="open-apps" data-uuid="${esc(primary.uuid)}">
-         ${runningApp ? '<span class="p-dot online"></span><span>应用</span>' : '<span>桌面</span>'}
-         ${otherApps.length > 1 ? `<span class="p-target-count">${otherApps.length}</span>` : ''}
-         ${ico('chevronDown', 15)}
-       </button>`
-    : '';
-
-  const eyebrowText = primary.paired
-    ? ((primary.lastUsed && primary.lastUsed > 0) ? '最近使用' : '当前选中')
-    : '待配对';
+  const heroHtml = `
+    <div class="p-hero-alpine">
+      <svg class="p-hero-alpine-bg" viewBox="0 0 640 260" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+        <defs>
+          <linearGradient id="pl-mtn-a" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#365ba8" stop-opacity="0.45"/>
+            <stop offset="100%" stop-color="#0f1d3d" stop-opacity="0.88"/>
+          </linearGradient>
+          <linearGradient id="pl-mtn-b" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#223e7a" stop-opacity="0.62"/>
+            <stop offset="100%" stop-color="#0c1733" stop-opacity="0.95"/>
+          </linearGradient>
+        </defs>
+        <circle cx="558" cy="48" r="14" fill="#fff3d6" opacity="0.42"/>
+        <ellipse cx="558" cy="128" rx="34" ry="44" fill="#ffe7bc" opacity="0.12"/>
+        <path d="M0 178 L120 116 L245 158 L385 96 L520 144 L640 112 L640 260 L0 260 Z" fill="url(#pl-mtn-a)"/>
+        <path d="M0 206 L170 152 L318 190 L470 148 L640 184 L640 260 L0 260 Z" fill="url(#pl-mtn-b)"/>
+      </svg>
+      <div class="p-hero-alpine-body">
+        <div class="p-hero-alpine-eyebrow">${ico('radar', 14)}<span>控制远程电脑</span></div>
+        <h1 class="p-hero-alpine-title">输入 9 位远程代码</h1>
+        <p class="p-hero-alpine-sub">支持 9 位远程代码直连、IP 地址或邀请链接，输入临时密码或固定密码即可自动授权进入桌面。</p>
+        <div class="p-hero-form">
+          <div class="p-hero-input-row">
+            <div class="p-hero-input-wrap">
+              <input id="hero-remote-code" class="p-hero-input p-hero-code-input" type="text" inputmode="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="例如 123 456 789" value="${esc(state.heroCode)}" oninput="onHeroCodeInput(this)" onkeydown="if(event.key==='Enter')submitHeroRemoteCode()">
+            </div>
+            <div class="p-hero-input-wrap">
+              <input id="hero-remote-pwd" class="p-hero-input p-hero-pwd-input" type="${state.heroShowPwd ? 'text' : 'password'}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="临时密码 / 固定密码（可选）" value="${esc(state.heroPassword)}" oninput="onHeroPwdInput(this)" onkeydown="if(event.key==='Enter')submitHeroRemoteCode()">
+              <button class="p-hero-pwd-toggle" type="button" aria-label="${state.heroShowPwd ? '隐藏密码' : '显示密码'}" onclick="toggleHeroPwdVisible()">${ico(state.heroShowPwd ? 'eyeOff' : 'eye', 17)}</button>
+            </div>
+          </div>
+          ${state.heroError ? `<div class="p-hero-error">${ico('alert', 14)}<span>${esc(state.heroError)}</span></div>` : ''}
+          ${isConn ? `
+          <div class="p-hero-connecting-bar">
+            <span style="display:inline-flex;align-items:center;gap:8px;">${ico('loader', 16, 'p-spinner')}<span>${esc(state.connectingText || '正在解析远程代码并连接…')}</span></span>
+            <button class="p-hero-ghost-btn" style="min-height:32px;padding:0 12px;border-radius:9px;" type="button" onclick="cancelConnecting()">取消</button>
+          </div>` : ''}
+          <div class="p-hero-actions">
+            <button class="p-hero-submit pl-interactive" type="button" onclick="submitHeroRemoteCode()" ${isConn ? 'disabled' : ''}>
+              ${isConn ? ico('loader', 17, 'p-spinner') : ico('arrowUpRight', 17)}
+              <span>${isConn ? '正在连接…' : '连接桌面'}</span>
+            </button>
+            <button class="p-hero-ghost-btn pl-interactive" type="button" onclick="triggerScanQr()">${ico('qr', 16)}<span>扫码</span></button>
+            <button class="p-hero-ghost-btn pl-interactive" type="button" onclick="openModal('discovering'); if(native()) native().refreshDiscovery();">${ico('radar', 16)}<span>附近</span></button>
+          </div>
+        </div>
+      </div>
+    </div>`;
 
   root.innerHTML = `
     <div class="p-home-single">
       ${noticesHtml}
-      <div class="p-hero-card-mobile">
-        <div class="p-hero">
-          <div class="p-hero-text">
-            <div class="p-eyebrow">${eyebrowText}</div>
-            <h1>${esc(displayName)}</h1>
-            <div class="p-status ${st.cls}"><span class="p-dot ${st.dot}${st.dot === 'online' ? ' pl-status-dot-live' : ''}"></span><span>${esc(st.text)}</span></div>
-            <div class="p-connect-row">
-              <button class="p-btn p-primary p-connect-button pl-interactive" type="button" data-act="primary-action" data-uuid="${esc(primary.uuid)}" ${isConn ? 'disabled' : ''}>
-                ${isConn ? ico('loader', 18, 'p-spinner') : ico('arrowUpRight', 18)}
-                <span>${esc(primaryBtnLabel)}</span>
-              </button>
-              ${isConn
-                ? `<button class="p-btn p-secondary p-apps-pill pl-interactive" type="button" onclick="cancelConnecting()">取消</button>`
-                : `${targetPillHtml}<button class="p-more-pill pl-interactive" type="button" aria-label="设备操作" data-act="device-actions" data-uuid="${esc(primary.uuid)}">${ico('ellipsis', 19)}</button>`}
-            </div>
-            ${isConn ? `<div class="p-progress"><span></span></div>` : ''}
-            ${heroSub ? `<p class="p-hero-sub">${esc(heroSub)}</p>` : ''}
-          </div>
-          <div class="p-device-art" data-act="primary-action" data-uuid="${esc(primary.uuid)}">
-            <div class="p-display-object">
-              <div class="p-glass-screen"><div class="p-glass-mark">${PIULINK_MARK}</div></div>
-              <div class="p-glass-neck"></div>
-              <div class="p-glass-foot"></div>
-            </div>
-          </div>
-        </div>
-      </div>
-      ${othersHtml}
+      ${heroHtml}
+      ${devicesHtml}
       <div class="p-mobile-bottom-bar">
-        <button class="p-btn p-secondary pl-interactive" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新连接</span></button>
-        <button class="p-btn p-secondary pl-interactive" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫一扫</span></button>
+        <button class="p-btn p-secondary pl-interactive" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>更多连接方式</span></button>
+        <button class="p-btn p-secondary pl-interactive" type="button" onclick="openSettings()">${ico('cog', 17)}<span>串流设置</span></button>
       </div>
       <button id="home-scroll-cue" class="p-scroll-cue is-hidden" type="button" onclick="scrollHomeToLower()">向下滑动查看更多 ↓</button>
       <div class="p-mobile-feedback-row">
@@ -2076,6 +2372,8 @@ function primaryAction(uuid) {
 function cancelConnecting() {
   if (native()) native().cancelConnect();
   state.connectingUuid = '';
+  state.heroBusy = false;
+  state.heroPendingPassword = '';
   renderHome();
 }
 

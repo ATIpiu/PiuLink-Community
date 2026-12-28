@@ -1610,6 +1610,19 @@ fn run() -> Result<()> {
                 println!("Temporary password rotated: {next}");
             }
         }
+        ["password", "set-temp", pw] | ["access-password", "set-temp", pw] => {
+            let next = store.set_temp_password(pw)?;
+            let code = derive_remote_code(store.host_id());
+            if opts.json {
+                print_value(&serde_json::json!({
+                    "tempPassword": next,
+                    "remoteCode": code,
+                    "remoteCodeFormatted": format_remote_code(&code),
+                }))?;
+            } else {
+                println!("Temporary password updated: {next}");
+            }
+        }
         ["access-password", "clear"] => {
             store.set_access_password_hash(None)?;
             let disconnected = notify_running_host_disconnect(&paths, companion_port, None);

@@ -454,6 +454,14 @@ pub fn rotate_local_host_temp_password() -> Result<serde_json::Value> {
     run_host_cli(&["password", "rotate-temp"])
 }
 
+pub fn set_local_host_temp_password(password: &str) -> Result<serde_json::Value> {
+    let trimmed = password.trim();
+    if trimmed.is_empty() {
+        bail!("请输入新的临时密码（4-32 位）。");
+    }
+    run_host_cli(&["password", "set-temp", trimmed])
+}
+
 pub fn local_host_approve_ssh(request_id: &str, fingerprint: &str) -> Result<serde_json::Value> {
     run_host_cli(&["ssh-approve", request_id, fingerprint])
 }

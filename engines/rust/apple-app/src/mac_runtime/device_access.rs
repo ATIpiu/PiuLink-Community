@@ -85,6 +85,14 @@ impl MacRuntime {
         self.apply_access_reply(&json_str, state)
     }
 
+    pub fn set_temp_password(&mut self, password: &str, state: &mut AppleAppState) -> Result<(), String> {
+        let payload = serde_json::json!({ "password": password }).to_string();
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("set-temp-password {id} {payload}")
+        })?;
+        self.apply_access_reply(&json_str, state)
+    }
+
     pub(super) fn apply_access_reply(&self, json_str: &str, state: &mut AppleAppState) -> Result<(), String> {
         apply_access_reply_json(json_str, state)
     }

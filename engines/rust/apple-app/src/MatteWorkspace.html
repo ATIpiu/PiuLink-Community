@@ -348,6 +348,19 @@
 }
 #piulink-demo .p-hero-card #p-connect-main.p-primary:hover:not(:disabled) { background: #edf3ff !important; color: #1240a2 !important; }
 #piulink-demo .p-hero-card .p-cancel { background: rgba(255, 255, 255, .18) !important; color: #ffffff !important; border: 1px solid rgba(255, 255, 255, .28) !important; height: 40px !important; }
+.v6-hero-chip { font-size: 11.5px; font-weight: 520; color: rgba(235, 244, 255, .90); background: rgba(255, 255, 255, .14); border: 1px solid rgba(255, 255, 255, .22); border-radius: 999px; padding: 3px 10px; backdrop-filter: blur(6px); }
+.v6-hero-code-form { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+.v6-hero-input-row, .v6-hero-pwd-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.v6-hero-code-input { width: 100%; height: 46px; border-radius: 12px; border: 1px solid rgba(255, 255, 255, .28); background: rgba(8, 22, 54, .34); color: #ffffff; padding: 0 16px; font-size: 18px; font-weight: 640; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 1.2px; outline: none; box-sizing: border-box; }
+.v6-hero-code-input::placeholder { color: rgba(226, 238, 255, .64); font-family: inherit; font-size: 13.5px; font-weight: 450; letter-spacing: 0; }
+.v6-hero-code-input:focus { border-color: rgba(255, 255, 255, .72); background: rgba(8, 22, 54, .48); }
+.v6-hero-pwd-wrap { position: relative; flex: 1; min-width: 180px; display: flex; align-items: center; }
+.v6-hero-pwd-input { width: 100%; height: 40px; border-radius: 11px; border: 1px solid rgba(255, 255, 255, .24); background: rgba(8, 22, 54, .28); color: #ffffff; padding: 0 54px 0 14px; font-size: 13.5px; outline: none; box-sizing: border-box; }
+.v6-hero-pwd-input::placeholder { color: rgba(226, 238, 255, .60); }
+.v6-hero-pwd-input:focus { border-color: rgba(255, 255, 255, .65); background: rgba(8, 22, 54, .44); }
+.v6-hero-eye-btn { position: absolute; right: 6px; height: 28px; padding: 0 8px; font-size: 11.5px; border: 0; border-radius: 8px; background: transparent; color: rgba(235, 244, 255, .86); cursor: pointer; }
+.v6-hero-eye-btn:hover { background: rgba(255, 255, 255, .14); color: #ffffff; }
+.v6-host-temp-input { flex: 1; min-width: 96px; height: 28px; border-radius: 7px; border: 1px solid var(--border); background: var(--surface); color: var(--ink); padding: 0 8px; font-size: 12.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 #piulink-demo .p-empty { background: var(--v6-paper) !important; border: 1px solid var(--v6-line) !important; border-radius: 18px !important; box-shadow: var(--v6-shadow) !important; padding: 34px 24px !important; }
 
 /* Other Devices List */
@@ -726,6 +739,7 @@ const kmLabel = vk => {
 };
 let routeAddress = '', routeName = '', routeTunnel = false, renameRouteId = '', renameRouteValue = '';
 let remarkDraft = '', addressDraft = '', wakeMacDraft = '', hostPwdDraft = '', hostPortDraft = '48989', opener = '', lastMenu = false;
+let heroCodeDraft = '', heroPwdDraft = '', heroPwdVisible = false, hostTempPwdEditing = false, hostTempPwdDraft = '';
 let customPortEnabled = false, customPortDraft = '48989', hostPwdRevealed = false, hostPwdEditing = false, hostPwdSaving = false, hostPortCustom = false, inviteCopied = false;
 let liveResDraft = '', liveFpsDraft = '', trustPwdTargetId = '', trustPwdDraft = '';
 let vddWidthDraft = '1920', vddHeightDraft = '1080', vddFpsDraft = '120', rendezvousDraft = '';
@@ -904,6 +918,23 @@ function hostHomeCard() {
   const remoteCodeRaw = hs.remoteCode || hostSettings.remoteCode || '';
   const remoteCodeText = formatRemoteCode(remoteCodeRaw) || '生成中…';
   const tempPwdText = hs.tempPassword || hostSettings.tempPassword || '生成中…';
+  const hasFixedPwd = !!(hs.hasPassword || hostSettings.hasPassword);
+  const tempPwdRowHtml = hostTempPwdEditing
+    ? '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">' +
+        '<input id="p-host-temp-pwd-input" class="v6-host-temp-input" value="' + esc(hostTempPwdDraft) + '" placeholder="4-32 位临时密码" maxlength="32">' +
+        '<div class="p-inline-actions" style="margin-top:0;gap:4px">' +
+          withAction('host-save-temp-password', '保存', null, 'p-btn p-primary p-compact-pill', disabled(changing || state.busy)) +
+          withAction('host-cancel-temp-password', '取消', null, 'p-btn p-ghost p-compact-pill') +
+        '</div>' +
+      '</div>'
+    : '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+        '<div><small class="p-note" style="display:block;margin:0">临时密码</small><strong style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;letter-spacing:0.08em">' + esc(tempPwdText) + '</strong></div>' +
+        '<div class="p-inline-actions" style="margin-top:0">' +
+          withAction('host-edit-temp-password', '修改', null, 'p-btn p-secondary p-compact-pill', disabled(changing || state.busy)) +
+          withAction('host-copy-temp-password', '复制', 'Copy', 'p-btn p-secondary p-compact-pill', disabled(changing || state.busy)) +
+          withAction('host-rotate-temp-password', '', 'RefreshCw', 'p-icon-button', 'title="刷新临时密码" aria-label="刷新临时密码" ' + disabled(changing || state.busy)) +
+        '</div>' +
+      '</div>';
   const quickAccessBoxHtml = '<div class="p-summary-box" style="margin-top:8px;padding:8px 10px;display:flex;flex-direction:column;gap:8px">' +
     '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
       '<div><small class="p-note" style="display:block;margin:0">本机远控码</small><strong style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:15px;letter-spacing:0.06em">' + esc(remoteCodeText) + '</strong></div>' +
@@ -911,11 +942,11 @@ function hostHomeCard() {
         withAction('host-copy-remote-code', '复制', 'Copy', 'p-btn p-secondary p-compact-pill', disabled(changing || state.busy)) +
       '</div>' +
     '</div>' +
+    tempPwdRowHtml +
     '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
-      '<div><small class="p-note" style="display:block;margin:0">临时密码</small><strong style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;letter-spacing:0.08em">' + esc(tempPwdText) + '</strong></div>' +
+      '<div><small class="p-note" style="display:block;margin:0">固定密码</small><strong style="font-size:12.5px">' + (hasFixedPwd ? '已设置' : '未设置') + '</strong></div>' +
       '<div class="p-inline-actions" style="margin-top:0">' +
-        withAction('host-copy-temp-password', '复制', 'Copy', 'p-btn p-secondary p-compact-pill', disabled(changing || state.busy)) +
-        withAction('host-rotate-temp-password', '', 'RefreshCw', 'p-icon-button', 'title="刷新临时密码" aria-label="刷新临时密码" ' + disabled(changing || state.busy)) +
+        withAction('host-settings', hasFixedPwd ? '修改' : '设置', null, 'p-btn p-secondary p-compact-pill') +
       '</div>' +
     '</div>' +
   '</div>';
@@ -1015,44 +1046,9 @@ function home() {
   ).join('');
   let left;
   let othersSection = '';
-  if (!d) {
-    if (discoveredList.length > 0) {
-      const indexed = discoveredList.map((item, idx) => ({ item, idx }));
-      left = '<div class="v6-leftpane">' +
-        '<section class="p-bento-card" style="padding:18px 20px">' +
-          '<div class="p-section-head" style="margin-bottom:10px">' +
-            '<span>附近发现的电脑<span class="v6-count">' + discoveredList.length + '</span></span>' +
-            '<div class="p-inline-actions" style="margin-top:0">' +
-              withAction('discover', '重新扫描', 'Radar', 'p-btn p-secondary p-compact-pill', disabled(state.busy)) +
-              withAction('new', '手动添加', 'Plus', 'p-btn p-ghost p-compact-pill', disabled(state.busy)) +
-            '</div>' +
-          '</div>' +
-          '<p class="p-note" style="margin:0 0 12px">已扫描到以下局域网 PiuLink 主机，点击即可添加并开始连接：</p>' +
-          '<div class="p-device-grid" style="grid-template-columns:minmax(0,1fr)">' + discoveredCardsHtml(indexed) + '</div>' +
-        '</section></div>';
-    } else {
-      left = '<div class="p-empty">' + deviceArt +
-        '<span class="p-eyebrow">控制端 · 从这里开始</span>' +
-        '<h1>连接第一台电脑</h1>' +
-        '<p class="p-note">输入 IP 或邀请链接、导入二维码图片，或扫描局域网中的 PiuLink 主机。</p>' +
-        '<div class="p-inline-actions" style="justify-content: center; margin-top: 4px;">' +
-          withAction('new','新建连接','Plus','p-btn p-primary',disabled(state.busy)) +
-          withAction('discover','发现附近电脑','Radar','p-btn p-secondary',disabled(state.busy)) +
-        '</div></div>';
-    }
-  } else {
+  {
     const connecting = state.connecting;
-    const title = connecting ? (state.status || '正在连接…') : state.error ? '重新连接' : '连接桌面';
-    const moreBtn = withAction('menu','','Ellipsis','p-icon-button p-hero-more',
-      'id="p-feature-menu" aria-label="'+esc(d.name)+'的更多操作" aria-haspopup="menu" aria-expanded="'+!!state.menu+'" '+disabled(state.busy && !connecting));
-    const buttons = withAction('connect',title,connecting ? 'LoaderCircle' : state.error ? 'RotateCw' : 'ArrowUpRight',
-      'p-btn p-primary p-connect-button','id="p-connect-main" '+disabled(state.busy), connecting ? 'p-spinner' : '') +
-      (connecting ? withAction('cancel-startup','取消',null,'p-btn p-ghost p-cancel') : '');
-    const live = connecting
-      ? '<p class="p-connect-status" role="status">正在通过加密通道启动 PiuLink 串流，可随时取消</p>'
-      : d.authorizationRequired
-        ? '<span class="p-status pending" role="status"><span class="p-dot pending"></span>等待授权</span>'
-        : '<span class="p-status online" role="status"><span class="p-dot online"></span>' + (d.paired ? '在线 · 已配对' : '在线 · 可连接') + '</span>';
+    const title = connecting ? (state.status || '正在连接…') : '连接桌面';
     const ls = state.liveStream || {};
     const tel = ls.telemetry;
     const telText = tel ? ' · ' + esc(tel.fps) + ' FPS · ' + esc(tel.receivedMbps) + ' Mb/s · RTT ' + esc(tel.rttMs) + ' ms' : '';
@@ -1066,24 +1062,38 @@ function home() {
         withAction('disconnect-stream', '断开串流', 'Power', 'p-btn p-danger p-compact-pill') +
         '</div></div>'
       : '';
-    const historyRecoveryBtn = d.id
-      ? '<button type="button" class="p-text-button" data-action="history" data-id="'+esc(d.id)+'">历史线路</button>'
-      : '';
     const uploadLogsBtn = '<button type="button" class="p-text-button" data-action="diagnostics">上传日志</button>';
-    const failure = state.error ? '<div class="p-banner p-error" role="alert">'+glyph('CircleAlert')+'<span>'+esc(state.error)+'</span>'+historyRecoveryBtn+uploadLogsBtn+'</div>' : '';
+    const failure = (state.error || state.formError) ? '<div class="p-banner p-error" role="alert">'+glyph('CircleAlert')+'<span>'+esc(state.error || state.formError)+'</span>'+uploadLogsBtn+'</div>' : '';
     const progressBar = '<div class="p-progress'+(connecting ? ' is-active' : '')+'" role="progressbar" aria-label="正在连接" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+(connecting ? 45 : 0)+'"><span style="transform:scaleX('+(connecting ? .45 : 0)+')"></span></div>';
-    left = '<div class="v6-leftpane"><section class="p-hero-card">'+alpineHeroBg+'<div class="p-hero"><div class="v6-hero-top">' +
-      '<div class="p-eyebrow"><span>' + (d.recent ? '最近使用' : '当前选中设备') + '</span></div>' + moreBtn + '</div>' +
-      '<div class="p-hero-text"><h1>'+esc(d.name)+'</h1>'+live+'<div class="p-connect-row">'+buttons+'</div>'+
+    left = '<div class="v6-leftpane"><section class="p-hero-card p-hero-remote-control">'+alpineHeroBg+'<div class="p-hero"><div class="v6-hero-top">' +
+      '<div class="p-eyebrow">'+glyph('Monitor',14)+'<span>控制远程设备 · 九位识别码直连</span></div>' +
+      '<span class="v6-hero-chip">支持临时密码 / 固定密码</span></div>' +
+      '<div class="p-hero-text"><h1>控制远程电脑</h1>' +
+      '<form id="p-hero-code-form" class="v6-hero-code-form">' +
+        '<div class="v6-hero-input-row">' +
+          '<input id="p-hero-code-input" class="v6-hero-code-input" type="text" autocomplete="off" placeholder="输入对方 9 位远控码（或邀请链接 / IP）" value="'+esc(heroCodeDraft)+'" '+disabled(state.busy)+'>' +
+        '</div>' +
+        '<div class="v6-hero-pwd-row">' +
+          '<div class="v6-hero-pwd-wrap">' +
+            '<input id="p-hero-pwd-input" class="v6-hero-pwd-input" type="'+(heroPwdVisible ? 'text' : 'password')+'" autocomplete="off" placeholder="临时密码或固定密码（已授权可留空）" value="'+esc(heroPwdDraft)+'" '+disabled(state.busy)+'>' +
+            '<button type="button" class="v6-hero-eye-btn" data-action="hero-toggle-pwd">'+(heroPwdVisible ? '隐藏' : '显示')+'</button>' +
+          '</div>' +
+          '<button type="submit" id="p-connect-main" class="p-btn p-primary p-connect-button" '+disabled(state.busy)+'><span>'+esc(title)+'</span>'+glyph(connecting ? 'LoaderCircle' : 'ArrowUpRight',16,connecting ? 'p-spinner' : '')+'</button>' +
+          (connecting ? withAction('cancel-startup','取消',null,'p-btn p-ghost p-cancel') : '') +
+        '</div>' +
+      '</form>' +
       progressBar+liveStreamBanner+failure+'</div></div></section>';
-    const others = (state.devices || []).filter(item => item.id !== d.id);
-    if (others.length) {
-      othersSection = '<section class="p-devices-section"><div class="p-section-head"><span>其他设备<span class="v6-count">' + others.length + '</span></span></div><div class="p-device-grid">' +
-        others.map(item => '<div class="p-device-card"><button type="button" class="p-device-main" data-action="select" data-id="'+esc(item.id)+'" '+disabled(state.busy)+'>'+
+    const allSaved = state.devices || [];
+    if (allSaved.length) {
+      othersSection = '<section class="p-devices-section"><div class="p-section-head"><span>我的设备<span class="v6-count">' + allSaved.length + '</span></span></div><div class="p-device-grid">' +
+        allSaved.map(item => '<div class="p-device-card" style="display:flex;align-items:center;gap:8px;padding-right:10px"><button type="button" class="p-device-main" data-action="connect-device" data-id="'+esc(item.id)+'" '+disabled(state.busy)+'>'+
           '<span class="v6-dev-thumb">' + glyph('Monitor',17) + '</span>' +
           '<span class="v6-dev-info"><span class="p-device-name">'+esc(item.name)+'</span>' +
           (item.address ? '<span class="v6-dev-sub">' + esc(item.address) + '</span>' : '') + '</span>' +
-          glyph('ChevronRight',15).replace('<svg ','<svg class="p-device-chevron" ')+'</button></div>').join('') +
+          '</button>' +
+          '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="connect-device" data-id="'+esc(item.id)+'" '+disabled(state.busy)+'>连接</button>' +
+          '<button type="button" class="p-icon-button" data-action="select-menu" data-id="'+esc(item.id)+'" aria-label="更多操作" '+disabled(state.busy)+'>'+glyph('Ellipsis',15)+'</button>' +
+          '</div>').join('') +
         '</div></section>';
     }
     const newDiscovered = discoveredList
@@ -1098,7 +1108,7 @@ function home() {
   const totalDevices = (state.devices || []).length;
   const shellClass = totalDevices <= 3 ? 'p-home-shell is-few-devices' : 'p-home-shell is-many-devices';
   return '<div class="' + shellClass + '">' +
-    '<div class="v6-title-row"><h1>我的设备</h1><div class="v6-title-actions">' +
+    '<div class="v6-title-row"><h1>远程控制</h1><div class="v6-title-actions">' +
       withAction('discover', '发现附近电脑', 'Radar', 'p-btn p-secondary v6-sm', disabled(state.busy)) +
       withAction('new', '新建连接', 'Plus', 'p-btn p-primary v6-sm', disabled(state.busy)) +
     '</div></div>' +
@@ -2902,6 +2912,54 @@ document.addEventListener('click', event => {
     }
     return;
   }
+  if(action==='hero-toggle-pwd') {
+    heroPwdVisible = !heroPwdVisible;
+    seen.delete($('#p-home-content'));
+    paintWorkspace();
+    return;
+  }
+  if(action==='host-edit-temp-password') {
+    const hs = state.hostStatus || {};
+    hostTempPwdDraft = hs.tempPassword || state.hostSettings?.tempPassword || '';
+    hostTempPwdEditing = true;
+    seen.delete($('#p-home-content'));
+    paintWorkspace();
+    return;
+  }
+  if(action==='host-cancel-temp-password') {
+    hostTempPwdEditing = false;
+    seen.delete($('#p-home-content'));
+    paintWorkspace();
+    return;
+  }
+  if(action==='host-save-temp-password') {
+    const pw = String(hostTempPwdDraft || '').trim();
+    if (pw.length < 4 || pw.length > 32) {
+      toast('临时密码长度需在 4 到 32 位之间');
+      return;
+    }
+    hostTempPwdEditing = false;
+    msg('host-set-temp-password', { password: pw });
+    seen.delete($('#p-home-content'));
+    paintWorkspace();
+    return;
+  }
+  if(action==='connect-device') {
+    const id = button.dataset.id;
+    if (id) {
+      msg('select', { id });
+      setTimeout(() => msg('connect', { app: 'Desktop' }), 60);
+    }
+    return;
+  }
+  if(action==='select-menu') {
+    const id = button.dataset.id;
+    if (id) {
+      msg('select', { id });
+      setTimeout(() => msg('menu'), 60);
+    }
+    return;
+  }
   if(action==='apply-custom-res') {
     const w = Number(($('#p-custom-res-w')?.value || '').trim());
     const h = Number(($('#p-custom-res-h')?.value || '').trim());
@@ -3108,6 +3166,18 @@ document.addEventListener('change', event => {
   }
 });
 document.addEventListener('input', event => {
+  if(event.target.id==='p-hero-code-input') {
+    const raw = event.target.value;
+    const digits = raw.replace(/\D/g, '');
+    if (/^[\d\s-]+$/.test(raw) && digits.length > 0 && digits.length <= 9) {
+      heroCodeDraft = digits.replace(/(\d{3})(?=\d)/g, '$1 ');
+      event.target.value = heroCodeDraft;
+    } else {
+      heroCodeDraft = raw;
+    }
+  }
+  if(event.target.id==='p-hero-pwd-input') heroPwdDraft=event.target.value;
+  if(event.target.id==='p-host-temp-pwd-input') hostTempPwdDraft=event.target.value;
   if(event.target.id==='p-new-name') newName=event.target.value;
   if(event.target.id==='p-new-addr') {
     newAddress=event.target.value;
@@ -3148,6 +3218,23 @@ document.addEventListener('input', event => {
 });
 document.addEventListener('submit', event => {
   event.preventDefault();
+  if(event.target.id==='p-hero-code-form') {
+    const code = String(heroCodeDraft || '').trim();
+    const pwd = String(heroPwdDraft || '').trim();
+    if (!code) {
+      toast('请输入对方 9 位远控码、邀请链接或局域网 IP');
+      return;
+    }
+    state.busy = true;
+    state.connecting = true;
+    state.error = '';
+    state.formError = '';
+    state.status = '正在查询远控码并连接主机…';
+    seen.delete($('#p-home-content'));
+    paintWorkspace();
+    msg('connect-remote-code', { code, password: pwd });
+    return;
+  }
   if(event.target.id==='p-new-form') {
     let addr = String(newAddress || '').trim();
     const port = String(newPort || '').trim();

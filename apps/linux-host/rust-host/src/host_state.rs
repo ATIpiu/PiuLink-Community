@@ -891,6 +891,19 @@ impl HostStateStore {
         Ok(next)
     }
 
+    pub fn set_temp_password(&mut self, custom: &str) -> Result<String> {
+        let trimmed = custom.trim();
+        if trimmed.len() < 4 || trimmed.len() > 32 {
+            bail!("临时密码长度需在 4 到 32 个字符之间。");
+        }
+        if trimmed.chars().any(|c| c.is_control()) {
+            bail!("临时密码不能包含控制字符。");
+        }
+        self.data.temp_password = Some(trimmed.to_string());
+        self.save()?;
+        Ok(trimmed.to_string())
+    }
+
     pub fn tls_identity(&self) -> &HostTlsIdentity {
         &self.tls_identity
     }
