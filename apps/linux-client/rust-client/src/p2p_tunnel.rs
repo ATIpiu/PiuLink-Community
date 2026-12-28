@@ -647,8 +647,12 @@ pub fn connect_p2p_invite_with_servers(
     if !session.alive() {
         bail!("P2P tunnel started but is not alive");
     }
+    let actual_address = session
+        .listen_host()
+        .parse::<Ipv4Addr>()
+        .unwrap_or(local_address);
     Ok(P2pTunnelHandle {
-        local_address,
+        local_address: actual_address,
         host_id: invite.host_id.clone(),
         lease_id: opened.lease_id,
         service_base: opened.service_base,

@@ -84,7 +84,14 @@ impl Tunnel {
                 }
             }
         })?;
-        Ok(Self { address, session })
+        let actual_address = session
+            .listen_host()
+            .parse::<Ipv4Addr>()
+            .unwrap_or(address);
+        Ok(Self {
+            address: actual_address,
+            session,
+        })
     }
 
     pub(super) fn address(&self) -> Ipv4Addr {
