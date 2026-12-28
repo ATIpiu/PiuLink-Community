@@ -525,3 +525,26 @@ func TestRemoteCodeValidationAndRateLimit(t *testing.T) {
 		t.Fatalf("pruneExpired left %d expired codes", remainingCodes)
 	}
 }
+
+func TestServeHTTPWithGracefulShutdownNilStatsReturnsNil(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := &http.Server{Handler: http.NewServeMux()}
+	done := make(chan error, 1)
+	go func() {
+		done <- serveHTTPWithGracefulShutdown(ctx, srv, ln, nil, 2*time.Second, nil, nil)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("graceful shutdown returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("graceful shutdown timed out")
+	}
+}

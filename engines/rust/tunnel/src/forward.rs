@@ -20,6 +20,7 @@ use tokio::{
 const STREAM_ERROR: VarInt = VarInt::from_u32(0x5049);
 const MAX_ACTIVE_STREAMS: usize = 64;
 const MAX_EPHEMERAL_PORT_ATTEMPTS: usize = 64;
+const MAX_LOOPBACK_ADDR_ATTEMPTS: usize = 16;
 const TCP_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 const RELIABLE_UDP_HEADER: [u8; 5] = [b'P', b'U', 1, 0, 0];
 const RELIABLE_UDP_ACK: u8 = 0x01;
@@ -74,6 +75,7 @@ where
 }
 
 pub struct StartedForwarders {
+    pub listen_ip: IpAddr,
     pub file_transfer_port: u16,
     pub tcp_port_map: HashMap<u16, u16>,
     pub udp_port_map: HashMap<u16, u16>,
@@ -165,6 +167,138 @@ struct SourceUdpProxy {
     client: Mutex<Option<SocketAddr>>,
 }
 
+struct BoundSourceForwarders {
+    listen_ip: IpAddr,
+    file_port: u16,
+    tcp_listeners: Vec<(u16, TcpListener)>,
+    tcp_port_map: HashMap<u16, u16>,
+    udp_proxies: HashMap<u16, Arc<SourceUdpProxy>>,
+    udp_port_map: HashMap<u16, u16>,
+}
+
+fn pick_fresh_loopback_v4(avoid: &HashSet<IpAddr>) -> IpAddr {
+    for _ in 0..32 {
+        let b1 = 16u8 + (rand::random::<u8>() % 224); // 16..=239
+        let b2 = 1u8 + (rand::random::<u8>() % 254);  // 1..=254
+        let b3 = 2u8 + (rand::random::<u8>() % 253);  // 2..=254
+        let candidate = IpAddr::V4(std::net::Ipv4Addr::new(127, b1, b2, b3));
+        if !avoid.contains(&candidate) {
+            return candidate;
+        }
+    }
+    IpAddr::V4(std::net::Ipv4Addr::new(
+        127,
+        16 + (rand::random::<u8>() % 224),
+        1 + (rand::random::<u8>() % 254),
+        2 + (rand::random::<u8>() % 253),
+    ))
+}
+
+async fn try_bind_source_ports_on_ip(
+    listen_ip: IpAddr,
+    tcp_ports: &[u16],
+    udp_ports: &[u16],
+    ephemeral_file_port: bool,
+    reverse_file_target_port: u16,
+    allow_ephemeral_port_fallback: bool,
+) -> io::Result<BoundSourceForwarders> {
+    let mut tcp_listeners = Vec::with_capacity(tcp_ports.len());
+    let mut tcp_port_map = HashMap::with_capacity(tcp_ports.len());
+    let mut file_port = 0u16;
+    for &port in tcp_ports {
+        let (listener, actual_port) = bind_source_tcp_listener(
+            listen_ip,
+            port,
+            ephemeral_file_port,
+            reverse_file_target_port,
+            allow_ephemeral_port_fallback,
+        )
+        .await?;
+        tcp_port_map.insert(port, actual_port);
+        if port == FILE_TRANSFER_PORT {
+            file_port = actual_port;
+        }
+        tcp_listeners.push((port, listener));
+    }
+
+    let mut udp_proxies = HashMap::with_capacity(udp_ports.len());
+    let mut udp_port_map = HashMap::with_capacity(udp_ports.len());
+    for &port in udp_ports {
+        let (udp, actual_port) =
+            bind_source_udp_socket(listen_ip, port, allow_ephemeral_port_fallback)?;
+        udp_port_map.insert(port, actual_port);
+        udp_proxies.insert(
+            port,
+            Arc::new(SourceUdpProxy {
+                socket: udp,
+                client: Mutex::new(None),
+            }),
+        );
+    }
+
+    Ok(BoundSourceForwarders {
+        listen_ip,
+        file_port,
+        tcp_listeners,
+        tcp_port_map,
+        udp_proxies,
+        udp_port_map,
+    })
+}
+
+async fn bind_source_forwarder_ports(
+    listen_ip: IpAddr,
+    tcp_ports: &[u16],
+    udp_ports: &[u16],
+    ephemeral_file_port: bool,
+    reverse_file_target_port: u16,
+    allow_ephemeral_port_fallback: bool,
+) -> io::Result<BoundSourceForwarders> {
+    let first_err = match try_bind_source_ports_on_ip(
+        listen_ip,
+        tcp_ports,
+        udp_ports,
+        ephemeral_file_port,
+        reverse_file_target_port,
+        allow_ephemeral_port_fallback,
+    )
+    .await
+    {
+        Ok(bound) => return Ok(bound),
+        Err(err) if is_port_conflict_error(&err) && listen_ip.is_ipv4() => err,
+        Err(err) => return Err(err),
+    };
+
+    // On IPv4 loopback (Windows/Linux), a co-located Host or colliding deterministic
+    // loopback session can occupy the requested 127.x.y.z:port (os error 10048 / 10013).
+    // Retry atomically on fresh random 127.x.y.z loopback addresses so exact virtual
+    // ports remain usable without colliding with 127.0.0.1.
+    let mut tried = HashSet::with_capacity(MAX_LOOPBACK_ADDR_ATTEMPTS + 2);
+    tried.insert(listen_ip);
+    tried.insert(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    for _ in 0..MAX_LOOPBACK_ADDR_ATTEMPTS {
+        let candidate_ip = pick_fresh_loopback_v4(&tried);
+        tried.insert(candidate_ip);
+        match try_bind_source_ports_on_ip(
+            candidate_ip,
+            tcp_ports,
+            udp_ports,
+            ephemeral_file_port,
+            reverse_file_target_port,
+            allow_ephemeral_port_fallback,
+        )
+        .await
+        {
+            Ok(bound) => return Ok(bound),
+            Err(err) if is_port_conflict_error(&err) => continue,
+            Err(err) if err.kind() == io::ErrorKind::AddrNotAvailable => break,
+            Err(_) => break,
+        }
+    }
+
+    Err(first_err)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn start_forwarders(
     cfg: &Config,
@@ -190,39 +324,21 @@ pub async fn start_forwarders(
 
     match cfg.role {
         Role::Source => {
-            let mut tcp_listeners = Vec::with_capacity(cfg.tcp_ports.len());
-            let mut tcp_port_map = HashMap::with_capacity(cfg.tcp_ports.len());
-            let mut file_port = 0u16;
-            for &port in &cfg.tcp_ports {
-                let (listener, actual_port) = bind_source_tcp_listener(
-                    listen_ip,
-                    port,
-                    cfg.ephemeral_file_port,
-                    cfg.reverse_file_target_port,
-                    cfg.allow_ephemeral_port_fallback,
-                )
-                .await?;
-                tcp_port_map.insert(port, actual_port);
-                if port == FILE_TRANSFER_PORT {
-                    file_port = actual_port;
-                }
-                tcp_listeners.push((port, listener));
-            }
-
-            let mut udp_proxies = HashMap::with_capacity(cfg.udp_ports.len());
-            let mut udp_port_map = HashMap::with_capacity(cfg.udp_ports.len());
-            for &port in &cfg.udp_ports {
-                let (udp, actual_port) =
-                    bind_source_udp_socket(listen_ip, port, cfg.allow_ephemeral_port_fallback)?;
-                udp_port_map.insert(port, actual_port);
-                udp_proxies.insert(
-                    port,
-                    Arc::new(SourceUdpProxy {
-                        socket: udp,
-                        client: Mutex::new(None),
-                    }),
-                );
-            }
+            let bound = bind_source_forwarder_ports(
+                listen_ip,
+                &cfg.tcp_ports,
+                &cfg.udp_ports,
+                cfg.ephemeral_file_port,
+                cfg.reverse_file_target_port,
+                cfg.allow_ephemeral_port_fallback,
+            )
+            .await?;
+            let actual_listen_ip = bound.listen_ip;
+            let file_port = bound.file_port;
+            let tcp_port_map = bound.tcp_port_map;
+            let udp_port_map = bound.udp_port_map;
+            let tcp_listeners = bound.tcp_listeners;
+            let udp_proxies = bound.udp_proxies;
 
             for (port, listener) in tcp_listeners {
                 tokio::spawn(accept_local_tcp(
@@ -277,6 +393,7 @@ pub async fn start_forwarders(
             ));
 
             Ok(StartedForwarders {
+                listen_ip: actual_listen_ip,
                 file_transfer_port: file_port,
                 tcp_port_map,
                 udp_port_map,
@@ -371,6 +488,7 @@ pub async fn start_forwarders(
             ));
 
             Ok(StartedForwarders {
+                listen_ip,
                 file_transfer_port: file_port,
                 tcp_port_map: HashMap::new(),
                 udp_port_map: HashMap::new(),
@@ -826,6 +944,35 @@ mod tests {
             .expect_err("should fail without fallback when port is occupied");
         assert!(is_port_conflict_error(&err));
         assert!(err.to_string().contains(&busy_port.to_string()));
+    }
+
+    #[tokio::test]
+    async fn bind_source_forwarder_ports_retries_fresh_loopback_ip_on_port_conflict() {
+        let primary_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let occupied = TcpListener::bind((primary_ip, 0))
+            .await
+            .expect("bind occupied listener on 127.0.0.1");
+        let busy_tcp_port = occupied.local_addr().unwrap().port();
+        let udp_probe = UdpSocket::bind((primary_ip, 0))
+            .await
+            .expect("allocate free udp port");
+        let free_udp_port = udp_probe.local_addr().unwrap().port();
+        drop(udp_probe);
+
+        let bound = bind_source_forwarder_ports(
+            primary_ip,
+            &[busy_tcp_port],
+            &[free_udp_port],
+            false,
+            0,
+            false,
+        )
+        .await
+        .expect("should automatically retry on a fresh 127.x.y.z loopback IP");
+        assert!(bound.listen_ip.is_loopback());
+        assert_ne!(bound.listen_ip, primary_ip);
+        assert_eq!(bound.tcp_port_map.get(&busy_tcp_port), Some(&busy_tcp_port));
+        assert_eq!(bound.udp_port_map.get(&free_udp_port), Some(&free_udp_port));
     }
 
     #[test]

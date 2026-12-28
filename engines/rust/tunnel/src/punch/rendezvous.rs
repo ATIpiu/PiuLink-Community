@@ -169,15 +169,55 @@ pub async fn rendezvous_v3_with_deps(
     }
     let pending_upnp = probe.pending_upnp.take();
     let mut active_upnp_lease = probe.v4_upnp.take();
+    let is_simulated = factory.is_simulated();
 
-    // Keep 40ms as the conservative initial default: the concurrent poll loop uses a
-    // 3s long-poll (wait_ms=3000), so its duration reflects peer arrival rather than
-    // network RTT. True signaling RTT is measured by send_hello -> ack.rtt_ms and
-    // passed as local_sig_rtt into run_punch_loop.
+    if !is_simulated {
+        if let Some(IpAddr::V4(pub_v4)) = probe.v4_srflx.first().map(SocketAddr::ip) {
+            let cooldown = same_ip_zero_rx_guard().remaining_cooldown(pub_v4, Instant::now());
+            if !cooldown.is_zero() {
+                let deadline_cd = tokio::time::Instant::now() + cooldown;
+                while tokio::time::Instant::now() < deadline_cd {
+                    if stopping.load(std::sync::atomic::Ordering::Acquire) {
+                        abort_poll(poll_handle, forward_handle).await;
+                        return Err("cancelled".into());
+                    }
+                    if *fallback_rx.borrow() {
+                        abort_poll(poll_handle, forward_handle).await;
+                        return Ok(RendezvousOutcome::FallbackToV2);
+                    }
+                    let step = deadline_cd
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_millis(100));
+                    tokio::select! {
+                        _ = tokio::time::sleep(step) => {}
+                        _ = wait_for_fallback(&mut fallback_rx) => {
+                            abort_poll(poll_handle, forward_handle).await;
+                            return Ok(RendezvousOutcome::FallbackToV2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Use the real signaling RTT measured by the initial wait_ms=0 poll that ran in
+    // parallel with NAT probing, falling back to 40ms only if the probe has not yet
+    // produced a sample within a short grace window.
+    let signal_rtt_ms = match tokio::select! {
+        rtt = sig.wait_measured_rtt_ms(Duration::from_millis(250)) => Some(rtt),
+        _ = wait_for_fallback(&mut fallback_rx) => None,
+    } {
+        Some(Some(rtt)) => rtt,
+        Some(None) => 40,
+        None => {
+            abort_poll(poll_handle, forward_handle).await;
+            return Ok(RendezvousOutcome::FallbackToV2);
+        }
+    };
     let hello = HelloPayload {
         fingerprint: host_fingerprint.unwrap_or("").to_owned(),
         nat: probe.profile.clone(),
-        signal_rtt_ms: 40,
+        signal_rtt_ms,
         candidates: local_cands.clone(),
         stage3_swap: true,
     };
@@ -255,7 +295,11 @@ pub async fn rendezvous_v3_with_deps(
         _ => None,
     };
 
-    let is_simulated = factory.is_simulated();
+    let local_sig_rtt = if ack.rtt_ms > 0 {
+        ack.rtt_ms
+    } else {
+        signal_rtt_ms
+    };
     let mut telemetry = PunchTelemetry::default();
     let outcome = run_punch_loop(
         role,
@@ -267,7 +311,7 @@ pub async fn rendezvous_v3_with_deps(
         v4_sock_idx,
         &extra_v4_sock_idxs,
         v6_sock_idx,
-        ack.rtt_ms,
+        local_sig_rtt,
         &sig,
         &mut sig_rx,
         &mut pkt_rx,
@@ -334,6 +378,9 @@ pub async fn rendezvous_v3_with_deps(
                 if let SocketAddr::V4(v4) = local {
                     crate::nat_probe::remember_best_v4_port(*v4.ip(), v4.port());
                 }
+                if let Some(IpAddr::V4(pub_v4)) = probe.v4_srflx.first().map(SocketAddr::ip) {
+                    same_ip_zero_rx_guard().record_success(pub_v4);
+                }
             }
             sock.tune_media_buffers();
             let mut buffered = std::collections::VecDeque::new();
@@ -382,6 +429,11 @@ pub async fn rendezvous_v3_with_deps(
                 )
                 .await;
             } else {
+                if !is_simulated && telemetry.same_public_ip && telemetry.rx_packets == 0 {
+                    if let Some(IpAddr::V4(pub_v4)) = probe.v4_srflx.first().map(SocketAddr::ip) {
+                        same_ip_zero_rx_guard().record_failure(pub_v4, Instant::now());
+                    }
+                }
                 let (fail_reason, fail_detail) = classify_and_sanitize_fail_detail(&err);
                 let report = build_report(
                     "failed",
@@ -466,6 +518,66 @@ pub(super) struct PunchTelemetry {
     pub(super) remote_delta: Option<i16>,
     pub(super) remote_v6: Option<bool>,
     pub(super) remote_upnp: Option<bool>,
+    pub(super) same_public_ip: bool,
+    pub(super) rx_packets: u64,
+}
+
+#[derive(Default)]
+struct SameIpZeroRxGuard {
+    entries: std::sync::Mutex<std::collections::HashMap<std::net::Ipv4Addr, (u32, Instant)>>,
+}
+
+impl SameIpZeroRxGuard {
+    const BASE_COOLDOWN_SECS: u64 = 2;
+    const MAX_COOLDOWN_SECS: u64 = 30;
+    const IDLE_RESET_SECS: u64 = 120;
+    const MAX_ENTRIES: usize = 64;
+
+    fn remaining_cooldown(&self, ip: std::net::Ipv4Addr, now: Instant) -> Duration {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&(streak, last_fail)) = guard.get(&ip) else {
+            return Duration::ZERO;
+        };
+        let elapsed = now.saturating_duration_since(last_fail);
+        if elapsed >= Duration::from_secs(Self::IDLE_RESET_SECS) {
+            guard.remove(&ip);
+            return Duration::ZERO;
+        }
+        let shift = streak.saturating_sub(1).min(4);
+        let backoff = Duration::from_secs(
+            (Self::BASE_COOLDOWN_SECS << shift).min(Self::MAX_COOLDOWN_SECS),
+        );
+        backoff.saturating_sub(elapsed)
+    }
+
+    fn record_failure(&self, ip: std::net::Ipv4Addr, now: Instant) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= Self::MAX_ENTRIES && !guard.contains_key(&ip) {
+            guard.retain(|_, (_, ts)| {
+                now.saturating_duration_since(*ts) < Duration::from_secs(Self::IDLE_RESET_SECS)
+            });
+            if guard.len() >= Self::MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        let entry = guard.entry(ip).or_insert((0, now));
+        if now.saturating_duration_since(entry.1) >= Duration::from_secs(Self::IDLE_RESET_SECS) {
+            entry.0 = 1;
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+        entry.1 = now;
+    }
+
+    fn record_success(&self, ip: std::net::Ipv4Addr) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&ip);
+    }
+}
+
+fn same_ip_zero_rx_guard() -> &'static SameIpZeroRxGuard {
+    static GUARD: std::sync::OnceLock<SameIpZeroRxGuard> = std::sync::OnceLock::new();
+    GUARD.get_or_init(SameIpZeroRxGuard::default)
 }
 
 pub(super) enum WinResult {
@@ -501,15 +613,17 @@ fn build_initial_candidates(probe: &ProbeResult) -> Vec<SignalCandidate> {
         });
         id += 1;
     }
-    if let Some(local6) = probe.v6_local {
-        if !local6.ip().is_unspecified() && Some(local6) != probe.v6_srflx {
-            cands.push(SignalCandidate {
-                id,
-                kind: CandidateKind::HostV6,
-                addr: local6,
-                pri: 300,
-            });
-            id += 1;
+    if probe.profile.v6_reachable || probe.v6_srflx.is_some() {
+        if let Some(local6) = probe.v6_local {
+            if !local6.ip().is_unspecified() && Some(local6) != probe.v6_srflx {
+                cands.push(SignalCandidate {
+                    id,
+                    kind: CandidateKind::HostV6,
+                    addr: local6,
+                    pri: 300,
+                });
+                id += 1;
+            }
         }
     }
 
@@ -592,7 +706,22 @@ fn build_initial_candidates(probe: &ProbeResult) -> Vec<SignalCandidate> {
                         addr: local_port_cand,
                         pri: 115,
                     });
+                    id += 1;
                 }
+            }
+        }
+    }
+
+    // Only fall back to unverified HostV6 when there are zero IPv4 candidates (IPv6-only LAN).
+    if cands.is_empty() {
+        if let Some(local6) = probe.v6_local {
+            if !local6.ip().is_unspecified() {
+                cands.push(SignalCandidate {
+                    id,
+                    kind: CandidateKind::HostV6,
+                    addr: local6,
+                    pri: 300,
+                });
             }
         }
     }
@@ -846,6 +975,7 @@ mod tests {
                     Ok(PollBatch {
                         peer_mode: PeerMode::Unknown,
                         events: Vec::new(),
+                        rtt_ms: None,
                     })
                 } else {
                     guard.remove(0)
@@ -881,6 +1011,7 @@ mod tests {
                 Ok(PollBatch {
                     peer_mode: PeerMode::V3,
                     events: vec![(1, hello_env), (2, cands_env)],
+                    rtt_ms: Some(15),
                 }),
                 Err(SignalError::V3Unsupported),
             ]),
@@ -932,6 +1063,7 @@ mod tests {
             events: std::sync::Mutex::new(vec![Ok(PollBatch {
                 peer_mode: PeerMode::V2,
                 events: Vec::new(),
+                rtt_ms: None,
             })]),
             polls: std::sync::atomic::AtomicUsize::new(0),
             sent: std::sync::atomic::AtomicUsize::new(0),
@@ -1034,12 +1166,14 @@ mod tests {
                     return Ok(PollBatch {
                         peer_mode: PeerMode::V2,
                         events: Vec::new(),
+                        rtt_ms: None,
                     });
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 Ok(PollBatch {
                     peer_mode: PeerMode::Unknown,
                     events: Vec::new(),
+                    rtt_ms: None,
                 })
             }
         }
@@ -1094,6 +1228,195 @@ mod tests {
             Ok(RendezvousOutcome::Connected(_)) => panic!("must not connect"),
         }
         assert_eq!(sent_v2.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn build_initial_candidates_skips_unverified_host_v6_when_v6_stun_failed() {
+        use crate::nat_probe::{NatProfile, PortPoolHint};
+        use std::collections::HashMap;
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let lan4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 50000);
+        let srflx4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 50000);
+        let local6 = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 2)),
+            50001,
+        );
+
+        let make_probe = |v6_reachable: bool, v6_srflx: Option<SocketAddr>, with_v4: bool| ProbeResult {
+            profile: NatProfile {
+                v4_kind: NatKind::Cone,
+                v4_delta: 0,
+                v4_port_hint: PortPoolHint::Full,
+                v6_reachable,
+                upnp_mapped: false,
+                v4_anchor: with_v4.then_some(srflx4),
+                v4_egress: Vec::new(),
+            },
+            v4_sock: None,
+            v4_iface: None,
+            v4_local: with_v4.then_some(lan4),
+            v4_srflx: if with_v4 { vec![srflx4] } else { Vec::new() },
+            v4_upnp: None,
+            pending_upnp: None,
+            v6_sock: None,
+            v6_iface: None,
+            v6_local: Some(local6),
+            v6_srflx,
+            lan_v4: if with_v4 { vec![lan4] } else { Vec::new() },
+            extra_v4_socks: Vec::new(),
+            primary_stun_v4: None,
+            v4_samples: if with_v4 { 2 } else { 0 },
+            v4_s2_mapped: None,
+            v4_egress_stun_ips: HashMap::new(),
+        };
+
+        // STUN-v6 failed (v6_reachable=false, v6_srflx=None) with IPv4 present -> must NOT advertise HostV6.
+        let cands_v6_failed = build_initial_candidates(&make_probe(false, None, true));
+        assert!(
+            !cands_v6_failed
+                .iter()
+                .any(|c| matches!(c.kind, CandidateKind::HostV6 | CandidateKind::SrflxV6)),
+            "must not advertise unverified HostV6 when STUN-v6 failed: {cands_v6_failed:?}"
+        );
+
+        // STUN-v6 succeeded -> advertise both SrflxV6 and distinct HostV6.
+        let srflx6 = SocketAddr::new(local6.ip(), 50002);
+        let cands_v6_ok = build_initial_candidates(&make_probe(true, Some(srflx6), true));
+        assert!(cands_v6_ok.iter().any(|c| c.kind == CandidateKind::SrflxV6));
+        assert!(cands_v6_ok.iter().any(|c| c.kind == CandidateKind::HostV6));
+
+        // IPv6-only machine (zero IPv4 candidates) -> last-resort HostV6 fallback preserved.
+        let cands_v6_only = build_initial_candidates(&make_probe(false, None, false));
+        assert_eq!(cands_v6_only.len(), 1);
+        assert_eq!(cands_v6_only[0].kind, CandidateKind::HostV6);
+    }
+
+    #[test]
+    fn same_ip_zero_rx_guard_backs_off_and_resets_on_success() {
+        let guard = SameIpZeroRxGuard::default();
+        let ip = std::net::Ipv4Addr::new(198, 51, 100, 42);
+        let t0 = Instant::now();
+        assert_eq!(guard.remaining_cooldown(ip, t0), Duration::ZERO);
+
+        guard.record_failure(ip, t0);
+        assert_eq!(guard.remaining_cooldown(ip, t0), Duration::from_secs(2));
+
+        guard.record_failure(ip, t0 + Duration::from_secs(1));
+        assert_eq!(
+            guard.remaining_cooldown(ip, t0 + Duration::from_secs(1)),
+            Duration::from_secs(4)
+        );
+
+        guard.record_failure(ip, t0 + Duration::from_secs(2));
+        guard.record_failure(ip, t0 + Duration::from_secs(3));
+        guard.record_failure(ip, t0 + Duration::from_secs(4));
+        assert_eq!(
+            guard.remaining_cooldown(ip, t0 + Duration::from_secs(4)),
+            Duration::from_secs(30)
+        );
+
+        guard.record_success(ip);
+        assert_eq!(
+            guard.remaining_cooldown(ip, t0 + Duration::from_secs(5)),
+            Duration::ZERO
+        );
+    }
+
+    #[tokio::test]
+    async fn rendezvous_hello_uses_measured_signal_rtt_instead_of_40ms() {
+        use crate::signal_v3::test_support::{InMemorySignalEndpoint, InMemorySignalHub};
+        use crate::sim_nat::{
+            next_sim_wan_ip, sim_stun_endpoints, EndpointSpec, NatBehavior, SimConfig, SimInternet,
+            SIM_STUN_V6,
+        };
+        use std::net::Ipv4Addr;
+
+        let inet = SimInternet::new(SimConfig {
+            latency_ms: 2,
+            jitter_ms: 0,
+            loss_rate: 0.0,
+            seed: 4242,
+            ..SimConfig::default()
+        });
+        let hub = InMemorySignalHub::new(135);
+        let id = "11223344556677889900aabbccddeeff";
+        let key = [9u8; 32];
+        let fp = "b".repeat(64);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let opts = PunchOptions {
+            stun_override: Some(sim_stun_endpoints()),
+            stun_v6_override: Some(SIM_STUN_V6),
+            disable_sym_birthday: false,
+            total_timeout: Duration::from_secs(5),
+        };
+        let src_ep = inet.add_endpoint(EndpointSpec {
+            lan_v4: Some(Ipv4Addr::new(192, 168, 41, 10)),
+            wan_v4: Some(next_sim_wan_ip()),
+            nat_v4: Some(NatBehavior::PortRestrictedCone),
+            v6: None,
+            v6_firewall: false,
+            upnp_enabled: false,
+        });
+        let host_ep = inet.add_endpoint(EndpointSpec {
+            lan_v4: Some(Ipv4Addr::new(192, 168, 42, 10)),
+            wan_v4: Some(next_sim_wan_ip()),
+            nat_v4: Some(NatBehavior::PortRestrictedCone),
+            v6: None,
+            v6_firewall: false,
+            upnp_enabled: false,
+        });
+        let src_sig = Arc::new(InMemorySignalEndpoint {
+            hub: hub.clone(),
+            role: Role::Source,
+            extra_stun: Vec::new(),
+        });
+        let host_sig = Arc::new(InMemorySignalEndpoint {
+            hub: hub.clone(),
+            role: Role::Host,
+            extra_stun: Vec::new(),
+        });
+        let (s_res, h_res) = tokio::join!(
+            rendezvous_v3_with_deps(
+                src_ep,
+                src_sig,
+                None,
+                id,
+                "src-tkt",
+                &key,
+                Role::Source,
+                None,
+                opts.clone(),
+                stopping.clone(),
+            ),
+            rendezvous_v3_with_deps(
+                host_ep,
+                host_sig,
+                None,
+                id,
+                "host-tkt",
+                &key,
+                Role::Host,
+                Some(&fp),
+                opts,
+                stopping,
+            ),
+        );
+        assert!(matches!(s_res, Ok(RendezvousOutcome::Connected(_))));
+        assert!(matches!(h_res, Ok(RendezvousOutcome::Connected(_))));
+
+        for role in [Role::Source, Role::Host] {
+            let envs = hub.recorded_envelopes(id, role).await;
+            let hello_env = envs
+                .iter()
+                .find(|e| e.kind == "hello")
+                .expect("hello envelope recorded");
+            let hello: HelloPayload = serde_json::from_str(&hello_env.body).unwrap();
+            assert_eq!(
+                hello.signal_rtt_ms, 135,
+                "role={role:?} must report measured signaling RTT instead of hardcoded 40ms"
+            );
+        }
     }
 }
 

@@ -213,6 +213,7 @@ pub struct SignalAck {
 pub struct PollBatch {
     pub peer_mode: PeerMode,
     pub events: Vec<(u32, SignalEnvelope)>,
+    pub rtt_ms: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -490,6 +491,7 @@ impl SignalTransport for HttpSignalTransport {
             if stopping.load(Ordering::Acquire) {
                 return Err(SignalError::Cancelled);
             }
+            let started = Instant::now();
             let res = agent
                 .post(&url)
                 .content_type("application/json")
@@ -497,6 +499,8 @@ impl SignalTransport for HttpSignalTransport {
                 .send(body.as_slice());
             match res {
                 Ok(resp) if resp.status() == 200 => {
+                    let measured_rtt = (wait_ms == 0)
+                        .then(|| started.elapsed().as_millis().clamp(1, 5000) as u32);
                     match resp
                         .into_body()
                         .into_with_config()
@@ -510,6 +514,7 @@ impl SignalTransport for HttpSignalTransport {
                                 .into_iter()
                                 .map(|ev| (ev.seq, ev.payload))
                                 .collect(),
+                            rtt_ms: measured_rtt,
                         })),
                         Err(ureq::Error::Timeout(_) | ureq::Error::Io(_)) => Ok(None),
                         Err(e) => Err(SignalError::Fatal(format!("invalid v3 poll resp: {e}"))),
@@ -534,7 +539,7 @@ impl SignalTransport for HttpSignalTransport {
         }
         // A gateway can fail immediately, even for a long poll.
         tokio::time::sleep(Duration::from_millis(200)).await;
-        Ok(PollBatch { peer_mode: PeerMode::Unknown, events: Vec::new() })
+        Ok(PollBatch { peer_mode: PeerMode::Unknown, events: Vec::new(), rtt_ms: None })
     }
 }
 
@@ -547,6 +552,8 @@ pub struct SignalV3Client {
     seq: AtomicU32,
     send_lock: tokio::sync::Mutex<()>,
     stopping: Arc<AtomicBool>,
+    measured_rtt_ms: AtomicU32,
+    rtt_ready: tokio::sync::Notify,
 }
 
 impl Drop for SignalV3Client {
@@ -575,7 +582,26 @@ impl SignalV3Client {
             seq: AtomicU32::new(0),
             send_lock: tokio::sync::Mutex::new(()),
             stopping,
+            measured_rtt_ms: AtomicU32::new(0),
+            rtt_ready: tokio::sync::Notify::new(),
         })
+    }
+
+    pub fn measured_rtt_ms(&self) -> Option<u32> {
+        let v = self.measured_rtt_ms.load(Ordering::Acquire);
+        (v > 0).then_some(v)
+    }
+
+    pub async fn wait_measured_rtt_ms(&self, max_wait: Duration) -> Option<u32> {
+        if let Some(rtt) = self.measured_rtt_ms() {
+            return Some(rtt);
+        }
+        let notified = self.rtt_ready.notified();
+        if let Some(rtt) = self.measured_rtt_ms() {
+            return Some(rtt);
+        }
+        let _ = tokio::time::timeout(max_wait, notified).await;
+        self.measured_rtt_ms()
     }
 
     pub async fn send_hello(&self, payload: &HelloPayload) -> Result<SignalAck, SignalError> {
@@ -654,15 +680,27 @@ impl SignalV3Client {
             let mut after_seq = 0u32;
             let mut last_peer_env_seq = 0u32;
             let mut seen_any_v3 = false;
+            let mut first_poll = true;
             while !this.stopping.load(Ordering::Acquire) {
                 let poll_started = std::time::Instant::now();
                 let before_seq = after_seq;
+                // First poll uses wait_ms=0 so the server responds immediately, warming the
+                // connection, registering our peer IP, and measuring true signaling RTT in
+                // parallel with NAT probing before HelloPayload is sent.
+                let wait_ms = if first_poll { 0 } else { 3000 };
                 match this
                     .transport
-                    .poll_signals(&this.id, &this.ticket, after_seq, 3000)
+                    .poll_signals(&this.id, &this.ticket, after_seq, wait_ms)
                     .await
                 {
                     Ok(batch) => {
+                        if first_poll {
+                            first_poll = false;
+                            if let Some(rtt) = batch.rtt_ms.filter(|&r| r > 0) {
+                                this.measured_rtt_ms.store(rtt, Ordering::Release);
+                            }
+                            this.rtt_ready.notify_waiters();
+                        }
                         if batch.peer_mode == PeerMode::V2 {
                             let _ = tx.send(PeerSignalEvent::PeerFallbackV2);
                             break;
@@ -723,6 +761,7 @@ impl SignalV3Client {
                         }
                     }
                     Err(SignalError::V3Unsupported) => {
+                        this.rtt_ready.notify_waiters();
                         if !seen_any_v3 {
                             let _ = tx.send(PeerSignalEvent::V3Unsupported);
                         } else {
@@ -730,8 +769,12 @@ impl SignalV3Client {
                         }
                         break;
                     }
-                    Err(SignalError::Cancelled) => break,
+                    Err(SignalError::Cancelled) => {
+                        this.rtt_ready.notify_waiters();
+                        break;
+                    }
                     Err(SignalError::Fatal(msg)) => {
+                        this.rtt_ready.notify_waiters();
                         let _ = tx.send(PeerSignalEvent::Closed(msg));
                         break;
                     }
@@ -938,7 +981,13 @@ pub mod test_support {
                         || wait_ms == 0
                         || tokio::time::Instant::now() >= deadline
                     {
-                        return Ok(PollBatch { peer_mode, events });
+                        let rtt_ms = (wait_ms == 0 && self.hub.rtt_ms > 0)
+                            .then_some(self.hub.rtt_ms as u32);
+                        return Ok(PollBatch {
+                            peer_mode,
+                            events,
+                            rtt_ms,
+                        });
                     }
                     entry.notify[idx].clone()
                 };

@@ -520,7 +520,12 @@ func (d *directory) handleResolveCode(w http.ResponseWriter, r *http.Request) {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--public-status-proxy" {
-		log.Fatal(servePublicStatusProxy())
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := servePublicStatusProxy(ctx); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	stun, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 3478})
 	if err != nil {
@@ -630,7 +635,9 @@ func serveHTTPWithGracefulShutdown(ctx context.Context, server *http.Server, ln 
 	select {
 	case err := <-errCh:
 		waitBg()
-		stats.Flush(time.Now())
+		if stats != nil {
+			stats.Flush(time.Now())
+		}
 		return err
 	case <-ctx.Done():
 		if shutdownTimeout <= 0 {
@@ -644,7 +651,9 @@ func serveHTTPWithGracefulShutdown(ctx context.Context, server *http.Server, ln 
 		}
 		serveErr := <-errCh
 		waitBg()
-		stats.Flush(time.Now())
+		if stats != nil {
+			stats.Flush(time.Now())
+		}
 		if shutdownErr != nil {
 			return shutdownErr
 		}

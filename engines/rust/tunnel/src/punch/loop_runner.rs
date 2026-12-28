@@ -31,7 +31,25 @@ use tokio::{
 };
 
 const MAX_OBSERVED_SRC_TASKS: usize = 64;
+const MAX_EARLY_PING_PEERS: usize = 16;
 const STAGE3_SYNC_RETRY_DELAYS_MS: &[u64] = &[400, 600, 800];
+
+fn shares_exact_public_v4(local_srflx: &[SocketAddr], remote_cands: &[SignalCandidate]) -> bool {
+    for l in local_srflx {
+        if let std::net::IpAddr::V4(lip) = l.ip() {
+            for r in remote_cands {
+                if matches!(r.kind, CandidateKind::SrflxV4 | CandidateKind::UpnpV4) {
+                    if let std::net::IpAddr::V4(rip) = r.addr.ip() {
+                        if lip == rip {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
 
 /// Sends a Stage 3 `StageSync` immediately and retransmits on `retry_delays_ms`
 /// until either the peer echoes Stage 3 `StageSync` (via `ack_rx`), signaling is
@@ -122,6 +140,8 @@ pub(super) async fn run_punch_loop(
     let mut call_me_maybe_last: Option<Instant> = None;
     let mut observed_src_tasks: std::collections::HashSet<(usize, SocketAddr)> =
         std::collections::HashSet::new();
+    let mut early_ping_peers: Vec<(usize, SocketAddr)> = Vec::new();
+    let mut same_public_ip = false;
 
     let mut stage: u8 = 0;
     let mut stage_timer = deadline;
@@ -266,11 +286,7 @@ pub(super) async fn run_punch_loop(
         }
     };
 
-    let local_has_v6_cand = probe.profile.v6_reachable
-        || probe.v6_srflx.is_some()
-        || probe.v6_local.is_some_and(|a| {
-            matches!(a.ip(), std::net::IpAddr::V6(ip) if crate::net_iface::is_global_ipv6(ip))
-        });
+    let local_has_v6_cand = probe.profile.v6_reachable || probe.v6_srflx.is_some();
 
     let classify_win_path =
         |peer: SocketAddr, stage: u8, kinds: &HashMap<SocketAddr, CandidateKind>| -> String {
@@ -295,6 +311,8 @@ pub(super) async fn run_punch_loop(
             return Err("cancelled".into());
         }
         if tokio::time::Instant::now() >= deadline {
+            telemetry.same_public_ip = same_public_ip;
+            telemetry.rx_packets = rx_packets;
             abort_all(&mut stage0_tasks).await;
             abort_all(&mut spray_tasks).await;
             abort_all(&mut sig_tasks).await;
@@ -641,6 +659,7 @@ tokio::task::yield_now().await;
                         };
                     } else if !opts.disable_sym_birthday
                         && !stage2_done
+                        && !(same_public_ip && rx_packets == 0)
                         && !all_v4_srflx(&remote_cands).is_empty()
                     {
                         // Both sides looked Cone/Open, yet Stage 0 failed for 4.5s (e.g., hidden
@@ -794,7 +813,12 @@ tokio::task::yield_now().await;
                             stage_timer = now_after_s2 + opts.total_timeout;
                         }
                     }
-                } else if stage == 2 && now >= stage_timer && !opts.disable_sym_birthday && !stage3_done {
+                } else if stage == 2
+                    && now >= stage_timer
+                    && !opts.disable_sym_birthday
+                    && !stage3_done
+                    && !(same_public_ip && rx_packets == 0)
+                {
                     stage = 3;
                     stage3_done = true;
                     abort_all(&mut spray_tasks).await;
@@ -970,7 +994,40 @@ tokio::task::yield_now().await;
                                 );
                             }
                         }
+                        if shares_exact_public_v4(&probe.v4_srflx, &remote_cands) {
+                            same_public_ip = true;
+                        }
                         if first_hello {
+                            // Re-ping any direct UDP peers that punched through before signaling
+                            // Hello arrived so their NAT-mapped endpoints converge even if their
+                            // initial 720ms reinforcement burst already finished.
+                            for (sidx, peer) in early_ping_peers.drain(..) {
+                                if !remote_cand_kinds.contains_key(&peer)
+                                    && sidx < pool.entries.len()
+                                {
+                                    let sock_c = pool.entries[sidx].sock.clone();
+                                    let crypto_c = crypto.clone();
+                                    let base_tx = tx_seq;
+                                    tx_seq += 16;
+                                    let cur_stage = stage;
+                                    stage0_tasks.push(tokio::spawn(async move {
+                                        for round in 0..6u64 {
+                                            if round > 0 {
+                                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                            }
+                                            let ping = PunchFrame {
+                                                kind: FrameKind::Ping,
+                                                stage: cur_stage,
+                                                flags: 0,
+                                                tx_id: base_tx + round,
+                                                cand_id: 0,
+                                                send_ts_ms: started.elapsed().as_millis() as u32,
+                                            };
+                                            let _ = sock_c.send_to(&ping.encode(&crypto_c), peer).await;
+                                        }
+                                    }));
+                                }
+                            }
                             telemetry.remote_nat = Some(h.nat.v4_kind);
                             telemetry.remote_delta = Some(h.nat.v4_delta);
                             telemetry.remote_v6 = Some(h.nat.v6_reachable);
@@ -983,9 +1040,9 @@ tokio::task::yield_now().await;
                                 &remote_cands,
                             );
                             let remote_has_v6_cand = h.nat.v6_reachable
-                                || remote_cands.iter().any(|c| {
-                                    matches!(c.kind, CandidateKind::HostV6 | CandidateKind::SrflxV6)
-                                });
+                                || remote_cands
+                                    .iter()
+                                    .any(|c| c.kind == CandidateKind::SrflxV6);
                             let both_v6 = local_has_v6_cand && remote_has_v6_cand;
                             let has_open_or_upnp = probe.profile.upnp_mapped
                                 || h.nat.upnp_mapped
@@ -1085,6 +1142,9 @@ tokio::task::yield_now().await;
                                 remote_cands.push(c.clone());
                                 new_cands.push(c);
                             }
+                        }
+                        if shares_exact_public_v4(&probe.v4_srflx, &remote_cands) {
+                            same_public_ip = true;
                         }
                         if got_upnp_cand {
                             abort_all(&mut spray_tasks).await;
@@ -1462,8 +1522,14 @@ tokio::task::yield_now().await;
                         // immediately so 5-10% mobile/campus packet loss does not drop a lucky hit.
                         let is_unknown_src = !remote_cand_kinds.contains_key(&src);
                         let is_spray_sock = Some(sock_idx) != v4_sock_idx && Some(sock_idx) != v6_sock_idx;
-                        if stage >= 1 || is_unknown_src || is_spray_sock {
+                        if stage >= 1 || is_unknown_src || is_spray_sock || rx_pong == 0 {
                             let _ = sock.send_to(&pong_bytes, src).await;
+                        }
+                        if remote_hello.is_none()
+                            && early_ping_peers.len() < MAX_EARLY_PING_PEERS
+                            && !early_ping_peers.contains(&(sock_idx, src))
+                        {
+                            early_ping_peers.push((sock_idx, src));
                         }
                         // Triggered reverse Ping so the peer also sees bidirectional confirmation
                         let now = Instant::now();
@@ -1519,6 +1585,39 @@ tokio::task::yield_now().await;
                     }
                     FrameKind::Pong => {
                         rx_pong = rx_pong.saturating_add(1);
+                        if role == Role::Host && host_acked.is_none() {
+                            // Receiving Pong on Host proves (sock_idx, src) is bidirectionally
+                            // open, yet Source only enters Confirm upon receiving a Pong.
+                            // Send a throttled reverse Ping + hint Pong so Source immediately
+                            // converges instead of stalling with rx_pong > 0, rx_confirm = 0.
+                            let now = Instant::now();
+                            let should_trigger = triggered_last
+                                .get(&(sock_idx, src))
+                                .is_none_or(|last| now.duration_since(*last) >= Duration::from_millis(180));
+                            if should_trigger {
+                                triggered_last.insert((sock_idx, src), now);
+                                let sock = pool.entries[sock_idx].sock.clone();
+                                let hint_pong = PunchFrame {
+                                    kind: FrameKind::Pong,
+                                    stage,
+                                    flags: 1,
+                                    tx_id: frame.tx_id,
+                                    cand_id: frame.cand_id,
+                                    send_ts_ms: started.elapsed().as_millis() as u32,
+                                };
+                                let _ = sock.send_to(&hint_pong.encode(crypto), src).await;
+                                let ping = PunchFrame {
+                                    kind: FrameKind::Ping,
+                                    stage,
+                                    flags: 0,
+                                    tx_id: tx_seq,
+                                    cand_id: 0,
+                                    send_ts_ms: started.elapsed().as_millis() as u32,
+                                };
+                                tx_seq += 1;
+                                let _ = sock.send_to(&ping.encode(crypto), src).await;
+                            }
+                        }
                         if role == Role::Source {
                             let now_inst = tokio::time::Instant::now();
                             if confirm_cooldown_until
@@ -1527,9 +1626,13 @@ tokio::task::yield_now().await;
                             {
                                 continue;
                             }
-                            let rtt = (started.elapsed().as_millis() as u32)
-                                .saturating_sub(frame.send_ts_ms)
-                                .min(5000);
+                            let rtt = if frame.flags == 1 {
+                                50
+                            } else {
+                                (started.elapsed().as_millis() as u32)
+                                    .saturating_sub(frame.send_ts_ms)
+                                    .min(5000)
+                            };
                             let kind = remote_cand_kinds.get(&src).copied();
                             let fail_penalty = i32::from(
                                 confirm_failures.get(&(sock_idx, src)).copied().unwrap_or(0),
@@ -1561,12 +1664,9 @@ tokio::task::yield_now().await;
                                         let remote_has_v6_cand = remote_hello
                                             .as_ref()
                                             .is_some_and(|h| h.nat.v6_reachable)
-                                            || remote_cands.iter().any(|c| {
-                                                matches!(
-                                                    c.kind,
-                                                    CandidateKind::HostV6 | CandidateKind::SrflxV6
-                                                )
-                                            });
+                                            || remote_cands
+                                                .iter()
+                                                .any(|c| c.kind == CandidateKind::SrflxV6);
                                         let both_v6 = local_has_v6_cand && remote_has_v6_cand;
                                         let has_upnp = probe.profile.upnp_mapped
                                             || pending_upnp.is_some()
@@ -1582,8 +1682,10 @@ tokio::task::yield_now().await;
                                             0
                                         }
                                     };
+                                    let target_t =
+                                        tokio::time::Instant::now() + Duration::from_millis(wait_ms);
                                     converge_at = Some(
-                                        tokio::time::Instant::now() + Duration::from_millis(wait_ms),
+                                        converge_at.map_or(target_t, |cur| cur.min(target_t)),
                                     );
                                 }
                             }
@@ -1658,7 +1760,9 @@ tokio::task::yield_now().await;
                                     .map(str::to_owned)
                                 else {
                                     // Record ConfirmAck and wait for Host's signaling Hello so we never return an empty TLS fingerprint.
+                                    // Stop resending Confirm so we do not trigger a false confirm_timeout cooldown on the winning path.
                                     source_acked = Some((sock_idx, src));
+                                    confirming = None;
                                     continue;
                                 };
                                 telemetry.stage = stage;
@@ -1909,6 +2013,7 @@ mod tests {
                 Ok(PollBatch {
                     peer_mode: PeerMode::V3,
                     events: Vec::new(),
+                    rtt_ms: None,
                 })
             }
         }
@@ -1965,5 +2070,221 @@ mod tests {
         let _ = ack_tx2.send(true);
         handle.await.unwrap();
         assert_eq!(transport2.sends.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn shares_exact_public_v4_detects_matching_wan_ip() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let local = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 40000)];
+        let same_remote = vec![SignalCandidate {
+            id: 1,
+            kind: CandidateKind::SrflxV4,
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 50000),
+            pri: 120,
+        }];
+        let diff_remote = vec![SignalCandidate {
+            id: 1,
+            kind: CandidateKind::SrflxV4,
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8)), 50000),
+            pri: 120,
+        }];
+        let lan_only = vec![SignalCandidate {
+            id: 1,
+            kind: CandidateKind::LanV4,
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 50000),
+            pri: 1000,
+        }];
+        assert!(shares_exact_public_v4(&local, &same_remote));
+        assert!(!shares_exact_public_v4(&local, &diff_remote));
+        assert!(!shares_exact_public_v4(&local, &lan_only));
+    }
+
+    #[tokio::test]
+    async fn early_ping_before_hello_and_host_pong_hint_complete_handshake() {
+        use crate::nat_probe::{NatProfile, PortPoolHint};
+        use crate::signal_v3::test_support::{InMemorySignalEndpoint, InMemorySignalHub};
+        use crate::transport::{OsSocketFactory, UdpSocketFactory};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let factory: Arc<dyn UdpSocketFactory> = Arc::new(OsSocketFactory::new(None));
+        let src_sock = factory.bind_v4(Ipv4Addr::LOCALHOST, 0, 0).unwrap();
+        let host_sock = factory.bind_v4(Ipv4Addr::LOCALHOST, 0, 0).unwrap();
+        let src_addr = src_sock.local_addr().unwrap();
+        let host_addr = host_sock.local_addr().unwrap();
+
+        let key = [55u8; 32];
+        let id = "aabbccddeeff00112233445566778899";
+        let crypto = PunchCrypto::new(&key, id);
+        let hub = InMemorySignalHub::new(5);
+        let src_sig = SignalV3Client::new(
+            Arc::new(InMemorySignalEndpoint {
+                hub: hub.clone(),
+                role: Role::Source,
+                extra_stun: Vec::new(),
+            }),
+            id.to_owned(),
+            "src-tkt".to_owned(),
+            key,
+            Role::Source,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let host_sig = SignalV3Client::new(
+            Arc::new(InMemorySignalEndpoint {
+                hub: hub.clone(),
+                role: Role::Host,
+                extra_stun: Vec::new(),
+            }),
+            id.to_owned(),
+            "host-tkt".to_owned(),
+            key,
+            Role::Host,
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let make_probe = |local: SocketAddr| ProbeResult {
+            profile: NatProfile {
+                v4_kind: NatKind::Cone,
+                v4_delta: 0,
+                v4_port_hint: PortPoolHint::Full,
+                v6_reachable: false,
+                upnp_mapped: false,
+                v4_anchor: Some(local),
+                v4_egress: Vec::new(),
+            },
+            v4_sock: None,
+            v4_iface: None,
+            v4_local: Some(local),
+            v4_srflx: vec![local],
+            v4_upnp: None,
+            pending_upnp: None,
+            v6_sock: None,
+            v6_iface: None,
+            v6_local: None,
+            v6_srflx: None,
+            lan_v4: vec![local],
+            extra_v4_socks: Vec::new(),
+            primary_stun_v4: None,
+            v4_samples: 2,
+            v4_s2_mapped: None,
+            v4_egress_stun_ips: HashMap::new(),
+        };
+
+        let (src_sig_tx, mut src_sig_rx) = mpsc::unbounded_channel();
+        let (host_sig_tx, mut host_sig_rx) = mpsc::unbounded_channel();
+        let (src_pkt_tx, mut src_pkt_rx) = mpsc::unbounded_channel();
+        let (host_pkt_tx, mut host_pkt_rx) = mpsc::unbounded_channel();
+
+        let mut src_pool = SocketPool::new(crypto.clone(), src_pkt_tx);
+        let src_sidx = src_pool.add(src_sock.clone(), src_addr);
+        let mut host_pool = SocketPool::new(crypto.clone(), host_pkt_tx);
+        let host_sidx = host_pool.add(host_sock.clone(), host_addr);
+
+        let src_probe = make_probe(src_addr);
+        let host_probe = make_probe(host_addr);
+        let mut src_cands = Vec::new();
+        let mut host_cands = Vec::new();
+        let mut src_upnp = None;
+        let mut host_upnp = None;
+        let mut src_tel = PunchTelemetry::default();
+        let mut host_tel = PunchTelemetry::default();
+        let opts = PunchOptions {
+            total_timeout: Duration::from_secs(3),
+            ..PunchOptions::default()
+        };
+
+        // Simulate a Pong arriving on Host BEFORE either side has received signaling Hello:
+        // Host responds with hint Pong + Ping -> Source sends Confirm -> Host sends ConfirmAck ->
+        // Source buffers source_acked until Host's Hello arrives 120ms later, then both win.
+        let initial_pong = PunchFrame {
+            kind: FrameKind::Pong,
+            stage: 0,
+            flags: 0,
+            tx_id: 1,
+            cand_id: 0,
+            send_ts_ms: 0,
+        };
+        let _ = src_sock.send_to(&initial_pong.encode(&crypto), host_addr).await;
+
+        let host_fp = "f".repeat(64);
+        let delayed_hello = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = src_sig_tx.send(PeerSignalEvent::Hello(HelloPayload {
+                fingerprint: host_fp,
+                nat: NatProfile {
+                    v4_kind: NatKind::Cone,
+                    v4_delta: 0,
+                    v4_port_hint: PortPoolHint::Full,
+                    v6_reachable: false,
+                    upnp_mapped: false,
+                    v4_anchor: Some(host_addr),
+                    v4_egress: Vec::new(),
+                },
+                signal_rtt_ms: 10,
+                candidates: Vec::new(),
+                stage3_swap: true,
+            }));
+            // Forward Source's PunchWin to Host once Source wins.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = host_sig_tx.send(PeerSignalEvent::PunchWin(PunchWinPayload {
+                cand_addr: src_addr,
+            }));
+        });
+
+        let (src_res, host_res) = tokio::join!(
+            run_punch_loop(
+                Role::Source,
+                factory.clone(),
+                &src_probe,
+                &mut src_cands,
+                None,
+                &mut src_upnp,
+                Some(src_sidx),
+                &[],
+                None,
+                10,
+                &src_sig,
+                &mut src_sig_rx,
+                &mut src_pkt_rx,
+                &mut src_pool,
+                &crypto,
+                &opts,
+                Instant::now(),
+                Arc::new(AtomicBool::new(false)),
+                &mut src_tel,
+            ),
+            run_punch_loop(
+                Role::Host,
+                factory,
+                &host_probe,
+                &mut host_cands,
+                None,
+                &mut host_upnp,
+                Some(host_sidx),
+                &[],
+                None,
+                10,
+                &host_sig,
+                &mut host_sig_rx,
+                &mut host_pkt_rx,
+                &mut host_pool,
+                &crypto,
+                &opts,
+                Instant::now(),
+                Arc::new(AtomicBool::new(false)),
+                &mut host_tel,
+            )
+        );
+        delayed_hello.await.unwrap();
+        match &src_res {
+            Ok(WinResult::Won { peer, .. }) => assert_eq!(*peer, host_addr, "src peer mismatch"),
+            Ok(WinResult::FallbackToV2) => panic!("src unexpected FallbackToV2"),
+            Err(e) => panic!("src_res err: {e}"),
+        }
+        match &host_res {
+            Ok(WinResult::Won { peer, .. }) => assert_eq!(*peer, src_addr, "host peer mismatch"),
+            Ok(WinResult::FallbackToV2) => panic!("host unexpected FallbackToV2"),
+            Err(e) => panic!("host_res err: {e}"),
+        }
+        let _ = IpAddr::V4(Ipv4Addr::LOCALHOST);
     }
 }

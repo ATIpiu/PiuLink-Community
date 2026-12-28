@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -147,12 +148,13 @@ func publicStatusProxy(upstream *url.URL, now func() time.Time) http.Handler {
 	})
 }
 
-func servePublicStatusProxy() error {
+func servePublicStatusProxy(ctx context.Context) error {
 	upstream := &url.URL{Scheme: "http", Host: "127.0.0.1:5086"}
 	server := &http.Server{
 		Addr: "127.0.0.1:5087", Handler: publicStatusProxy(upstream, time.Now),
 		ReadTimeout: 4 * time.Second, ReadHeaderTimeout: 3 * time.Second,
 		WriteTimeout: 35 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 4096,
+		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
-	return server.ListenAndServe()
+	return serveHTTPWithGracefulShutdown(ctx, server, nil, nil, 10*time.Second, nil, nil)
 }

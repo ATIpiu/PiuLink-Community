@@ -416,6 +416,7 @@ fn validate_ports(ports: &[u16]) -> Result<(), String> {
 
 pub struct TunnelSession {
     peer: String,
+    listen_host: String,
     file_transfer_port: u16,
     tcp_port_map: HashMap<u16, u16>,
     udp_port_map: HashMap<u16, u16>,
@@ -431,6 +432,7 @@ pub struct TunnelSession {
 
 struct ReadyInfo {
     peer: String,
+    listen_host: String,
     file_transfer_port: u16,
     tcp_port_map: HashMap<u16, u16>,
     udp_port_map: HashMap<u16, u16>,
@@ -516,6 +518,7 @@ impl TunnelSession {
 
         Ok(Self {
             peer: info.peer,
+            listen_host: info.listen_host,
             file_transfer_port: info.file_transfer_port,
             tcp_port_map: info.tcp_port_map,
             udp_port_map: info.udp_port_map,
@@ -532,6 +535,10 @@ impl TunnelSession {
 
     pub fn peer_address(&self) -> &str {
         &self.peer
+    }
+
+    pub fn listen_host(&self) -> &str {
+        &self.listen_host
     }
 
     pub fn file_transfer_local_port(&self) -> u16 {
@@ -935,6 +942,7 @@ async fn establish(
         },
         ReadyInfo {
             peer: peer_str,
+            listen_host: fwd.listen_ip.to_string(),
             file_transfer_port: fwd.file_transfer_port,
             tcp_port_map: fwd.tcp_port_map,
             udp_port_map: fwd.udp_port_map,
