@@ -5,5 +5,6 @@ pub mod dynlib;
 pub mod ffmpeg;
 pub mod ipc;
 pub mod keymap;
+pub mod rumble;
 pub mod x11;
 pub mod yuv;

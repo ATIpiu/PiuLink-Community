@@ -162,6 +162,8 @@ mod ffi {
             max_count: i32,
             swap_face_buttons: bool,
         ) -> i32;
+        pub fn pl_gamepad_rumble(slot: u16, low_freq: u16, high_freq: u16);
+        pub fn pl_gamepad_rumble_triggers(slot: u16, left: u16, right: u16);
     }
 }
 
@@ -455,6 +457,28 @@ pub fn poll_gamepads(swap_face_buttons: bool) -> Vec<RawGamepadState> {
     {
         let _ = swap_face_buttons;
         Vec::new()
+    }
+}
+
+pub fn gamepad_rumble(controller: u16, low_freq: u16, high_freq: u16) {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        ffi::pl_gamepad_rumble(controller, low_freq, high_freq);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (controller, low_freq, high_freq);
+    }
+}
+
+pub fn gamepad_rumble_triggers(controller: u16, left: u16, right: u16) {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        ffi::pl_gamepad_rumble_triggers(controller, left, right);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (controller, left, right);
     }
 }
 

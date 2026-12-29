@@ -157,6 +157,8 @@ pub(super) fn render_script_wiring() -> String {
         }}
         if (reqGen >= (CTRL_BITRATE_APPLIED_GEN.get(targetSid) || 0)) {{
           CTRL_BITRATE_APPLIED_GEN.set(targetSid, reqGen);
+          CTRL_SESSION_MUTATION_GEN += 1;
+          CTRL_BITRATE_CONFIRMED.set(targetSid, {{ mutGen: CTRL_SESSION_MUTATION_GEN, bitrateKbps: kbps }});
           const sess = ACTIVE_SESSIONS.find(s => s.sessionId === targetSid);
           if (sess) {{
             sess.bitrateKbps = kbps;

@@ -948,7 +948,11 @@ impl Refresh {
         }
     }
     pub(super) fn can_request(&self) -> bool {
-        let cooldown = if self.idr_storm_count >= 2 {
+        let in_storm = self.idr_storm_count >= 3
+            && self
+                .last_native_idr
+                .is_some_and(|t| t.elapsed() <= IDR_STORM_WINDOW);
+        let cooldown = if in_storm {
             NATIVE_IDR_STORM_COOLDOWN
         } else {
             NATIVE_IDR_COOLDOWN

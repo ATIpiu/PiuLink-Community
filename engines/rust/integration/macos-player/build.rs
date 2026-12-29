@@ -26,6 +26,7 @@ fn main() {
         "QuartzCore",
         "CoreGraphics",
         "GameController",
+        "CoreHaptics",
         "IOKit",
     ] {
         println!("cargo:rustc-link-lib=framework={fw}");

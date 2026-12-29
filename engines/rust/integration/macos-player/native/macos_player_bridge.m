@@ -7,6 +7,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <GameController/GameController.h>
+#import <CoreHaptics/CoreHaptics.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <QuartzCore/QuartzCore.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -2490,6 +2491,130 @@ int32_t pl_gamepads_poll(PLGamepadState *out_buf, int32_t max_count, bool swap_f
             out_buf[count++] = st;
         }
         return count;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// GameController + CoreHaptics Rumble (Handles + Adaptive Triggers)
+// -----------------------------------------------------------------------------
+
+typedef struct PLHapticChannel {
+    __weak GCController *owner;
+    CHHapticEngine *engine;
+    id<CHHapticPatternPlayer> player;
+} PLHapticChannel;
+
+// 4 controller slots x 4 localities: 0=leftHandle, 1=rightHandle, 2=leftTrigger, 3=rightTrigger
+static PLHapticChannel g_pl_haptics[4][4];
+static pthread_mutex_t g_pl_haptics_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static GCHapticsLocality pl_locality_for_channel(int ch) {
+    switch (ch) {
+        case 0: return GCHapticsLocalityLeftHandle;
+        case 1: return GCHapticsLocalityRightHandle;
+        case 2: return GCHapticsLocalityLeftTrigger;
+        case 3: return GCHapticsLocalityRightTrigger;
+        default: return GCHapticsLocalityDefault;
+    }
+}
+
+static void pl_haptic_stop_channel(PLHapticChannel *slot_ch) {
+    if (slot_ch->player) {
+        NSError *err = nil;
+        [slot_ch->player stopAtTime:CHHapticTimeImmediate error:&err];
+        slot_ch->player = nil;
+    }
+}
+
+static void pl_haptic_set_channel(GCController *ctrl, int slot, int ch, uint16_t raw_strength, float sharpness) {
+    if (slot < 0 || slot >= 4 || ch < 0 || ch >= 4) return;
+    PLHapticChannel *slot_ch = &g_pl_haptics[slot][ch];
+    if (!ctrl || !ctrl.haptics) {
+        pl_haptic_stop_channel(slot_ch);
+        slot_ch->engine = nil;
+        slot_ch->owner = nil;
+        return;
+    }
+    if (slot_ch->owner != ctrl) {
+        pl_haptic_stop_channel(slot_ch);
+        if (slot_ch->engine) {
+            [slot_ch->engine stopWithCompletionHandler:nil];
+        }
+        slot_ch->engine = nil;
+        slot_ch->owner = ctrl;
+    }
+    if (raw_strength == 0) {
+        pl_haptic_stop_channel(slot_ch);
+        return;
+    }
+    if (!slot_ch->engine) {
+        GCHapticsLocality loc = pl_locality_for_channel(ch);
+        if (![ctrl.haptics.supportedLocalities containsObject:loc]) {
+            loc = GCHapticsLocalityDefault;
+        }
+        CHHapticEngine *eng = [ctrl.haptics createEngineWithLocality:loc];
+        if (!eng) return;
+        eng.playsHapticsOnly = YES;
+        NSError *start_err = nil;
+        if (![eng startAndReturnError:&start_err]) {
+            return;
+        }
+        slot_ch->engine = eng;
+    }
+    float intensity = (float)raw_strength / 65535.0f;
+    if (intensity > 1.0f) intensity = 1.0f;
+    if (intensity < 0.05f) intensity = 0.05f;
+
+    CHHapticEventParameter *p_int = [[CHHapticEventParameter alloc]
+        initWithParameterID:CHHapticEventParameterIDHapticIntensity
+                      value:intensity];
+    CHHapticEventParameter *p_sharp = [[CHHapticEventParameter alloc]
+        initWithParameterID:CHHapticEventParameterIDHapticSharpness
+                      value:sharpness];
+    CHHapticEvent *ev = [[CHHapticEvent alloc]
+        initWithEventType:CHHapticEventTypeHapticContinuous
+               parameters:@[p_int, p_sharp]
+             relativeTime:0.0
+                 duration:1.5];
+    NSError *err = nil;
+    CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
+    if (!pat || err) return;
+
+    pl_haptic_stop_channel(slot_ch);
+    id<CHHapticPatternPlayer> player = [slot_ch->engine createPlayerWithPattern:pat error:&err];
+    if (!player || err) {
+        // Engine may have been stopped by OS; restart once and retry.
+        [slot_ch->engine startAndReturnError:nil];
+        err = nil;
+        player = [slot_ch->engine createPlayerWithPattern:pat error:&err];
+        if (!player || err) return;
+    }
+    if ([player startAtTime:CHHapticTimeImmediate error:&err]) {
+        slot_ch->player = player;
+    }
+}
+
+void pl_gamepad_rumble(uint16_t slot, uint16_t low_freq, uint16_t high_freq) {
+    if (slot >= 4) return;
+    @autoreleasepool {
+        NSArray<GCController *> *controllers = [GCController controllers];
+        GCController *ctrl = (slot < controllers.count) ? controllers[slot] : nil;
+        pthread_mutex_lock(&g_pl_haptics_lock);
+        pl_haptic_set_channel(ctrl, (int)slot, 0, low_freq, 0.25f);
+        pl_haptic_set_channel(ctrl, (int)slot, 1, high_freq, 0.85f);
+        pthread_mutex_unlock(&g_pl_haptics_lock);
+    }
+}
+
+void pl_gamepad_rumble_triggers(uint16_t slot, uint16_t left, uint16_t right) {
+    if (slot >= 4) return;
+    @autoreleasepool {
+        NSArray<GCController *> *controllers = [GCController controllers];
+        GCController *ctrl = (slot < controllers.count) ? controllers[slot] : nil;
+        pthread_mutex_lock(&g_pl_haptics_lock);
+        pl_haptic_set_channel(ctrl, (int)slot, 2, left, 0.55f);
+        pl_haptic_set_channel(ctrl, (int)slot, 3, right, 0.55f);
+        pthread_mutex_unlock(&g_pl_haptics_lock);
     }
 }
 

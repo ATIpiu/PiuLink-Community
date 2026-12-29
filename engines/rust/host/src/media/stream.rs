@@ -766,13 +766,19 @@ pub fn stream(
             refresh.apply_range(mode, capture);
             if capture.native_rate() {
                 if capture.rate_request.is_none() {
-                    let wan_link = mode.packet <= 1024 || mode.link_kbps < 30_000;
+                    let wan_link = is_wan_link(addr.ip(), mode.packet, mode.link_kbps);
                     if let Some(relief_kbps) =
                         refresh.take_idr_storm_relief(mode.bitrate_kbps, wan_link)
                     {
                         eprintln!(
-                            "WAN IDR recovery relief: stepping encoder bitrate {} -> {} kbps (storm_count={})",
-                            mode.bitrate_kbps, relief_kbps, refresh.idr_storm_count
+                            "WAN IDR recovery relief: peer={} wan_link={} packet={} link_kbps={} stepping encoder bitrate {} -> {} kbps (storm_count={})",
+                            addr.ip(),
+                            wan_link,
+                            mode.packet,
+                            mode.link_kbps,
+                            mode.bitrate_kbps,
+                            relief_kbps,
+                            refresh.idr_storm_count
                         );
                         let (noop_tx, _noop_rx) = mpsc::channel();
                         capture.request_rate(
@@ -1153,4 +1159,46 @@ mod tests {
         assert!(recovery.exhausted);
         assert!(!recovery.should_start(healthy_at + Duration::from_secs(60)));
     }
+
+    #[test]
+    fn private_lan_peer_is_not_misclassified_as_wan_at_20mbps() {
+        let lan: std::net::IpAddr = "192.168.31.249".parse().unwrap();
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let public: std::net::IpAddr = "106.89.62.147".parse().unwrap();
+        // High-speed LAN with normal packet size (1392) and 20 Mbps target is NOT a WAN link.
+        assert!(!super::is_wan_link(lan, 1392, 20_000));
+        // Explicit small-packet WAN negotiation still triggers WAN relief.
+        assert!(super::is_wan_link(lan, 1024, 20_000));
+        // P2P tunnel (loopback) and public IP follow the WAN rule.
+        assert!(super::is_wan_link(loopback, 1392, 20_000));
+        assert!(!super::is_wan_link(loopback, 1392, 50_000));
+        assert!(super::is_wan_link(public, 1392, 20_000));
+    }
+}
+
+/// Returns `true` when the peer connection should be treated as a WAN/P2P link for
+/// IDR-storm bitrate relief.
+///
+/// Direct RFC1918 / link-local / ULA LAN peers (excluding loopback, which carries
+/// local P2P tunnel traffic) are not misclassified as WAN merely because the user
+/// chose a moderate bitrate (< 30 Mbps) unless small WAN packets (`<= 1024`) were
+/// explicitly negotiated.
+pub(super) fn is_wan_link(peer_ip: std::net::IpAddr, packet: usize, link_kbps: u32) -> bool {
+    if packet <= 1024 {
+        return true;
+    }
+    let is_direct_lan = match peer_ip {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_loopback() && (v4.is_private() || v4.is_link_local())
+        }
+        std::net::IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && ((v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+    };
+    if is_direct_lan {
+        return false;
+    }
+    link_kbps < 30_000
 }

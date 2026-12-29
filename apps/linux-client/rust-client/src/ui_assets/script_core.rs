@@ -23,6 +23,8 @@ pub(super) fn render_script_core(
     let AUTH_FLOW_GEN = 0;
     let AUTH_WAIT_ABORT = null;
     const MAX_AUTH_PW_ATTEMPTS = 3;
+    let CTRL_SESSION_MUTATION_GEN = 0;
+    const CTRL_BITRATE_CONFIRMED = new Map();
 
     const I18N = {{
       'zh-CN': {{
@@ -717,6 +719,7 @@ pub(super) fn render_script_core(
     async function refreshSessions() {{
       if (!TOKEN) return;
       const reqGen = ++REFRESH_SESSIONS_GEN;
+      const startMutGen = CTRL_SESSION_MUTATION_GEN;
       let list;
       try {{
         list = await api('stream/sessions');
@@ -726,6 +729,9 @@ pub(super) fn render_script_core(
           }} else {{
             throw new Error('Invalid sessions response');
           }}
+        }}
+        if (!list.every(item => item && typeof item === 'object' && typeof item.sessionId === 'string')) {{
+          throw new Error('Invalid session record in list');
         }}
       }} catch (e) {{
         if (reqGen !== REFRESH_SESSIONS_GEN) return;
@@ -738,6 +744,13 @@ pub(super) fn render_script_core(
         return;
       }}
       if (reqGen !== REFRESH_SESSIONS_GEN) return;
+      for (const s of list) {{
+        const conf = CTRL_BITRATE_CONFIRMED.get(s.sessionId);
+        if (conf && conf.mutGen > startMutGen) {{
+          s.bitrateKbps = conf.bitrateKbps;
+          s.hasBitrateOverride = true;
+        }}
+      }}
       ACTIVE_SESSIONS = list;
       const runningIds = new Set(ACTIVE_SESSIONS.filter(s => s.running).map(s => s.sessionId));
       for (const sid of Array.from(CTRL_BITRATE_DIRTY.keys())) {{
@@ -748,6 +761,9 @@ pub(super) fn render_script_core(
       }}
       for (const sid of Array.from(CTRL_BITRATE_APPLIED_GEN.keys())) {{
         if (!runningIds.has(sid)) CTRL_BITRATE_APPLIED_GEN.delete(sid);
+      }}
+      for (const sid of Array.from(CTRL_BITRATE_CONFIRMED.keys())) {{
+        if (!runningIds.has(sid)) CTRL_BITRATE_CONFIRMED.delete(sid);
       }}
       const bar = document.getElementById('active-sessions-bar');
       const wrap = document.getElementById('active-sessions-list');
@@ -760,6 +776,7 @@ pub(super) fn render_script_core(
         CTRL_BITRATE_DIRTY.clear();
         CTRL_BITRATE_REQ_GEN.clear();
         CTRL_BITRATE_APPLIED_GEN.clear();
+        CTRL_BITRATE_CONFIRMED.clear();
         return;
       }}
       bar.style.display = 'block';

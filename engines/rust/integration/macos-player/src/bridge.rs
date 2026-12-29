@@ -459,10 +459,14 @@ impl ClientPlatformBridge for MacPlatformBridge {
         self.terminated.store(true, Ordering::Release);
     }
 
-    fn cl_rumble(&self, _controller: u16, _low_freq: u16, _high_freq: u16) {}
+    fn cl_rumble(&self, controller: u16, low_freq: u16, high_freq: u16) {
+        crate::native::gamepad_rumble(controller, low_freq, high_freq);
+    }
     fn cl_connection_status_update(&self, _status: i32) {}
     fn cl_set_hdr_mode(&self, _enabled: bool, _metadata_le_bytes: Option<&[u8]>) {}
-    fn cl_rumble_triggers(&self, _controller: u16, _left: u16, _right: u16) {}
+    fn cl_rumble_triggers(&self, controller: u16, left: u16, right: u16) {
+        crate::native::gamepad_rumble_triggers(controller, left, right);
+    }
     fn cl_set_motion_event_state(&self, _controller: u16, _motion_type: u8, _report_rate_hz: u16) {}
     fn cl_set_controller_led(&self, _controller: u16, _r: u8, _g: u8, _b: u8) {}
 
