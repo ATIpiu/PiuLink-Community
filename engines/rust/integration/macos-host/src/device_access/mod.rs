@@ -1,7 +1,7 @@
 //! Windows-compatible device authorization for the macOS Host.
 //! The transport supplies the certificate and observed route after TLS proof of possession.
 
-mod authority;
+pub(crate) mod authority;
 mod state;
 mod storage;
 #[cfg(test)]
