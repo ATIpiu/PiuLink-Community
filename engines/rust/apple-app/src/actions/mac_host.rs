@@ -308,6 +308,32 @@ impl AppleAppController {
                 self.state.toast = Some("已更新临时密码".into());
                 DispatchResult::ok(action, "已更新临时密码。")
             }
+            "host-set-temp-password-rotation" => {
+                let mode = payload
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("afterUse")
+                    .to_string();
+                let minutes = payload
+                    .get("minutes")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as u32);
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    if let Err(err) = rt.set_temp_password_rotation(&mode, minutes, &mut self.state) {
+                        self.state.form_error = Some(err.clone());
+                        return Some(DispatchResult::err(action, err));
+                    }
+                    self.state.toast = Some("已更新临时密码切换策略".into());
+                    return Some(DispatchResult::ok(action, "已更新临时密码切换策略。"));
+                }
+                self.state.host_settings.temp_password_rotation_mode = mode;
+                if let Some(m) = minutes {
+                    self.state.host_settings.temp_password_rotation_minutes = m;
+                }
+                self.state.toast = Some("已更新临时密码切换策略".into());
+                DispatchResult::ok(action, "已更新临时密码切换策略。")
+            }
             "host-copy-remote-code" => {
                 let formatted =
                     piulink_tunnel::mobile_compat::format_remote_code(&self.state.host_settings.remote_code);

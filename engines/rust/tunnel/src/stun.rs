@@ -246,7 +246,7 @@ pub async fn probe_stun_batch_ordered(
                 if has_primary_and_diff_ip(&results) {
                     if need_more_sym_samples(&results) {
                         // Symmetric NAT detected (different mapped ports) with >= 4 STUN targets:
-                        // keep a 110ms window so we collect 4+ samples and avoid 2+1 delta=0 or 2+2 ties.
+                        // keep a 120ms window so we collect 4+ samples and avoid 2+1 delta=0 or 2+2 ties.
                         let g = batch_started + Duration::from_millis(120);
                         let g = g.max(tokio::time::Instant::now() + Duration::from_millis(25));
                         grace_deadline = Some(grace_deadline.map_or(g, |prev| prev.max(g)));
@@ -581,7 +581,9 @@ pub async fn resolve_stun_v6_many(
 
     for entry in extra_stun.iter().take(8) {
         if let Ok(addr) = entry.parse::<SocketAddr>() {
-            if addr.port() != 0 && addr.is_ipv6() && usable(addr.ip()) && seen_ips.insert(addr.ip())
+            if addr.port() != 0
+                && matches!(addr.ip(), IpAddr::V6(ip6) if crate::net_iface::is_global_ipv6(ip6))
+                && seen_ips.insert(addr.ip())
             {
                 out.push(addr);
                 if out.len() >= max_count {
@@ -629,7 +631,8 @@ pub async fn resolve_stun_v6_many(
         }
         match tokio::time::timeout(remaining, set.join_next()).await {
             Ok(Some(Ok((my_pri, Some(addr)))))
-                if addr.is_ipv6() && usable(addr.ip()) && seen_ips.insert(addr.ip()) =>
+                if matches!(addr.ip(), IpAddr::V6(ip6) if crate::net_iface::is_global_ipv6(ip6))
+                    && seen_ips.insert(addr.ip()) =>
             {
                 resolved.push((my_pri, addr));
             }

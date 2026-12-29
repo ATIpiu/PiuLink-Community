@@ -222,6 +222,19 @@ struct MacDisplayItem {
     bool captureAllowed = false;
 };
 
+static int clampCursorScalePercent(int raw) {
+    return std::max(1, std::min(200, raw));
+}
+
+static int loadInitialCursorScalePercent() {
+    const char* envVal = std::getenv("PIULINK_CURSOR_SCALE_PERCENT");
+    if (!envVal || !*envVal) return 100;
+    char* endPtr = nullptr;
+    long parsed = std::strtol(envVal, &endPtr, 10);
+    if (endPtr == envVal) return 100;
+    return clampCursorScalePercent(static_cast<int>(parsed));
+}
+
 struct MacStreamUiState {
     std::string hostLabel = "远程桌面";
     std::string appLabel = "Desktop";
@@ -236,6 +249,7 @@ struct MacStreamUiState {
     std::string micDetail;
     bool hud = false;
     bool localCursor = true;
+    int cursorScalePercent = 100;
     bool hostScreenOff = false;
     bool lockOnDisconnect = false;
     bool compact = false;
@@ -990,6 +1004,9 @@ static void plRevealCursorForChrome();
 @property(nonatomic, retain) NSTimer* preAnimTimer;
 @property(nonatomic, retain) NSTimer* cursorShapeTimer;
 @property(nonatomic, assign) int lastRemoteCursorShape;
+@property(nonatomic, assign) int lastAppliedCursorScalePercent;
+@property(nonatomic, retain) NSMutableDictionary<NSNumber*, NSCursor*>* scaledCursorCache;
+@property(nonatomic, assign) int scaledCursorCachePercent;
 @property(nonatomic, assign) BOOL remoteCursorHiddenByShape;
 @property(nonatomic, assign) BOOL closingPreConnectProgrammatically;
 @property(nonatomic, assign) BOOL hasSavedPreFrame;
@@ -1167,6 +1184,13 @@ void applyCommandFromParent(NSString* cmd, id value) {
         }
         applyEngineLocalCursor(showLocal);
         wakeCocoaEventLoop();
+    } else if (c == "set-cursor-scale" && [value isKindOfClass:[NSNumber class]]) {
+        int scalePercent = clampCursorScalePercent([value intValue]);
+        {
+            std::lock_guard<std::mutex> lock(gStateMutex);
+            gUiState.cursorScalePercent = scalePercent;
+        }
+        wakeCocoaEventLoop();
     } else if (c == "set-compact" && [value isKindOfClass:[NSNumber class]]) {
         bool compact = [value boolValue];
         {
@@ -1220,6 +1244,8 @@ void handleIncomingJsonLine(NSData* lineData) {
                     gUiState.hud = [dict[@"hud"] boolValue];
                 if ([dict[@"localCursor"] isKindOfClass:[NSNumber class]])
                     gUiState.localCursor = [dict[@"localCursor"] boolValue];
+                if ([dict[@"cursorScalePercent"] isKindOfClass:[NSNumber class]])
+                    gUiState.cursorScalePercent = clampCursorScalePercent([dict[@"cursorScalePercent"] intValue]);
                 if ([dict[@"compact"] isKindOfClass:[NSNumber class]]) {
                     compactValue = [dict[@"compact"] boolValue];
                     compactChanged = (compactValue != gUiState.compact);
@@ -1420,6 +1446,7 @@ void ipcLoop() {
         gUiState.ceilingKbps = std::max(gUiState.bitrateKbps, 20000);
         gUiState.hostScreenOff = loadPersistedHostScreenOff(gUiState.hostLabel);
         gUiState.lockOnDisconnect = loadPersistedLockOnDisconnect(gUiState.hostLabel);
+        gUiState.cursorScalePercent = loadInitialCursorScalePercent();
     }
 
     NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -1882,6 +1909,7 @@ void ipcLoop() {
     // Seamless single-window transition: close pre-connect window now that stream window is live
     [self closePreConnectWindow];
     self.lastRemoteCursorShape = -1;
+    self.lastAppliedCursorScalePercent = 100;
     self.remoteCursorHiddenByShape = NO;
     [self.cursorShapeTimer invalidate];
     self.cursorShapeTimer = [NSTimer timerWithTimeInterval:0.05
@@ -1893,23 +1921,83 @@ void ipcLoop() {
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PiuLink native AppKit chrome attached to stream window");
 }
 
+- (NSCursor*)scaledCursorForBase:(NSCursor*)base shape:(int)shape percent:(int)percent {
+    int clamped = clampCursorScalePercent(percent);
+    if (!base || clamped == 100) {
+        return base;
+    }
+    if (!self.scaledCursorCache) {
+        self.scaledCursorCache = [NSMutableDictionary dictionary];
+        self.scaledCursorCachePercent = clamped;
+    } else if (self.scaledCursorCachePercent != clamped) {
+        [self.scaledCursorCache removeAllObjects];
+        self.scaledCursorCachePercent = clamped;
+    }
+    NSNumber* key = @(shape);
+    NSCursor* cached = self.scaledCursorCache[key];
+    if (cached) {
+        return cached;
+    }
+    NSImage* srcImage = base.image;
+    if (!srcImage) {
+        return base;
+    }
+    NSSize srcSize = srcImage.size;
+    if (srcSize.width <= 0.0 || srcSize.height <= 0.0) {
+        return base;
+    }
+    CGFloat scale = static_cast<CGFloat>(clamped) / 100.0;
+    NSSize dstSize = NSMakeSize(
+        std::max<CGFloat>(1.0, srcSize.width * scale),
+        std::max<CGFloat>(1.0, srcSize.height * scale));
+    NSImage* scaledImage = [NSImage imageWithSize:dstSize flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
+        [[NSGraphicsContext currentContext] setImageInterpolation:NSImageInterpolationHigh];
+        [srcImage drawInRect:dstRect
+                    fromRect:NSZeroRect
+                   operation:NSCompositingOperationCopy
+                    fraction:1.0];
+        return YES;
+    }];
+    if (!scaledImage) {
+        return base;
+    }
+    NSPoint srcHot = base.hotSpot;
+    CGFloat hotX = std::max<CGFloat>(0.0, std::min<CGFloat>(dstSize.width - 1.0, srcHot.x * (dstSize.width / srcSize.width)));
+    CGFloat hotY = std::max<CGFloat>(0.0, std::min<CGFloat>(dstSize.height - 1.0, srcHot.y * (dstSize.height / srcSize.height)));
+    NSCursor* scaled = [[[NSCursor alloc] initWithImage:scaledImage hotSpot:NSMakePoint(hotX, hotY)] autorelease];
+    if (!scaled) {
+        return base;
+    }
+    self.scaledCursorCache[key] = scaled;
+    return scaled;
+}
+
 - (void)onCursorShapeTick:(NSTimer*)timer {
     (void)timer;
-    if (!self.attachedWindow || self.cursorRevealedByChrome || !gUiState.localCursor) {
+    bool showLocal = true;
+    int scalePercent = 100;
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        showLocal = gUiState.localCursor;
+        scalePercent = clampCursorScalePercent(gUiState.cursorScalePercent);
+    }
+    if (!self.attachedWindow || self.cursorRevealedByChrome || !showLocal) {
         if (self.remoteCursorHiddenByShape) {
             [NSCursor unhide];
             self.remoteCursorHiddenByShape = NO;
         }
-        if (self.lastRemoteCursorShape > 0) {
+        if (self.lastRemoteCursorShape > 0 || self.lastAppliedCursorScalePercent != 100) {
             [[NSCursor arrowCursor] set];
             self.lastRemoteCursorShape = 0;
+            self.lastAppliedCursorScalePercent = 100;
         }
         return;
     }
     int shape = pl_client_engine_get_piulink_ack(5);
     if (shape < 0) shape = 0;
-    if (shape == self.lastRemoteCursorShape) return;
+    if (shape == self.lastRemoteCursorShape && scalePercent == self.lastAppliedCursorScalePercent) return;
     self.lastRemoteCursorShape = shape;
+    self.lastAppliedCursorScalePercent = scalePercent;
     if (shape == 13) {
         if (!self.remoteCursorHiddenByShape) {
             [NSCursor hide];
@@ -1933,6 +2021,9 @@ void ipcLoop() {
         case 10: cursor = [NSCursor crosshairCursor]; break;
         case 11: cursor = [NSCursor operationNotAllowedCursor]; break;
         default: cursor = [NSCursor arrowCursor]; break;
+    }
+    if (scalePercent != 100) {
+        cursor = [self scaledCursorForBase:cursor shape:shape percent:scalePercent];
     }
     [cursor set];
 }
@@ -1960,6 +2051,9 @@ void ipcLoop() {
         self.remoteCursorHiddenByShape = NO;
     }
     self.lastRemoteCursorShape = -1;
+    self.lastAppliedCursorScalePercent = 100;
+    self.scaledCursorCache = nil;
+    self.scaledCursorCachePercent = 0;
     [self closePreConnectWindow];
     if (self.chromeRoot) {
         [self.chromeRoot removeFromSuperview];
@@ -3313,6 +3407,7 @@ void piulinkMacStreamBarStart() {
         std::lock_guard<std::mutex> lock(gStateMutex);
         gUiState.hostScreenOff = loadPersistedHostScreenOff(gUiState.hostLabel);
         gUiState.lockOnDisconnect = loadPersistedLockOnDisconnect(gUiState.hostLabel);
+        gUiState.cursorScalePercent = loadInitialCursorScalePercent();
     }
     if (!isHeadlessLoopbackMode()) {
         gIpcThread = std::thread(ipcLoop);

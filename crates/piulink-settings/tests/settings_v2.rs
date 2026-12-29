@@ -735,6 +735,105 @@ fn migrate_b316_linux_stream_prefs_json() {
 }
 
 #[test]
+fn migrate_b451_linux_hosts_registry_wrapper_and_per_host_stream_prefs() {
+    let dir = TempDir::new().unwrap();
+    let stream_prefs_path = dir.path().join("stream-prefs.json");
+    fs::write(
+        &stream_prefs_path,
+        r#"{
+            "width": 1920,
+            "height": 1080,
+            "fps": 60,
+            "bitrateKbps": 20000
+        }"#,
+    )
+    .unwrap();
+
+    // Linux ComputerRegistry serializes `{ "computers": [ ... ] }`.
+    let hosts_path = dir.path().join("hosts.json");
+    fs::write(
+        &hosts_path,
+        r#"{
+            "computers": [
+                {
+                    "uuid": "host-full-plus-override",
+                    "name": "Gaming PC",
+                    "localAddress": "192.168.1.50",
+                    "streamPrefs": {
+                        "width": 2560,
+                        "height": 1440,
+                        "fps": 120,
+                        "bitrateKbps": 40000
+                    },
+                    "streamPrefsOverrides": {
+                        "bitrateKbps": 12000
+                    }
+                },
+                {
+                    "uuid": "host-sparse-override",
+                    "name": "Laptop",
+                    "localAddress": "192.168.1.51",
+                    "streamPrefsOverrides": {
+                        "bitrateKbps": 8000
+                    }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let sources = LegacyConfigSources {
+        linux_stream_prefs_json: Some(stream_prefs_path),
+        hosts_json: Some(hosts_path),
+        ..Default::default()
+    };
+
+    let (doc, _report) = migrate_legacy_files(&sources).expect("Linux wrapper migration must succeed");
+    let client = doc.client_ref().unwrap();
+    let host1 = client
+        .hosts
+        .iter()
+        .find(|h| h.host_uuid == "host-full-plus-override")
+        .unwrap();
+    let v1 = host1.settings.video.as_ref().unwrap();
+    assert_eq!(v1.resolution.as_deref(), Some("2560x1440"));
+    assert_eq!(v1.fps, Some(120));
+    // Sparse override takes precedence over full snapshot bitrateKbps (40000 -> 12000).
+    assert_eq!(v1.bitrate_kbps, Some(12_000));
+
+    let host2 = client
+        .hosts
+        .iter()
+        .find(|h| h.host_uuid == "host-sparse-override")
+        .unwrap();
+    let v2 = host2.settings.video.as_ref().unwrap();
+    // Only bitrateKbps is set; resolution/fps remain None to inherit global defaults.
+    assert_eq!(v2.resolution, None);
+    assert_eq!(v2.fps, None);
+    assert_eq!(v2.bitrate_kbps, Some(8_000));
+
+    // Empty Linux wrapper `{ "computers": [] }` is valid.
+    let mut empty_doc = SettingsDocument::new_client_only();
+    let mut empty_report = MigrationReport::default();
+    migrate_legacy_hosts_json(r#"{"computers":[]}"#, &mut empty_doc, &mut empty_report)
+        .expect("empty Linux registry wrapper must succeed");
+
+    // Malformed object without `computers` array must still fail.
+    let mut bad_doc = SettingsDocument::new_client_only();
+    let mut bad_report = MigrationReport::default();
+    assert!(migrate_legacy_hosts_json(r#"{"invalid":1}"#, &mut bad_doc, &mut bad_report).is_err());
+
+    // B451-03: JSON Schema displayScalePercent matches Rust 0 or 50..=500.
+    let schema: serde_json::Value = serde_json::from_str(SCHEMA_V2_JSON).unwrap();
+    let scale_schema = &schema["$defs"]["HostStreamProfile"]["properties"]["hostDisplayAndSession"]
+        ["properties"]["displayScalePercent"];
+    let one_of = scale_schema["oneOf"].as_array().expect("displayScalePercent must use oneOf");
+    assert_eq!(one_of[0]["const"], 0);
+    assert_eq!(one_of[1]["minimum"], 50);
+    assert_eq!(one_of[1]["maximum"], 500);
+}
+
+#[test]
 fn store_b316_unsupported_schema_backup_error_and_transactional_save_cas() {
     let dir = TempDir::new().unwrap();
     let primary = dir.path().join("settings.json");

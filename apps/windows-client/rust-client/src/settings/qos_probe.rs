@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 const PROBE_TARGETS: &[(&str, u16)] = &[
     (super::OFFICIAL_RENDEZVOUS_HOST, 3478),
-    ("stun.miwifi.com", 3478),
     ("atipiu.org", 3478),
     ("stun.cloudflare.com", 3478),
+    ("stun.qq.com", 3478),
 ];
 
 const PACKET_READ_TIMEOUT: Duration = Duration::from_millis(600);

@@ -56,6 +56,10 @@ impl Player {
             "light"
         };
         command.env("PIULINK_PLAYER_APPEARANCE", theme);
+        command.env(
+            "PIULINK_CURSOR_SCALE",
+            crate::settings::load_cursor_scale_percent().to_string(),
+        );
         if let Some(parent) = self.0.parent() {
             command.current_dir(parent);
         }

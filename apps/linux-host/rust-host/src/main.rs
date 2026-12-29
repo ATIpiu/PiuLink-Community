@@ -1166,6 +1166,9 @@ pub(crate) fn build_status_json(
         "remoteCode": remote_code,
         "remoteCodeFormatted": format_remote_code(&remote_code),
         "tempPassword": data.temp_password,
+        "tempPasswordRotationMode": data.temp_password_rotation_mode.as_str(),
+        "tempPasswordRotationMinutes": data.temp_password_rotation_minutes.clamp(1, 1440),
+        "tempPasswordUpdatedAtEpochSecs": data.temp_password_updated_at_epoch_secs,
         "sessionMode": session_mode,
         "companionPort": companion_port,
         "httpPort": data.active_http_port(),
@@ -1683,6 +1686,40 @@ fn run() -> Result<()> {
                 }))?;
             } else {
                 println!("Temporary password updated: {next}");
+            }
+        }
+        ["password", "set-temp-rotation", mode_raw]
+        | ["access-password", "set-temp-rotation", mode_raw] => {
+            let mode = piulink_linux_host::host_state::TempPasswordRotationMode::parse(mode_raw)
+                .ok_or_else(|| anyhow::anyhow!("无效的临时密码切换策略: {mode_raw}"))?;
+            store.set_temp_password_rotation(mode, None)?;
+            if opts.json {
+                print_value(&serde_json::json!({
+                    "tempPasswordRotationMode": store.data().temp_password_rotation_mode.as_str(),
+                    "tempPasswordRotationMinutes": store.data().temp_password_rotation_minutes.clamp(1, 1440),
+                }))?;
+            } else {
+                println!("Temporary password rotation updated: {}", mode.as_str());
+            }
+        }
+        ["password", "set-temp-rotation", mode_raw, mins_raw]
+        | ["access-password", "set-temp-rotation", mode_raw, mins_raw] => {
+            let mode = piulink_linux_host::host_state::TempPasswordRotationMode::parse(mode_raw)
+                .ok_or_else(|| anyhow::anyhow!("无效的临时密码切换策略: {mode_raw}"))?;
+            let mins: u32 = mins_raw
+                .parse()
+                .map_err(|_| anyhow::anyhow!("无效的分钟数: {mins_raw}"))?;
+            store.set_temp_password_rotation(mode, Some(mins))?;
+            if opts.json {
+                print_value(&serde_json::json!({
+                    "tempPasswordRotationMode": store.data().temp_password_rotation_mode.as_str(),
+                    "tempPasswordRotationMinutes": store.data().temp_password_rotation_minutes.clamp(1, 1440),
+                }))?;
+            } else {
+                println!(
+                    "Temporary password rotation updated: {} ({mins}m)",
+                    mode.as_str()
+                );
             }
         }
         ["access-password", "clear"] => {

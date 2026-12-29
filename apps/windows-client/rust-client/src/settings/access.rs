@@ -117,6 +117,10 @@ pub(super) enum Command {
     Rotate,
     RotateTempPassword,
     SetTempPassword(Zeroizing<String>),
+    SetTempPasswordRotation {
+        mode: String,
+        minutes: Option<u32>,
+    },
     Disable,
     Approve(uuid::Uuid),
     RejectApproval(uuid::Uuid),
@@ -265,6 +269,9 @@ pub(super) struct State {
     pub has_password: bool,
     pub remote_code: String,
     pub temp_password: String,
+    pub temp_password_rotation_mode: String,
+    pub temp_password_rotation_minutes: u32,
+    pub temp_password_updated_at_epoch_secs: u64,
     pub current_password: Option<Zeroizing<String>>,
     pub public_enabled: bool,
     pub host_port: u16,
@@ -357,6 +364,12 @@ struct WireState {
     remote_code: String,
     #[serde(default, rename = "tempPassword")]
     temp_password: String,
+    #[serde(default, rename = "tempPasswordRotationMode")]
+    temp_password_rotation_mode: String,
+    #[serde(default, rename = "tempPasswordRotationMinutes")]
+    temp_password_rotation_minutes: u32,
+    #[serde(default, rename = "tempPasswordUpdatedAtEpochSecs")]
+    temp_password_updated_at_epoch_secs: u64,
     #[serde(default, rename = "currentPassword")]
     current_password: Option<String>,
     #[serde(default, rename = "publicEnabled")]
@@ -528,6 +541,17 @@ fn decode(response: &[u8]) -> Result<State, String> {
         has_password: state.has_password,
         remote_code: state.remote_code,
         temp_password: state.temp_password,
+        temp_password_rotation_mode: if state.temp_password_rotation_mode.trim().is_empty() {
+            "afterUse".to_string()
+        } else {
+            state.temp_password_rotation_mode
+        },
+        temp_password_rotation_minutes: if state.temp_password_rotation_minutes == 0 {
+            30
+        } else {
+            state.temp_password_rotation_minutes
+        },
+        temp_password_updated_at_epoch_secs: state.temp_password_updated_at_epoch_secs,
         current_password: state
             .current_password
             .filter(|pwd| !pwd.is_empty())
@@ -602,6 +626,10 @@ struct WireRequest<'a> {
     file_inbox: Option<&'a str>,
     #[serde(rename = "rendezvousServers", skip_serializing_if = "Option::is_none")]
     rendezvous_servers: Option<&'a [String]>,
+    #[serde(rename = "tempPasswordRotationMode", skip_serializing_if = "Option::is_none")]
+    temp_password_rotation_mode: Option<&'a str>,
+    #[serde(rename = "tempPasswordRotationMinutes", skip_serializing_if = "Option::is_none")]
+    temp_password_rotation_minutes: Option<u32>,
 }
 
 fn language_code(code: &str) -> bool {
@@ -628,6 +656,8 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
         action_name: None,
         file_inbox: None,
         rendezvous_servers: None,
+        temp_password_rotation_mode: None,
+        temp_password_rotation_minutes: None,
     };
     request.command = match command {
         Command::Status => "status",
@@ -707,6 +737,11 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
             }
             request.new_password = Some(password.as_str());
             "setTempPassword"
+        }
+        Command::SetTempPasswordRotation { mode, minutes } => {
+            request.temp_password_rotation_mode = Some(mode.as_str());
+            request.temp_password_rotation_minutes = *minutes;
+            "setTempPasswordRotation"
         }
         Command::Disable => "disableInvite",
         Command::Approve(id) => {

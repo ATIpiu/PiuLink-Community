@@ -75,10 +75,15 @@ impl InvitationRoute {
     }
 }
 
+use super::authority::TempPasswordRotationMode;
+
 pub(super) struct State {
     pub(super) settings: Settings,
     pub(super) current_password: Option<Zeroizing<String>>,
     pub(super) temp_password: Zeroizing<String>,
+    pub(super) temp_password_rotation_mode: TempPasswordRotationMode,
+    pub(super) temp_password_rotation_minutes: u32,
+    pub(super) temp_password_updated_at_epoch_secs: u64,
     pub(super) entries: HashMap<Uuid, Entry>,
     pub(super) permits: HashMap<String, Permit>,
     pub(super) once_devices: HashMap<[u8; 32], Device>,

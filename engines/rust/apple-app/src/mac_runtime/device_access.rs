@@ -93,6 +93,23 @@ impl MacRuntime {
         self.apply_access_reply(&json_str, state)
     }
 
+    pub fn set_temp_password_rotation(
+        &mut self,
+        mode: &str,
+        minutes: Option<u32>,
+        state: &mut AppleAppState,
+    ) -> Result<(), String> {
+        let mut obj = serde_json::json!({ "mode": mode });
+        if let Some(m) = minutes {
+            obj["minutes"] = serde_json::json!(m);
+        }
+        let payload = obj.to_string();
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("set-temp-password-rotation {id} {payload}")
+        })?;
+        self.apply_access_reply(&json_str, state)
+    }
+
     pub(super) fn apply_access_reply(&self, json_str: &str, state: &mut AppleAppState) -> Result<(), String> {
         apply_access_reply_json(json_str, state)
     }
@@ -295,6 +312,12 @@ fn apply_access_reply_json(json_str: &str, state: &mut AppleAppState) -> Result<
     }
     if !settings.temp_password.is_empty() {
         state.host_settings.temp_password = settings.temp_password;
+    }
+    if !settings.temp_password_rotation_mode.is_empty() {
+        state.host_settings.temp_password_rotation_mode = settings.temp_password_rotation_mode;
+    }
+    if settings.temp_password_rotation_minutes > 0 {
+        state.host_settings.temp_password_rotation_minutes = settings.temp_password_rotation_minutes;
     }
 
     let mut merged: Vec<AuthorizedDevice> = state

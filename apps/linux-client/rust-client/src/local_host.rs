@@ -25,6 +25,8 @@ pub struct LocalHostStatus {
     pub invite_status: Option<serde_json::Value>,
     pub remote_code: Option<String>,
     pub temp_password: Option<String>,
+    pub temp_password_rotation_mode: Option<String>,
+    pub temp_password_rotation_minutes: Option<u32>,
     pub access_password_configured: bool,
     pub pending_approvals: Vec<serde_json::Value>,
     pub peers: Vec<serde_json::Value>,
@@ -276,6 +278,14 @@ pub fn inspect_local_host() -> LocalHostStatus {
         .as_ref()
         .and_then(|v| v.get("tempPassword").and_then(|s| s.as_str()))
         .map(str::to_string);
+    let temp_password_rotation_mode = raw_status
+        .as_ref()
+        .and_then(|v| v.get("tempPasswordRotationMode").and_then(|s| s.as_str()))
+        .map(str::to_string);
+    let temp_password_rotation_minutes = raw_status
+        .as_ref()
+        .and_then(|v| v.get("tempPasswordRotationMinutes").and_then(|n| n.as_u64()))
+        .map(|n| n as u32);
 
     LocalHostStatus {
         host_binary_found,
@@ -287,6 +297,8 @@ pub fn inspect_local_host() -> LocalHostStatus {
         invite_status,
         remote_code,
         temp_password,
+        temp_password_rotation_mode,
+        temp_password_rotation_minutes,
         access_password_configured,
         pending_approvals,
         peers,
@@ -464,6 +476,19 @@ pub fn set_local_host_temp_password(password: &str) -> Result<serde_json::Value>
     }
     // Pass secret via stdin pipe so it never appears in process argv (/proc/<pid>/cmdline).
     run_host_cli_with_stdin(&["password", "set-temp", "--stdin"], trimmed)
+}
+
+pub fn set_local_host_temp_password_rotation(
+    mode: &str,
+    minutes: Option<u32>,
+) -> Result<serde_json::Value> {
+    let mode = mode.trim();
+    if let Some(m) = minutes {
+        let mins = m.to_string();
+        run_host_cli(&["password", "set-temp-rotation", mode, &mins])
+    } else {
+        run_host_cli(&["password", "set-temp-rotation", mode])
+    }
 }
 
 pub fn local_host_approve_ssh(request_id: &str, fingerprint: &str) -> Result<serde_json::Value> {

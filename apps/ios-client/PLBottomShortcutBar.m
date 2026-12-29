@@ -109,7 +109,7 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
         _addButton = [self makeIconButton:@"plus.circle.fill"
                                     label:PLClientText(@"Add custom shortcut", @"添加自定义快捷键")
                                    action:@selector(presentAddShortcutDialog)];
-        _addButton.hidden = YES;
+        _addButton.hidden = NO;
         [_outerStack addArrangedSubview:_addButton];
 
         _collapseButton = [self makeIconButton:@"chevron.down.circle.fill"
@@ -281,7 +281,7 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
         UIButton *pill = [self makePillWithTitle:title tag:1000 + i isCustom:YES];
         [self.pillStack addArrangedSubview:pill];
     }
-    self.addButton.hidden = self.collapsed || !self.expandedExtras;
+    self.addButton.hidden = self.collapsed;
 }
 
 - (UIButton *)makeModifierChipWithTitle:(NSString *)title mask:(char)mask {
@@ -536,6 +536,13 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
         if (vk > 0) {
             NSString *finalLabel = label.length > 0 ? label : [PLRightDockConfig formatChordWithKeyCode:vk modifiers:mods];
             [self addShortcutWithLabel:finalLabel vk:vk mods:mods];
+        } else {
+            UIAlertController *errAlert = [UIAlertController
+                alertControllerWithTitle:PLClientText(@"Unrecognized key", @"无法识别的按键")
+                message:PLClientText(@"Please enter a valid key name such as Ctrl+Shift+T or F5.", @"请输入有效的按键名称，例如 Ctrl+Shift+T 或 F5。")
+                preferredStyle:UIAlertControllerStyleAlert];
+            [errAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"确定") style:UIAlertActionStyleDefault handler:nil]];
+            [presenter presentViewController:errAlert animated:YES completion:nil];
         }
     }]];
     [presenter presentViewController:alert animated:YES completion:nil];

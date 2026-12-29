@@ -133,7 +133,7 @@ final class StreamLayoutPreview extends LinearLayout {
                 String glyph = StreamRightDockConfig.iconLabel(rightItems.get(i).icon);
                 key(c, glyph, rightX, rightY + i * rightH, rightW, rightH, Math.min(16, rightW * 0.42f));
             }
-            float cursor=value(CURSOR_SIZE)*0.19f;
+            float cursor=Math.max(1.5f, value(CURSOR_SIZE)*0.19f);
             Path tip=new Path();
             tip.moveTo(w*.56f,h*.38f); tip.rLineTo(0,cursor); tip.rLineTo(cursor*.65f,-cursor*.35f); tip.close();
             paint.setColor(0xffF2F2F5); c.drawPath(tip,paint);

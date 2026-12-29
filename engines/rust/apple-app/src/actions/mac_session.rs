@@ -776,6 +776,13 @@ impl AppleAppController {
                     if let Some(v) = read_bool("desktopMouse") {
                         working.desktop_mouse = v;
                     }
+                    #[cfg_attr(not(target_os = "macos"), allow(unused_variables, unused_assignments))]
+                    let mut updated_cursor_scale: Option<u16> = None;
+                    if let Some(v) = read_u32("cursorScalePercent").or_else(|| read_u32("cursor_scale_percent")) {
+                        let clamped = (v as u16).clamp(1, 200);
+                        working.cursor_scale_percent = clamped;
+                        updated_cursor_scale = Some(clamped);
+                    }
                     if let Some(v) = read_bool("vsync") {
                         working.vsync = v;
                     }
@@ -892,6 +899,31 @@ impl AppleAppController {
                         self.state.devices[idx].stream_override = Some(working);
                     } else {
                         self.state.stream = working;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(pct) = updated_cursor_scale {
+                        if self.state.live_stream.active {
+                            let applies_to_active = match scoped_device_idx {
+                                Some(idx) => self
+                                    .active_stream_device_id
+                                    .as_deref()
+                                    .is_some_and(|aid| aid == self.state.devices[idx].id),
+                                None => self
+                                    .active_stream_device_id
+                                    .as_deref()
+                                    .and_then(|aid| self.state.devices.iter().find(|d| d.id == aid))
+                                    .is_none_or(|d| d.stream_override.is_none()),
+                            };
+                            if applies_to_active {
+                                if let Some(ref rt) = self.mac_rt {
+                                    let _ = rt.send_live_ipc_command(serde_json::json!({
+                                        "type": "command",
+                                        "cmd": "set-cursor-scale",
+                                        "value": pct,
+                                    }));
+                                }
+                            }
+                        }
                     }
                 }
                 self.state.status = "设置已保存。".into();

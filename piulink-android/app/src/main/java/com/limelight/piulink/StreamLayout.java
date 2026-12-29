@@ -24,7 +24,7 @@ public enum StreamLayout {
     RIGHT_HEIGHT(3, 24, 72, 48, "dp"),
     RIGHT_Y(3, 0, 100, 50, "%"),
     RIGHT_INSET(3, 0, 24, 4, "dp"),
-    CURSOR_SIZE(4, 75, 200, 100, "%");
+    CURSOR_SIZE(4, 1, 200, 100, "%");
 
     public static final String BAR = "stream.drawer.shortcuts";
     public static final String TWO_ROWS = "stream.shortcuts.twoRows";

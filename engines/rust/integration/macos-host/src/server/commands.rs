@@ -139,7 +139,8 @@ impl Host {
                     | "device-access-grant-trust"
                     | "device-access-revoke-trust"
                     | "rotate-temp-password"
-                    | "set-temp-password"),
+                    | "set-temp-password"
+                    | "set-temp-password-rotation"),
                 ) => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         let payload = command_payload(&line, command, request);
@@ -312,6 +313,8 @@ impl Host {
                 "hostFingerprint": self.authority.host_pin(),
                 "remoteCode": derive_remote_code(&self.identity.id),
                 "tempPassword": self.authority.temp_password().as_str(),
+                "tempPasswordRotationMode": self.authority.temp_password_rotation_mode().as_str(),
+                "tempPasswordRotationMinutes": self.authority.temp_password_rotation_minutes(),
                 "trustedDevices": self.authority.trusted_devices(),
             }));
         }
@@ -330,6 +333,20 @@ impl Host {
                 let parsed: TempPwPayload = serde_json::from_str(payload)
                     .map_err(|_| anyhow::anyhow!("Invalid temp password payload"))?;
                 let _ = self.authority.set_temp_password(&parsed.password)?;
+            }
+            "set-temp-password-rotation" => {
+                ensure!(payload.len() <= 512, "Invalid temp password rotation payload");
+                #[derive(Deserialize)]
+                struct TempPwRotationPayload {
+                    mode: String,
+                    #[serde(default)]
+                    minutes: Option<u32>,
+                }
+                let parsed: TempPwRotationPayload = serde_json::from_str(payload)
+                    .map_err(|_| anyhow::anyhow!("Invalid temp password rotation payload"))?;
+                let mode = crate::device_access::authority::TempPasswordRotationMode::parse(&parsed.mode)
+                    .ok_or_else(|| anyhow::anyhow!("无效的临时密码切换策略"))?;
+                self.authority.set_temp_password_rotation(mode, parsed.minutes)?;
             }
             "device-access-reveal-password" if payload.is_empty() => {
                 let current = self.authority.current_password();
@@ -418,6 +435,8 @@ impl Host {
             "hostFingerprint": self.authority.host_pin(),
             "remoteCode": derive_remote_code(&self.identity.id),
             "tempPassword": self.authority.temp_password().as_str(),
+            "tempPasswordRotationMode": self.authority.temp_password_rotation_mode().as_str(),
+            "tempPasswordRotationMinutes": self.authority.temp_password_rotation_minutes(),
             "trustedDevices": self.authority.trusted_devices(),
         }))
     }

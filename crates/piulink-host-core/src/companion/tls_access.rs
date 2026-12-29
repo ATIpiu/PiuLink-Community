@@ -1,7 +1,7 @@
 use super::context::CompanionContext;
 use super::server::{read_framed_json, write_framed_json};
 use super::types::*;
-use crate::access_authority::PasswordVerifyError;
+use crate::access_authority::{PasswordMatchKind, PasswordVerifyError};
 use crate::tls_identity::compute_cert_sha256_upper;
 use base64::Engine as _;
 use rustls::{ServerConnection, StreamOwned};
@@ -158,13 +158,22 @@ pub(super) fn handle_device_access_tls(
                     format!("ip:{peer_ip}")
                 };
                 let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
-                match auth.verify_password_for_peer(&peer_key, password) {
-                    Ok(()) => {
+                let _ = auth.maybe_rotate_expired_temp_password();
+                match auth.verify_password_for_peer_kind(&peer_key, password) {
+                    Ok(match_kind) => {
                         let _ = auth.clear_pending_approval_for_peer(&peer_fp);
                         // Password verification authorizes this connection without granting
                         // permanent trust; trust can only be enabled manually in Paired Devices.
                         match auth.register_device(&peer_fp, device_name, false) {
-                            Ok(()) => ("Authorized", "password", Some(permit_hex)),
+                            Ok(()) => {
+                                // Rotate immediately after use only when policy is AfterUse.
+                                if match_kind == PasswordMatchKind::Temporary
+                                    && auth.should_rotate_temp_password_after_use()
+                                {
+                                    let _ = auth.rotate_temp_password();
+                                }
+                                ("Authorized", "password", Some(permit_hex))
+                            }
                             Err(err) => {
                                 eprintln!(
                                     "[piulink-companion] failed to persist password-authorized device {peer_fp}: {err:#}"

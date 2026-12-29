@@ -255,6 +255,14 @@ pub struct HostKeyMapPref {
     pub key_mappings: Option<Vec<KeyMappingRule>>,
 }
 
+fn default_cursor_scale_percent() -> u16 {
+    100
+}
+
+pub fn clamp_cursor_scale_percent(value: u16) -> u16 {
+    value.clamp(1, 200)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiPrefs {
@@ -270,6 +278,8 @@ pub struct UiPrefs {
     pub lock_on_disconnect: bool,
     #[serde(default = "default_true")]
     pub capture_system_keys: bool,
+    #[serde(default = "default_cursor_scale_percent")]
+    pub cursor_scale_percent: u16,
     #[serde(default)]
     pub key_map_preset: KeyMapPreset,
     #[serde(default)]
@@ -288,6 +298,7 @@ impl Default for UiPrefs {
             privacy_screen: false,
             lock_on_disconnect: false,
             capture_system_keys: true,
+            cursor_scale_percent: default_cursor_scale_percent(),
             key_map_preset: KeyMapPreset::None,
             key_mappings: Vec::new(),
             host_key_maps: BTreeMap::new(),
@@ -367,6 +378,7 @@ pub fn load_ui_prefs(paths: &ClientPaths) -> UiPrefs {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     prefs.rendezvous_servers = crate::invite::normalize_rendezvous_servers_list(&prefs.rendezvous_servers);
+    prefs.cursor_scale_percent = clamp_cursor_scale_percent(prefs.cursor_scale_percent);
     prefs
 }
 
@@ -374,6 +386,7 @@ pub fn save_ui_prefs(paths: &ClientPaths, prefs: &UiPrefs) -> Result<()> {
     let mut normalized = prefs.clone();
     normalized.rendezvous_servers =
         crate::invite::normalize_rendezvous_servers_list(&normalized.rendezvous_servers);
+    normalized.cursor_scale_percent = clamp_cursor_scale_percent(normalized.cursor_scale_percent);
     fs::create_dir_all(&paths.data_dir)?;
     let json = serde_json::to_string_pretty(&normalized)?;
     piulink_client_app::write_file_atomic(&paths.ui_prefs_file(), json.as_bytes())?;

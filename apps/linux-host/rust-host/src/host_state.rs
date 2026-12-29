@@ -272,6 +272,12 @@ pub struct HostStateData {
     #[serde(default)]
     pub temp_password: Option<String>,
     #[serde(default)]
+    pub temp_password_rotation_mode: TempPasswordRotationMode,
+    #[serde(default = "default_temp_password_rotation_minutes")]
+    pub temp_password_rotation_minutes: u32,
+    #[serde(default)]
+    pub temp_password_updated_at_epoch_secs: u64,
+    #[serde(default)]
     pub devices: Vec<PairedDevice>,
     pub updated_at_epoch_secs: u64,
 }
@@ -528,6 +534,59 @@ pub fn remove_sunshine_paired_cert(
     Ok(true)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TempPasswordRotationMode {
+    #[default]
+    AfterUse,
+    Every5Min,
+    Every10Min,
+    CustomMinutes,
+    Never,
+}
+
+impl TempPasswordRotationMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AfterUse => "afterUse",
+            Self::Every5Min => "every5Min",
+            Self::Every10Min => "every10Min",
+            Self::CustomMinutes => "customMinutes",
+            Self::Never => "never",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "afteruse" | "after_use" | "once" | "onetime" => Some(Self::AfterUse),
+            "every5min" | "every_5_min" | "5m" | "5min" => Some(Self::Every5Min),
+            "every10min" | "every_10_min" | "10m" | "10min" => Some(Self::Every10Min),
+            "customminutes" | "custom_minutes" | "custom" => Some(Self::CustomMinutes),
+            "never" | "manual" | "none" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    pub fn interval_secs(self, custom_minutes: u32) -> Option<u64> {
+        match self {
+            Self::AfterUse | Self::Never => None,
+            Self::Every5Min => Some(5 * 60),
+            Self::Every10Min => Some(10 * 60),
+            Self::CustomMinutes => Some(custom_minutes.clamp(1, 1440) as u64 * 60),
+        }
+    }
+}
+
+fn default_temp_password_rotation_minutes() -> u32 {
+    30
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordMatchKind {
+    Permanent,
+    Temporary,
+}
+
 impl HostStateData {
     pub fn new_random() -> Self {
         Self {
@@ -542,6 +601,9 @@ impl HostStateData {
             invite: InviteState::default(),
             access_password_sha256: None,
             temp_password: Some(generate_temp_password()),
+            temp_password_rotation_mode: TempPasswordRotationMode::AfterUse,
+            temp_password_rotation_minutes: default_temp_password_rotation_minutes(),
+            temp_password_updated_at_epoch_secs: now_epoch_secs(),
             devices: Vec::new(),
             updated_at_epoch_secs: now_epoch_secs(),
         }
@@ -594,10 +656,10 @@ impl HostStateData {
         ct_eq_bytes(&actual, &expected_bytes)
     }
 
-    pub fn verify_access_password(&self, password: &str) -> bool {
+    pub fn verify_access_password_kind(&self, password: &str) -> Option<PasswordMatchKind> {
         if let Some(expected) = self.access_password_sha256.as_deref() {
             if Self::verify_permanent_password(expected, password) {
-                return true;
+                return Some(PasswordMatchKind::Permanent);
             }
         }
         if let Some(temp) = self.temp_password.as_deref() {
@@ -606,10 +668,45 @@ impl HostStateData {
             if !expected_norm.is_empty()
                 && ct_eq_bytes(provided_norm.as_bytes(), expected_norm.as_bytes())
             {
-                return true;
+                return Some(PasswordMatchKind::Temporary);
             }
         }
+        None
+    }
+
+    pub fn should_rotate_temp_password_after_use(&self) -> bool {
+        self.temp_password_rotation_mode == TempPasswordRotationMode::AfterUse
+    }
+
+    pub fn maybe_rotate_expired_temp_password(&mut self) -> bool {
+        let Some(interval_secs) = self
+            .temp_password_rotation_mode
+            .interval_secs(self.temp_password_rotation_minutes)
+        else {
+            return false;
+        };
+        let now = now_epoch_secs();
+        let last = self.temp_password_updated_at_epoch_secs;
+        if last == 0 {
+            self.temp_password_updated_at_epoch_secs = now;
+            return true;
+        }
+        if now >= last.saturating_add(interval_secs) {
+            let prev = self.temp_password.as_deref().unwrap_or("");
+            let mut next = generate_temp_password();
+            while next.eq_ignore_ascii_case(prev) {
+                next = generate_temp_password();
+            }
+            self.temp_password = Some(next);
+            self.temp_password_updated_at_epoch_secs = now;
+            self.updated_at_epoch_secs = now;
+            return true;
+        }
         false
+    }
+
+    pub fn verify_access_password(&self, password: &str) -> bool {
+        self.verify_access_password_kind(password).is_some()
     }
 
     pub fn configured_http_port(&self) -> u16 {
@@ -885,8 +982,13 @@ impl HostStateStore {
     }
 
     pub fn rotate_temp_password(&mut self) -> Result<String> {
-        let next = generate_temp_password();
+        let prev = self.data.temp_password.as_deref().unwrap_or("");
+        let mut next = generate_temp_password();
+        while next.eq_ignore_ascii_case(prev) {
+            next = generate_temp_password();
+        }
         self.data.temp_password = Some(next.clone());
+        self.data.temp_password_updated_at_epoch_secs = now_epoch_secs();
         self.save()?;
         Ok(next)
     }
@@ -900,8 +1002,33 @@ impl HostStateStore {
             bail!("临时密码不能包含控制字符。");
         }
         self.data.temp_password = Some(trimmed.to_string());
+        self.data.temp_password_updated_at_epoch_secs = now_epoch_secs();
         self.save()?;
         Ok(trimmed.to_string())
+    }
+
+    pub fn set_temp_password_rotation(
+        &mut self,
+        mode: TempPasswordRotationMode,
+        custom_minutes: Option<u32>,
+    ) -> Result<()> {
+        if let Some(mins) = custom_minutes {
+            if !(1..=1440).contains(&mins) {
+                bail!("临时密码定时切换间隔需在 1 到 1440 分钟之间。");
+            }
+            self.data.temp_password_rotation_minutes = mins;
+        } else if self.data.temp_password_rotation_minutes == 0 {
+            self.data.temp_password_rotation_minutes = default_temp_password_rotation_minutes();
+        }
+        self.data.temp_password_rotation_mode = mode;
+        if mode
+            .interval_secs(self.data.temp_password_rotation_minutes)
+            .is_some()
+        {
+            self.data.temp_password_updated_at_epoch_secs = now_epoch_secs();
+        }
+        self.save()?;
+        Ok(())
     }
 
     pub fn tls_identity(&self) -> &HostTlsIdentity {

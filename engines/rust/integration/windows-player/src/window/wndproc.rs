@@ -21,8 +21,10 @@ use crate::{
     system_keys::SYSTEM_KEY,
 };
 use piulink_windows_player::{Input, StartupPhase};
+use std::collections::HashMap;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
@@ -38,6 +40,43 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
+
+fn cursor_scale_percent() -> u16 {
+    static SCALE: OnceLock<u16> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        std::env::var("PIULINK_CURSOR_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .map(|v| v.clamp(1, 200))
+            .unwrap_or(100)
+    })
+}
+
+unsafe fn resolve_scaled_cursor(idc: windows_sys::core::PCWSTR) -> HCURSOR {
+    let scale = cursor_scale_percent();
+    let base = LoadCursorW(null_mut(), idc);
+    if scale == 100 || base.is_null() {
+        return base;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<usize, isize>>> = OnceLock::new();
+    let key = idc as usize;
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&cached) = guard.get(&key) {
+            return cached as HCURSOR;
+        }
+    }
+    let base_w = GetSystemMetrics(SM_CXCURSOR).max(16);
+    let base_h = GetSystemMetrics(SM_CYCURSOR).max(16);
+    let cx = ((base_w as i32 * scale as i32 + 50) / 100).max(1);
+    let cy = ((base_h as i32 * scale as i32 + 50) / 100).max(1);
+    let scaled = CopyImage(base as _, IMAGE_CURSOR, cx, cy, LR_COPYFROMRESOURCE) as HCURSOR;
+    let chosen = if scaled.is_null() { base } else { scaled };
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, chosen as isize);
+    }
+    chosen
+}
 
 pub(super) unsafe extern "system" fn wndproc(
     window: HWND,
@@ -679,7 +718,7 @@ unsafe fn wndproc_inner(
                     12 => IDC_HELP,
                     _ => IDC_ARROW,
                 };
-                SetCursor(LoadCursorW(null_mut(), idc));
+                SetCursor(resolve_scaled_cursor(idc));
                 return 1;
             }
             return DefWindowProcW(window, message, wparam, lparam);

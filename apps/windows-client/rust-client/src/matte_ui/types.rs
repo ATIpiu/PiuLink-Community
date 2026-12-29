@@ -377,7 +377,7 @@ pub(super) enum UiEvent {
         trust_required: Option<(SshProfile, HostKeyPin)>,
     },
     SshPublicKey(Result<String, String>),
-    LogsLoaded(Result<String, String>),
+    LogsLoaded(u64, Result<String, String>),
     QosProbeFinished(String),
     DiagnosticsPreviewReady(String, Result<String, String>),
     DiagnosticsUploaded(Result<String, String>),

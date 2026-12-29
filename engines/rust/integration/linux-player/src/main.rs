@@ -24,7 +24,7 @@ use piulink_linux_player::{
 };
 use serde::Serialize;
 use std::process::ExitCode;
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -74,6 +74,7 @@ fn print_help() {
            --json-stats               Print structured JSON session stats on exit\n\
            --ipc-socket <path>        Unix socket for client telemetry/control IPC\n\
            --key-map <spec>           Hardware key remap spec (e.g. 162=91,91=162)\n\
+           --cursor-scale <1..200>    Local mouse cursor scale percent (default: 100)\n\
            --stdin-config             Read single-line camelCase JSON config from stdin\n\
            --probe-codecs             Probe dynamic FFmpeg/PulseAudio/X11 availability\n\
            -V, --version              Print version\n\
@@ -517,7 +518,10 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
             cfg.desktop_mouse_mode,
             cfg.capture_system_keys,
         ) {
-            Ok(win) => Some(win),
+            Ok(mut win) => {
+                win.set_cursor_scale_percent(cfg.cursor_scale_percent);
+                Some(win)
+            }
             Err(err) => {
                 eprintln!("piulink-linux-player: failed to open X11 window: {err}");
                 return ExitCode::FAILURE;
@@ -525,14 +529,15 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         }
     };
 
-    let (frame_tx, frame_rx) = if cfg.headless {
-        (None, None)
+    let frame_queue = if cfg.headless {
+        None
     } else {
-        let (tx, rx) = mpsc::sync_channel::<DecodedFrame>(2);
-        (Some(tx), Some(rx))
+        Some(Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::<DecodedFrame>::with_capacity(2),
+        )))
     };
 
-    let bridge = Arc::new(LinuxPlatformBridge::new(cfg.headless, frame_tx));
+    let bridge = Arc::new(LinuxPlatformBridge::new(cfg.headless, frame_queue.clone()));
     if !register_platform_bridge(Arc::clone(&bridge) as Arc<dyn piulink_client_engine::platform::ClientPlatformBridge>) {
         eprintln!("piulink-linux-player: failed to register platform bridge");
         return ExitCode::FAILURE;
@@ -1358,24 +1363,22 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         // Present latest decoded video frame according to frame_pacing policy, or re-present
         // the cached last frame immediately when viewport_zoom / overlay state changes.
         let mut presented = false;
-        if let (Some(ref mut win), Some(ref rx)) = (&mut window, &frame_rx) {
+        if let (Some(ref mut win), Some(ref queue)) = (&mut window, &frame_queue) {
             let mut latest: Option<DecodedFrame> = None;
-            match pacing_mode {
-                FramePacingMode::LowestLatency | FramePacingMode::Balanced => {
-                    while let Ok(f) = rx.try_recv() {
-                        latest = Some(f);
+            if let Ok(mut q) = queue.lock() {
+                match pacing_mode {
+                    FramePacingMode::LowestLatency | FramePacingMode::Balanced => {
+                        latest = q.pop_back();
+                        q.clear();
                     }
-                }
-                FramePacingMode::SmoothestVideo => {
-                    let elapsed = last_present.elapsed();
-                    if elapsed >= target_frame_interval {
-                        if let Ok(f) = rx.try_recv() {
-                            latest = Some(f);
-                            // If we're seriously behind (>1.5x interval), drain to avoid unbounded lag.
+                    FramePacingMode::SmoothestVideo => {
+                        let elapsed = last_present.elapsed();
+                        if elapsed >= target_frame_interval {
                             if elapsed >= target_frame_interval.mul_f32(1.5) {
-                                while let Ok(newer) = rx.try_recv() {
-                                    latest = Some(newer);
-                                }
+                                latest = q.pop_back();
+                                q.clear();
+                            } else {
+                                latest = q.pop_front();
                             }
                         }
                     }
@@ -1547,6 +1550,18 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     key_mapping.clear_held();
     let snap = bridge.snapshot(current_rtt_ms());
     session::stop_connection();
+
+    if exit_code == ExitCode::SUCCESS {
+        if let Some(target) = cfg.headless_frames {
+            let decoded = bridge.frames_decoded();
+            if decoded < target {
+                eprintln!(
+                    "piulink-linux-player: exited early before reaching headless frame target {target} (got {decoded})"
+                );
+                exit_code = ExitCode::FAILURE;
+            }
+        }
+    }
 
     if cfg.json_stats {
         if let Ok(json) = serde_json::to_string_pretty(&snap) {

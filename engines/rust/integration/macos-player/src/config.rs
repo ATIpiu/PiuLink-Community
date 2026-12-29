@@ -346,7 +346,10 @@ impl PlayerConfig {
                 self.audio_channels
             ));
         }
-        if self.headless_frames.is_some() {
+        if let Some(frames) = self.headless_frames {
+            if frames == 0 {
+                return Err("headless_frames must be a positive integer (>= 1)".to_string());
+            }
             self.headless = true;
         }
         if self.ipc_socket.is_none() {
@@ -810,6 +813,7 @@ fn parse_direct_flags(args: &[String]) -> Result<CliAction, String> {
     let mut use_stdin = false;
     let mut cfg = PlayerConfig::default();
     let mut has_endpoint_override = false;
+    let mut cli_timeout_secs: Option<u64> = None;
     let mut i = 0;
 
     while i < args.len() {
@@ -999,21 +1003,26 @@ fn parse_direct_flags(args: &[String]) -> Result<CliAction, String> {
             "--headless" | "--headless-smoke" => cfg.headless = true,
             "--headless-frames" => {
                 i += 1;
-                cfg.headless_frames = Some(
-                    args.get(i)
-                        .ok_or("--headless-frames requires a count")?
-                        .parse()
-                        .map_err(|_| "--headless-frames must be a positive integer")?,
-                );
+                let count: u64 = args
+                    .get(i)
+                    .ok_or("--headless-frames requires a count")?
+                    .parse()
+                    .map_err(|_| "--headless-frames must be a positive integer")?;
+                if count == 0 {
+                    return Err("--headless-frames must be a positive integer".to_string());
+                }
+                cfg.headless_frames = Some(count);
                 cfg.headless = true;
             }
             "--timeout-secs" => {
                 i += 1;
-                cfg.timeout_secs = args
+                let secs: u64 = args
                     .get(i)
                     .ok_or("--timeout-secs requires seconds")?
                     .parse()
                     .map_err(|_| "--timeout-secs must be an integer")?;
+                cfg.timeout_secs = secs;
+                cli_timeout_secs = Some(secs);
             }
             "--json-stats" => cfg.json_stats = true,
             "--ipc-socket" => {
@@ -1044,6 +1053,9 @@ fn parse_direct_flags(args: &[String]) -> Result<CliAction, String> {
         if let Some(frames) = cfg.headless_frames {
             stdin_cfg.headless_frames = Some(frames);
             stdin_cfg.headless = true;
+        }
+        if let Some(secs) = cli_timeout_secs {
+            stdin_cfg.timeout_secs = secs;
         }
         if cfg.json_stats {
             stdin_cfg.json_stats = true;

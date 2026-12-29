@@ -871,6 +871,7 @@ pub fn negotiate_stream_launch_with_client_size(
         show_performance_overlay: false,
         title: format!("PiuLink — {app_title} ({host})"),
         key_map: None,
+        cursor_scale_percent: 100,
     })
 }
 

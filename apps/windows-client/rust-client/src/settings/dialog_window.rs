@@ -301,7 +301,7 @@ impl Dialog {
             RELOAD_LOG => self.started("正在刷新日志…", |_| logs::recent().map(Work::Logs)),
             COPY_LOG => {
                 let text = get_text_large(self.log_view);
-                if text.trim().is_empty() {
+                if !self.logs_has_real_content || text.trim().is_empty() {
                     self.status("当前没有可复制的日志。");
                 } else if crate::clipboard::write_local_text(self.hwnd, &text) {
                     self.status("已复制当前日志。");
@@ -341,8 +341,19 @@ impl Dialog {
                     .as_ref()
                     .and_then(|item| item.client_version.clone())
                     .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+                self.upload_in_flight = true;
+                super::dialog::set_last_diag_upload_status("诊断摘要正在后台提交中…");
                 self.started("正在提交已确认的诊断摘要…", move |_| {
-                    logs::upload(&version, &description).map(Work::Uploaded)
+                    let res = logs::upload(&version, &description);
+                    match &res {
+                        Ok(receipt) => super::dialog::set_last_diag_upload_status(format!(
+                            "最近一次诊断已提交，报告编号：{receipt}"
+                        )),
+                        Err(err) => super::dialog::set_last_diag_upload_status(format!(
+                            "最近一次诊断提交失败：{err}"
+                        )),
+                    }
+                    res.map(Work::Uploaded)
                 });
             }
             REPO => self.show_result(

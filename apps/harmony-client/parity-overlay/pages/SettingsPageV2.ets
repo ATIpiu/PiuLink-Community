@@ -64,6 +64,15 @@ import {
   setCustomHttpPort
 } from '../common/NetworkConstants';
 
+const CURSOR_SCALE_PREF_KEY: string = 'cursor_scale_percent';
+
+function clampCursorScalePercent(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 100;
+  }
+  return Math.max(1, Math.min(200, Math.round(value)));
+}
+
 /**
  * 选择器选项接口
  */
@@ -260,6 +269,7 @@ struct SettingsPageV2 {
   
   // 输入 - 鼠标/触控
   @State showLocalCursor: boolean = false;   // 显示本地指针（双光标模式）
+  @State cursorScale: number = 100;          // 鼠标指针大小（1%–200%）
   @State touchscreenTrackpad: boolean = false;
   @State enableThreeFingerIme: boolean = true;
   @State lowLatencyTouch: boolean = false;
@@ -696,6 +706,9 @@ struct SettingsPageV2 {
       
       // 输入 - 鼠标/触控
       this.showLocalCursor = await this.loadBoolean(SettingsKeys.SHOW_LOCAL_CURSOR, false);
+      this.cursorScale = clampCursorScalePercent(
+        await PreferencesUtil.get<number>(CURSOR_SCALE_PREF_KEY, 100)
+      );
       this.touchscreenTrackpad = await this.loadBoolean(SettingsKeys.TOUCHSCREEN_TRACKPAD, false);
       this.enableThreeFingerIme = await this.loadBoolean(SettingsKeys.ENABLE_THREE_FINGER_IME, true);
       this.lowLatencyTouch = await this.loadBoolean(SettingsKeys.LOW_LATENCY_TOUCH, false);
@@ -1783,6 +1796,21 @@ struct SettingsPageV2 {
                 action: () => {
                   this.showLocalCursor = !this.showLocalCursor;
                   this.saveSetting(SettingsKeys.SHOW_LOCAL_CURSOR, this.showLocalCursor);
+                }
+              },
+              {
+                title: '鼠标指针大小',
+                subtitle: `当前缩放：${this.cursorScale}%（1%–200%）`,
+                type: 'slider',
+                value: this.cursorScale,
+                min: 1,
+                max: 200,
+                step: 1,
+                unit: '%',
+                onSliderChange: (value: number) => {
+                  const clamped = clampCursorScalePercent(value);
+                  this.cursorScale = clamped;
+                  this.saveSetting(CURSOR_SCALE_PREF_KEY, clamped);
                 }
               },
               {

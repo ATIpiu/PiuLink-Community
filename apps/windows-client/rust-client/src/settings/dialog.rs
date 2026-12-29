@@ -11,7 +11,7 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread,
 };
@@ -25,6 +25,25 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
+
+static LAST_DIAG_UPLOAD_STATUS: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+pub(super) fn set_last_diag_upload_status(message: impl Into<String>) {
+    let lock = LAST_DIAG_UPLOAD_STATUS.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(message.into());
+    }
+}
+
+pub(super) fn last_diag_upload_status() -> Option<String> {
+    let lock = LAST_DIAG_UPLOAD_STATUS.get_or_init(|| Mutex::new(None));
+    lock.lock().ok().and_then(|guard| guard.clone())
+}
+
+type PendingWork = (
+    String,
+    Box<dyn FnOnce(&AtomicBool) -> Result<Work, String> + Send>,
+);
 
 pub(super) struct Dialog {
     pub(super) hwnd: HWND,
@@ -57,6 +76,10 @@ pub(super) struct Dialog {
     pub(super) ssh: Option<Box<ssh::Panel>>,
     pub(super) stage: UpdateStage,
     pub(super) cancellation: Option<Arc<AtomicBool>>,
+    pub(super) worker_is_quiet: bool,
+    pub(super) upload_in_flight: bool,
+    pub(super) logs_has_real_content: bool,
+    pub(super) pending_work: Option<PendingWork>,
     pub(super) worker_start_clipboard_seq: Option<u32>,
     pub(super) send: mpsc::Sender<Result<Work, String>>,
     pub(super) receive: mpsc::Receiver<Result<Work, String>>,
@@ -121,6 +144,10 @@ impl Dialog {
             ssh,
             stage: UpdateStage::Ready,
             cancellation: None,
+            worker_is_quiet: false,
+            upload_in_flight: false,
+            logs_has_real_content: false,
+            pending_work: None,
             worker_start_clipboard_seq: None,
             send,
             receive,
@@ -651,11 +678,22 @@ impl Dialog {
         message: Option<&str>,
         work: impl FnOnce(&AtomicBool) -> Result<Work, String> + Send + 'static,
     ) {
-        if self.cancellation.is_some() {
+        if let Some(active_cancel) = &self.cancellation {
+            if let Some(msg) = message {
+                if self.worker_is_quiet {
+                    active_cancel.store(true, Ordering::Release);
+                    self.pending_work = Some((msg.to_owned(), Box::new(work)));
+                    self.status(msg);
+                    self.set_busy(true);
+                } else {
+                    self.status("请等待当前操作完成后再试。");
+                }
+            }
             return;
         }
         let flag = Arc::new(AtomicBool::new(false));
         self.cancellation = Some(flag.clone());
+        self.worker_is_quiet = message.is_none();
         self.worker_start_clipboard_seq = Some(crate::clipboard::sequence_number());
         if let Some(message) = message {
             self.status(message);
@@ -730,6 +768,8 @@ impl Dialog {
         };
         let start_clipboard_seq = self.worker_start_clipboard_seq.take();
         self.cancellation = None;
+        self.worker_is_quiet = false;
+        self.upload_in_flight = false;
         self.set_busy(false);
         match result {
             Ok(Work::Checked(None)) => self.status("当前已是最新版本。"),
@@ -761,15 +801,20 @@ impl Dialog {
                 }
             }
             Ok(Work::Logs(text)) => {
+                self.logs_has_real_content = !text.trim().is_empty();
                 set_text(
                     self.log_view,
-                    if text.is_empty() {
+                    if text.trim().is_empty() {
                         "暂时没有日志。"
                     } else {
                         &text
                     },
                 );
-                self.status("");
+                if let Some(last) = last_diag_upload_status() {
+                    self.status(&last);
+                } else {
+                    self.status("");
+                }
             }
             Ok(Work::Uploaded(receipt)) => {
                 let outcome = crate::clipboard::write_local_text_if_unchanged(
@@ -858,6 +903,11 @@ impl Dialog {
         if self.authorized_requested && self.page == Page::Access && IsWindow(self.hwnd) != 0 {
             self.open_authorized_devices();
         }
+        if IsWindow(self.hwnd) != 0 {
+            if let Some((msg, next_work)) = self.pending_work.take() {
+                self.started(&msg, next_work);
+            }
+        }
     }
 
     pub(super) unsafe fn show_result(&self, result: Result<(), String>, success: &str) {
@@ -868,6 +918,15 @@ impl Dialog {
     }
 
     pub(super) unsafe fn close(&mut self) {
+        if self.upload_in_flight
+            && !confirm(
+                self.hwnd,
+                "诊断摘要正在后台提交中。关闭窗口不会取消本次提交，重开诊断页可查看最近提交回执。确定关闭吗？",
+                "正在提交诊断",
+            )
+        {
+            return;
+        }
         if self.page == Page::AuthorizedDevices {
             if let Some(cancel) = &self.cancellation {
                 cancel.store(true, Ordering::Release);

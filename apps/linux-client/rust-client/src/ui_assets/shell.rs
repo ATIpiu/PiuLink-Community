@@ -382,6 +382,16 @@ pub(super) fn render_shell_html(
                       </label>
                     </div>
                   </div>
+                  <div class="pl-srow">
+                    <div class="pl-srow-label">
+                      <span data-i18n="prefCursorScale">鼠标指针大小</span>
+                      <small data-i18n="prefCursorScaleHint">调整串流窗口内本地鼠标指针缩放比例（1%–200%，默认 100%）</small>
+                    </div>
+                    <div class="pl-srow-widget" style="display:flex;align-items:center;gap:10px;">
+                      <input id="pref-cursor-scale" type="range" min="1" max="200" step="1" value="100" aria-label="鼠标指针大小" style="width:150px;" />
+                      <span id="pref-cursor-scale-val" style="min-width:44px;text-align:right;font-variant-numeric:tabular-nums;">100%</span>
+                    </div>
+                  </div>
                   <div class="pl-srow-foot">
                     <button id="btn-prefs-save" class="p-btn p-primary" type="button" data-i18n="saveSettings">保存串流设置</button>
                   </div>
@@ -606,6 +616,23 @@ pub(super) fn render_shell_html(
                       <button id="btn-lh-temp-pw-save" class="p-btn p-primary pl-mini-btn" type="button">保存</button>
                       <button id="btn-lh-temp-pw-copy" class="p-btn p-tint pl-mini-btn" type="button" data-i18n="copy">复制</button>
                       <button id="btn-lh-temp-pw-rotate" class="p-btn pl-mini-btn" type="button" data-i18n="rotateTempPassword">刷新</button>
+                    </div>
+                  </div>
+                  <div class="pl-srow">
+                    <div class="pl-srow-label">
+                      <span>切换策略</span>
+                      <small>控制临时密码自动轮换时机（默认用一次后切换）</small>
+                    </div>
+                    <div class="pl-srow-widget">
+                      <select id="lh-temp-pw-rotation" class="pl-input" style="max-width:140px;">
+                        <option value="afterUse">用一次切换</option>
+                        <option value="every5Min">5 分钟切换</option>
+                        <option value="every10Min">10 分钟切换</option>
+                        <option value="customMinutes">指定时间切换</option>
+                        <option value="never">不切换</option>
+                      </select>
+                      <input id="lh-temp-pw-rotation-mins" class="pl-input" type="number" min="1" max="1440" value="30" style="max-width:74px;display:none;text-align:right;" />
+                      <button id="btn-lh-temp-pw-rotation-save" class="p-btn p-primary pl-mini-btn" type="button" style="display:none;">保存</button>
                     </div>
                   </div>
                 </div>

@@ -228,8 +228,12 @@ impl HostRuntimeState {
             rendezvous_servers,
             remote_code,
             temp_password,
+            temp_password_rotation_mode,
+            temp_password_rotation_minutes,
+            temp_password_updated_at_epoch_secs,
         ) = {
-            let auth = self.lock_authority();
+            let mut auth = self.lock_authority();
+            let _ = auth.maybe_rotate_expired_temp_password();
             let enabled = auth.invite_enabled();
             let link = if enabled {
                 auth.invite_link().map(ToOwned::to_owned)
@@ -259,6 +263,9 @@ impl HostRuntimeState {
                 auth.rendezvous_servers(),
                 auth.remote_code(),
                 auth.temp_password(),
+                auth.temp_password_rotation_mode().as_str().to_string(),
+                auth.temp_password_rotation_minutes(),
+                auth.temp_password_updated_at_epoch_secs(),
             )
         };
         let languages = if include_languages {
@@ -380,6 +387,9 @@ impl HostRuntimeState {
             rendezvous_servers,
             remote_code,
             temp_password,
+            temp_password_rotation_mode,
+            temp_password_rotation_minutes,
+            temp_password_updated_at_epoch_secs,
         }
     }
 

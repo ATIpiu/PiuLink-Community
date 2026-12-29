@@ -21,6 +21,9 @@ pub(crate) struct LocalHostSummary {
     pub has_password: bool,
     pub remote_code: String,
     pub temp_password: String,
+    pub temp_password_rotation_mode: String,
+    pub temp_password_rotation_minutes: u32,
+    pub temp_password_updated_at_epoch_secs: u64,
     pub public_enabled: bool,
     pub host_port: u16,
     pub addresses: Vec<String>,
@@ -84,6 +87,9 @@ impl LocalHostSummary {
             has_password: state.has_password,
             remote_code: state.remote_code,
             temp_password: state.temp_password,
+            temp_password_rotation_mode: state.temp_password_rotation_mode,
+            temp_password_rotation_minutes: state.temp_password_rotation_minutes,
+            temp_password_updated_at_epoch_secs: state.temp_password_updated_at_epoch_secs,
             public_enabled: state.public_enabled,
             host_port: if state.host_port == 0 {
                 crate::devices::DEFAULT_PORT
@@ -253,6 +259,23 @@ pub(crate) fn set_local_temp_password(
     target
         .request(
             access::Command::SetTempPassword(zeroize::Zeroizing::new(password)),
+            stop,
+        )
+        .map(LocalHostSummary::from_state)
+}
+
+pub(crate) fn set_local_temp_password_rotation(
+    executable: &Path,
+    mode: String,
+    minutes: Option<u32>,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    target
+        .request(
+            access::Command::SetTempPasswordRotation { mode, minutes },
             stop,
         )
         .map(LocalHostSummary::from_state)

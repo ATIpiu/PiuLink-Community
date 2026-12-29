@@ -64,6 +64,78 @@ pub(crate) struct Authority {
     pub(super) state: Mutex<State>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TempPasswordRotationMode {
+    #[default]
+    AfterUse,
+    Every5Min,
+    Every10Min,
+    CustomMinutes,
+    Never,
+}
+
+impl TempPasswordRotationMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AfterUse => "afterUse",
+            Self::Every5Min => "every5Min",
+            Self::Every10Min => "every10Min",
+            Self::CustomMinutes => "customMinutes",
+            Self::Never => "never",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "afteruse" | "after_use" | "once" | "onetime" => Some(Self::AfterUse),
+            "every5min" | "every_5_min" | "5m" | "5min" => Some(Self::Every5Min),
+            "every10min" | "every_10_min" | "10m" | "10min" => Some(Self::Every10Min),
+            "customminutes" | "custom_minutes" | "custom" => Some(Self::CustomMinutes),
+            "never" | "manual" | "none" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    pub fn interval_secs(self, custom_minutes: u32) -> Option<u64> {
+        match self {
+            Self::AfterUse | Self::Never => None,
+            Self::Every5Min => Some(5 * 60),
+            Self::Every10Min => Some(10 * 60),
+            Self::CustomMinutes => Some(custom_minutes.clamp(1, 1440) as u64 * 60),
+        }
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn maybe_rotate_expired_locked(state: &mut State) {
+    let Some(interval_secs) = state
+        .temp_password_rotation_mode
+        .interval_secs(state.temp_password_rotation_minutes)
+    else {
+        return;
+    };
+    let now = now_epoch_secs();
+    let last = state.temp_password_updated_at_epoch_secs;
+    if last == 0 {
+        state.temp_password_updated_at_epoch_secs = now;
+        return;
+    }
+    if now >= last.saturating_add(interval_secs) {
+        let mut next = generate_temp_password();
+        while next.as_str().eq_ignore_ascii_case(state.temp_password.as_str()) {
+            next = generate_temp_password();
+        }
+        state.temp_password = next;
+        state.temp_password_updated_at_epoch_secs = now;
+    }
+}
+
 impl Authority {
     pub fn open(profile: &Path, host_spki: &[u8]) -> Result<Self> {
         ensure!(!host_spki.is_empty(), "missing Host public key");
@@ -82,6 +154,9 @@ impl Authority {
                 settings,
                 current_password,
                 temp_password: generate_temp_password(),
+                temp_password_rotation_mode: TempPasswordRotationMode::AfterUse,
+                temp_password_rotation_minutes: 30,
+                temp_password_updated_at_epoch_secs: now_epoch_secs(),
                 entries: HashMap::new(),
                 permits: HashMap::new(),
                 once_devices: HashMap::new(),
@@ -118,16 +193,50 @@ impl Authority {
     }
 
     pub fn temp_password(&self) -> Zeroizing<String> {
-        self.state_lock().temp_password.clone()
+        let mut state = self.state_lock();
+        maybe_rotate_expired_locked(&mut state);
+        state.temp_password.clone()
+    }
+
+    pub fn temp_password_rotation_mode(&self) -> TempPasswordRotationMode {
+        self.state_lock().temp_password_rotation_mode
+    }
+
+    pub fn temp_password_rotation_minutes(&self) -> u32 {
+        self.state_lock().temp_password_rotation_minutes.clamp(1, 1440)
+    }
+
+    pub fn set_temp_password_rotation(
+        &self,
+        mode: TempPasswordRotationMode,
+        custom_minutes: Option<u32>,
+    ) -> Result<()> {
+        let mut state = self.state_lock();
+        if let Some(mins) = custom_minutes {
+            ensure!(
+                (1..=1440).contains(&mins),
+                "临时密码定时切换间隔需在 1 到 1440 分钟之间。"
+            );
+            state.temp_password_rotation_minutes = mins;
+        }
+        state.temp_password_rotation_mode = mode;
+        if mode
+            .interval_secs(state.temp_password_rotation_minutes)
+            .is_some()
+        {
+            state.temp_password_updated_at_epoch_secs = now_epoch_secs();
+        }
+        Ok(())
     }
 
     pub fn rotate_temp_password(&self) -> Zeroizing<String> {
         let mut state = self.state_lock();
         let mut next = generate_temp_password();
-        if next.as_str() == state.temp_password.as_str() {
+        while next.as_str().eq_ignore_ascii_case(state.temp_password.as_str()) {
             next = generate_temp_password();
         }
         state.temp_password = next.clone();
+        state.temp_password_updated_at_epoch_secs = now_epoch_secs();
         next
     }
 
@@ -144,6 +253,7 @@ impl Authority {
         let next = Zeroizing::new(trimmed.to_string());
         let mut state = self.state_lock();
         state.temp_password = next.clone();
+        state.temp_password_updated_at_epoch_secs = now_epoch_secs();
         Ok(next)
     }
 
@@ -618,6 +728,7 @@ impl Authority {
             return Ok(Outcome::reject("PasswordRequired"));
         };
         let verifier = state.settings.password.clone();
+        maybe_rotate_expired_locked(&mut state);
         let temp_password = state.temp_password.clone();
         if verifier.is_none() && temp_password.is_empty() {
             return Ok(Outcome::reject("PasswordRequired"));
@@ -632,8 +743,9 @@ impl Authority {
         state.verifying_passwords += 1;
         drop(state);
 
-        let verified = temp_password_matches(&temp_password, password)
-            || verifier.as_ref().is_some_and(|v| v.matches(password));
+        let perm_matched = verifier.as_ref().is_some_and(|v| v.matches(password));
+        let temp_matched = !perm_matched && temp_password_matches(&temp_password, password);
+        let verified = perm_matched || temp_matched;
         let now = Instant::now();
         let mut state = self.state_lock();
         state.verifying_passwords -= 1;
@@ -647,6 +759,20 @@ impl Authority {
         if !verified {
             state.failed_passwords.push_back(now);
             return Ok(Outcome::reject("PasswordRejected"));
+        }
+        if temp_matched && state.temp_password_rotation_mode == TempPasswordRotationMode::AfterUse {
+            // Re-check under the lock so concurrent connections cannot reuse the same
+            // one-time temporary password, then immediately rotate to expire it.
+            if !temp_password_matches(&state.temp_password, password) {
+                state.failed_passwords.push_back(now);
+                return Ok(Outcome::reject("PasswordRejected"));
+            }
+            let mut next = generate_temp_password();
+            while next.as_str().eq_ignore_ascii_case(state.temp_password.as_str()) {
+                next = generate_temp_password();
+            }
+            state.temp_password = next;
+            state.temp_password_updated_at_epoch_secs = now_epoch_secs();
         }
         // Cancel any pending approval for this device so the Host popup dismisses immediately
         // and ready() sees no conflicting pending entry.

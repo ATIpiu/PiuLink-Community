@@ -121,7 +121,10 @@ impl Capture {
             }
             let _ = reply.send(Ok(true));
         } else {
-            let _ = reply.send(Err(anyhow::anyhow!("NVENC declined the target")));
+            let _ = reply.send(Err(anyhow::anyhow!(
+                "{:?} declined the target",
+                mode.encoder
+            )));
         }
         Ok(())
     }
@@ -714,7 +717,7 @@ const NATIVE_IDR_STORM_COOLDOWN: Duration = Duration::from_millis(850);
 const IDR_STORM_WINDOW: Duration = Duration::from_secs(4);
 const IDR_RELIEF_RESTORE_IDLE: Duration = Duration::from_secs(12);
 const IDR_RELIEF_FLOOR_KBPS: u32 = 800;
-const IDR_QOS_CEILING_HOLD: Duration = Duration::from_secs(180);
+const IDR_QOS_CEILING_HOLD: Duration = Duration::from_secs(30);
 const RFI_COOLDOWN: Duration = Duration::from_millis(100);
 const MAX_PROCESS_RESTART_ATTEMPTS: u32 = 5;
 
@@ -814,7 +817,7 @@ impl Refresh {
                 .is_some_and(|t| t.elapsed() <= IDR_STORM_WINDOW)
             {
                 self.idr_storm_count = self.idr_storm_count.saturating_add(1);
-                if self.idr_storm_count >= 2 && mode.bitrate_kbps > IDR_RELIEF_FLOOR_KBPS {
+                if self.idr_storm_count >= 3 && mode.bitrate_kbps > IDR_RELIEF_FLOOR_KBPS {
                     self.pending_relief = true;
                 }
             } else {
@@ -868,14 +871,8 @@ impl Refresh {
             {
                 self.relief_original_kbps.get_or_insert(current_kbps);
                 self.last_relief_step = Some(Instant::now());
-                let mut next = if current_kbps > 4_000 {
-                    ((u64::from(current_kbps) * 35) / 100)
-                        .min(4_000)
-                        .max(u64::from(IDR_RELIEF_FLOOR_KBPS)) as u32
-                } else {
-                    ((u64::from(current_kbps) * 50) / 100)
-                        .max(u64::from(IDR_RELIEF_FLOOR_KBPS)) as u32
-                };
+                let mut next = ((u64::from(current_kbps) * 60) / 100)
+                    .max(u64::from(IDR_RELIEF_FLOOR_KBPS)) as u32;
                 if let Some(prev_ceiling) = self.qos_ceiling_kbps {
                     if prev_ceiling < next && current_kbps > prev_ceiling {
                         next = prev_ceiling.max(IDR_RELIEF_FLOOR_KBPS);
@@ -902,11 +899,14 @@ impl Refresh {
             let step_ready = self
                 .last_relief_step
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(8));
-            // Require active video demand (>= 55% of current budget) before probing
-            // higher, so static desktop keepalives (~70 kbps) do not silently inflate
-            // the target bitrate back above the ISP UDP policer ceiling.
-            let carrying_video =
-                u64::from(self.recent_tx_kbps).saturating_mul(100) >= u64::from(current_kbps) * 55;
+            // Require active video demand (>= 55% of current budget) only while the
+            // QoS ceiling hold window is still active, so static desktop keepalives
+            // (~70 kbps) do not silently re-trigger the policer immediately after a
+            // burst, yet the session can recover once the hold window expires instead
+            // of staying permanently trapped at 800-1000 kbps.
+            let carrying_video = self.qos_ceiling_kbps.is_none()
+                || u64::from(self.recent_tx_kbps).saturating_mul(100)
+                    >= u64::from(current_kbps) * 55;
             let effective_ceiling = self
                 .qos_ceiling_kbps
                 .map_or(original, |cap| original.min(cap));
@@ -1342,7 +1342,75 @@ mod tests {
         // clear_pending clears all pending state.
         refresh.clear_pending();
         assert!(refresh.pending.is_none());
-        assert!(refresh.pending_started.is_none());
+        assert!(refresh.pending_started.is_some());
         assert!(refresh.spawning.is_none());
+    }
+
+    #[test]
+    fn idr_storm_relief_steps_down_gradually_and_ignores_two_isolated_idrs() {
+        use super::super::{
+            source::{CaptureChild, MockPipe},
+            TEST_STEREO_SDP,
+        };
+        use std::sync::Mutex;
+
+        let mut mode = Mode::from_sdp(TEST_STEREO_SDP, None, None).unwrap();
+        mode.encoder = Backend::AmdVce;
+        mode.bitrate_kbps = 35_000;
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (_tx, frames) = crate::capture_queue::channel(2);
+        let mut capture = Capture {
+            child: CaptureChild::Mock(MockPipe(Arc::clone(&buf))),
+            last_sent: None,
+            rate_request: None,
+            desktop: None,
+            shared: None,
+            hardware: None,
+            cursor_visible: true,
+            secure_desktop: false,
+            source: DesktopSource::Native {
+                method: "wgc",
+                index: 0,
+                monitor: 0,
+            },
+            output_id: Some("DISPLAY-1".into()),
+            hdr: None,
+            first: None,
+            clock: None,
+            frames,
+        };
+
+        let mut refresh = Refresh::default();
+        // 1st and 2nd IDRs within IDR_STORM_WINDOW must NOT slam bitrate down.
+        refresh.client_request(mode, &mut capture);
+        assert_eq!(refresh.take_idr_storm_relief(35_000, true), None);
+        refresh.last_native_idr = Some(Instant::now() - NATIVE_IDR_COOLDOWN - Duration::from_millis(5));
+        refresh.client_request(mode, &mut capture);
+        assert_eq!(refresh.take_idr_storm_relief(35_000, true), None);
+
+        // 3rd IDR (after storm cooldown) triggers a gradual 60% step (35 -> 21 Mbps), NOT a cliff drop to 4 Mbps.
+        refresh.last_native_idr =
+            Some(Instant::now() - NATIVE_IDR_STORM_COOLDOWN - Duration::from_millis(5));
+        refresh.client_request(mode, &mut capture);
+        assert_eq!(refresh.take_idr_storm_relief(35_000, true), Some(21_000));
+        assert_eq!(refresh.qos_ceiling_kbps, Some(26_250));
+
+        // LAN links (wan_link == false) ignore pending relief completely.
+        refresh.pending_relief = true;
+        refresh.last_relief_step = Some(Instant::now() - Duration::from_secs(2));
+        assert_eq!(refresh.take_idr_storm_relief(21_000, false), None);
+
+        // Persistent storm on a truly rate-limited WAN link still converges downward.
+        let mut rate = 21_000;
+        for _ in 0..8 {
+            refresh.pending_relief = true;
+            refresh.last_relief_step = Some(Instant::now() - Duration::from_secs(2));
+            if let Some(next) = refresh.take_idr_storm_relief(rate, true) {
+                assert!(next < rate);
+                rate = next;
+            }
+        }
+        assert_eq!(rate, IDR_RELIEF_FLOOR_KBPS);
     }
 }

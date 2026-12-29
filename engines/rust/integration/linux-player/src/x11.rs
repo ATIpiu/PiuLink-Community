@@ -293,6 +293,32 @@ type FnXGetGeometry = unsafe extern "C" fn(
     *mut c_uint,
 ) -> c_int;
 
+#[repr(C)]
+struct XColor {
+    pixel: c_ulong,
+    red: u16,
+    green: u16,
+    blue: u16,
+    flags: c_char,
+    pad: c_char,
+}
+
+type FnXCreateBitmapFromData =
+    unsafe extern "C" fn(*mut c_void, c_ulong, *const c_char, c_uint, c_uint) -> c_ulong;
+type FnXCreatePixmapCursor = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_ulong,
+    *mut XColor,
+    *mut XColor,
+    c_uint,
+    c_uint,
+) -> c_ulong;
+type FnXDefineCursor = unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong) -> c_int;
+type FnXUndefineCursor = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type FnXFreeCursor = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type FnXFreePixmap = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct X11ProbeReport {
@@ -338,6 +364,12 @@ struct X11Api {
     x_get_window_property: FnXGetWindowProperty,
     x_translate_coordinates: FnXTranslateCoordinates,
     x_get_geometry: Option<FnXGetGeometry>,
+    x_create_bitmap_from_data: Option<FnXCreateBitmapFromData>,
+    x_create_pixmap_cursor: Option<FnXCreatePixmapCursor>,
+    x_define_cursor: Option<FnXDefineCursor>,
+    x_undefine_cursor: Option<FnXUndefineCursor>,
+    x_free_cursor: Option<FnXFreeCursor>,
+    x_free_pixmap: Option<FnXFreePixmap>,
 }
 
 impl X11Api {
@@ -379,6 +411,12 @@ impl X11Api {
                 x_get_window_property: lib.symbol("XGetWindowProperty")?,
                 x_translate_coordinates: lib.symbol("XTranslateCoordinates")?,
                 x_get_geometry: lib.symbol("XGetGeometry").ok(),
+                x_create_bitmap_from_data: lib.symbol("XCreateBitmapFromData").ok(),
+                x_create_pixmap_cursor: lib.symbol("XCreatePixmapCursor").ok(),
+                x_define_cursor: lib.symbol("XDefineCursor").ok(),
+                x_undefine_cursor: lib.symbol("XUndefineCursor").ok(),
+                x_free_cursor: lib.symbol("XFreeCursor").ok(),
+                x_free_pixmap: lib.symbol("XFreePixmap").ok(),
                 _lib: lib,
             })
         }
@@ -511,6 +549,8 @@ pub struct X11Window {
     view_only: bool,
     suppress_next_warp: bool,
     consumed_hotkey_keycodes: HashSet<u32>,
+    cursor_scale_percent: u16,
+    custom_cursor: c_ulong,
 }
 
 impl X11Window {
@@ -650,6 +690,8 @@ impl X11Window {
             view_only: false,
             suppress_next_warp: false,
             consumed_hotkey_keycodes: HashSet::new(),
+            cursor_scale_percent: 100,
+            custom_cursor: 0,
         };
         if fullscreen {
             win.set_fullscreen(true);
@@ -751,6 +793,132 @@ impl X11Window {
 
     pub fn is_pointer_grabbed(&self) -> bool {
         self.pointer_grabbed
+    }
+
+    pub fn set_cursor_scale_percent(&mut self, percent: u16) {
+        let clamped = percent.clamp(1, 200);
+        if self.cursor_scale_percent == clamped && (clamped == 100 || self.custom_cursor != 0) {
+            self.sync_scaled_cursor();
+            return;
+        }
+        self.cursor_scale_percent = clamped;
+        self.free_custom_cursor();
+        self.sync_scaled_cursor();
+    }
+
+    fn free_custom_cursor(&mut self) {
+        if self.custom_cursor != 0 {
+            if let Some(undef) = self.api.x_undefine_cursor {
+                unsafe {
+                    undef(self.display, self.window);
+                }
+            }
+            if let Some(free_cursor) = self.api.x_free_cursor {
+                unsafe {
+                    free_cursor(self.display, self.custom_cursor);
+                }
+            }
+            self.custom_cursor = 0;
+        }
+    }
+
+    fn sync_scaled_cursor(&mut self) {
+        let local_cursor_visible = !self.pointer_grabbed && !self.remote_cursor_locked;
+        if self.cursor_scale_percent == 100 || !local_cursor_visible {
+            if let Some(undef) = self.api.x_undefine_cursor {
+                unsafe {
+                    undef(self.display, self.window);
+                    (self.api.x_flush)(self.display);
+                }
+            }
+            return;
+        }
+        if self.custom_cursor == 0 {
+            self.custom_cursor = self.create_scaled_x11_cursor(self.cursor_scale_percent);
+        }
+        if self.custom_cursor != 0 {
+            if let Some(define) = self.api.x_define_cursor {
+                unsafe {
+                    define(self.display, self.window, self.custom_cursor);
+                    (self.api.x_flush)(self.display);
+                }
+            }
+        }
+    }
+
+    fn create_scaled_x11_cursor(&self, scale_percent: u16) -> c_ulong {
+        let (
+            Some(create_bitmap),
+            Some(create_pixmap_cursor),
+            Some(free_pixmap),
+        ) = (
+            self.api.x_create_bitmap_from_data,
+            self.api.x_create_pixmap_cursor,
+            self.api.x_free_pixmap,
+        )
+        else {
+            return 0;
+        };
+        let (width, height, source_bits, mask_bits) = build_scaled_cursor_bitmaps(scale_percent);
+        let source_pm = unsafe {
+            create_bitmap(
+                self.display,
+                self.window,
+                source_bits.as_ptr().cast::<c_char>(),
+                width as c_uint,
+                height as c_uint,
+            )
+        };
+        if source_pm == 0 {
+            return 0;
+        }
+        let mask_pm = unsafe {
+            create_bitmap(
+                self.display,
+                self.window,
+                mask_bits.as_ptr().cast::<c_char>(),
+                width as c_uint,
+                height as c_uint,
+            )
+        };
+        if mask_pm == 0 {
+            unsafe {
+                free_pixmap(self.display, source_pm);
+            }
+            return 0;
+        }
+        let mut fg = XColor {
+            pixel: 0,
+            red: u16::MAX,
+            green: u16::MAX,
+            blue: u16::MAX,
+            flags: 0,
+            pad: 0,
+        };
+        let mut bg = XColor {
+            pixel: 0,
+            red: 0,
+            green: 0,
+            blue: 0,
+            flags: 0,
+            pad: 0,
+        };
+        let cursor = unsafe {
+            create_pixmap_cursor(
+                self.display,
+                source_pm,
+                mask_pm,
+                &mut fg,
+                &mut bg,
+                0,
+                0,
+            )
+        };
+        unsafe {
+            free_pixmap(self.display, source_pm);
+            free_pixmap(self.display, mask_pm);
+        }
+        cursor
     }
 
     pub fn set_title(&self, title: &str) {
@@ -884,6 +1052,7 @@ impl X11Window {
                 self.ungrab_pointer();
             }
         }
+        self.sync_scaled_cursor();
     }
 
     fn grab_pointer(&mut self) -> bool {
@@ -906,6 +1075,7 @@ impl X11Window {
         };
         if rc == 0 {
             self.pointer_grabbed = true;
+            self.sync_scaled_cursor();
             self.warp_to_center();
             true
         } else {
@@ -922,6 +1092,7 @@ impl X11Window {
             (self.api.x_flush)(self.display);
         }
         self.pointer_grabbed = false;
+        self.sync_scaled_cursor();
     }
 
     fn grab_keyboard(&mut self) {
@@ -1486,6 +1657,7 @@ impl Drop for X11Window {
     fn drop(&mut self) {
         self.ungrab_keyboard();
         self.ungrab_pointer();
+        self.free_custom_cursor();
         unsafe {
             if !self.gc.is_null() {
                 (self.api.x_free_gc)(self.display, self.gc);
@@ -1502,6 +1674,100 @@ impl Drop for X11Window {
 
 pub fn should_grab_system_keys(capture_system_keys: bool, fullscreen: bool, has_focus: bool) -> bool {
     capture_system_keys && fullscreen && has_focus
+}
+
+/// Computes the scaled X11 cursor bitmap dimension in pixels (`1..=48`) for a `1..=200` percent scale.
+pub fn cursor_size_px_for_scale(scale_percent: u16) -> usize {
+    let clamped = scale_percent.clamp(1, 200) as f32;
+    ((24.0 * clamped / 100.0).round() as usize).max(1)
+}
+
+fn point_in_cursor_arrow(nx: f32, ny: f32) -> bool {
+    // Classic crisp top-left pointer arrow polygon normalized to [0, 1] x [0, 1].
+    const POLY: &[(f32, f32)] = &[
+        (0.0, 0.0),
+        (0.0, 0.85),
+        (0.22, 0.65),
+        (0.38, 0.96),
+        (0.50, 0.90),
+        (0.34, 0.59),
+        (0.62, 0.59),
+    ];
+    let mut inside = false;
+    let mut j = POLY.len() - 1;
+    for i in 0..POLY.len() {
+        let (xi, yi) = POLY[i];
+        let (xj, yj) = POLY[j];
+        let crosses = (yi > ny) != (yj > ny);
+        if crosses {
+            let x_intersect = (xj - xi) * (ny - yi) / (yj - yi) + xi;
+            if nx < x_intersect {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Builds LSB-first X11 bitmap data `(width, height, source_bits, mask_bits)` for a crisp scaled
+/// arrow cursor (down to a 1x1 px dot at 1%).
+pub fn build_scaled_cursor_bitmaps(scale_percent: u16) -> (usize, usize, Vec<u8>, Vec<u8>) {
+    let size = cursor_size_px_for_scale(scale_percent);
+    let stride = (size + 7) / 8;
+    let mut source = vec![0u8; stride * size];
+    let mut mask = vec![0u8; stride * size];
+
+    if size == 1 {
+        source[0] = 0x01;
+        mask[0] = 0x01;
+        return (1, 1, source, mask);
+    }
+
+    let mut interior = vec![false; size * size];
+    let denom = size as f32;
+    for y in 0..size {
+        for x in 0..size {
+            let nx = (x as f32 + 0.5) / denom;
+            let ny = (y as f32 + 0.5) / denom;
+            if point_in_cursor_arrow(nx, ny) {
+                interior[y * size + x] = true;
+            }
+        }
+    }
+    // Always keep the hotspot pixel visible so tiny scales (e.g. 2-4 px) remain legible.
+    interior[0] = true;
+
+    for y in 0..size {
+        for x in 0..size {
+            let is_fg = interior[y * size + x];
+            let mut is_mask = is_fg;
+            if !is_mask {
+                let y_min = y.saturating_sub(1);
+                let y_max = (y + 1).min(size - 1);
+                let x_min = x.saturating_sub(1);
+                let x_max = (x + 1).min(size - 1);
+                'outline: for ny in y_min..=y_max {
+                    for nx in x_min..=x_max {
+                        if interior[ny * size + nx] {
+                            is_mask = true;
+                            break 'outline;
+                        }
+                    }
+                }
+            }
+            let byte_idx = y * stride + (x / 8);
+            let bit = 1u8 << (x % 8);
+            if is_fg {
+                source[byte_idx] |= bit;
+            }
+            if is_mask {
+                mask[byte_idx] |= bit;
+            }
+        }
+    }
+
+    (size, size, source, mask)
 }
 
 /// Classifies an X11 `KeyPress`/`KeyRelease` event, tracking consumed local hotkey keycodes so
@@ -1684,5 +1950,26 @@ mod tests {
             percent_decode_uri_bytes("/tmp/a%20%FF"),
             b"/tmp/a \xFF"
         );
+    }
+
+    #[test]
+    fn scaled_cursor_bitmap_supports_1_to_200_percent() {
+        assert_eq!(cursor_size_px_for_scale(0), 1);
+        assert_eq!(cursor_size_px_for_scale(1), 1);
+        assert_eq!(cursor_size_px_for_scale(50), 12);
+        assert_eq!(cursor_size_px_for_scale(100), 24);
+        assert_eq!(cursor_size_px_for_scale(200), 48);
+
+        let (w1, h1, src1, mask1) = build_scaled_cursor_bitmaps(1);
+        assert_eq!((w1, h1), (1, 1));
+        assert_eq!(src1, vec![0x01]);
+        assert_eq!(mask1, vec![0x01]);
+
+        let (w200, h200, src200, mask200) = build_scaled_cursor_bitmaps(200);
+        assert_eq!((w200, h200), (48, 48));
+        assert_eq!(src200.len(), 6 * 48);
+        assert_eq!(mask200.len(), 6 * 48);
+        assert_ne!(src200[0] & 0x01, 0);
+        assert_ne!(mask200[0] & 0x01, 0);
     }
 }

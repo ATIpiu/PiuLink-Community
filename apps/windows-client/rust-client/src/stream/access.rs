@@ -48,6 +48,7 @@ pub(super) fn authorize(
     port: u16,
     invitation: Option<InviteAccess<'_>>,
     label: &str,
+    initial_password: Option<&str>,
     prompts: &PromptBridge<'_>,
     cancel: &AtomicBool,
     progress: &dyn Fn(&'static str),
@@ -98,11 +99,14 @@ pub(super) fn authorize(
         .transpose()?;
     let client = AuthClient::new(&credentials, pin)?;
     let key = key::DeviceKey::open_or_create()?;
+    let initial_pwd = initial_password
+        .map(str::trim)
+        .filter(|v| (1..=128).contains(&v.encode_utf16().count()));
     let mut reply = client.exchange(
         host,
         port,
         &key,
-        None,
+        initial_pwd,
         secret.as_deref().map(Vec::as_slice),
         false,
         cancel,
@@ -117,6 +121,16 @@ pub(super) fn authorize(
             | "ApprovalTimedOut"
             | "ApprovalInterrupted"
     ) {
+        let initial_wrong_passwords =
+            if initial_pwd.is_some() && reply.status == "PasswordRejected" {
+                1
+            } else {
+                0
+            };
+        // When the user explicitly supplied a password that was rejected, avoid
+        // popping up an unexpected owner-approval prompt on the host; let them
+        // retry the password cleanly instead.
+        let request_host_approval = initial_pwd.is_none();
         reply = wait_for_unified_authorization(
             &client,
             host,
@@ -127,6 +141,8 @@ pub(super) fn authorize(
             prompts,
             cancel,
             progress,
+            initial_wrong_passwords,
+            request_host_approval,
         )?;
     }
     if reply.status == "RouteDisabled" {
@@ -160,6 +176,8 @@ fn wait_for_unified_authorization(
     prompts: &PromptBridge<'_>,
     cancel: &AtomicBool,
     progress: &dyn Fn(&'static str),
+    initial_wrong_passwords: u8,
+    request_host_approval: bool,
 ) -> Result<Authorization, String> {
     enum UnifiedEvent {
         Approval(Result<Authorization, String>),
@@ -181,32 +199,34 @@ fn wait_for_unified_authorization(
     thread::scope(|scope| {
         let _guard = CancelGuard(&approval_cancel, &prompt_cancel);
 
-        // Background Host owner approval wait (no 70s hard timeout).
-        let approval_tx = event_tx.clone();
-        let approval_cancel_ref = &approval_cancel;
-        let prompt_cancel_ref = &prompt_cancel;
-        let approval_done_ref = &approval_done;
-        scope.spawn(move || {
-            let res = client.exchange(
-                host,
-                port,
-                key,
-                None,
-                secret,
-                true,
-                approval_cancel_ref,
-                &|_| {},
-            );
-            let is_decisive = matches!(
-                &res,
-                Ok(auth) if matches!(auth.status.as_str(), "Authorized" | "Declined" | "RouteDisabled")
-            );
-            let _ = approval_tx.send(UnifiedEvent::Approval(res));
-            if is_decisive {
-                approval_done_ref.store(true, Ordering::Release);
-                prompt_cancel_ref.store(true, Ordering::Release);
-            }
-        });
+        // Background Host owner approval wait (only when no password was explicitly entered).
+        if request_host_approval {
+            let approval_tx = event_tx.clone();
+            let approval_cancel_ref = &approval_cancel;
+            let prompt_cancel_ref = &prompt_cancel;
+            let approval_done_ref = &approval_done;
+            scope.spawn(move || {
+                let res = client.exchange(
+                    host,
+                    port,
+                    key,
+                    None,
+                    secret,
+                    true,
+                    approval_cancel_ref,
+                    &|_| {},
+                );
+                let is_decisive = matches!(
+                    &res,
+                    Ok(auth) if matches!(auth.status.as_str(), "Authorized" | "Declined" | "RouteDisabled")
+                );
+                let _ = approval_tx.send(UnifiedEvent::Approval(res));
+                if is_decisive {
+                    approval_done_ref.store(true, Ordering::Release);
+                    prompt_cancel_ref.store(true, Ordering::Release);
+                }
+            });
+        }
 
         let spawn_prompt = |status: String| {
             prompt_cancel.store(false, Ordering::Release);
@@ -232,10 +252,22 @@ fn wait_for_unified_authorization(
             });
         };
 
-        progress("正在等待主机确认…");
-        spawn_prompt("Waiting".to_owned());
+        progress(if request_host_approval {
+            "正在等待主机确认…"
+        } else {
+            "密码错误，请重新输入连接密码…"
+        });
+        let initial_status = if initial_wrong_passwords > 0 {
+            format!(
+                "PasswordRejected:{}",
+                MAX_PASSWORD_ATTEMPTS.saturating_sub(initial_wrong_passwords)
+            )
+        } else {
+            "Waiting".to_owned()
+        };
+        spawn_prompt(initial_status);
 
-        let mut wrong_passwords: u8 = 0;
+        let mut wrong_passwords: u8 = initial_wrong_passwords;
 
         loop {
             if cancel.load(Ordering::Acquire) {

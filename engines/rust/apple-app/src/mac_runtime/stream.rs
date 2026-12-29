@@ -842,6 +842,10 @@ impl MacRuntime {
             )
             .env("PIULINK_COLOR_RANGE", &stream.color_range)
             .env("PIULINK_DISPLAY_SCALE", stream.display_scale_percent.to_string())
+            .env(
+                "PIULINK_CURSOR_SCALE_PERCENT",
+                stream.cursor_scale_percent.clamp(1, 200).to_string(),
+            )
             .env("PIULINK_CONTENT_ADAPTIVE", if stream.content_adaptive { "1" } else { "0" })
             .env("PIULINK_GATHER_WINDOWS", if stream.gather_windows { "1" } else { "0" })
             .env("PIULINK_HOST_MIC", &stream.host_microphone)

@@ -457,18 +457,19 @@ pub(super) fn AiAssistDrawer(mut state: Signal<MatteUiState>) -> Element {
                                             r#type: "button",
                                             class: "p-ai-mini-btn",
                                             onclick: move |_| {
-                                                let tx = {
+                                                let (tx, gen) = {
                                                     let mut st = state.write();
                                                     st.ai_drawer_open = false;
                                                     st.set_settings_scope(SettingsScope::Client);
                                                     st.set_settings_tab(SettingsTab::Diagnostics);
+                                                    st.logs_generation = st.logs_generation.wrapping_add(1);
                                                     st.logs_loading = true;
                                                     st.navigate_to_modal(ModalKind::Settings);
-                                                    st.tx.clone()
+                                                    (st.tx.clone(), st.logs_generation)
                                                 };
                                                 super::settings_host::spawn_refresh_host_all(state);
                                                 std::thread::spawn(move || {
-                                                    let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                                    let _ = tx.send(UiEvent::LogsLoaded(gen, settings::load_logs()));
                                                 });
                                             },
                                             "前往设备自查 / 生成诊断回执"

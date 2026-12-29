@@ -364,19 +364,20 @@ pub(super) fn App() -> Element {
                                     "aria-label": "设备自查",
                                     title: "设备自查",
                                     onclick: move |_| {
-                                        let tx = {
+                                        let (tx, gen) = {
                                             let mut st = state.write();
                                             st.menu_open = false;
                                             st.settings_menu_open = false;
                                             st.set_settings_scope(SettingsScope::Client);
                                             st.set_settings_tab(SettingsTab::Diagnostics);
+                                            st.logs_generation = st.logs_generation.wrapping_add(1);
                                             st.logs_loading = true;
                                             st.navigate_to_modal(ModalKind::Settings);
-                                            st.tx.clone()
+                                            (st.tx.clone(), st.logs_generation)
                                         };
                                         spawn_refresh_host_all(state);
                                         std::thread::spawn(move || {
-                                            let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                            let _ = tx.send(UiEvent::LogsLoaded(gen, settings::load_logs()));
                                         });
                                     },
                                     span { class: "v6-check-dot" }

@@ -38,6 +38,10 @@ fn default_color_range() -> String {
     "auto".to_string()
 }
 
+fn default_cursor_scale_percent() -> u16 {
+    100
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerLaunchConfig {
@@ -85,6 +89,8 @@ pub struct PlayerLaunchConfig {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_map: Option<String>,
+    #[serde(default = "default_cursor_scale_percent")]
+    pub cursor_scale_percent: u16,
 }
 
 impl Drop for PlayerLaunchConfig {
@@ -343,6 +349,8 @@ impl PlayerManager {
         {
             cmd.arg("--key-map").arg(spec);
         }
+        cmd.arg("--cursor-scale")
+            .arg(config.cursor_scale_percent.clamp(1, 200).to_string());
 
         let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let telemetry_slot: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));

@@ -730,12 +730,13 @@ impl<'a> Invite<'a> {
         let total = addresses.len();
         let (tx, rx) = mpsc::channel();
         let expected_host_id = self.host_id;
+        let cancel_flag = std::sync::Arc::new(AtomicBool::new(cancelled.load(Ordering::Acquire)));
         for hint in addresses {
             let tx = tx.clone();
             let agent = agent.clone();
-            let is_cancelled = cancelled.load(Ordering::Acquire);
+            let cancel_flag = std::sync::Arc::clone(&cancel_flag);
             thread::spawn(move || {
-                if is_cancelled {
+                if cancel_flag.load(Ordering::Acquire) {
                     let _ = tx.send(None);
                     return;
                 }
@@ -753,15 +754,24 @@ impl<'a> Invite<'a> {
         drop(tx);
         let mut remaining = total;
         while remaining > 0 {
-            check_cancelled(cancelled)?;
+            if let Err(err) = check_cancelled(cancelled) {
+                cancel_flag.store(true, Ordering::Release);
+                return Err(err);
+            }
             match rx.recv_timeout(Duration::from_millis(40)) {
-                Ok(Some(endpoint)) => return Ok(Some(endpoint)),
+                Ok(Some(endpoint)) => {
+                    cancel_flag.store(true, Ordering::Release);
+                    return Ok(Some(endpoint));
+                }
                 Ok(None) => remaining -= 1,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        check_cancelled(cancelled)?;
+        if let Err(err) = check_cancelled(cancelled) {
+            cancel_flag.store(true, Ordering::Release);
+            return Err(err);
+        }
         Ok(None)
     }
 }

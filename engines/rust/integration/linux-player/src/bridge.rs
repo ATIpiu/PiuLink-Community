@@ -6,8 +6,14 @@ use piulink_client_engine::{
     receive::{BUFFER_TYPE_PICDATA, BUFFER_TYPE_PPS, BUFFER_TYPE_SPS, BUFFER_TYPE_VPS},
 };
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
+
+const FRAME_TYPE_IDR: i32 = 1;
+const MAX_QUEUED_FRAMES: usize = 2;
+
+pub type FrameQueue = Arc<Mutex<VecDeque<DecodedFrame>>>;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,7 +34,7 @@ pub struct SessionStats {
 
 pub struct LinuxPlatformBridge {
     headless: bool,
-    frame_tx: Option<mpsc::SyncSender<DecodedFrame>>,
+    frame_queue: Option<FrameQueue>,
     video_format: AtomicI32,
     width: AtomicU32,
     height: AtomicU32,
@@ -51,10 +57,10 @@ pub struct LinuxPlatformBridge {
 }
 
 impl LinuxPlatformBridge {
-    pub fn new(headless: bool, frame_tx: Option<mpsc::SyncSender<DecodedFrame>>) -> Self {
+    pub fn new(headless: bool, frame_queue: Option<FrameQueue>) -> Self {
         Self {
             headless,
-            frame_tx,
+            frame_queue,
             video_format: AtomicI32::new(0x0001),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
@@ -178,7 +184,7 @@ struct LinuxVideoSink {
     decoder: FfmpegDecoder,
     convert_to_bgrx: bool,
     hdr_active: Arc<AtomicBool>,
-    frame_tx: Option<mpsc::SyncSender<DecodedFrame>>,
+    frame_queue: Option<FrameQueue>,
     units_submitted: Arc<AtomicU64>,
     frames_decoded: Arc<AtomicU64>,
     idr_backoff: IdrBackoff,
@@ -190,7 +196,7 @@ impl VideoSink for LinuxVideoSink {
         data: &[u8],
         unit_type: i32,
         _frame_number: i32,
-        _frame_type: i32,
+        frame_type: i32,
         _host_latency_100us: u16,
         _receive_time_ms: i64,
         _enqueue_time_ms: i64,
@@ -210,17 +216,26 @@ impl VideoSink for LinuxVideoSink {
                         }
                         for frame in frames {
                             self.frames_decoded.fetch_add(1, Ordering::Release);
-                            if let Some(tx) = &self.frame_tx {
-                                // Drop stale frames if display is temporarily behind
-                                let _ = tx.try_send(frame);
+                            if let Some(queue) = &self.frame_queue {
+                                if let Ok(mut q) = queue.lock() {
+                                    // Drop oldest stale frame when full so low-latency presentation
+                                    // always sees the newest decoded frame.
+                                    while q.len() >= MAX_QUEUED_FRAMES {
+                                        q.pop_front();
+                                    }
+                                    q.push_back(frame);
+                                }
                             }
                         }
                         0
                     }
                     Err(err) => {
                         self.decoder.flush();
-                        if self.idr_backoff.should_request(std::time::Instant::now()) {
-                            eprintln!("piulink-linux-player: decode error {err}, requesting IDR");
+                        let is_idr = frame_type == FRAME_TYPE_IDR;
+                        if is_idr || self.idr_backoff.should_request(std::time::Instant::now()) {
+                            eprintln!(
+                                "piulink-linux-player: decode error {err} (idr={is_idr}), requesting IDR"
+                            );
                             -1
                         } else {
                             0
@@ -321,7 +336,7 @@ impl ClientPlatformBridge for LinuxPlatformBridge {
                     decoder,
                     convert_to_bgrx: !self.headless,
                     hdr_active: Arc::clone(&self.hdr_active),
-                    frame_tx: self.frame_tx.clone(),
+                    frame_queue: self.frame_queue.clone(),
                     units_submitted: Arc::clone(&self.video_units_submitted),
                     frames_decoded: Arc::clone(&self.frames_decoded),
                     idr_backoff: IdrBackoff::new(),

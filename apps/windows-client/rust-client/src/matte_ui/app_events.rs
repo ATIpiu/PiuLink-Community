@@ -394,9 +394,17 @@ pub(super) fn handle_ui_event(
                                     }
                                 } else if pending.prompt.kind == "authorize" {
                                     let host_key = pending.prompt.host.clone();
+                                    let active_target = s
+                                        .active_stream_dest
+                                        .as_ref()
+                                        .map(|d| d.target.clone());
                                     if let Ok(store) = crate::devices::password_store::PasswordStore::local() {
                                         store.remove(&host_key);
+                                        if let Some(target) = active_target.as_deref() {
+                                            store.remove(target);
+                                        }
                                     }
+                                    s.pending_remember_password = None;
                                     s.clear_hero_connect_state();
                                 }
                                 s.pending_prompt = Some(pending);
@@ -1130,14 +1138,26 @@ pub(super) fn handle_ui_event(
                             }
                             Err(err) => announce(state, err),
                         },
-                        UiEvent::LogsLoaded(res) => {
+                        UiEvent::LogsLoaded(gen, res) => {
                             let mut s = state.write();
+                            if gen != s.logs_generation {
+                                return;
+                            }
                             s.logs_loading = false;
-                            s.logs_text = match res {
-                                Ok(txt) if txt.trim().is_empty() => "暂无客户端日志。".to_string(),
-                                Ok(txt) => txt,
-                                Err(err) => err,
-                            };
+                            match res {
+                                Ok(txt) if txt.trim().is_empty() => {
+                                    s.logs_has_real_content = false;
+                                    s.logs_text = "暂无客户端日志。".to_string();
+                                }
+                                Ok(txt) => {
+                                    s.logs_has_real_content = true;
+                                    s.logs_text = txt;
+                                }
+                                Err(err) => {
+                                    s.logs_has_real_content = false;
+                                    s.logs_text = err;
+                                }
+                            }
                         }
                         UiEvent::QosProbeFinished(result) => {
                             let mut s = state.write();

@@ -696,6 +696,41 @@ pub(super) fn render_script_wiring() -> String {
         finally {{ btnTempPwRotate.disabled = false; }}
       }});
     }}
+    const selTempPwRot = document.getElementById('lh-temp-pw-rotation');
+    const inpTempPwRotMins = document.getElementById('lh-temp-pw-rotation-mins');
+    const btnTempPwRotSave = document.getElementById('btn-lh-temp-pw-rotation-save');
+    if (selTempPwRot) {{
+      selTempPwRot.addEventListener('change', async () => {{
+        const isZh = CURRENT_LANG.startsWith('zh');
+        const mode = selTempPwRot.value;
+        const showCustom = mode === 'customMinutes';
+        if (inpTempPwRotMins) inpTempPwRotMins.style.display = showCustom ? '' : 'none';
+        if (btnTempPwRotSave) btnTempPwRotSave.style.display = showCustom ? '' : 'none';
+        try {{
+          const payload = showCustom
+            ? {{ mode, minutes: Math.max(1, Math.min(1440, parseInt((inpTempPwRotMins && inpTempPwRotMins.value) || '30', 10) || 30)) }}
+            : {{ mode }};
+          await api('local-host/set-temp-password-rotation', payload);
+          toast(isZh ? '已更新临时密码切换策略' : 'Temporary password rotation policy updated');
+          await refreshLocalHost();
+        }} catch (e) {{ toast(e.message, true); }}
+      }});
+    }}
+    if (btnTempPwRotSave) {{
+      btnTempPwRotSave.addEventListener('click', async () => {{
+        const isZh = CURRENT_LANG.startsWith('zh');
+        const mins = parseInt((inpTempPwRotMins && inpTempPwRotMins.value) || '', 10);
+        if (!Number.isFinite(mins) || mins < 1 || mins > 1440) {{
+          toast(isZh ? '请输入 1 到 1440 之间的分钟数' : 'Minutes must be 1-1440', true);
+          return;
+        }}
+        try {{
+          await api('local-host/set-temp-password-rotation', {{ mode: 'customMinutes', minutes: mins }});
+          toast(isZh ? '已保存临时密码切换间隔' : 'Rotation interval saved');
+          await refreshLocalHost();
+        }} catch (e) {{ toast(e.message, true); }}
+      }});
+    }}
     document.getElementById('btn-lh-invite-enable').addEventListener('click', async () => {{
       try {{ await api('local-host/invite', {{ action: 'enable' }}); toast('Invite enabled'); await refreshLocalHost(); }} catch (e) {{ toast(e.message, true); }}
     }});
@@ -889,6 +924,14 @@ pub(super) fn render_script_wiring() -> String {
     }}
     if (prefWEl) prefWEl.addEventListener('input', () => syncResPreset('fixed'));
     if (prefHEl) prefHEl.addEventListener('input', () => syncResPreset('fixed'));
+    const prefCursorScaleEl = document.getElementById('pref-cursor-scale');
+    const prefCursorScaleValEl = document.getElementById('pref-cursor-scale-val');
+    if (prefCursorScaleEl) {{
+      prefCursorScaleEl.addEventListener('input', () => {{
+        const val = Math.min(200, Math.max(1, Math.round(Number(prefCursorScaleEl.value) || 100)));
+        if (prefCursorScaleValEl) prefCursorScaleValEl.textContent = `${{val}}%`;
+      }});
+    }}
     document.getElementById('btn-prefs-save').addEventListener('click', async () => {{
       const isZh = CURRENT_LANG.startsWith('zh');
       const isMatchClient = resPresetEl && resPresetEl.value === 'match_client';
@@ -910,6 +953,9 @@ pub(super) fn render_script_wiring() -> String {
       }}
       const resolutionMode = resPresetEl && resPresetEl.value === 'match_client' ? 'match_client' : 'fixed';
       try {{
+        const cursorScalePercent = prefCursorScaleEl
+          ? Math.min(200, Math.max(1, Math.round(Number(prefCursorScaleEl.value) || 100)))
+          : 100;
         const payload = {{
           resolutionMode: isMatchClient ? 'match_client' : 'fixed',
           fps,
@@ -917,7 +963,8 @@ pub(super) fn render_script_wiring() -> String {
           codec: document.getElementById('pref-codec').value,
           audioConfig: document.getElementById('pref-audio').value,
           framePacing: document.getElementById('pref-pacing').value,
-          hdrEnabled: document.getElementById('pref-hdr').checked
+          hdrEnabled: document.getElementById('pref-hdr').checked,
+          cursorScalePercent
         }};
         if (!isMatchClient) {{
           payload.width = w;

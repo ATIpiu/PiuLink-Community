@@ -171,6 +171,7 @@ mod unix_impl {
     struct ClipboardTask {
         text: CString,
         len: c_int,
+        expired: std::sync::Arc<std::sync::atomic::AtomicBool>,
         tx: Mutex<Option<std::sync::mpsc::Sender<Result<()>>>>,
     }
 
@@ -192,6 +193,9 @@ mod unix_impl {
             return 0;
         }
         let task = &*(data as *const ClipboardTask);
+        if task.expired.load(Ordering::Acquire) {
+            return 0;
+        }
         let atom_fn = GDK_ATOM_INTERN_FN.load(Ordering::Acquire);
         let get_fn = GTK_CLIPBOARD_GET_FN.load(Ordering::Acquire);
         let set_fn = GTK_CLIPBOARD_SET_TEXT_FN.load(Ordering::Acquire);
@@ -232,19 +236,17 @@ mod unix_impl {
         if idle_raw == 0 {
             bail!("GTK3 main loop is not active");
         }
-        if text.len() > crate::clipboard::MAX_CLIPBOARD_BYTES {
-            bail!(
-                "clipboard text exceeds {} byte limit",
-                crate::clipboard::MAX_CLIPBOARD_BYTES
-            );
-        }
-        let c_text = CString::new(text)?;
+        let safe_text =
+            crate::clipboard::truncate_utf8_str(text, crate::clipboard::MAX_CLIPBOARD_BYTES);
+        let c_text = CString::new(safe_text)?;
         let len = c_int::try_from(c_text.as_bytes().len())
             .map_err(|_| anyhow::anyhow!("clipboard text length overflow"))?;
         let (tx, rx) = std::sync::mpsc::channel();
+        let expired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let boxed = Box::into_raw(Box::new(ClipboardTask {
             text: c_text,
             len,
+            expired: std::sync::Arc::clone(&expired),
             tx: Mutex::new(Some(tx)),
         }));
         unsafe {
@@ -260,8 +262,13 @@ mod unix_impl {
                 bail!("g_idle_add_full failed to schedule clipboard task");
             }
         }
-        rx.recv_timeout(std::time::Duration::from_secs(3))
-            .map_err(|_| anyhow::anyhow!("timed out writing GTK3 clipboard"))?
+        match rx.recv_timeout(std::time::Duration::from_secs(3)) {
+            Ok(res) => res,
+            Err(_) => {
+                expired.store(true, Ordering::Release);
+                Err(anyhow::anyhow!("timed out writing GTK3 clipboard"))
+            }
+        }
     }
 
     struct PolicyGuardData {

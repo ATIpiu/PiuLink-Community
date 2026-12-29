@@ -457,6 +457,20 @@ PerformanceOverlayView performanceOverlayView;
     private final TvStreamKeys tvKeys = new TvStreamKeys();
     AlertDialog tvReconnectDialog;
     private final java.util.Set<Integer> activeGamepadDeviceIds = new java.util.HashSet<>();
+    private final InputManager.InputDeviceListener gamepadDeviceCleanupListener =
+            new InputManager.InputDeviceListener() {
+                @Override
+                public void onInputDeviceAdded(int deviceId) {}
+
+                @Override
+                public void onInputDeviceRemoved(int deviceId) {
+                    activeGamepadDeviceIds.remove(deviceId);
+                    neutralizedGamepadDeviceIds.remove(deviceId);
+                }
+
+                @Override
+                public void onInputDeviceChanged(int deviceId) {}
+            };
     private final java.util.Set<Integer> neutralizedGamepadDeviceIds = new java.util.HashSet<>();
     String activeShortcutRailAction;
     int activeShortcutRailKeyCode = KeyEvent.KEYCODE_UNKNOWN;
@@ -1090,6 +1104,7 @@ PerformanceOverlayView performanceOverlayView;
 
         InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
         inputManager.registerInputDeviceListener(keyboardTranslator, null);
+        inputManager.registerInputDeviceListener(gamepadDeviceCleanupListener, null);
 
         String sessionId = resolveMicrophoneSessionId();
         if (serverCert != null) {
@@ -1907,6 +1922,7 @@ PerformanceOverlayView performanceOverlayView;
         if (keyboardTranslator != null) {
             InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
             inputManager.unregisterInputDeviceListener(keyboardTranslator);
+            inputManager.unregisterInputDeviceListener(gamepadDeviceCleanupListener);
         }
 
         if (lowLatencyWifiLock != null) {
@@ -7657,10 +7673,11 @@ private String hudModeKey(int mode) {
 
     private void applyCursorSize(int percent) {
         if (touchCursor == null) return;
+        int clamped = Math.max(1, Math.min(200, percent));
         touchCursor.setPivotX(0);
         touchCursor.setPivotY(0);
-        touchCursor.setScaleX(percent / 100f);
-        touchCursor.setScaleY(percent / 100f);
+        touchCursor.setScaleX(clamped / 100f);
+        touchCursor.setScaleY(clamped / 100f);
     }
 
     private void showTouchpadSpeedDialog() {

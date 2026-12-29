@@ -799,6 +799,22 @@ impl HostRuntimeState {
                     Err(err) => WireReply::err(err.to_string()),
                 }
             }
+            "setTempPasswordRotation" => {
+                let Some(mode_raw) = req.temp_password_rotation_mode.as_deref() else {
+                    return WireReply::err("缺少临时密码切换策略参数。");
+                };
+                let Some(mode) = crate::access_authority::TempPasswordRotationMode::parse(mode_raw)
+                else {
+                    return WireReply::err("无效的临时密码切换策略。");
+                };
+                match self
+                    .lock_authority()
+                    .set_temp_password_rotation(mode, req.temp_password_rotation_minutes)
+                {
+                    Ok(()) => WireReply::ok(self.snapshot_state(false, false, None, false)),
+                    Err(err) => WireReply::err(err.to_string()),
+                }
+            }
             "revealPassword" => {
                 if !self.lock_authority().has_password() {
                     return WireReply::err("No host password is configured.");

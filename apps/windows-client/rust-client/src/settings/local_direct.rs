@@ -99,6 +99,20 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
             }
             Ok(build_state())
         }
+        Command::SetTempPasswordRotation { mode, minutes } => {
+            let parsed = piulink_host_core::access_authority::TempPasswordRotationMode::parse(mode)
+                .ok_or_else(|| "无效的临时密码切换策略。".to_string())?;
+            let auth_arc = shared_authority()?;
+            {
+                let mut auth = auth_arc
+                    .lock()
+                    .map_err(|_| "本机邀请状态锁已损坏。".to_string())?;
+                auth.reload_from_disk();
+                auth.set_temp_password_rotation(parsed, *minutes)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(build_state())
+        }
         Command::Disable => {
             disable_invite_link()?;
             Ok(build_state())
@@ -215,7 +229,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                             "/C",
                             "start",
                             "",
-                            "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases",
+                            piulink_host_core::official_links::VIRTUAL_DISPLAY_DRIVER_RELEASES,
                         ])
                         .spawn()
                         .map_err(|e| format!("打开 MttVDD 下载页失败：{e}"))?;
@@ -223,7 +237,12 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                 "openMicDriverPage" | "openSpeakerDriverPage" => {
                     let _ = std::process::Command::new("cmd")
                         .creation_flags(CREATE_NO_WINDOW)
-                        .args(["/C", "start", "", "https://vb-audio.com/Cable/"])
+                        .args([
+                            "/C",
+                            "start",
+                            "",
+                            piulink_host_core::official_links::VB_CABLE_DOWNLOAD,
+                        ])
                         .spawn()
                         .map_err(|e| format!("打开 VB-Cable 虚拟音频驱动下载页失败：{e}"))?;
                 }
@@ -234,7 +253,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                             "/C",
                             "start",
                             "",
-                            "https://github.com/nefarius/ViGEmBus/releases",
+                            piulink_host_core::official_links::VIGEMBUS_RELEASES,
                         ])
                         .spawn()
                         .map_err(|e| format!("打开 ViGEmBus 驱动下载页失败：{e}"))?;
@@ -539,9 +558,14 @@ fn build_state() -> State {
     if let Ok(arc) = shared_authority() {
         if let Ok(mut guard) = arc.lock() {
             guard.reload_from_disk();
+            let _ = guard.maybe_rotate_expired_temp_password();
             state.has_password = guard.has_password();
             state.remote_code = guard.remote_code();
             state.temp_password = guard.temp_password();
+            state.temp_password_rotation_mode =
+                guard.temp_password_rotation_mode().as_str().to_string();
+            state.temp_password_rotation_minutes = guard.temp_password_rotation_minutes();
+            state.temp_password_updated_at_epoch_secs = guard.temp_password_updated_at_epoch_secs();
             state.rendezvous_servers = guard.rendezvous_servers();
         } else {
             state.rendezvous_servers =

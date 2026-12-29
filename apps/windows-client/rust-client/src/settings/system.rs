@@ -259,6 +259,39 @@ pub(crate) fn save_matte_theme(theme: MatteTheme) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn load_cursor_scale_percent() -> u16 {
+    let key = Key::open(HKEY_CURRENT_USER, APPEARANCE, 0);
+    key.as_ref()
+        .and_then(|key| key.string("CursorScalePercent"))
+        .and_then(|raw| raw.trim().parse::<u16>().ok())
+        .map(|v| v.clamp(1, 200))
+        .unwrap_or(100)
+}
+
+pub(crate) fn save_cursor_scale_percent(percent: u16) -> Result<(), String> {
+    let clamped = percent.clamp(1, 200);
+    let mut key = null_mut();
+    let result = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            wide(APPEARANCE).as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut key,
+            null_mut(),
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(format!("无法打开本机指针设置（{result}）。"));
+    }
+    let key = Key(key);
+    key.set("CursorScalePercent", &clamped.to_string())?;
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Layout {
     Grouped,

@@ -72,14 +72,19 @@ export struct InStreamTransferDialog {
   private sessionId: string = StringUtil.generateUUID();
   private clipboardSeq: number = 1;
   private uploadCancelled: boolean = false;
+  private isAlive: boolean = true;
+  private browseGeneration: number = 0;
 
   aboutToAppear(): void {
+    this.isAlive = true;
     this.loadRoots().catch(() => {});
   }
 
   aboutToDisappear(): void {
+    this.isAlive = false;
+    this.browseGeneration++;
+    this.uploadCancelled = true;
     if (this.activeUploadTaskId > 0) {
-      this.uploadCancelled = true;
       HostCompanionService.cancelTransferUpload(this.activeUploadTaskId);
       this.activeUploadTaskId = 0;
     }
@@ -119,6 +124,7 @@ export struct InStreamTransferDialog {
 
   private async openDirectory(remotePath: string): Promise<void> {
     if (!this.host || !remotePath) return;
+    const gen = ++this.browseGeneration;
     this.isLoading = true;
     this.statusMessage = '';
     try {
@@ -128,12 +134,17 @@ export struct InStreamTransferDialog {
         remotePath,
         this.serverCert
       );
+      if (!this.isAlive || gen !== this.browseGeneration) {
+        return;
+      }
       if (!res) {
         this.statusMessage = '读取目录失败';
+        ToastQueue.show({ message: this.statusMessage, duration: 2200 });
         return;
       }
       if (res.error) {
         this.statusMessage = `无法打开目录: ${res.error}`;
+        ToastQueue.show({ message: this.statusMessage, duration: 2400 });
         return;
       }
       this.currentPath = res.path;
@@ -143,9 +154,15 @@ export struct InStreamTransferDialog {
         this.statusMessage = '当前文件夹为空';
       }
     } catch (err) {
+      if (!this.isAlive || gen !== this.browseGeneration) {
+        return;
+      }
       this.statusMessage = `读取目录异常: ${(err as Error).message}`;
+      ToastQueue.show({ message: this.statusMessage, duration: 2400 });
     } finally {
-      this.isLoading = false;
+      if (gen === this.browseGeneration) {
+        this.isLoading = false;
+      }
     }
   }
 
@@ -241,7 +258,7 @@ export struct InStreamTransferDialog {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const docPicker = new picker.DocumentViewPicker(ctx);
       const uris: string[] = await docPicker.select({ maxSelectNumber: 5 });
-      if (!uris || uris.length === 0) return;
+      if (!this.isAlive || !uris || uris.length === 0) return;
 
       this.isUploadingFiles = true;
       this.uploadCancelled = false;

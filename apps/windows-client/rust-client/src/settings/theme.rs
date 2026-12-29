@@ -131,7 +131,12 @@ pub(crate) fn save_matte_reduced_motion(value: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod matte_theme_default_tests {
-    use super::{parse_matte_theme_or_default, MatteTheme};
+    use super::system::resolve_matte_theme;
+    use super::MatteTheme;
+
+    fn parse_matte_theme_or_default(raw: Option<&str>) -> MatteTheme {
+        resolve_matte_theme(raw, None)
+    }
 
     #[test]
     fn default_matte_theme_is_dark_and_light_remains_selectable() {

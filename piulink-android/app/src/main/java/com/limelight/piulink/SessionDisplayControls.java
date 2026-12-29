@@ -66,11 +66,14 @@ public final class SessionDisplayControls {
     private final Runnable resume = this::resumePolling;
     private final Runnable retryInventory = this::retryTargetsIfNeeded;
     private static final int MAX_INVENTORY_AUTO_RETRIES = 3;
+    private static final String TAG_LOCAL_ACTION = "piulink_local_action";
     private boolean requesting;
     private int requestNumber;
     private String renderedState;
     private int inventoryGeneration;
+    private boolean inventoryLoading;
     private boolean inventoryLoadFailed;
+    private boolean inventoryRetryPending;
     private int inventoryRetryCount;
     private DisplayInventoryClient.Inventory inventory;
     private JSONArray liveOutputs;
@@ -262,8 +265,13 @@ public final class SessionDisplayControls {
     }
 
     private void runTarget(Runnable select) {
-        if (!visible() || requesting || (picker != null && picker.isShowing())) return;
+        if (!visible() || requesting || inventoryLoadFailed || (picker != null && picker.isShowing())) return;
         select.run();
+    }
+
+    private void runLocalAction(Runnable action) {
+        if (!visible() || requesting || (picker != null && picker.isShowing())) return;
+        action.run();
     }
 
     void trackConfirmation(AlertDialog confirmation) {
@@ -328,20 +336,36 @@ public final class SessionDisplayControls {
     void refresh() {
         if (!visible() || requesting) return;
         inventoryLoadFailed = false;
+        inventoryRetryPending = false;
         inventoryRetryCount = 0;
         panel.removeCallbacks(retryInventory);
         request("list", null, -1, activity.getString(R.string.monitor_loading));
-        loadTargets();
+        loadTargets(false);
     }
 
     private void retryTargetsIfNeeded() {
-        if (!visible() || requesting || !inventoryLoadFailed) return;
-        loadTargets();
+        if (!visible() || !inventoryLoadFailed) return;
+        if (requesting) {
+            inventoryRetryPending = true;
+            return;
+        }
+        if (inventoryLoading || inventoryRetryCount >= MAX_INVENTORY_AUTO_RETRIES) return;
+        inventoryRetryPending = false;
+        loadTargets(true);
     }
 
     private void loadTargets() {
+        loadTargets(false);
+    }
+
+    private void loadTargets(boolean isAutoRetry) {
         if (host == null || !visible()) return;
         panel.removeCallbacks(retryInventory);
+        inventoryRetryPending = false;
+        if (isAutoRetry) {
+            inventoryRetryCount++;
+        }
+        inventoryLoading = true;
         int generation = ++inventoryGeneration;
         requests.execute(() -> {
             DisplayInventoryClient.Inventory inventory = null;
@@ -358,8 +382,10 @@ public final class SessionDisplayControls {
             final String loadError = errorMessage;
             activity.runOnUiThread(() -> {
                 if (isOpen() && generation == inventoryGeneration) {
+                    inventoryLoading = false;
                     if (result != null) {
                         inventoryLoadFailed = false;
+                        inventoryRetryPending = false;
                         inventoryRetryCount = 0;
                         renderTargets(result, false);
                     } else {
@@ -371,8 +397,7 @@ public final class SessionDisplayControls {
                         }
                         renderTargets(this.inventory, true);
                         if (visible() && inventoryRetryCount < MAX_INVENTORY_AUTO_RETRIES) {
-                            inventoryRetryCount++;
-                            panel.postDelayed(retryInventory, REFRESH_INTERVAL_MS * inventoryRetryCount);
+                            panel.postDelayed(retryInventory, REFRESH_INTERVAL_MS * (inventoryRetryCount + 1));
                         }
                     }
                 }
@@ -824,10 +849,11 @@ public final class SessionDisplayControls {
             chevron.setTint(0x80B8CBD9);
             cover.setCompoundDrawablesRelativeWithIntrinsicBounds(startIcon, null, chevron, null);
             cover.setCompoundDrawablePadding(dp(10));
+            cover.setTag(TAG_LOCAL_ACTION);
             cover.setClickable(true);
             cover.setFocusable(true);
             cover.setFocusableInTouchMode(false);
-            cover.setOnClickListener(v -> runTarget(desktopCoverAction));
+            cover.setOnClickListener(v -> runLocalAction(desktopCoverAction));
             secondaryCard.addView(cover, new LinearLayout.LayoutParams(-1, -2));
         }
     }
@@ -1051,9 +1077,16 @@ public final class SessionDisplayControls {
     private void disablePictureActions(ViewGroup group) {
         for (int i = 0; i < group.getChildCount(); i++) {
             View child = group.getChildAt(i);
-            if (child instanceof Button) child.setEnabled(false);
-            else if (child instanceof ViewGroup) {
-                if (child.isClickable()) child.setEnabled(false);
+            if (TAG_LOCAL_ACTION.equals(child.getTag())) {
+                continue;
+            }
+            if (child instanceof Button
+                    || child instanceof android.widget.CompoundButton
+                    || child.isClickable()) {
+                child.setEnabled(false);
+                child.setAlpha(0.55f);
+            }
+            if (child instanceof ViewGroup) {
                 disablePictureActions((ViewGroup) child);
             }
         }
@@ -1175,8 +1208,11 @@ public final class SessionDisplayControls {
                         if (automatic && error instanceof java.io.IOException &&
                                 !(error instanceof DisplayInventoryClient.SessionError) && content.getChildCount() > 0) {
                             // A failed poll cannot invalidate the last confirmed picture mode.
-                            // Keep it readable and renew it before accepting another change.
+                            // Keep it readable, invalidate any open picker, and renew before accepting changes.
                             renderedState = null;
+                            stateGeneration++;
+                            activeDisplayKey = null;
+                            dismissStalePicker();
                             disablePictureActions(content);
                             status.setText(R.string.screen_refresh_retry);
                             status.setVisibility(View.VISIBLE);
@@ -1244,9 +1280,10 @@ public final class SessionDisplayControls {
         schedulePoll();
         String current = state.toString();
         if (!requesting && current.equals(renderedState)) {
-            if (inventoryLoadFailed && inventoryRetryCount < MAX_INVENTORY_AUTO_RETRIES) {
-                inventoryRetryCount++;
-                loadTargets();
+            if (inventoryLoadFailed && inventoryRetryPending && !inventoryLoading
+                    && inventoryRetryCount < MAX_INVENTORY_AUTO_RETRIES) {
+                inventoryRetryPending = false;
+                loadTargets(true);
             }
             return;
         }
@@ -1263,9 +1300,16 @@ public final class SessionDisplayControls {
         }
         activeDisplayKey = nextActiveKey;
         dismissStalePicker();
-        if (topologyChanged || inventoryLoadFailed) {
+        if (topologyChanged) {
             DisplayInventoryClient.invalidate(host);
-            loadTargets();
+            inventoryRetryCount = 0;
+            inventoryRetryPending = false;
+            loadTargets(false);
+        } else if (inventoryLoadFailed && inventoryRetryPending && !inventoryLoading
+                && inventoryRetryCount < MAX_INVENTORY_AUTO_RETRIES) {
+            DisplayInventoryClient.invalidate(host);
+            inventoryRetryPending = false;
+            loadTargets(true);
         }
         requesting = false;
         setNavigationEnabled(true);
@@ -1647,8 +1691,22 @@ public final class SessionDisplayControls {
     }
 
     private void setNavigationEnabled(boolean enabled) {
-        for (int i = 0; i < targets.getChildCount(); i++) targets.getChildAt(i).setEnabled(enabled);
-        setInteractiveChildrenEnabled(secondaryCard, enabled);
+        if (enabled && inventoryLoadFailed) {
+            disablePictureActions(targets);
+            disablePictureActions(modeSegmentHost);
+            disablePictureActions(secondaryCard);
+            for (int i = 0; i < secondaryCard.getChildCount(); i++) {
+                View child = secondaryCard.getChildAt(i);
+                if (TAG_LOCAL_ACTION.equals(child.getTag())) {
+                    child.setEnabled(true);
+                    child.setAlpha(1.0f);
+                }
+            }
+        } else {
+            for (int i = 0; i < targets.getChildCount(); i++) targets.getChildAt(i).setEnabled(enabled);
+            setInteractiveChildrenEnabled(modeSegmentHost, enabled);
+            setInteractiveChildrenEnabled(secondaryCard, enabled);
+        }
         refreshButton.setEnabled(enabled);
     }
 

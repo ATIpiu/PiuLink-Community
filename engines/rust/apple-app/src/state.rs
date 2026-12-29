@@ -649,6 +649,10 @@ pub struct HostSummaryState {
     pub remote_code: String,
     #[serde(default)]
     pub temp_password: String,
+    #[serde(default)]
+    pub temp_password_rotation_mode: String,
+    #[serde(default)]
+    pub temp_password_rotation_minutes: u32,
 }
 
 impl Default for HostSummaryState {
@@ -675,6 +679,8 @@ impl Default for HostSummaryState {
             pending_approval_can_trust: false,
             remote_code: String::new(),
             temp_password: String::new(),
+            temp_password_rotation_mode: "afterUse".into(),
+            temp_password_rotation_minutes: 30,
         }
     }
 }
@@ -787,6 +793,10 @@ pub struct HostSettingsState {
     pub remote_code: String,
     #[serde(default)]
     pub temp_password: String,
+    #[serde(default)]
+    pub temp_password_rotation_mode: String,
+    #[serde(default)]
+    pub temp_password_rotation_minutes: u32,
 }
 
 fn default_true() -> bool {
@@ -839,7 +849,7 @@ impl Default for HostSettingsState {
             pending_approval: None,
             authorized_devices: Vec::new(),
             virtual_displays: Vec::new(),
-            super_screen_isolate: true,
+            super_screen_isolate: false,
             idle_low_fps: true,
             default_display: "DISPLAY1 · 2560×1440".into(),
             hardware_encoder: "auto".into(),
@@ -855,6 +865,8 @@ impl Default for HostSettingsState {
             gamepad_status: String::new(),
             remote_code: String::new(),
             temp_password: String::new(),
+            temp_password_rotation_mode: "afterUse".into(),
+            temp_password_rotation_minutes: 30,
         }
     }
 }
@@ -1021,6 +1033,8 @@ pub struct StreamSettingsState {
     pub hold_quality_on_loss: bool,
     pub gather_windows: bool,
     pub desktop_mouse: bool,
+    #[serde(default = "default_cursor_scale_percent")]
+    pub cursor_scale_percent: u16,
     pub vsync: bool,
     pub frame_pacing: bool,
     pub audio_on_host: bool,
@@ -1069,6 +1083,10 @@ fn default_key_map_preset() -> String {
     "none".into()
 }
 
+fn default_cursor_scale_percent() -> u16 {
+    100
+}
+
 impl Default for StreamSettingsState {
     fn default() -> Self {
         Self {
@@ -1089,6 +1107,7 @@ impl Default for StreamSettingsState {
             hold_quality_on_loss: false,
             gather_windows: false,
             desktop_mouse: true,
+            cursor_scale_percent: default_cursor_scale_percent(),
             vsync: true,
             frame_pacing: true,
             audio_on_host: false,
@@ -1358,6 +1377,18 @@ impl AppleAppState {
         self.host_summary.screen_access_allowed = self.host_settings.screen_access_allowed;
         self.host_summary.remote_code = self.host_settings.remote_code.clone();
         self.host_summary.temp_password = self.host_settings.temp_password.clone();
+        self.host_summary.temp_password_rotation_mode =
+            if self.host_settings.temp_password_rotation_mode.is_empty() {
+                "afterUse".into()
+            } else {
+                self.host_settings.temp_password_rotation_mode.clone()
+            };
+        self.host_summary.temp_password_rotation_minutes =
+            if self.host_settings.temp_password_rotation_minutes == 0 {
+                30
+            } else {
+                self.host_settings.temp_password_rotation_minutes
+            };
         self.host_summary.pending_approval_can_trust = false;
         if let Some(ref pending) = self.host_settings.pending_approval {
             self.host_summary.pending_approval = Some(pending.device_name.clone());

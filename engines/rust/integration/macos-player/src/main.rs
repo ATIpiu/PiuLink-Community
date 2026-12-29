@@ -1152,6 +1152,18 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
     }
     session::stop_connection();
 
+    if exit_code == ExitCode::SUCCESS {
+        if let Some(target) = cfg.headless_frames {
+            let decoded = bridge.frames_decoded();
+            if decoded < target {
+                eprintln!(
+                    "PiuLinkStream: exited early before reaching headless frame target {target} (got {decoded})"
+                );
+                exit_code = ExitCode::FAILURE;
+            }
+        }
+    }
+
     if cfg.json_stats {
         if let Ok(json) = serde_json::to_string_pretty(&snap) {
             println!("{json}");

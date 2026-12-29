@@ -284,6 +284,7 @@ export interface GameMenuCallbacks {
   onCloseVirtualExtension?: () => Promise<boolean>;
   onTouchpadSensitivityChange?: (sensitivity: number) => void;
   onToggleLocalCursor?: (show: boolean) => void;
+  onCursorScaleChange?: (scalePercent: number) => void;
   onSyncClipboard?: () => Promise<void>;
   onToggleNetworkWarnings?: (enabled: boolean) => void;
   onToggleHdr?: () => void;
@@ -369,6 +370,7 @@ export struct GameMenuDialog {
   superScreenActive: boolean = false;
   initialDisplays: StreamDisplayItem[] = [];
   touchpadSensitivity: number = 1.5;
+  cursorScale: number = 100;
   networkWarningsEnabled: boolean = true;
   backgroundTaskEnabled: boolean = true;
   autoPipEnabled: boolean = false;
@@ -425,6 +427,7 @@ export struct GameMenuDialog {
   @State private currentTouchMode: string = TouchMode.TRACKPAD;
   @State private touchpadSensitivityLocal: number = 1.5;
   @State private showLocalCursorLocal: boolean = false;
+  @State private cursorScaleLocal: number = 100;
   @State private gameLookModeLocal: boolean = false;
   @State private showVirtualWasdLocal: boolean = false;
   @State private showBottomShortcutBarLocal: boolean = false;
@@ -510,6 +513,7 @@ export struct GameMenuDialog {
     this.currentTouchMode = this.viewModel.touchMode as string;
     this.touchpadSensitivityLocal = this.touchpadSensitivity;
     this.showLocalCursorLocal = this.viewModel.showLocalCursor;
+    this.cursorScaleLocal = Math.max(1, Math.min(200, Math.round(this.cursorScale || 100)));
     this.gameLookModeLocal = this.gameLookMode;
     this.showVirtualWasdLocal = this.showVirtualWasd;
     this.showBottomShortcutBarLocal = this.showBottomShortcutBar;
@@ -755,6 +759,8 @@ export struct GameMenuDialog {
     try {
       const ok = await this.callbacks.onSwitchCaptureDisplay(item.id, item.label);
       if (ok) {
+        this.displayRefreshSeq++;
+        this.pendingDisplayRefresh = false;
         this.hostDisplays = this.hostDisplays.map((d: StreamDisplayItem): StreamDisplayItem => ({
           id: d.id,
           label: d.label,
@@ -985,6 +991,9 @@ export struct GameMenuDialog {
   }
 
   private async selectBitratePreset(preset: string): Promise<void> {
+    if (this.isSyncingAbrToggle || this.isTogglingAbr) {
+      return;
+    }
     if (this.bitrateDebounceTimer !== -1) {
       clearTimeout(this.bitrateDebounceTimer);
       this.bitrateDebounceTimer = -1;
@@ -992,7 +1001,11 @@ export struct GameMenuDialog {
     this.pendingBitrateCommit = null;
     const opSeq = ++this.bitrateOpSeq;
     if (preset === '自动') {
-      await this.handleToggleAbr(true, opSeq);
+      this.isAdjustingBitrate = false;
+      const enabled = await this.handleToggleAbr(true, opSeq);
+      if (!enabled && opSeq === this.bitrateOpSeq) {
+        this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
+      }
       return;
     }
     const targetKbps = preset === '15M' ? 15000 : (preset === '35M' ? 35000 : 80000);
@@ -1083,6 +1096,8 @@ export struct GameMenuDialog {
       if (isOn) {
         if (!this.viewModel.getSession()) {
           if (opSeq === this.bitrateOpSeq) {
+            this.isAdjustingBitrate = false;
+            this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
             this.syncAbrToggleState(this.viewModel.isAbrEnabled());
             ToastQueue.show({ message: '串流会话未就绪，无法启用智能码率', duration: 2000 });
           }
@@ -2443,6 +2458,42 @@ export struct GameMenuDialog {
             this.callbacks.onToggleGameLook?.(next);
           }
         )
+      }
+      .width('100%')
+
+      // 鼠标指针大小 (1%–200%)
+      Column({ space: 2 }) {
+        Row() {
+          Text('鼠标指针大小')
+            .fontSize(OV_FONT_SM)
+            .fontColor(PG.TextMedium)
+          Blank()
+          Text(`${this.cursorScaleLocal}%`)
+            .fontSize(OV_FONT_SM)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PG.Glacier)
+        }
+        .width('100%')
+
+        Slider({
+          value: this.cursorScaleLocal,
+          min: 1,
+          max: 200,
+          step: 1,
+          style: SliderStyle.OutSet
+        })
+          .width('100%')
+          .blockColor(PG.Glacier)
+          .trackColor(PG.Track)
+          .selectedColor(PG.Glacier)
+          .sliderInteractionMode(SliderInteraction.SLIDE_ONLY)
+          .onChange((value: number, mode: SliderChangeMode) => {
+            const clamped = Math.max(1, Math.min(200, Math.round(value)));
+            this.cursorScaleLocal = clamped;
+            if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click || mode === SliderChangeMode.Moving) {
+              this.callbacks.onCursorScaleChange?.(clamped);
+            }
+          })
       }
       .width('100%')
     }

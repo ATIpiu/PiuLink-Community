@@ -741,6 +741,7 @@ pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
         String::new()
     };
     drop(s);
+    let mut cursor_scale = use_signal(crate::settings::load_cursor_scale_percent);
 
     rsx! {
         div { class: "sec-list",
@@ -764,6 +765,34 @@ pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
                                     state.write().draft_settings.desktop_mouse_mode = e.checked();
                                     persist_draft_settings(state);
                                 },
+                            }
+                        }
+                        div { class: "p-setting-row",
+                            span {
+                                "鼠标指针大小"
+                                small { "缩放本地串流鼠标指针（最小可调至 1%，默认 100%）" }
+                            }
+                            div {
+                                style: "display:flex;align-items:center;gap:10px;min-width:210px;",
+                                input {
+                                    r#type: "range",
+                                    min: "1",
+                                    max: "200",
+                                    step: "1",
+                                    value: "{cursor_scale()}",
+                                    style: "flex:1;",
+                                    oninput: move |e| {
+                                        if let Ok(v) = e.value().parse::<u16>() {
+                                            let clamped = v.clamp(1, 200);
+                                            cursor_scale.set(clamped);
+                                            let _ = crate::settings::save_cursor_scale_percent(clamped);
+                                        }
+                                    },
+                                }
+                                span {
+                                    style: "min-width:46px;text-align:right;font-variant-numeric:tabular-nums;",
+                                    "{cursor_scale()}%"
+                                }
                             }
                         }
                         label { class: "p-setting-row",

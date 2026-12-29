@@ -75,6 +75,7 @@ pub(super) struct MatteUiState {
     pub(super) auto_tried_remembered_serial: Option<u64>,
     pub(super) host_temp_pwd_editing: bool,
     pub(super) host_temp_pwd_draft: String,
+    pub(super) host_temp_pwd_custom_minutes_draft: String,
 
     // Add / Edit inputs
     pub(super) new_conn_tab: NewConnTab,
@@ -187,6 +188,8 @@ pub(super) struct MatteUiState {
     pub(super) reduced_motion: bool,
     pub(super) logs_text: String,
     pub(super) logs_loading: bool,
+    pub(super) logs_generation: u64,
+    pub(super) logs_has_real_content: bool,
     pub(super) qos_probe_busy: bool,
     pub(super) qos_probe_text: String,
     pub(super) diag_desc: String,
@@ -530,6 +533,7 @@ impl MatteUiState {
             auto_tried_remembered_serial: None,
             host_temp_pwd_editing: false,
             host_temp_pwd_draft: String::new(),
+            host_temp_pwd_custom_minutes_draft: "30".to_string(),
             new_conn_tab: NewConnTab::Invite,
             new_invite_input: String::new(),
             new_manual_port: String::new(),
@@ -645,6 +649,8 @@ impl MatteUiState {
             reduced_motion: settings::load_matte_reduced_motion(),
             logs_text: String::new(),
             logs_loading: false,
+            logs_generation: 0,
+            logs_has_real_content: false,
             qos_probe_busy: false,
             qos_probe_text: "未探测（点击「QoS 探测」按需检测，平时零负载）".to_string(),
             diag_desc: String::new(),

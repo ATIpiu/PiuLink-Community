@@ -490,10 +490,14 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                             disabled: host_busy,
                                             onclick: move |_| {
                                                 spawn_refresh_host_all(state);
-                                                state.write().logs_loading = true;
-                                                let tx = state.read().tx.clone();
+                                                let (tx, gen) = {
+                                                    let mut st = state.write();
+                                                    st.logs_generation = st.logs_generation.wrapping_add(1);
+                                                    st.logs_loading = true;
+                                                    (st.tx.clone(), st.logs_generation)
+                                                };
                                                 std::thread::spawn(move || {
-                                                    let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                                    let _ = tx.send(UiEvent::LogsLoaded(gen, settings::load_logs()));
                                                 });
                                             },
                                             "重新自查"
@@ -599,12 +603,16 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                             class: "p-btn p-secondary v6-sm",
                                             disabled: logs_loading,
                                             onclick: move |_| {
-                                                state.write().logs_loading = true;
-                                                let tx = state.read().tx.clone();
+                                                let (tx, gen) = {
+                                                    let mut st = state.write();
+                                                    st.logs_generation = st.logs_generation.wrapping_add(1);
+                                                    st.logs_loading = true;
+                                                    (st.tx.clone(), st.logs_generation)
+                                                };
                                                 std::thread::spawn(move || {
                                                     let res = std::panic::catch_unwind(settings::load_logs)
                                                         .unwrap_or_else(|_| Err("读取日志时发生内部错误。".into()));
-                                                    let _ = tx.send(UiEvent::LogsLoaded(res));
+                                                    let _ = tx.send(UiEvent::LogsLoaded(gen, res));
                                                 });
                                             },
                                             "刷新日志"
@@ -613,8 +621,13 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                             r#type: "button",
                                             class: "p-btn p-ghost v6-sm",
                                             onclick: move |_| {
-                                                let txt = state.read().logs_text.clone();
-                                                if copy_text(&txt) {
+                                                let (has_real, txt) = {
+                                                    let st = state.read();
+                                                    (st.logs_has_real_content, st.logs_text.clone())
+                                                };
+                                                if !has_real || txt.trim().is_empty() {
+                                                    announce(state, "当前没有可复制的真实日志。");
+                                                } else if copy_text(&txt) {
                                                     announce(state, "已复制日志");
                                                 } else {
                                                     announce(state, "日志过大、包含空字符或剪贴板被占用，无法复制，请使用「打开日志目录」。");
@@ -642,7 +655,13 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                             class: "p-btn p-danger v6-sm",
                                             onclick: move |_| match settings::clear_logs() {
                                                 Ok(()) => {
-                                                    state.write().logs_text = "日志已清空。".to_string();
+                                                    {
+                                                        let mut st = state.write();
+                                                        st.logs_generation = st.logs_generation.wrapping_add(1);
+                                                        st.logs_loading = false;
+                                                        st.logs_has_real_content = false;
+                                                        st.logs_text = "日志已清空。".to_string();
+                                                    }
                                                     announce(state, "日志已清空");
                                                 }
                                                 Err(e) => announce(state, e),

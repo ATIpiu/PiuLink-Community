@@ -156,15 +156,26 @@ pub fn archive_migrated_file(path: &Path) -> Result<PathBuf> {
 /// Accepts both:
 /// - Windows Client array (`[{ id, name, address, streamSettings, displayId, macAddress, inviteLink, ... }]`)
 /// - Shared `piulink-client-app` `ComputerRecord[]` (`[{ uuid, name, remark, localAddress, ... }]`)
+/// - Linux `ComputerRegistry` wrapper object (`{ "computers": [ ... ] }`)
 pub fn migrate_legacy_hosts_json(
     raw: &str,
     doc: &mut SettingsDocument,
     report: &mut MigrationReport,
 ) -> Result<()> {
     let value: Value = serde_json::from_str(raw)?;
-    let items = value.as_array().ok_or_else(|| {
-        SettingsError::Validation("legacy hosts.json must be a JSON array".into())
-    })?;
+    let items = if let Some(arr) = value.as_array() {
+        arr
+    } else if let Some(arr) = value
+        .as_object()
+        .and_then(|obj| obj.get("computers"))
+        .and_then(Value::as_array)
+    {
+        arr
+    } else {
+        return Err(SettingsError::Validation(
+            "legacy hosts.json must be a JSON array or an object with a 'computers' array".into(),
+        ));
+    };
 
     let client = doc.client_mut_or_insert();
 
@@ -282,6 +293,16 @@ pub fn migrate_legacy_hosts_json(
                 map_legacy_windows_stream_settings(stream_obj, None, report, Some(&host_uuid));
         }
 
+        // Per-host Linux stream settings (`streamPrefs` full snapshot + `streamPrefsOverrides` sparse overrides)
+        if let Some(sp_obj) = obj.get("streamPrefs").and_then(Value::as_object) {
+            let ctx = format!("legacy hosts.json host '{host_uuid}' streamPrefs");
+            map_legacy_linux_stream_prefs_into(sp_obj, &mut entry.settings, report, &ctx);
+        }
+        if let Some(ov_obj) = obj.get("streamPrefsOverrides").and_then(Value::as_object) {
+            let ctx = format!("legacy hosts.json host '{host_uuid}' streamPrefsOverrides");
+            map_legacy_linux_stream_prefs_into(ov_obj, &mut entry.settings, report, &ctx);
+        }
+
         // Per-host `displayId`
         if let Some(display_id) = non_empty_str(obj.get("displayId")) {
             entry
@@ -342,7 +363,16 @@ pub fn migrate_legacy_linux_stream_prefs_json(
     })?;
 
     let client = doc.client_mut_or_insert();
+    map_legacy_linux_stream_prefs_into(obj, &mut client.defaults, report, "legacy stream-prefs.json");
+    Ok(())
+}
 
+fn map_legacy_linux_stream_prefs_into(
+    obj: &serde_json::Map<String, Value>,
+    target: &mut HostStreamProfile,
+    report: &mut MigrationReport,
+    source_label: &str,
+) {
     if let Some(mode) = obj.get("resolutionMode").and_then(Value::as_str) {
         let parsed = match mode.trim().to_ascii_lowercase().as_str() {
             "match_host" => ResolutionMode::MatchHost,
@@ -350,8 +380,7 @@ pub fn migrate_legacy_linux_stream_prefs_json(
             "smart_display" => ResolutionMode::SmartDisplay,
             _ => ResolutionMode::Fixed,
         };
-        client
-            .defaults
+        target
             .video
             .get_or_insert_with(Default::default)
             .resolution_mode = Some(parsed);
@@ -362,71 +391,65 @@ pub fn migrate_legacy_linux_stream_prefs_json(
         obj.get("height").and_then(Value::as_u64),
     ) {
         if (320..=15_360).contains(&w) && (240..=15_360).contains(&h) {
-            client
-                .defaults
+            target
                 .video
                 .get_or_insert_with(Default::default)
                 .resolution = Some(format!("{w}x{h}"));
         } else {
             report.warnings.push(format!(
-                "legacy stream-prefs.json resolution {w}x{h} out of valid bounds; skipped"
+                "{source_label} resolution {w}x{h} out of valid bounds; skipped"
             ));
         }
     }
 
     if let Some(fps) = obj.get("fps").and_then(Value::as_u64) {
         if (10..=480).contains(&fps) {
-            client
-                .defaults
+            target
                 .video
                 .get_or_insert_with(Default::default)
                 .fps = Some(fps as u32);
         } else {
             report.warnings.push(format!(
-                "legacy stream-prefs.json fps {fps} out of range 10..=480; skipped"
+                "{source_label} fps {fps} out of range 10..=480; skipped"
             ));
         }
     }
 
     if let Some(br) = obj.get("bitrateKbps").and_then(Value::as_u64) {
         if (500..=500_000).contains(&br) {
-            client
-                .defaults
+            target
                 .video
                 .get_or_insert_with(Default::default)
                 .bitrate_kbps = Some(br as u32);
         } else {
             report.warnings.push(format!(
-                "legacy stream-prefs.json bitrateKbps {br} out of range 500..=500000; skipped"
+                "{source_label} bitrateKbps {br} out of range 500..=500000; skipped"
             ));
         }
     }
 
     if let Some(codec) = obj.get("codec").and_then(Value::as_str) {
         if let Some(parsed) = parse_legacy_video_codec(codec) {
-            client
-                .defaults
+            target
                 .video
                 .get_or_insert_with(Default::default)
                 .codec = Some(parsed);
         } else {
             report.warnings.push(format!(
-                "legacy stream-prefs.json codec '{codec}' unrecognized; skipped"
+                "{source_label} codec '{codec}' unrecognized; skipped"
             ));
         }
     }
 
     if let Some(audio_cfg) = obj.get("audioConfig").and_then(Value::as_str) {
-        client
-            .defaults
+        target
             .audio
             .get_or_insert_with(Default::default)
             .channels = Some(parse_legacy_audio_channels(audio_cfg));
     }
 
     if let Some(fp) = obj.get("framePacing").and_then(Value::as_str) {
-        client
-            .defaults
+        target
             .video
             .get_or_insert_with(Default::default)
             .frame_pacing = Some(match fp.trim().to_ascii_lowercase().as_str() {
@@ -438,54 +461,46 @@ pub fn migrate_legacy_linux_stream_prefs_json(
     }
 
     if let Some(v) = obj.get("hdrEnabled").and_then(Value::as_bool) {
-        client
-            .defaults
+        target
             .video
             .get_or_insert_with(Default::default)
             .enable_hdr = Some(v);
     }
 
     if let Some(v) = obj.get("playAudioOnHost").and_then(Value::as_bool) {
-        client
-            .defaults
+        target
             .audio
             .get_or_insert_with(Default::default)
             .play_audio_on_host = Some(v);
     }
 
     if let Some(v) = obj.get("optimizeGameSettings").and_then(Value::as_bool) {
-        client
-            .defaults
+        target
             .host_display_and_session
             .get_or_insert_with(Default::default)
             .optimize_game_settings_sops = Some(v);
     }
 
     if let Some(v) = obj.get("stretchVideo").and_then(Value::as_bool) {
-        client
-            .defaults
+        target
             .video
             .get_or_insert_with(Default::default)
             .stretch_video = Some(v);
     }
 
     if let Some(v) = obj.get("enablePip").and_then(Value::as_bool) {
-        client
-            .defaults
+        target
             .collaboration_and_lifecycle
             .get_or_insert_with(Default::default)
             .enable_pip = Some(v);
     }
 
     if let Some(display_id) = non_empty_str(obj.get("preferredDisplayId")) {
-        client
-            .defaults
+        target
             .host_display_and_session
             .get_or_insert_with(Default::default)
             .target_display_id = Some(display_id);
     }
-
-    Ok(())
 }
 
 /// Migrate Windows Host `host-prefs.json` into `doc.host.global`.

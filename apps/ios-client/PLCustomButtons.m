@@ -486,12 +486,11 @@ static const char PLCBModMeta  = 0x08;
 }
 
 - (void)rebuildPads {
+    [self releaseAllKeys];
     for (PLCustomButtonPadView *pad in _pads) {
-        [pad forceRelease];
         [pad removeFromSuperview];
     }
     [_pads removeAllObjects];
-    [_activeHoldersByKey removeAllObjects];
     _selectedPad = nil;
 
     __weak typeof(self) weakSelf = self;
@@ -648,6 +647,20 @@ static const char PLCBModMeta  = 0x08;
 - (void)releaseAllKeys {
     for (PLCustomButtonPadView *pad in _pads) {
         [pad forceRelease];
+    }
+    if (_activeHoldersByKey.count > 0) {
+        NSArray<NSString *> *remainingKeys = [_activeHoldersByKey.allKeys copy];
+        [_activeHoldersByKey removeAllObjects];
+        if (self.onKeyEvent) {
+            for (NSString *keyId in remainingKeys) {
+                NSArray<NSString *> *parts = [keyId componentsSeparatedByString:@":"];
+                if (parts.count == 2) {
+                    short vk = (short)parts[0].intValue;
+                    char mods = (char)parts[1].intValue;
+                    self.onKeyEvent(vk, mods, NO);
+                }
+            }
+        }
     }
 }
 

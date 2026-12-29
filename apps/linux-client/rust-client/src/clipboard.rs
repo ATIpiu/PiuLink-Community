@@ -2,10 +2,12 @@
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::time::{Duration, Instant};
 
 pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_millis(2500);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -200,6 +202,56 @@ pub fn detect_clipboard_backend() -> ClipboardStatus {
     }
 }
 
+fn wait_child_with_timeout(child: &mut Child, program: &str, timeout: Duration) -> Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{program} timed out after {}ms", timeout.as_millis());
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn run_output_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Result<Output> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let status = wait_child_with_timeout(&mut child, program, timeout)?;
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn read_wl_clipboard_text() -> Result<String> {
     // Prefer explicit UTF-8 text MIME with `--no-newline` so `wl-paste` returns exact
     // clipboard bytes without appending a synthetic `\n` (which would cause echo loops)
@@ -212,10 +264,7 @@ fn read_wl_clipboard_text() -> Result<String> {
     ];
     let mut last_err = String::new();
     for (args, used_no_newline) in attempts {
-        let out = Command::new("wl-paste")
-            .args(*args)
-            .stdin(Stdio::null())
-            .output()?;
+        let out = run_output_with_timeout("wl-paste", args, CLIPBOARD_CMD_TIMEOUT)?;
         if out.status.success() {
             let normalized = normalize_wl_paste_bytes(&out.stdout, *used_no_newline);
             return Ok(truncate_utf8_bytes(normalized, MAX_CLIPBOARD_BYTES));
@@ -235,10 +284,7 @@ fn is_not_found_err(err: &anyhow::Error) -> bool {
 }
 
 fn read_xclip_text() -> Result<String> {
-    let out = Command::new("xclip")
-        .args(["-selection", "clipboard", "-o"])
-        .stdin(Stdio::null())
-        .output()?;
+    let out = run_output_with_timeout("xclip", &["-selection", "clipboard", "-o"], CLIPBOARD_CMD_TIMEOUT)?;
     if !out.status.success() {
         bail!("xclip exited with {}", out.status);
     }
@@ -246,10 +292,7 @@ fn read_xclip_text() -> Result<String> {
 }
 
 fn read_xsel_text() -> Result<String> {
-    let out = Command::new("xsel")
-        .args(["--clipboard", "--output"])
-        .stdin(Stdio::null())
-        .output()?;
+    let out = run_output_with_timeout("xsel", &["--clipboard", "--output"], CLIPBOARD_CMD_TIMEOUT)?;
     if !out.status.success() {
         bail!("xsel exited with {}", out.status);
     }
@@ -266,7 +309,7 @@ fn write_x11_clipboard_text(program: &str, args: &[&str], safe_text: &str) -> Re
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(safe_text.as_bytes())?;
     }
-    let exit = child.wait()?;
+    let exit = wait_child_with_timeout(&mut child, program, CLIPBOARD_CMD_TIMEOUT)?;
     if !exit.success() {
         bail!("{program} exited with {exit}");
     }
@@ -300,15 +343,21 @@ pub fn write_clipboard_text(text: &str) -> Result<()> {
     let status = detect_clipboard_backend();
     if status.backend == "wl-clipboard" {
         let wl_res: Result<()> = if safe_text.is_empty() {
-            let exit = Command::new("wl-copy")
+            match Command::new("wl-copy")
                 .arg("--clear")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
-            match exit {
-                Ok(s) if s.success() => Ok(()),
-                Ok(s) => bail!("wl-copy --clear exited with {s}"),
+                .spawn()
+            {
+                Ok(mut child) => {
+                    let s = wait_child_with_timeout(&mut child, "wl-copy --clear", CLIPBOARD_CMD_TIMEOUT)?;
+                    if s.success() {
+                        Ok(())
+                    } else {
+                        bail!("wl-copy --clear exited with {s}")
+                    }
+                }
                 Err(e) => Err(e.into()),
             }
         } else {
@@ -323,7 +372,7 @@ pub fn write_clipboard_text(text: &str) -> Result<()> {
                     if let Some(mut stdin) = child.stdin.take() {
                         stdin.write_all(safe_text.as_bytes())?;
                     }
-                    let exit = child.wait()?;
+                    let exit = wait_child_with_timeout(&mut child, "wl-copy", CLIPBOARD_CMD_TIMEOUT)?;
                     if !exit.success() {
                         bail!("wl-copy exited with {exit}");
                     }

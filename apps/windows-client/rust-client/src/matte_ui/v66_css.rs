@@ -1399,6 +1399,27 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     background: var(--v6-hover) !important;
     color: var(--v6-blue) !important;
 }
+.v6-host-rotation-select {
+    margin-left: auto;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 7px;
+    border: 1px solid var(--v6-line);
+    background: var(--v6-card);
+    color: var(--v6-text);
+    font-size: 12px;
+    font-weight: 550;
+    cursor: pointer;
+    outline: none;
+}
+.v6-host-rotation-select:focus {
+    border-color: var(--v6-blue);
+}
+.v6-host-rotation-input {
+    max-width: 72px;
+    margin-left: auto;
+    text-align: right;
+}
 .v6-host-actions {
     display: flex;
     align-items: center;

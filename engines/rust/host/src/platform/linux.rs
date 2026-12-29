@@ -3520,20 +3520,45 @@ fn vaapi_meets_realtime(
     if !encoder.ends_with("_vaapi") || u64::from(width) * u64::from(height) < 1920 * 1080 || fps < 45 {
         return true;
     }
-    static CACHE: OnceLock<Mutex<HashMap<(String, u32, u32, u32), bool>>> = OnceLock::new();
+    #[derive(Clone, Copy)]
+    struct ProbeCacheEntry {
+        ok: bool,
+        expires_at: Option<Instant>,
+    }
+    static CACHE: OnceLock<Mutex<HashMap<(String, u32, u32, u32), ProbeCacheEntry>>> =
+        OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (encoder.to_string(), width, height, fps);
+    let now = Instant::now();
     if let Ok(guard) = cache.lock() {
-        if let Some(&ok) = guard.get(&key) {
-            return ok;
+        if let Some(entry) = guard.get(&key) {
+            if entry.expires_at.is_none_or(|exp| now < exp) {
+                return entry.ok;
+            }
         }
     }
     let Some(render_dev) = find_vaapi_render_device() else {
         return true;
     };
     const PROBE_FRAMES: u32 = 24;
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+    const TRANSIENT_FAIL_TTL: Duration = Duration::from_secs(60);
+    let safe_vaapi_driver = env::var("LIBVA_DRIVER_NAME")
+        .ok()
+        .filter(|v| {
+            !v.is_empty()
+                && v.len() <= 32
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        });
+    let mut cmd = Command::new(ffmpeg);
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+    if let Some(drv) = safe_vaapi_driver {
+        cmd.env("LIBVA_DRIVER_NAME", drv);
+    }
     let started = Instant::now();
-    let status = Command::new(ffmpeg)
+    let spawn_res = cmd
         .args([
             "-loglevel",
             "error",
@@ -3560,15 +3585,44 @@ fn vaapi_meets_realtime(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn();
+    let (status_ok, transient_failure) = match spawn_res {
+        Ok(mut child) => loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break (status.success(), !status.success()),
+                Ok(None) => {
+                    if started.elapsed() >= PROBE_TIMEOUT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break (false, true);
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break (false, true);
+                }
+            }
+        },
+        Err(_) => (false, true),
+    };
     let elapsed_ms = started.elapsed().as_millis() as u64;
     // Budget for 24 frames at target fps + 250ms ffmpeg/VA-API init overhead.
     // Slow VCN 1.0 iGPUs (e.g. AMD Picasso/Raven 2 at 2560x1600) take >1200ms here
     // and would accumulate severe frame backlog at 60fps; fall back to zerolatency libx264.
     let budget_ms = (u64::from(PROBE_FRAMES) * 1000 / u64::from(fps.max(1))) * 125 / 100 + 250;
-    let ok = status.is_ok_and(|s| s.success()) && elapsed_ms <= budget_ms;
+    let ok = status_ok && elapsed_ms <= budget_ms;
+    let entry = ProbeCacheEntry {
+        ok,
+        expires_at: if transient_failure {
+            Some(Instant::now() + TRANSIENT_FAIL_TTL)
+        } else {
+            None
+        },
+    };
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, ok);
+        guard.insert(key, entry);
     }
     ok
 }

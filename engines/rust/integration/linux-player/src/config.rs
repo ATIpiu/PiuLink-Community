@@ -90,6 +90,12 @@ pub struct PlayerConfig {
     pub streaming_remotely: i32,
     #[serde(default)]
     pub key_map: Option<String>,
+    #[serde(default = "default_cursor_scale_percent")]
+    pub cursor_scale_percent: u16,
+}
+
+fn default_cursor_scale_percent() -> u16 {
+    100
 }
 
 fn default_width() -> u32 {
@@ -166,6 +172,7 @@ impl Default for PlayerConfig {
             packet_size: None,
             streaming_remotely: 2, // auto-detect LAN/WAN
             key_map: None,
+            cursor_scale_percent: default_cursor_scale_percent(),
         }
     }
 }
@@ -262,7 +269,10 @@ impl PlayerConfig {
                 self.audio_channels
             ));
         }
-        if self.headless_frames.is_some() {
+        if let Some(frames) = self.headless_frames {
+            if frames == 0 {
+                return Err("headless_frames must be a positive integer (>= 1)".to_string());
+            }
             self.headless = true;
         }
         if self.ipc_socket.is_none() {
@@ -324,6 +334,7 @@ impl PlayerConfig {
                 }
             };
         }
+        self.cursor_scale_percent = self.cursor_scale_percent.clamp(1, 200);
         Ok(())
     }
 
@@ -425,6 +436,8 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let mut use_stdin = false;
     let mut cfg = PlayerConfig::default();
     let mut has_endpoint_override = false;
+    let mut cli_timeout_secs: Option<u64> = None;
+    let mut cli_cursor_scale: Option<u16> = None;
     let mut i = 0;
 
     while i < args.len() {
@@ -575,21 +588,26 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             "--headless" | "--headless-smoke" => cfg.headless = true,
             "--headless-frames" => {
                 i += 1;
-                cfg.headless_frames = Some(
-                    args.get(i)
-                        .ok_or("--headless-frames requires a count")?
-                        .parse()
-                        .map_err(|_| "--headless-frames must be a positive integer")?,
-                );
+                let count: u64 = args
+                    .get(i)
+                    .ok_or("--headless-frames requires a count")?
+                    .parse()
+                    .map_err(|_| "--headless-frames must be a positive integer")?;
+                if count == 0 {
+                    return Err("--headless-frames must be a positive integer".to_string());
+                }
+                cfg.headless_frames = Some(count);
                 cfg.headless = true;
             }
             "--timeout-secs" => {
                 i += 1;
-                cfg.timeout_secs = args
+                let secs: u64 = args
                     .get(i)
                     .ok_or("--timeout-secs requires seconds")?
                     .parse()
                     .map_err(|_| "--timeout-secs must be an integer")?;
+                cfg.timeout_secs = secs;
+                cli_timeout_secs = Some(secs);
             }
             "--json-stats" => cfg.json_stats = true,
             "--ipc-socket" => {
@@ -615,6 +633,17 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                         .to_string(),
                 );
             }
+            "--cursor-scale" => {
+                i += 1;
+                let pct: u16 = args
+                    .get(i)
+                    .ok_or("--cursor-scale requires an integer 1..=200")?
+                    .parse()
+                    .map_err(|_| "--cursor-scale must be an integer 1..=200")?;
+                let clamped = pct.clamp(1, 200);
+                cfg.cursor_scale_percent = clamped;
+                cli_cursor_scale = Some(clamped);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -630,6 +659,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             stdin_cfg.headless_frames = Some(frames);
             stdin_cfg.headless = true;
         }
+        if let Some(secs) = cli_timeout_secs {
+            stdin_cfg.timeout_secs = secs;
+        }
         if cfg.json_stats {
             stdin_cfg.json_stats = true;
         }
@@ -638,6 +670,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         }
         if let Some(key_map) = cfg.key_map {
             stdin_cfg.key_map = Some(key_map);
+        }
+        if let Some(scale) = cli_cursor_scale {
+            stdin_cfg.cursor_scale_percent = scale;
         }
         if has_endpoint_override {
             stdin_cfg.endpoint = cfg.endpoint;
@@ -838,5 +873,36 @@ mod tests {
                 "expected AV1 mask for codec '{raw}'"
             );
         }
+    }
+
+    #[test]
+    fn parses_and_clamps_cursor_scale_percent() {
+        let args: Vec<String> = ["--endpoint", "127.0.0.1:48989", "--cursor-scale", "1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let CliAction::Run(cfg) = parse_cli_args(&args).expect("parse 1%") else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.cursor_scale_percent, 1);
+
+        let args_hi: Vec<String> = ["--endpoint", "127.0.0.1:48989", "--cursor-scale", "999"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let CliAction::Run(cfg_hi) = parse_cli_args(&args_hi).expect("parse clamped high") else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg_hi.cursor_scale_percent, 200);
+
+        let json_zero = PlayerConfig::from_json_slice(
+            br#"{"endpoint":"127.0.0.1:48989","cursorScalePercent":0}"#,
+        )
+        .expect("json zero clamps to 1");
+        assert_eq!(json_zero.cursor_scale_percent, 1);
+
+        let json_default =
+            PlayerConfig::from_json_slice(br#"{"endpoint":"127.0.0.1:48989"}"#).expect("default");
+        assert_eq!(json_default.cursor_scale_percent, 100);
     }
 }

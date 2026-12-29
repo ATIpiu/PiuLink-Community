@@ -412,9 +412,9 @@ pub fn write_host_audio_sink(profile: &Path, sink: Option<&str>) -> Result<(), S
 pub fn read_host_super_screen_isolate(profile: &Path) -> bool {
     let path = profile.join("host.conf");
     let Ok(contents) = fs::read_to_string(path) else {
-        return true;
+        return false;
     };
-    let mut value = true;
+    let mut value = false;
     for line in contents.lines() {
         let trimmed = line.trim_start_matches('\u{feff}').trim();
         if let Some((k, v)) = trimmed.split_once('=') {
@@ -466,6 +466,7 @@ fn stream_settings_to_json(effective: &StreamSettingsState) -> Value {
         "videoCodec": effective.codec,
         "enableHdr": effective.hdr,
         "desktopMouseMode": effective.desktop_mouse,
+        "cursorScalePercent": effective.cursor_scale_percent.clamp(1, 200),
         "gatherWindows": effective.gather_windows,
         "autoBitrate": effective.bitrate_mode != "manual" && effective.bitrate_mode != "fixed",
         "contentAdaptive": effective.content_adaptive,
@@ -897,6 +898,16 @@ fn apply_stream_settings_json(stream: &mut StreamSettingsState, ss: &Map<String,
     }
     if let Some(v) = ss.get("desktopMouseMode").and_then(Value::as_bool) {
         stream.desktop_mouse = v;
+    }
+    if let Some(v) = ss
+        .get("cursorScalePercent")
+        .or_else(|| ss.get("cursor_scale_percent"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+    {
+        stream.cursor_scale_percent = (v as u16).clamp(1, 200);
     }
     if let Some(v) = ss.get("gatherWindows").and_then(Value::as_bool) {
         stream.gather_windows = v;

@@ -252,14 +252,15 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                     "data-act": "general-tab-diagnostics",
                                     class: if client_tab == SettingsTab::Diagnostics { "is-on" } else { "" },
                                     onclick: move |_| {
-                                        {
+                                        let (tx, gen) = {
                                             let mut st = state.write();
                                             st.set_settings_tab(SettingsTab::Diagnostics);
+                                            st.logs_generation = st.logs_generation.wrapping_add(1);
                                             st.logs_loading = true;
-                                        }
-                                        let tx = state.read().tx.clone();
+                                            (st.tx.clone(), st.logs_generation)
+                                        };
                                         std::thread::spawn(move || {
-                                            let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                            let _ = tx.send(UiEvent::LogsLoaded(gen, settings::load_logs()));
                                         });
                                     },
                                     "日志与诊断"

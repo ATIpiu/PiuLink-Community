@@ -607,6 +607,34 @@ pub(super) fn start_stream_inner(
     s.modal = ModalKind::None;
     s.menu_open = false;
 
+    let dev_name_for_pwd = dev.as_ref().map(|d| d.name.clone());
+    let initial_password: Option<Zeroizing<String>> = {
+        let hero_matches = s
+            .hero_pending_target
+            .as_deref()
+            .is_none_or(|t| t.eq_ignore_ascii_case(&target));
+        if hero_matches && s.hero_pending_password.is_some() {
+            s.hero_pending_target = None;
+            let pwd = s.hero_pending_password.take().unwrap();
+            if s.hero_remember_password && !pwd.trim().is_empty() {
+                s.pending_remember_password = Some((
+                    target.clone(),
+                    Zeroizing::new(pwd.trim().to_string()),
+                ));
+            }
+            Some(pwd)
+        } else {
+            crate::devices::password_store::PasswordStore::local()
+                .ok()
+                .and_then(|store| {
+                    store.load(&target).or_else(|| {
+                        dev_name_for_pwd
+                            .as_deref()
+                            .and_then(|name| store.load(name))
+                    })
+                })
+        }
+    };
     let tx = s.tx.clone();
     std::thread::spawn(move || {
         struct StreamGuard(Arc<AtomicBool>);
@@ -629,6 +657,7 @@ pub(super) fn start_stream_inner(
                 display,
                 settings,
                 privacy,
+                initial_password,
                 reconfigure_from,
                 reconfigure,
             },

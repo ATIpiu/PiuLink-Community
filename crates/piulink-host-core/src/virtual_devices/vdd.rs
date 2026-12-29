@@ -1149,6 +1149,20 @@ pub(super) fn download_vdd_archive_to_file_verified(
             let _ = fs::remove_file(dest_path);
             return Err(err);
         }
+    } else if dest_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        let mut magic = [0u8; 4];
+        let is_zip = fs::File::open(dest_path)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+            .is_ok()
+            && magic == [0x50, 0x4B, 0x03, 0x04];
+        if !is_zip {
+            let _ = fs::remove_file(dest_path);
+            bail!("下载响应不是有效的 ZIP 驱动压缩包（可能命中了网页兜底响应）");
+        }
     }
     Ok(written)
 }
@@ -1386,7 +1400,28 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
                 "--accept-package-agreements",
                 "--accept-source-agreements",
             ];
-            let out = hidden_command("winget.exe").args(args).output();
+            let out = hidden_command("winget.exe")
+                .args(args)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    loop {
+                        match child.try_wait()? {
+                            Some(_) => return child.wait_with_output(),
+                            None if std::time::Instant::now() >= deadline => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "winget install timed out after 30s",
+                                ));
+                            }
+                            None => std::thread::sleep(std::time::Duration::from_millis(100)),
+                        }
+                    }
+                });
             match out {
                 Err(err) => {
                     if err.kind() == std::io::ErrorKind::NotFound {

@@ -1029,6 +1029,8 @@ function hostHomeCard() {
   const remoteCodeRaw = hs.remoteCode || hostSettings.remoteCode || '';
   const remoteCodeText = formatRemoteCode(remoteCodeRaw) || '生成中…';
   const tempPwdText = hs.tempPassword || hostSettings.tempPassword || '生成中…';
+  const tempPwdRotMode = hs.tempPasswordRotationMode || hostSettings.tempPasswordRotationMode || 'afterUse';
+  const tempPwdRotMins = hs.tempPasswordRotationMinutes || hostSettings.tempPasswordRotationMinutes || 30;
   const hasFixedPwd = !!(hs.hasPassword || hostSettings.hasPassword);
   const tempPwdRowHtml = hostTempPwdEditing
     ? '<div class="p-host-cred-row" style="flex-wrap:wrap">' +
@@ -1054,6 +1056,22 @@ function hostHomeCard() {
       '</div>' +
     '</div>' +
     tempPwdRowHtml +
+    '<div class="p-host-cred-row" style="flex-wrap:wrap;gap:6px">' +
+      '<span class="p-host-cred-label">切换策略</span>' +
+      '<div style="display:flex;align-items:center;gap:6px;margin-left:auto">' +
+        '<select id="p-host-temp-pwd-rotation" style="height:26px;border-radius:7px;padding:0 6px;font-size:12px" ' + disabled(changing || state.busy) + '>' +
+          '<option value="afterUse"' + (tempPwdRotMode === 'afterUse' ? ' selected' : '') + '>用一次切换</option>' +
+          '<option value="every5Min"' + (tempPwdRotMode === 'every5Min' ? ' selected' : '') + '>5 分钟切换</option>' +
+          '<option value="every10Min"' + (tempPwdRotMode === 'every10Min' ? ' selected' : '') + '>10 分钟切换</option>' +
+          '<option value="customMinutes"' + (tempPwdRotMode === 'customMinutes' ? ' selected' : '') + '>指定时间切换</option>' +
+          '<option value="never"' + (tempPwdRotMode === 'never' ? ' selected' : '') + '>不切换</option>' +
+        '</select>' +
+        (tempPwdRotMode === 'customMinutes'
+          ? '<input id="p-host-temp-pwd-rot-mins" type="number" min="1" max="1440" value="' + esc(String(tempPwdRotMins)) + '" style="width:62px;height:26px;border-radius:7px;padding:0 6px;text-align:right;font-size:12px" ' + disabled(changing || state.busy) + '>' +
+            withAction('host-save-temp-password-rotation', '保存', null, 'p-btn p-primary p-compact-pill', disabled(changing || state.busy))
+          : '') +
+      '</div>' +
+    '</div>' +
   '</div>';
   const metaListHtml = '<div class="p-host-meta-list">' +
     '<div class="p-host-meta-row">' +
@@ -1771,6 +1789,7 @@ function settings() {
         '</div></div>') +
     '</div>';
   } else if (activeTab === 'input') {
+    const curCursorScale = Math.max(1, Math.min(200, Math.round(Number(s.cursorScalePercent ?? s.cursor_scale_percent ?? 100) || 100)));
     const curKeyMapPreset = s.keyMapPreset || s.key_map_preset || 'none';
     const curKeyMappings = Array.isArray(s.keyMappings)
       ? s.keyMappings
@@ -1791,6 +1810,12 @@ function settings() {
     body = '<div class="sec-list">' +
       secRow('鼠标、键盘与麦克风', '配置桌面绝对鼠标、系统热键捕获与远端麦克风回传。',
         toggle('desktopMouse','桌面绝对鼠标',s.desktopMouse !== false,'采用绝对坐标定位，光标跟手无加速漂移') +
+        '<div class="p-setting-row">' +
+          '<span>鼠标指针大小<small>调节串流画面内本地鼠标指针缩放比例（1%–200%，默认 100%）</small></span>' +
+          '<div class="p-inline-actions" style="gap:10px">' +
+            '<input class="p-range" id="p-cursor-scale-slider" type="range" min="1" max="200" step="1" value="' + curCursorScale + '">' +
+            '<strong id="p-cursor-scale-label" style="min-width:48px;text-align:right;font-size:13px">' + curCursorScale + '%</strong>' +
+          '</div></div>' +
         segChoice('captureSystemKeys','捕获系统快捷键',s.captureSystemKeys || 'fullscreen',[['never','从不'],['fullscreen','仅全屏'],['always','始终']],'控制 Cmd+Tab / Alt+Tab、Command/Win 等热键何时透传（macOS 请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 PiuLink）') +
         segChoice('hostMicrophone','主机麦克风接收方式',s.hostMicrophone || 'auto',[['auto','由主机选择'],['wasapi','WASAPI'],['usbip','USB/IP']]) +
         toggle('auto_microphone_on_demand','按需自动开启麦克风',autoMicOn,'检测到远端会议/语音应用请求录音时自动开启麦克风透传') +
@@ -3165,6 +3190,18 @@ document.addEventListener('click', event => {
     paintWorkspace();
     return;
   }
+  if(action==='host-save-temp-password-rotation') {
+    const inp = $('#p-host-temp-pwd-rot-mins');
+    const mins = parseInt(String(inp ? inp.value : '').trim(), 10);
+    if (!Number.isFinite(mins) || mins < 1 || mins > 1440) {
+      toast('请输入 1 到 1440 之间的分钟数');
+      return;
+    }
+    msg('host-set-temp-password-rotation', { mode: 'customMinutes', minutes: mins });
+    seen.delete($('#p-home-content'));
+    paintWorkspace();
+    return;
+  }
   if(action==='connect-device') {
     const id = button.dataset.id;
     if (id) {
@@ -3282,6 +3319,15 @@ document.addEventListener('click', event => {
   msg(action,{id:button.dataset.id,index:button.dataset.index,app:button.dataset.app});
 });
 document.addEventListener('change', event => {
+  if(event.target.id==='p-host-temp-pwd-rotation') {
+    const mode = event.target.value || 'afterUse';
+    const curMins = Number((state.hostSummary && state.hostSummary.tempPasswordRotationMinutes) || (state.hostSettings && state.hostSettings.tempPasswordRotationMinutes) || 30) || 30;
+    const payload = mode === 'customMinutes' ? { mode, minutes: Math.max(1, Math.min(1440, curMins)) } : { mode };
+    msg('host-set-temp-password-rotation', payload);
+    seen.delete($('#p-home-content'));
+    paintWorkspace();
+    return;
+  }
   if(event.target.id==='p-settings-device-scope') {
     const nextScope = event.target.value || '__global__';
     window.__settingsDeviceScope = nextScope;
@@ -3293,6 +3339,17 @@ document.addEventListener('change', event => {
     }
     streamSettingsDirty = false;
     paintWorkspace();
+    return;
+  }
+  if(event.target.id==='p-cursor-scale-slider') {
+    const pct = Math.max(1, Math.min(200, Math.round(Number(event.target.value || 100))));
+    const lbl = $('#p-cursor-scale-label');
+    if (lbl) lbl.textContent = pct + '%';
+    const curScope = resolveSettingsScope(state);
+    if (!streamDraft) streamDraft = draftForScope(state, curScope);
+    streamDraft.cursorScalePercent = pct;
+    streamDraft.cursor_scale_percent = pct;
+    queueOrSaveSettings(streamDraft, curScope);
     return;
   }
   if(event.target.id==='p-bitrate-slider') {
@@ -3421,6 +3478,10 @@ document.addEventListener('input', event => {
   if(event.target.id==='p-vdd-fps') vddFpsDraft=event.target.value;
   if(event.target.id==='p-rendezvous-input') rendezvousDraft=event.target.value;
   if(event.target.id==='p-sc-label') scLabel=event.target.value;
+  if(event.target.id==='p-cursor-scale-slider') {
+    const lbl = $('#p-cursor-scale-label');
+    if (lbl) lbl.textContent = event.target.value + '%';
+  }
   if(event.target.id==='p-bitrate-slider') {
     const lbl = $('#p-bitrate-label');
     if (lbl) lbl.textContent = event.target.value + ' Mbps';

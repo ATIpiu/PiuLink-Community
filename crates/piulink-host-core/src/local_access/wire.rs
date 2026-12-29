@@ -75,6 +75,10 @@ pub struct WireRequest {
     pub shared_text_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rendezvous_servers: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temp_password_rotation_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temp_password_rotation_minutes: Option<u32>,
 }
 
 impl WireRequest {
@@ -183,6 +187,12 @@ pub struct WireState {
     pub remote_code: String,
     #[serde(default)]
     pub temp_password: String,
+    #[serde(default)]
+    pub temp_password_rotation_mode: String,
+    #[serde(default)]
+    pub temp_password_rotation_minutes: u32,
+    #[serde(default)]
+    pub temp_password_updated_at_epoch_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

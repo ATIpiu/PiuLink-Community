@@ -36,7 +36,7 @@ pub(crate) use host_bridge::{
     approve_local_request, change_authorized_device, disable_local_invite, enable_local_invite,
     list_authorized_devices, local_host_installed, local_host_languages,
     query_local_access_summary, reject_local_request, reveal_local_password, rotate_local_invite,
-    rotate_local_temp_password, set_local_temp_password,
+    rotate_local_temp_password, set_local_temp_password, set_local_temp_password_rotation,
     run_local_host_action, set_local_file_inbox, set_local_host_language, set_local_host_port, set_local_host_pref,
     set_local_password, set_local_public, set_local_rendezvous_servers, AuthorizedDeviceChange,
     AuthorizedDeviceSummary, HostLanguagesState, LocalHostPoll,
@@ -58,7 +58,8 @@ pub(crate) use routes::edit_routes;
 pub(crate) use skill_export::{export_skill_zip, pick_skill_save_path};
 pub(crate) use ssh::open_device_ssh;
 pub(crate) use system::{
-    save_matte_theme, system_prefers_dark, Appearance, Layout, MatteTheme,
+    load_cursor_scale_percent, save_cursor_scale_percent, save_matte_theme, system_prefers_dark,
+    Appearance, Layout, MatteTheme,
 };
 pub(crate) use theme::{
     load_matte_reduced_motion, load_matte_theme, load_matte_transparent,

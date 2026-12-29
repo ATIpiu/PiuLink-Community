@@ -120,6 +120,7 @@ function openModal(kind) {''', "openModal")
     oscRightStickMouseLook: false,
     autoBitrateMode: 'balanced',
     touchpadSpeed: '1.0',
+    cursorScale: 100,
     btMouseSupport: false,
     autoTextKeyboard: true,
     onscreenControls: 0,
@@ -228,6 +229,7 @@ function openModal(kind) {''', "openModal")
     const curCodec = ['auto', 'forceav1', 'forceh265', 'neverh265'].includes(s.videoFormat) ? s.videoFormat : 'auto';
     const touchMode = s.trackpad === false ? 'direct' : 'trackpad';
     const curSpeed = ['0.5', '0.75', '1.0', '1.25', '1.5', '2.0', '3.0', '4.0'].includes(String(s.touchpadSpeed)) ? String(s.touchpadSpeed) : '1.0';
+    const curCursorScale = Math.max(1, Math.min(200, Math.round(Number(s.cursorScale || 100))));
     const curHostMic = ['host', 'wasapi', 'usbip'].includes(s.hostMicBackend) ? s.hostMicBackend : 'host';
     const curBgTimeout = ['5', '10', '15', '30', '0'].includes(String(s.backgroundTimeout)) ? String(s.backgroundTimeout) : '15';
     const shortcutLabel = s.bottomShortcutMode === 'off' ? '已关闭' : (s.bottomShortcutMode === 'top_dock' ? '顶部吸附' : '底部抬升避让');
@@ -392,6 +394,13 @@ function openModal(kind) {''', "openModal")
               <div class="p-bento-tile-title">多点触控</div>
               <div class="p-bento-tile-sub">直通缩放与手势</div>
             </div>
+          </div>
+          <div class="p-setting-row" style="padding-bottom:6px;border-bottom:0;">
+            <div class="p-setting-copy"><div>鼠标指针大小</div><div class="p-setting-sub">调节串流本地光标缩放比例（1%–200%）</div></div>
+            <strong class="p-flat-slider-val" id="ios-cursor-scale-val">${curCursorScale}%</strong>
+          </div>
+          <div class="p-flat-slider-row" style="margin-bottom:8px;">
+            <input class="p-range" type="range" aria-label="鼠标指针大小" min="1" max="200" step="1" value="${curCursorScale}" oninput="const el=document.getElementById('ios-cursor-scale-val');if(el)el.textContent=this.value+'%';" onchange="const v=Math.max(1,Math.min(200,Math.round(Number(this.value)||100)));state.settings.cursorScale=v;setPref('int_cursor_scale',v);">
           </div>
           <div class="p-setting-row" style="border-bottom:0;padding-bottom:2px;">
             <div class="p-setting-copy"><div>外接蓝牙鼠标支持</div><div class="p-setting-sub">启用 iPadOS / iOS 外接鼠标指针透传</div></div>

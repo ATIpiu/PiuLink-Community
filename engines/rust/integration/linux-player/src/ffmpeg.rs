@@ -519,6 +519,41 @@ impl FfmpegDecoder {
         }
 
         let len = i32::try_from(self.packet_scratch.len()).map_err(|_| -22)?;
+        let mut frames = Vec::new();
+        let drain_frames = |decoder: &mut Self, out: &mut Vec<DecodedFrame>| -> Result<(), i32> {
+            loop {
+                let rc = unsafe { (decoder.api.avcodec_receive_frame)(decoder.ctx, decoder.frame) };
+                if rc == -11 || rc == -541_478_725 {
+                    // EAGAIN or AVERROR_EOF
+                    break;
+                }
+                if rc < 0 {
+                    return Err(rc);
+                }
+                let ctx_full_range = decoder.context_color_range_is_full();
+                let frame_color_range =
+                    unsafe { read_avframe_color_range(decoder.frame, decoder.api.avutil_major) };
+                let decoded = unsafe {
+                    extract_frame(
+                        decoder.frame,
+                        convert_to_bgrx,
+                        hdr_active,
+                        frame_color_range,
+                        ctx_full_range,
+                        Some(&decoder.api.pix_fmts),
+                        &mut decoder.bgrx_scratch,
+                    )
+                };
+                unsafe {
+                    (decoder.api.av_frame_unref)(decoder.frame);
+                }
+                if let Some(f) = decoded {
+                    out.push(f);
+                }
+            }
+            Ok(())
+        };
+
         unsafe {
             (self.api.av_packet_unref)(self.pkt);
             let alloc_rc = (self.api.av_new_packet)(self.pkt, len);
@@ -531,44 +566,22 @@ impl FfmpegDecoder {
                 return Err(-12);
             }
             std::ptr::copy_nonoverlapping(self.packet_scratch.as_ptr(), head.data, len as usize);
-            let send_rc = (self.api.avcodec_send_packet)(self.ctx, self.pkt);
+            let mut send_rc = (self.api.avcodec_send_packet)(self.ctx, self.pkt);
+            if send_rc == -11 {
+                // FFmpeg EAGAIN contract: drain buffered output frames, then re-submit the packet.
+                if let Err(err) = drain_frames(self, &mut frames) {
+                    (self.api.av_packet_unref)(self.pkt);
+                    return Err(err);
+                }
+                send_rc = (self.api.avcodec_send_packet)(self.ctx, self.pkt);
+            }
             (self.api.av_packet_unref)(self.pkt);
-            if send_rc < 0 && send_rc != -11 {
+            if send_rc < 0 {
                 return Err(send_rc);
             }
         }
 
-        let mut frames = Vec::new();
-        loop {
-            let rc = unsafe { (self.api.avcodec_receive_frame)(self.ctx, self.frame) };
-            if rc == -11 || rc == -541_478_725 {
-                // EAGAIN or AVERROR_EOF
-                break;
-            }
-            if rc < 0 {
-                return Err(rc);
-            }
-            let ctx_full_range = self.context_color_range_is_full();
-            let frame_color_range =
-                unsafe { read_avframe_color_range(self.frame, self.api.avutil_major) };
-            let decoded = unsafe {
-                extract_frame(
-                    self.frame,
-                    convert_to_bgrx,
-                    hdr_active,
-                    frame_color_range,
-                    ctx_full_range,
-                    Some(&self.api.pix_fmts),
-                    &mut self.bgrx_scratch,
-                )
-            };
-            unsafe {
-                (self.api.av_frame_unref)(self.frame);
-            }
-            if let Some(f) = decoded {
-                frames.push(f);
-            }
-        }
+        drain_frames(self, &mut frames)?;
         Ok(frames)
     }
 }

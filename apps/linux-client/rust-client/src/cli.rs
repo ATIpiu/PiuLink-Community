@@ -349,7 +349,11 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                     }
                     "--headless-frames" => {
                         i += 1;
-                        headless_frames = Some(next_arg(rest, i, "--headless-frames")?.parse()?);
+                        let count: u32 = next_arg(rest, i, "--headless-frames")?.parse()?;
+                        if count == 0 {
+                            bail!("--headless-frames must be a positive integer (>= 1)");
+                        }
+                        headless_frames = Some(count);
                     }
                     "--key-map" => {
                         i += 1;
@@ -426,6 +430,8 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 cli_key_map_preset,
                 cli_key_map.as_deref(),
             );
+            cfg.cursor_scale_percent =
+                crate::clamp_cursor_scale_percent(ui_prefs.cursor_scale_percent);
             if let Some(frames) = headless_frames {
                 let bin = crate::player::resolve_linux_player_binary()
                     .ok_or_else(|| anyhow::anyhow!("piulink-linux-player binary not found"))?;
@@ -442,6 +448,8 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 if let Some(spec) = cfg.key_map.as_deref().filter(|s| !s.is_empty()) {
                     cmd.arg("--key-map").arg(spec);
                 }
+                cmd.arg("--cursor-scale")
+                    .arg(cfg.cursor_scale_percent.to_string());
                 let mut child = cmd.stdin(std::process::Stdio::piped()).spawn()?;
                 if let Some(mut stdin) = child.stdin.take() {
                     use std::io::Write as _;
@@ -658,6 +666,14 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                         );
                         ui_dirty = true;
                     }
+                    "--cursor-scale" => {
+                        i += 1;
+                        let pct: u16 = next_arg(rest, i, "--cursor-scale")?
+                            .parse()
+                            .map_err(|_| anyhow::anyhow!("Invalid --cursor-scale (expected 1..=200)"))?;
+                        ui_prefs.cursor_scale_percent = crate::clamp_cursor_scale_percent(pct);
+                        ui_dirty = true;
+                    }
                     flag => bail!("Unknown prefs set option: {flag}"),
                 }
                 i += 1;
@@ -849,7 +865,11 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                     }
                     "--headless-frames" => {
                         i += 1;
-                        headless_frames = Some(next_arg(rest, i, "--headless-frames")?.parse()?);
+                        let count: u32 = next_arg(rest, i, "--headless-frames")?.parse()?;
+                        if count == 0 {
+                            bail!("--headless-frames must be a positive integer (>= 1)");
+                        }
+                        headless_frames = Some(count);
                     }
                     "--key-map" => {
                         i += 1;
@@ -984,6 +1004,8 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 cli_key_map_preset,
                 cli_key_map.as_deref(),
             );
+            cfg.cursor_scale_percent =
+                crate::clamp_cursor_scale_percent(ui_prefs.cursor_scale_percent);
 
             if let Some(frames) = headless_frames {
                 let bin = crate::player::resolve_linux_player_binary()
@@ -1001,6 +1023,8 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 if let Some(spec) = cfg.key_map.as_deref().filter(|s| !s.is_empty()) {
                     cmd.arg("--key-map").arg(spec);
                 }
+                cmd.arg("--cursor-scale")
+                    .arg(cfg.cursor_scale_percent.to_string());
                 let mut child = cmd.stdin(std::process::Stdio::piped()).spawn()?;
                 if let Some(mut stdin) = child.stdin.take() {
                     use std::io::Write as _;

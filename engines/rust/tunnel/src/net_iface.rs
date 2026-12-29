@@ -1387,7 +1387,13 @@ pub(crate) fn parse_dns_a_response_outcome(pkt: &[u8], txid: u16) -> DirectDnsOu
         }
         pos = rdata_end;
     }
-    DirectDnsOutcome::NoRecord
+    if ancount == 0 {
+        DirectDnsOutcome::NoRecord
+    } else {
+        // Answer section contained only unusable/fake-IP A records, CNAMEs, or non-A records;
+        // keep falling back to subsequent DNS waves instead of aborting early.
+        DirectDnsOutcome::Ignore
+    }
 }
 
 pub(crate) fn parse_dns_a_response(pkt: &[u8], txid: u16) -> Option<Ipv4Addr> {
@@ -1459,7 +1465,13 @@ pub(crate) fn parse_dns_aaaa_response_outcome(pkt: &[u8], txid: u16) -> DirectDn
         }
         pos = rdata_end;
     }
-    DirectDnsOutcome::NoRecord
+    if ancount == 0 {
+        DirectDnsOutcome::NoRecord
+    } else {
+        // Answer section contained only non-global IPv6, CNAME, or non-AAAA records;
+        // keep falling back to subsequent DNS waves instead of aborting early.
+        DirectDnsOutcome::Ignore
+    }
 }
 
 #[allow(dead_code)]
@@ -1882,5 +1894,28 @@ enp4s0\t0002A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         assert!(usable_lan(IpAddr::V6("fc00::1".parse().unwrap())));
         assert!(usable_lan(IpAddr::V6("fd00::8".parse().unwrap())));
         assert!(!usable_lan(IpAddr::V6("fe80::1".parse().unwrap())));
+    }
+
+    #[test]
+    fn dns_fake_ip_answer_returns_ignore_while_empty_answer_returns_no_record() {
+        let txid: u16 = 0x1234;
+        let mut fake_ip_pkt = vec![
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        fake_ip_pkt.extend_from_slice(&[
+            0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 198, 18, 0, 1,
+        ]);
+        assert_eq!(
+            parse_dns_a_response_outcome(&fake_ip_pkt, txid),
+            DirectDnsOutcome::Ignore
+        );
+
+        let nodata_pkt = vec![
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            parse_dns_a_response_outcome(&nodata_pkt, txid),
+            DirectDnsOutcome::NoRecord
+        );
     }
 }

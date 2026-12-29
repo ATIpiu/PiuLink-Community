@@ -203,8 +203,7 @@ pub(super) async fn refresh_for_kind(
             .get(1)
             .copied()
             .flatten()
-            .or_else(|| batch.first().copied().flatten())
-            .or_else(|| None);
+            .or_else(|| batch.first().copied().flatten());
     }
     crate::nat_probe::refresh_anchor_port_with_backup(
         tmp_sock.as_ref(),
@@ -1091,6 +1090,14 @@ pub(super) fn launch_birthday_side_with_opts(
             if let Some(extras) = extra_ports_by_ip.get(&addr.ip()) {
                 pool_seeds.extend_from_slice(extras);
             }
+            for sec in &ip_nat.v4_secondary_pools {
+                if sec.anchor.ip() == addr.ip() && !pool_seeds.contains(&sec.anchor.port()) {
+                    pool_seeds.push(sec.anchor.port());
+                }
+            }
+            if !pool_seeds.is_empty() && !pool_seeds.contains(&anchor_port) {
+                pool_seeds.insert(0, anchor_port);
+            }
             if !pool_seeds.is_empty() {
                 prepend_extra_port_neighborhoods(&mut ports, &pool_seeds);
             }
@@ -1387,10 +1394,45 @@ pub(super) fn build_birthday_spray_ports_with_offset(
                 }
             }
         }
-        // Scan SymEasy predicted window x2 passes before transitioning seamlessly
-        // into non-repeating stratified random ports.
+        // Scan SymEasy predicted window once (catches single-pool linear NATs in <1s),
+        // then interleave the aligned 1024-port PBA block with stratified full-range
+        // random ports so cross-IP multi-pool SymEasy gateways (whose peer-specific pool
+        // may lie outside the STUN anchor's 1024-port block) still get high birthday
+        // collision coverage immediately.
         ports.extend_from_slice(&predict_window);
-        ports.extend_from_slice(&predict_window);
+        let mut pba_ports: Vec<u16> = Vec::new();
+        if anchor_port >= 1024 {
+            let mut rng = rand::rngs::StdRng::from_entropy();
+            let mut pba_anchors: Vec<u16> = vec![anchor_port];
+            for sec in &remote_nat.v4_secondary_pools {
+                if sec.anchor.port() >= 1024 && !pba_anchors.contains(&sec.anchor.port()) {
+                    pba_anchors.push(sec.anchor.port());
+                }
+            }
+            for a in pba_anchors {
+                let block_lo = (a & !0x03FF).max(1024);
+                let block_hi = block_lo.saturating_add(1023);
+                let mut block: Vec<u16> = (block_lo..=block_hi)
+                    .filter(|p| !seen.contains(p))
+                    .collect();
+                block.shuffle(&mut rng);
+                pba_ports.extend(block);
+            }
+        }
+        let rand_ports = stratified_random_ports(remote_nat.v4_port_hint, random_count);
+        let max_tail = pba_ports.len().max(rand_ports.len());
+        for i in 0..max_tail {
+            if let Some(&p) = pba_ports.get(i) {
+                if seen.insert(p) {
+                    ports.push(p);
+                }
+            }
+            if let Some(&p) = rand_ports.get(i) {
+                if seen.insert(p) {
+                    ports.push(p);
+                }
+            }
+        }
     } else if anchor_port >= 1024 {
         // For SymHard / MultiWan / Unknown / hidden-sym Cone:
         // 1) Immediate neighborhood around STUN anchor (±32 ports, ~65ms) interleaved with
@@ -1476,12 +1518,13 @@ pub(super) fn single_socket_scan_budget(
             wave_pause_ms: 300,
         }
     } else {
-        // ~333 pps (3ms/pkt) with 512-port first-round burst cap (<= 512 nf_conntrack).
+        // ~500 pps (2ms/pkt) with 512-port first-round burst cap and 4096 total budget
+        // so cross-IP multi-pool SymEasy <-> Cone reaches >99% birthday collision probability.
         SingleSocketScanBudget {
-            total_budget: probe_count.clamp(512, 2048),
+            total_budget: probe_count.saturating_mul(2).clamp(1024, 4096),
             first_round_burst: 512,
-            inter_packet_ms: 3,
-            wave_pause_ms: 250,
+            inter_packet_ms: 2,
+            wave_pause_ms: 120,
         }
     }
 }
@@ -1514,9 +1557,15 @@ pub(super) fn compute_hard_socket_count(
     }
     let _ = is_sim;
     let desired = if local_easy {
-        // Easy symmetric NAT allocates contiguous ports; cap at 32 in ALL scenarios
-        // to protect home ONT / CGNAT UDP tables.
-        spray_sockets.min(32)
+        if !remote_sym {
+            // Pure SymEasy <-> Cone targets a single (ip, port), so up to 96 sockets
+            // only creates 96 NAT entries (well within 512-entry ONTs) while raising
+            // full-range birthday collision probability above 99%.
+            spray_sockets.min(96)
+        } else {
+            // Against another symmetric peer, keep <= 32 sockets to protect ONTs.
+            spray_sockets.min(32)
+        }
     } else if local_sym {
         if remote_sym && !remote_easy {
             // Bilateral SymHard <-> SymHard: keep <= 32 sockets so total 5-tuples <= 512.
@@ -1859,8 +1908,9 @@ mod tests {
         assert_eq!(compute_hard_socket_count(64, true, true, false, true, false), 48);
         assert_eq!(compute_hard_socket_count(64, true, true, false, true, true), 48);
         assert_eq!(compute_hard_socket_count(64, true, true, false, false, false), 32);
-        // SymEasy capped at <= 32 regardless of remote_sym.
-        assert_eq!(compute_hard_socket_count(128, true, false, true, false, false), 32);
+        // SymEasy <-> Cone uses up to 96 sockets (single target = 96 NAT entries);
+        // SymEasy <-> Sym* stays capped at 32 sockets.
+        assert_eq!(compute_hard_socket_count(128, true, false, true, false, false), 96);
         assert_eq!(compute_hard_socket_count(128, true, true, true, true, false), 32);
         // SymHard capped at <= 48 against Cone and SymEasy.
         assert_eq!(compute_hard_socket_count(128, true, false, false, false, false), 48);
@@ -1898,9 +1948,10 @@ mod tests {
     fn single_socket_scan_budget_caps_first_round_and_paces_within_ont_limits() {
         let normal = single_socket_scan_budget(2048, false, false);
         assert!((384..=512).contains(&normal.first_round_burst));
-        // 3ms/pkt => ~333 pps (within 250..=400 pps).
+        assert!(normal.total_budget >= 2048);
+        // 2ms/pkt => ~500 pps.
         let normal_pps = 1000 / normal.inter_packet_ms;
-        assert!((250..=400).contains(&normal_pps), "normal_pps={normal_pps}");
+        assert!((250..=500).contains(&normal_pps), "normal_pps={normal_pps}");
 
         let gentle = single_socket_scan_budget(2048, false, true);
         assert!((384..=512).contains(&gentle.first_round_burst));

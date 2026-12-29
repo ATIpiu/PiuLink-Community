@@ -292,7 +292,13 @@
             "exclusiveDisplay": { "type": "boolean", "default": false },
             "virtualResolution": { "type": ["string", "null"], "default": null },
             "virtualRefreshRate": { "type": ["integer", "null"], "minimum": 1, "maximum": 480, "default": null },
-            "displayScalePercent": { "type": "integer", "minimum": 0, "maximum": 500, "default": 0 },
+            "displayScalePercent": {
+              "oneOf": [
+                { "const": 0 },
+                { "type": "integer", "minimum": 50, "maximum": 500 }
+              ],
+              "default": 0
+            },
             "screenCombinationMode": { "type": "string", "default": "host_default" },
             "gatherWindows": { "type": "boolean", "default": false },
             "optimizeGameSettingsSops": { "type": "boolean", "default": true },

@@ -117,6 +117,7 @@ const STREAM_FOCUS_KEY = 'streamNavDestination';
 
 /** 底部独立快捷键栏持久化键 */
 const BOTTOM_SHORTCUT_BAR_PREF_KEY = 'piulink.bottomShortcutBar.visible';
+const CURSOR_SCALE_PREF_KEY = 'cursor_scale_percent';
 const BOTTOM_SHORTCUT_BAR_OFFSET_Y_PREF_KEY = 'piulink.bottomShortcutBar.offsetY';
 
 function isSensitiveClipboardText(text: string): boolean {
@@ -485,6 +486,7 @@ struct StreamPage {
   private disableWarnings: boolean = false;      // 禁用网络警告提示
   private autoPipEnabled: boolean = false;       // 切后台自动画中画
   private touchpadSensitivity: number = 1.5;     // 触控板灵敏度
+  @State private cursorScalePercent: number = 100; // 鼠标指针大小 (1%–200%)
   private hostScreenOff: boolean = false;        // 被控端息屏状态
   private hostScreenOffPollGen: number = 0;      // 防止并发切换竞态
   private lockOnDisconnect: boolean = false;     // 断开后锁定主机状态
@@ -1665,6 +1667,7 @@ struct StreamPage {
       target.serverCert
     );
     if (resp) {
+      this.displayRefreshSeq++;
       this.cachedDisplays = this.mapOutputsToDisplayItems(resp.outputs, []);
       ToastQueue.show({ message: `已切换捕获屏幕：${label}`, duration: 1800 });
       return true;
@@ -1916,6 +1919,24 @@ struct StreamPage {
     ToastQueue.show({ message: show ? '已开启本地光标' : '已隐藏本地光标', duration: 1600 });
   }
 
+  private clampCursorScale(scalePercent: number): number {
+    if (!Number.isFinite(scalePercent)) {
+      return 100;
+    }
+    return Math.max(1, Math.min(200, Math.round(scalePercent)));
+  }
+
+  private getCursorVisualScale(): number {
+    return this.clampCursorScale(this.cursorScalePercent) / 100;
+  }
+
+  private setCursorScalePercent(scalePercent: number): void {
+    const clamped = this.clampCursorScale(scalePercent);
+    this.cursorScalePercent = clamped;
+    PreferencesUtil.put(CURSOR_SCALE_PREF_KEY, clamped).catch(() => {});
+    PreferencesUtil.put(this.hostPrefKey('cursorScalePercent'), clamped).catch(() => {});
+  }
+
   private setNetworkWarningsEnabled(enabled: boolean): void {
     this.disableWarnings = !enabled;
     this.lifecycleManager.setDisableWarnings(this.disableWarnings);
@@ -2101,6 +2122,9 @@ struct StreamPage {
       },
       onToggleLocalCursor: (show: boolean) => {
         this.setLocalCursorVisible(show);
+      },
+      onCursorScaleChange: (scalePercent: number) => {
+        this.setCursorScalePercent(scalePercent);
       },
       onSyncClipboard: async (): Promise<void> => {
         await this.syncClipboardToHost();
@@ -2870,6 +2894,7 @@ struct StreamPage {
         superScreenActive: this.superScreenActive,
         initialDisplays: this.cachedDisplays,
         touchpadSensitivity: this.touchpadSensitivity,
+        cursorScale: this.cursorScalePercent,
         networkWarningsEnabled: !this.disableWarnings,
         backgroundTaskEnabled: this.enableBackgroundTask,
         autoPipEnabled: this.autoPipEnabled,
@@ -3470,6 +3495,12 @@ struct StreamPage {
         this.hostPrefKey('showLocalCursor'),
         this.viewModel.showLocalCursor
       );
+      const globalCursorScale = await PreferencesUtil.get<number>(CURSOR_SCALE_PREF_KEY, 100);
+      const savedCursorScale = await PreferencesUtil.get<number>(
+        this.hostPrefKey('cursorScalePercent'),
+        globalCursorScale
+      );
+      this.cursorScalePercent = this.clampCursorScale(savedCursorScale);
       this.useVirtualKeyboard = await PreferencesUtil.get<boolean>(SettingsKeys.ENABLE_ONSCREEN_KEYBOARD, false);
       this.controllerScaleValue = await VirtualControllerOverlay.loadScale();
       this.controllerOpacityValue = await VirtualControllerOverlay.loadOpacity();
@@ -5184,27 +5215,27 @@ struct StreamPage {
         ForEach(this.ds5TouchIndicators, (indicator: Ds5TouchIndicator) => {
           Stack() {
             Circle()
-              .width(42)
-              .height(42)
+              .width(Math.max(1, 42 * this.getCursorVisualScale()))
+              .height(Math.max(1, 42 * this.getCursorVisualScale()))
               .fill(indicator.clickPressed ? '#45FFD166' : '#24FFFFFF')
               .border({
-                width: indicator.clickPressed ? 2.5 : 1.5,
+                width: Math.max(0.5, (indicator.clickPressed ? 2.5 : 1.5) * this.getCursorVisualScale()),
                 color: indicator.clickPressed ? '#FFF4C15D' : '#CCFFFFFF'
               })
             Circle()
-              .width(indicator.clickPressed ? 8 : 5)
-              .height(indicator.clickPressed ? 8 : 5)
+              .width(Math.max(1, (indicator.clickPressed ? 8 : 5) * this.getCursorVisualScale()))
+              .height(Math.max(1, (indicator.clickPressed ? 8 : 5) * this.getCursorVisualScale()))
               .fill(indicator.clickPressed ? '#FFFFD166' : '#E6FFFFFF')
           }
-            .width(42)
-            .height(42)
+            .width(Math.max(1, 42 * this.getCursorVisualScale()))
+            .height(Math.max(1, 42 * this.getCursorVisualScale()))
             .position({
               x: this.getDs5TouchIndicatorX(indicator),
               y: this.getDs5TouchIndicatorY(indicator)
             })
             .translate({
-              x: -21,
-              y: -21
+              x: -Math.max(1, 42 * this.getCursorVisualScale()) / 2,
+              y: -Math.max(1, 42 * this.getCursorVisualScale()) / 2
             })
             .opacity(indicator.opacity)
             .scale({

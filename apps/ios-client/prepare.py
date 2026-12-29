@@ -933,7 +933,7 @@ def main():
 
 - (UIView *)windowsDisplayTopologyControl {
     PLWindowsSuperScreenState *state = _windowsSuperScreen;
-    if (!state) return nil;
+    if (!state || (!state.superScreenAvailable && !state.virtualExtensionAvailable && !state.isEnabled)) return nil;
     NSInteger selected = 0;
     if (state.isEnabled) selected = 1;
     else if (state.virtualExtensionActive && state.virtualExtensionCapture) selected = 2;
@@ -1148,6 +1148,35 @@ def main():
                 vc_text = vc_text.replace(old_c, new_c)
             stream_vc.write_bytes(vc_text.encode("utf-8"))
         apply_patch("matte-settings-wiring")
+        # Apply custom scaled UIPointerShape when local cursor is enabled and cursorScale != 100%.
+        stream_view_file = checkout / "Limelight/Input/StreamView.m"
+        sv_text = stream_view_file.read_text(encoding="utf-8")
+        sv_cursor_old = (
+            '- (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)interaction styleForRegion:(UIPointerRegion *)region  API_AVAILABLE(ios(13.4)) {\n'
+            '    if ([NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.MatteLocalCursor"]) return nil;\n'
+            '    return [UIPointerStyle hiddenPointerStyle];\n'
+            '}'
+        )
+        sv_cursor_new = (
+            '- (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)interaction styleForRegion:(UIPointerRegion *)region  API_AVAILABLE(ios(13.4)) {\n'
+            '    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;\n'
+            '    if ([defaults boolForKey:@"PiuLink.MatteLocalCursor"]) {\n'
+            '        NSInteger rawScale = [defaults objectForKey:@"PiuLink.MatteCursorScale"] != nil\n'
+            '            ? [defaults integerForKey:@"PiuLink.MatteCursorScale"]\n'
+            '            : 100;\n'
+            '        NSInteger scalePct = MAX(1, MIN(200, rawScale));\n'
+            '        if (scalePct == 100) return nil;\n'
+            '        CGFloat diameter = MAX(1.0, 19.0 * ((CGFloat)scalePct / 100.0));\n'
+            '        UIPointerShape *shape = [UIPointerShape shapeWithRoundedRect:CGRectMake(0.0, 0.0, diameter, diameter)\n'
+            '                                                        cornerRadius:diameter * 0.5];\n'
+            '        return [UIPointerStyle styleWithShape:shape constrainedAxes:UIAxisNone];\n'
+            '    }\n'
+            '    return [UIPointerStyle hiddenPointerStyle];\n'
+            '}'
+        )
+        if sv_text.count(sv_cursor_old) != 1:
+            raise ValueError("Missing pointerInteraction:styleForRegion: anchor in StreamView.m")
+        stream_view_file.write_bytes(sv_text.replace(sv_cursor_old, sv_cursor_new, 1).encode("utf-8"))
         # Align OnScreenControls left/right joystick normalization & reset centers with
         # PLGamepadLayoutOverlayView's actual laid-out stick background centers & radii.
         osc_file = checkout / "Limelight/Input/OnScreenControls.m"

@@ -232,6 +232,10 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
         [defaults boolForKey:@"PiuLink.DirectInviteNetwork"];
     NSString *touchpadSpeed = [defaults stringForKey:@"PiuLink.TouchpadSpeed"];
     if (![@[@"0.5", @"0.75", @"1.0", @"1.25", @"1.5", @"2.0", @"3.0", @"4.0"] containsObject:touchpadSpeed]) touchpadSpeed = @"1.0";
+    NSInteger rawCursorScale = [defaults objectForKey:@"PiuLink.MatteCursorScale"] != nil
+        ? [defaults integerForKey:@"PiuLink.MatteCursorScale"]
+        : 100;
+    NSInteger cursorScale = MAX(1, MIN(200, rawCursorScale));
     NSString *bottomShortcutMode = [defaults stringForKey:@"PiuLink.BottomShortcutMode"];
     if (![@[@"bottom_lifted", @"top_dock", @"off"] containsObject:bottomShortcutMode]) {
         bottomShortcutMode = streamBottomBar ? @"bottom_lifted" : @"off";
@@ -288,6 +292,7 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
         @"absMouse": @(prefs.absoluteTouchMode),
         @"touchpadSpeed": touchpadSpeed,
         @"localCursor": @([defaults boolForKey:@"PiuLink.MatteLocalCursor"]),
+        @"cursorScale": @(cursorScale),
         @"btMouseSupport": @(prefs.btMouseSupport),
         @"autoTextKeyboard": @(autoTextKeyboard),
         @"onscreenControls": prefs.onscreenControls ?: @0,
@@ -421,6 +426,9 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
             hp[@"touchpadSpeed"] = stringValue;
         } else if ([key isEqualToString:@"checkbox_local_cursor"]) {
             hp[@"localCursor"] = @(flag);
+        } else if ([key isEqualToString:@"int_cursor_scale"]) {
+            NSInteger pct = MAX(1, MIN(200, stringValue.integerValue));
+            hp[@"cursorScale"] = @(pct);
         } else if ([key isEqualToString:@"checkbox_bt_mouse_support"]) {
             hp[@"btMouseSupport"] = @(flag);
         } else if ([key isEqualToString:@"checkbox_auto_text_keyboard"]) {
@@ -536,6 +544,12 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
         [defaults setObject:stringValue forKey:@"PiuLink.TouchpadSpeed"];
         NSInteger percent = (NSInteger)llround([stringValue doubleValue] * 100.0);
         if (percent > 0) [defaults setInteger:percent forKey:@"PiuLinkTouchpadPointerSpeed"];
+        [_plMatteWeb updateSettings:[self plWebSettings]];
+        return;
+    }
+    if ([key isEqualToString:@"int_cursor_scale"]) {
+        NSInteger pct = MAX(1, MIN(200, stringValue.integerValue));
+        [defaults setInteger:pct forKey:@"PiuLink.MatteCursorScale"];
         [_plMatteWeb updateSettings:[self plWebSettings]];
         return;
     }

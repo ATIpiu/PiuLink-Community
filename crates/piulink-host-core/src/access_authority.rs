@@ -65,6 +65,69 @@ fn generate_temp_password() -> Zeroizing<String> {
     Zeroizing::new(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TempPasswordRotationMode {
+    #[default]
+    AfterUse,
+    Every5Min,
+    Every10Min,
+    CustomMinutes,
+    Never,
+}
+
+impl TempPasswordRotationMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AfterUse => "afterUse",
+            Self::Every5Min => "every5Min",
+            Self::Every10Min => "every10Min",
+            Self::CustomMinutes => "customMinutes",
+            Self::Never => "never",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "afteruse" | "after_use" | "once" | "onetime" => Some(Self::AfterUse),
+            "every5min" | "every_5_min" | "5m" | "5min" => Some(Self::Every5Min),
+            "every10min" | "every_10_min" | "10m" | "10min" => Some(Self::Every10Min),
+            "customminutes" | "custom_minutes" | "custom" => Some(Self::CustomMinutes),
+            "never" | "manual" | "none" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    pub fn interval_secs(self, custom_minutes: u32) -> Option<u64> {
+        match self {
+            Self::AfterUse | Self::Never => None,
+            Self::Every5Min => Some(5 * 60),
+            Self::Every10Min => Some(10 * 60),
+            Self::CustomMinutes => {
+                let mins = custom_minutes.clamp(1, 1440) as u64;
+                Some(mins * 60)
+            }
+        }
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn default_custom_rotation_minutes() -> u32 {
+    30
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordMatchKind {
+    Permanent,
+    Temporary,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordVerifyError {
     NotConfigured,
@@ -225,6 +288,12 @@ struct PersistedAuthorityState {
     #[serde(default)]
     temp_password: Option<String>,
     #[serde(default)]
+    temp_password_rotation_mode: TempPasswordRotationMode,
+    #[serde(default = "default_custom_rotation_minutes")]
+    temp_password_rotation_minutes: u32,
+    #[serde(default)]
+    temp_password_updated_at_epoch_secs: u64,
+    #[serde(default)]
     invite_enabled: bool,
     #[serde(default)]
     invite_link: Option<String>,
@@ -329,10 +398,14 @@ impl DeviceAccessAuthority {
             None => {
                 let generated = generate_temp_password();
                 state.temp_password = Some((*generated).clone());
+                state.temp_password_updated_at_epoch_secs = now_epoch_secs();
                 need_persist_temp = true;
                 generated
             }
         };
+        if state.temp_password_rotation_minutes == 0 {
+            state.temp_password_rotation_minutes = default_custom_rotation_minutes();
+        }
         let mut authority = Self {
             path,
             state,
@@ -412,6 +485,9 @@ impl DeviceAccessAuthority {
             password_salt: None,
             password_hash: None,
             temp_password: Some((*generate_temp_password()).clone()),
+            temp_password_rotation_mode: TempPasswordRotationMode::AfterUse,
+            temp_password_rotation_minutes: default_custom_rotation_minutes(),
+            temp_password_updated_at_epoch_secs: now_epoch_secs(),
             invite_enabled: false,
             invite_link: None,
             owner_token: None,
@@ -448,13 +524,75 @@ impl DeviceAccessAuthority {
         (*self.temp_password).clone()
     }
 
+    pub fn temp_password_rotation_mode(&self) -> TempPasswordRotationMode {
+        self.state.temp_password_rotation_mode
+    }
+
+    pub fn temp_password_rotation_minutes(&self) -> u32 {
+        self.state.temp_password_rotation_minutes.clamp(1, 1440)
+    }
+
+    pub fn temp_password_updated_at_epoch_secs(&self) -> u64 {
+        self.state.temp_password_updated_at_epoch_secs
+    }
+
+    pub fn should_rotate_temp_password_after_use(&self) -> bool {
+        self.state.temp_password_rotation_mode == TempPasswordRotationMode::AfterUse
+    }
+
+    pub fn set_temp_password_rotation(
+        &mut self,
+        mode: TempPasswordRotationMode,
+        custom_minutes: Option<u32>,
+    ) -> Result<()> {
+        if let Some(mins) = custom_minutes {
+            if !(1..=1440).contains(&mins) {
+                bail!("临时密码定时切换间隔需在 1 到 1440 分钟之间。");
+            }
+            self.state.temp_password_rotation_minutes = mins;
+        } else if self.state.temp_password_rotation_minutes == 0 {
+            self.state.temp_password_rotation_minutes = default_custom_rotation_minutes();
+        }
+        self.state.temp_password_rotation_mode = mode;
+        if mode.interval_secs(self.state.temp_password_rotation_minutes).is_some() {
+            self.state.temp_password_updated_at_epoch_secs = now_epoch_secs();
+        }
+        self.persist()?;
+        Ok(())
+    }
+
+    /// Checks whether a timed temporary-password rotation interval has elapsed; if so,
+    /// rotates immediately and persists the new password and timestamp.
+    pub fn maybe_rotate_expired_temp_password(&mut self) -> bool {
+        let Some(interval_secs) = self
+            .state
+            .temp_password_rotation_mode
+            .interval_secs(self.state.temp_password_rotation_minutes)
+        else {
+            return false;
+        };
+        let now = now_epoch_secs();
+        let last = self.state.temp_password_updated_at_epoch_secs;
+        if last == 0 {
+            self.state.temp_password_updated_at_epoch_secs = now;
+            let _ = self.persist();
+            return false;
+        }
+        if now >= last.saturating_add(interval_secs) {
+            self.rotate_temp_password();
+            return true;
+        }
+        false
+    }
+
     pub fn rotate_temp_password(&mut self) -> String {
         let mut next = generate_temp_password();
-        if next.as_str() == self.temp_password.as_str() {
+        while next.as_str().eq_ignore_ascii_case(self.temp_password.as_str()) {
             next = generate_temp_password();
         }
         self.temp_password = next;
         self.state.temp_password = Some((*self.temp_password).clone());
+        self.state.temp_password_updated_at_epoch_secs = now_epoch_secs();
         let _ = self.persist();
         (*self.temp_password).clone()
     }
@@ -469,6 +607,7 @@ impl DeviceAccessAuthority {
         }
         self.temp_password = Zeroizing::new(trimmed.to_string());
         self.state.temp_password = Some(trimmed.to_string());
+        self.state.temp_password_updated_at_epoch_secs = now_epoch_secs();
         self.persist()?;
         Ok(trimmed.to_string())
     }
@@ -516,11 +655,11 @@ impl DeviceAccessAuthority {
         let _ = self.sync_runtime_host_identity();
     }
 
-    pub fn verify_password_for_peer(
+    pub fn verify_password_for_peer_kind(
         &self,
         peer_key: &str,
         candidate: &str,
-    ) -> std::result::Result<(), PasswordVerifyError> {
+    ) -> std::result::Result<PasswordMatchKind, PasswordVerifyError> {
         let has_permanent =
             self.state.password_salt.is_some() && self.state.password_hash.is_some();
         let has_temp = !self.temp_password.is_empty();
@@ -592,10 +731,23 @@ impl DeviceAccessAuthority {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             map.remove(&key);
-            Ok(())
+            Ok(if perm_matched {
+                PasswordMatchKind::Permanent
+            } else {
+                PasswordMatchKind::Temporary
+            })
         } else {
             Err(PasswordVerifyError::PasswordRejected)
         }
+    }
+
+    pub fn verify_password_for_peer(
+        &self,
+        peer_key: &str,
+        candidate: &str,
+    ) -> std::result::Result<(), PasswordVerifyError> {
+        self.verify_password_for_peer_kind(peer_key, candidate)
+            .map(|_| ())
     }
 
     pub fn verify_password_checked(&self, candidate: &str) -> std::result::Result<(), String> {
@@ -1986,6 +2138,49 @@ mod tests {
             auth.verify_password_for_peer("peer-locked", &custom),
             Err(PasswordVerifyError::RateLimited)
         );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn temp_password_rotation_policy_and_expiry_work_as_configured() {
+        let path = temp_path("temp-pwd-rotation");
+        let dir = path.parent().unwrap().to_path_buf();
+        let mut auth = DeviceAccessAuthority::open(path.clone()).unwrap();
+        assert_eq!(
+            auth.temp_password_rotation_mode(),
+            TempPasswordRotationMode::AfterUse
+        );
+        assert!(auth.should_rotate_temp_password_after_use());
+        assert!(!auth.maybe_rotate_expired_temp_password());
+
+        // Switching to Never disables both after-use and timed rotation.
+        auth.set_temp_password_rotation(TempPasswordRotationMode::Never, None)
+            .unwrap();
+        assert!(!auth.should_rotate_temp_password_after_use());
+        assert!(!auth.maybe_rotate_expired_temp_password());
+
+        // Timed modes persist and rotate once elapsed.
+        auth.set_temp_password_rotation(TempPasswordRotationMode::Every5Min, None)
+            .unwrap();
+        assert!(!auth.should_rotate_temp_password_after_use());
+        assert!(!auth.maybe_rotate_expired_temp_password());
+
+        auth.set_temp_password_rotation(TempPasswordRotationMode::CustomMinutes, Some(1))
+            .unwrap();
+        assert_eq!(auth.temp_password_rotation_minutes(), 1);
+        let before = auth.temp_password();
+        auth.state.temp_password_updated_at_epoch_secs = now_epoch_secs().saturating_sub(61);
+        assert!(auth.maybe_rotate_expired_temp_password());
+        assert_ne!(auth.temp_password(), before);
+
+        // Reloading preserves the chosen rotation policy.
+        let reloaded = DeviceAccessAuthority::open(path).unwrap();
+        assert_eq!(
+            reloaded.temp_password_rotation_mode(),
+            TempPasswordRotationMode::CustomMinutes
+        );
+        assert_eq!(reloaded.temp_password_rotation_minutes(), 1);
 
         let _ = fs::remove_dir_all(dir);
     }

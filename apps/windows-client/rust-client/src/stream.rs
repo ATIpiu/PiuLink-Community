@@ -70,6 +70,7 @@ pub(crate) struct StreamRequest<'a> {
     pub settings: &'a StreamSettings,
     pub privacy: bool,
     pub label: Option<&'a str>,
+    pub initial_password: Option<&'a str>,
     pub unlock_profile: Option<Uuid>,
     pub invite: Option<InviteAccess<'a>>,
     pub auto_reconnect: bool,
@@ -403,20 +404,22 @@ fn run_stream(
         .invite
         .and_then(|invite| invite.companion_port)
         .unwrap_or(announcement.companion_port);
-    let authorize = || {
+    let authorize_with = |initial_password: Option<&str>| {
         (request.on_progress)("正在验证主机授权…");
         access::authorize(
             &announcement,
             port,
             request.invite,
             label,
+            initial_password,
             prompts,
             cancel,
             request.on_progress,
         )
         .inspect_err(|err| log_session_failure(cancel, &session_id, started, "connect.auth", format!("auth: {err}")))
     };
-    let permit = authorize()?;
+    let authorize = || authorize_with(None);
+    let permit = authorize_with(request.initial_password)?;
     cancelled(cancel)?;
     let newly_paired;
     let host = match known_host {
@@ -585,6 +588,7 @@ fn run_stream(
             settings: &h264_settings,
             privacy: request.privacy,
             label: request.label,
+            initial_password: None,
             unlock_profile: request.unlock_profile,
             invite: request.invite,
             auto_reconnect: request.auto_reconnect,

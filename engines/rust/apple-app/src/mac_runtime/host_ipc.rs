@@ -230,6 +230,8 @@ pub(super) fn redact_log_line(input: &str) -> String {
 fn redact_log_kv_secrets(input: &str) -> String {
     const KEYS: &[&[u8]] = &[
         b"invitationsecret",
+        b"currentpassword",
+        b"current_password",
         b"refreshtoken",
         b"accesstoken",
         b"authtoken",
@@ -582,5 +584,10 @@ mod tests {
         assert!(!out2.contains("tok_999"));
         assert!(out2.contains("join#<redacted>"));
         assert!(out2.contains("Bearer <redacted>"));
+        let dev_reply = r#"Device access reply 456 {"ok":true,"settings":{"currentPassword":"PLAIN_PWD_999","hasPassword":true}}"#;
+        let out3 = redact_log_line(dev_reply);
+        assert!(!out3.contains("PLAIN_PWD_999"));
+        assert!(out3.contains(r#""currentPassword":"<redacted>""#));
+        assert!(out3.contains(r#""hasPassword":true"#));
     }
 }

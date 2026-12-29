@@ -957,6 +957,10 @@ fn dispatch_api(
             if let Some(v) = body.get("captureSystemKeys").and_then(Value::as_bool) {
                 ui.capture_system_keys = v;
             }
+            if let Some(v) = body.get("cursorScalePercent").and_then(Value::as_u64) {
+                ui.cursor_scale_percent =
+                    crate::clamp_cursor_scale_percent(v.min(u16::MAX as u64) as u16);
+            }
             let host_scope = body
                 .get("hostUuid")
                 .and_then(Value::as_str)
@@ -1539,6 +1543,11 @@ fn dispatch_api(
             cfg.capture_system_keys = rec
                 .capture_system_keys
                 .unwrap_or(ui_prefs.capture_system_keys);
+            cfg.cursor_scale_percent = body
+                .get("cursorScalePercent")
+                .and_then(Value::as_u64)
+                .map(|v| crate::clamp_cursor_scale_percent(v.min(u16::MAX as u64) as u16))
+                .unwrap_or_else(|| crate::clamp_cursor_scale_percent(ui_prefs.cursor_scale_percent));
             let req_key_map = body
                 .get("keyMap")
                 .and_then(Value::as_str)
@@ -1776,6 +1785,11 @@ fn dispatch_api(
         "local-host/set-temp-password" => {
             let pw = body.get("password").and_then(Value::as_str).unwrap_or("");
             local_host::set_local_host_temp_password(pw)
+        }
+        "local-host/set-temp-password-rotation" => {
+            let mode = body.get("mode").and_then(Value::as_str).unwrap_or("afterUse");
+            let mins = body.get("minutes").and_then(Value::as_u64).map(|n| n as u32);
+            local_host::set_local_host_temp_password_rotation(mode, mins)
         }
         "local-host/ssh-approve" => {
             let id = body["id"].as_str().unwrap_or("");
@@ -2236,7 +2250,17 @@ fn dispatch_api(
                 .or_else(|_| crate::gtk_webview::set_clipboard_text(text))?;
             Ok(json!({ "ok": true }))
         }
-        "prefs" => Ok(serde_json::to_value(load_prefs(&state.paths)?)?),
+        "prefs" => {
+            let mut out = serde_json::to_value(load_prefs(&state.paths)?)?;
+            let ui = crate::load_ui_prefs(&state.paths);
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "cursorScalePercent".to_string(),
+                    json!(crate::clamp_cursor_scale_percent(ui.cursor_scale_percent)),
+                );
+            }
+            Ok(out)
+        }
         "prefs/save" => {
             let mut prefs = load_prefs(&state.paths)?;
             let prev_bitrate = prefs.bitrate_kbps;
@@ -2292,7 +2316,19 @@ fn dispatch_api(
                 };
             }
             save_prefs(&state.paths, &prefs)?;
+            let mut ui = crate::load_ui_prefs(&state.paths);
+            if let Some(v) = body.get("cursorScalePercent").and_then(Value::as_u64) {
+                ui.cursor_scale_percent =
+                    crate::clamp_cursor_scale_percent(v.min(u16::MAX as u64) as u16);
+                crate::save_ui_prefs(&state.paths, &ui)?;
+            }
             let mut out = serde_json::to_value(&prefs)?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "cursorScalePercent".to_string(),
+                    json!(crate::clamp_cursor_scale_percent(ui.cursor_scale_percent)),
+                );
+            }
             let bitrate_changed = prefs.bitrate_kbps != prev_bitrate;
             let retry_targets: Option<std::collections::HashSet<String>> = {
                 let mut pending = state

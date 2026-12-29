@@ -615,13 +615,26 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
     let copied = s.invite_copied;
     let temp_pwd_editing = s.host_temp_pwd_editing;
     let temp_pwd_draft = s.host_temp_pwd_draft.clone();
+    let custom_minutes_draft = s.host_temp_pwd_custom_minutes_draft.clone();
     drop(s);
 
     let exe_rotate = exe_path.clone();
     let exe_rotate_temp = exe_path.clone();
     let exe_set_temp = exe_path.clone();
+    let exe_set_rotation = exe_path.clone();
+    let exe_set_rotation_custom = exe_path.clone();
     let exe_approve = exe_path.clone();
     let exe_reject = exe_path;
+    let rotation_mode = if host.temp_password_rotation_mode.trim().is_empty() {
+        "afterUse".to_string()
+    } else {
+        host.temp_password_rotation_mode.clone()
+    };
+    let rotation_minutes_val = if host.temp_password_rotation_minutes == 0 {
+        30
+    } else {
+        host.temp_password_rotation_minutes
+    };
     let invite_on = host.enabled || host.link.is_some();
     let link_text = host.link.as_ref().map(|l| (**l).clone());
     let inline_qr_svg = link_text.as_deref().and_then(|l| qr_svg_markup_sized(l, 148));
@@ -816,17 +829,18 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                             r#type: "button",
                             class: "p-btn p-ghost v6-sm",
                             onclick: move |_| {
-                                let tx = {
+                                let (tx, gen) = {
                                     let mut st = state.write();
                                     st.set_settings_scope(SettingsScope::Client);
                                     st.set_settings_tab(SettingsTab::Diagnostics);
+                                    st.logs_generation = st.logs_generation.wrapping_add(1);
                                     st.logs_loading = true;
                                     st.navigate_to_modal(ModalKind::Settings);
-                                    st.tx.clone()
+                                    (st.tx.clone(), st.logs_generation)
                                 };
                                 spawn_refresh_host_all(state);
                                 std::thread::spawn(move || {
-                                    let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                    let _ = tx.send(UiEvent::LogsLoaded(gen, settings::load_logs()));
                                 });
                             },
                             "排查"
@@ -1044,6 +1058,105 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                                 }
                             }
                         }
+                        {
+                            let exe_sel = exe_set_rotation.clone();
+                            let exe_custom = exe_set_rotation_custom.clone();
+                            let mode_val = rotation_mode.clone();
+                            let custom_draft_val = custom_minutes_draft.clone();
+                            let custom_draft_submit = custom_minutes_draft.clone();
+                            rsx! {
+                                div { class: "v6-host-code-row v6-host-rotation-row",
+                                    span { class: "v6-host-code-label", "切换策略" }
+                                    select {
+                                        class: "v6-host-rotation-select",
+                                        "data-act": "home-temp-password-rotation-select",
+                                        value: "{mode_val}",
+                                        disabled: busy,
+                                        onchange: move |e| {
+                                            let next_mode = e.value();
+                                            let (mins, notice) = match next_mode.as_str() {
+                                                "every5Min" => (None, "已设为每 5 分钟切换临时密码"),
+                                                "every10Min" => (None, "已设为每 10 分钟切换临时密码"),
+                                                "customMinutes" => (
+                                                    Some(rotation_minutes_val),
+                                                    "已设为按指定时间切换临时密码",
+                                                ),
+                                                "never" => (None, "已设为不自动切换临时密码"),
+                                                _ => (None, "已设为临时密码用一次后切换"),
+                                            };
+                                            if next_mode == "customMinutes" {
+                                                state.write().host_temp_pwd_custom_minutes_draft =
+                                                    rotation_minutes_val.to_string();
+                                            }
+                                            state.write().local_host_busy = true;
+                                            let exe = exe_sel.clone();
+                                            let tx = state.read().tx.clone();
+                                            std::thread::spawn(move || {
+                                                let stop = AtomicBool::new(false);
+                                                let result = settings::set_local_temp_password_rotation(
+                                                    &exe, next_mode, mins, &stop,
+                                                );
+                                                let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                                    result,
+                                                    notice,
+                                                });
+                                            });
+                                        },
+                                        option { value: "afterUse", "用一次切换" }
+                                        option { value: "every5Min", "5 分钟切换" }
+                                        option { value: "every10Min", "10 分钟切换" }
+                                        option { value: "customMinutes", "指定时间切换" }
+                                        option { value: "never", "不切换" }
+                                    }
+                                }
+                                if mode_val == "customMinutes" {
+                                    div { class: "v6-host-code-row v6-host-rotation-custom-row",
+                                        span { class: "v6-host-code-label", "间隔(分钟)" }
+                                        input {
+                                            r#type: "number",
+                                            class: "v6-host-temp-input v6-host-rotation-input",
+                                            min: "1",
+                                            max: "1440",
+                                            value: "{custom_draft_val}",
+                                            disabled: busy,
+                                            oninput: move |e| {
+                                                state.write().host_temp_pwd_custom_minutes_draft = e.value();
+                                            },
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-primary v6-host-mini-save",
+                                            "data-act": "home-temp-password-rotation-save",
+                                            disabled: busy,
+                                            onclick: move |_| {
+                                                let parsed = custom_draft_submit.trim().parse::<u32>().ok();
+                                                let Some(mins) = parsed.filter(|m| (1..=1440).contains(m)) else {
+                                                    announce(state, "请输入 1 到 1440 之间的分钟数");
+                                                    return;
+                                                };
+                                                state.write().local_host_busy = true;
+                                                let exe = exe_custom.clone();
+                                                let tx = state.read().tx.clone();
+                                                std::thread::spawn(move || {
+                                                    let stop = AtomicBool::new(false);
+                                                    let result = settings::set_local_temp_password_rotation(
+                                                        &exe,
+                                                        "customMinutes".to_string(),
+                                                        Some(mins),
+                                                        &stop,
+                                                    );
+                                                    let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                                        result,
+                                                        notice: "已保存临时密码切换间隔",
+                                                    });
+                                                });
+                                            },
+                                            "保存"
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     div { class: "v6-host-code-row",
                         span { class: "v6-host-code-label", "固定密码" }
@@ -1226,19 +1339,20 @@ pub(super) fn HomeFooterBar(mut state: Signal<MatteUiState>) -> Element {
                     class: "p-community-pill",
                     title: "查看脱敏诊断摘要并上传日志反馈",
                     onclick: move |_| {
-                        let tx = {
+                        let (tx, gen) = {
                             let mut st = state.write();
                             st.menu_open = false;
                             st.settings_scope = SettingsScope::Client;
                             st.settings_tab = SettingsTab::Diagnostics;
                             st.diag_confirm_open = false;
                             st.diag_result.clear();
+                            st.logs_generation = st.logs_generation.wrapping_add(1);
                             st.logs_loading = true;
                             st.navigate_to_modal(ModalKind::Settings);
-                            st.tx.clone()
+                            (st.tx.clone(), st.logs_generation)
                         };
                         std::thread::spawn(move || {
-                            let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                            let _ = tx.send(UiEvent::LogsLoaded(gen, settings::load_logs()));
                         });
                     },
                     Icon { kind: IconKind::Upload, size: 14 }

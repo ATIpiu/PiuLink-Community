@@ -7,7 +7,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Deserialize, Default, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -169,6 +169,7 @@ pub enum Action {
         display: Option<String>,
         settings: StreamSettings,
         privacy: bool,
+        initial_password: Option<Zeroizing<String>>,
         reconfigure_from: Option<crate::stream::RecoveryPeer>,
         reconfigure: Arc<crate::stream::ReconfigureControl>,
     },
@@ -406,6 +407,7 @@ impl Backend {
                 display,
                 settings,
                 privacy,
+                initial_password,
                 reconfigure_from,
                 reconfigure,
             } => {
@@ -451,6 +453,10 @@ impl Backend {
                                 settings,
                                 privacy: *privacy,
                                 label: device_label.as_deref(),
+                                initial_password: initial_password
+                                    .as_deref()
+                                    .map(String::as_str)
+                                    .filter(|_| !is_reconnect),
                                 unlock_profile: profile_id,
                                 invite: route
                                     .tunnel

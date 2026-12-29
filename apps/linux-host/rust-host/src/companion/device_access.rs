@@ -1,7 +1,10 @@
 use super::approvals::{ApprovalDecision, PendingApprovalQueue};
 use super::auth::canonical_peer_ip;
 use super::CompanionServerConfig;
-use crate::host_state::{compute_cert_sha256_fingerprint, HostStateData, PairedDevice};
+use crate::host_state::{
+    compute_cert_sha256_fingerprint, generate_temp_password, HostStateData, PairedDevice,
+    PasswordMatchKind,
+};
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
@@ -12,7 +15,12 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+fn temp_password_consume_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -364,11 +372,56 @@ pub(super) fn handle_device_access_v1(
     } else if let Some(pw) = proof.password.as_deref().filter(|s| !s.is_empty()) {
         let rate_key = PasswordFailureRateLimiter::peer_key(peer.ip(), &client_fp);
         if let Some(reserved_at) = password_limiter.try_reserve(&rate_key) {
-            if has_password_configured
-                && disk_state
-                    .as_ref()
-                    .is_some_and(|st| st.verify_access_password(pw))
-            {
+            // Serialize temp-password check + rotation so a one-time temp password can never
+            // be consumed twice by concurrent connections.
+            let _consume_guard = temp_password_consume_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(hs_path) = snapshot.host_state_path.as_ref() {
+                if let Ok(raw) = std::fs::read_to_string(hs_path) {
+                    if let Ok(fresh) = serde_json::from_str::<HostStateData>(&raw) {
+                        disk_state = Some(fresh);
+                    }
+                }
+            }
+            if let Some(st) = disk_state.as_mut() {
+                if st.maybe_rotate_expired_temp_password() {
+                    if let (Some(hs_path), Ok(json_bytes)) = (
+                        snapshot.host_state_path.as_ref(),
+                        serde_json::to_vec_pretty(st),
+                    ) {
+                        let _ = crate::host_state::write_atomic_private(hs_path, &json_bytes);
+                    }
+                }
+            }
+            let match_kind = disk_state
+                .as_ref()
+                .filter(|st| st.has_any_password())
+                .and_then(|st| st.verify_access_password_kind(pw));
+            if let Some(kind) = match_kind {
+                if kind == PasswordMatchKind::Temporary
+                    && disk_state
+                        .as_ref()
+                        .is_some_and(|st| st.should_rotate_temp_password_after_use())
+                {
+                    if let Some(st) = disk_state.as_mut() {
+                        let prev = st.temp_password.as_deref().unwrap_or("");
+                        let mut next = generate_temp_password();
+                        while next.eq_ignore_ascii_case(prev) {
+                            next = generate_temp_password();
+                        }
+                        st.temp_password = Some(next);
+                        st.temp_password_updated_at_epoch_secs =
+                            crate::host_state::now_epoch_secs();
+                        st.updated_at_epoch_secs = st.temp_password_updated_at_epoch_secs;
+                        if let (Some(hs_path), Ok(json_bytes)) = (
+                            snapshot.host_state_path.as_ref(),
+                            serde_json::to_vec_pretty(st),
+                        ) {
+                            let _ = crate::host_state::write_atomic_private(hs_path, &json_bytes);
+                        }
+                    }
+                }
                 password_limiter.record_success(&rate_key, reserved_at);
                 // Auto-cancel any pending interactive approval from this same peer on password success.
                 approvals.cancel_for_fingerprint(&client_fp);

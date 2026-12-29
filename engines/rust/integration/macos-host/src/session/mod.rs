@@ -512,7 +512,12 @@ impl Sessions {
         let stop = Arc::new(AtomicBool::new(false));
         let mut launch_virtual_guard: Option<VirtualDisplayScope<'_>> = None;
         let mut vd_churned = false;
-        if !self.headless && self.super_screen_isolate.load(Ordering::Acquire) {
+        let is_resume = matches!(application, LaunchApplication::Resume(_));
+        if !self.headless
+            && !is_resume
+            && pinned_display.is_none()
+            && self.super_screen_isolate.load(Ordering::Acquire)
+        {
             if let Some(manager) = self.virtual_displays.as_deref() {
                 let already_virtual = manager.lock().unwrap().contains(display);
                 if !already_virtual {

@@ -965,6 +965,21 @@ pub(super) fn render_script_core(
       if (tempPwInput) {{
         tempPwInput.value = st.tempPassword || (st.rawStatus && st.rawStatus.tempPassword) || '';
       }}
+      const rotSel = document.getElementById('lh-temp-pw-rotation');
+      const rotMins = document.getElementById('lh-temp-pw-rotation-mins');
+      const rotSave = document.getElementById('btn-lh-temp-pw-rotation-save');
+      if (rotSel) {{
+        const mode = st.tempPasswordRotationMode || (st.rawStatus && st.rawStatus.tempPasswordRotationMode) || 'afterUse';
+        rotSel.value = mode;
+        const showCustom = mode === 'customMinutes';
+        if (rotMins) {{
+          rotMins.style.display = showCustom ? '' : 'none';
+          if (document.activeElement !== rotMins) {{
+            rotMins.value = String(st.tempPasswordRotationMinutes || (st.rawStatus && st.rawStatus.tempPasswordRotationMinutes) || 30);
+          }}
+        }}
+        if (rotSave) rotSave.style.display = showCustom ? '' : 'none';
+      }}
       const invInput = document.getElementById('lh-invite-url');
       if (st.inviteStatus && st.inviteStatus.link) {{
         invInput.value = st.inviteStatus.link;
@@ -1258,6 +1273,16 @@ pub(super) fn render_script_core(
       document.getElementById('pref-pacing').value = p.framePacing;
       document.getElementById('pref-hdr').checked = !!p.hdrEnabled;
       const ui = await api('ui-prefs', {{}}).catch(() => null);
+      const cursorScaleEl = document.getElementById('pref-cursor-scale');
+      const cursorScaleValEl = document.getElementById('pref-cursor-scale-val');
+      const rawCursorScale = Number(
+        (p && typeof p.cursorScalePercent === 'number')
+          ? p.cursorScalePercent
+          : (ui && typeof ui.cursorScalePercent === 'number' ? ui.cursorScalePercent : 100)
+      );
+      const cursorScale = Number.isFinite(rawCursorScale) ? Math.min(200, Math.max(1, Math.round(rawCursorScale))) : 100;
+      if (cursorScaleEl) cursorScaleEl.value = String(cursorScale);
+      if (cursorScaleValEl) cursorScaleValEl.textContent = `${{cursorScale}}%`;
       if (ui) {{
         const ss = document.getElementById('pref-smart-super-screen');
         const ps = document.getElementById('pref-privacy-screen');

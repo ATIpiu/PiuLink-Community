@@ -471,7 +471,7 @@ impl State {
             .drop_hover
             .get()
             .and_then(|hover| Some((hover, chrome.as_ref()?.drop_hover_panel(viewport)?)));
-        let toast = if drop_hover.is_none() {
+        let mut toast = if drop_hover.is_none() {
             crate::stream_bar::peek_hot_apply_toast()
                 .and_then(|snap| Some((snap, chrome.as_ref()?.toast_panel(viewport)?)))
         } else {
@@ -516,9 +516,18 @@ impl State {
             && self.surface_retry.get().in_recovery_cooldown(Instant::now())
             && frame.as_ref().is_some_and(|frame| frame.format.hdr())
         {
-            crate::stream_bar::push_hot_apply_toast(
-                "显示器或 GPU 呈现暂时受限，正在退避冷却后自动重建渲染管线",
-            );
+            const HDR_RECOVERY_TOAST: &str =
+                "显示器或 GPU 呈现暂时受限，正在退避冷却后自动重建渲染管线";
+            let already_showing = toast
+                .as_ref()
+                .is_some_and(|(snap, _)| snap.message == HDR_RECOVERY_TOAST);
+            if !already_showing {
+                crate::stream_bar::push_hot_apply_toast(HDR_RECOVERY_TOAST);
+                if drop_hover.is_none() {
+                    toast = crate::stream_bar::peek_hot_apply_toast()
+                        .and_then(|snap| Some((snap, chrome.as_ref()?.toast_panel(viewport)?)));
+                }
+            }
         }
         let mut update = PAINTSTRUCT::default();
         let screen_dc = if print_dc.is_null() {
@@ -595,11 +604,18 @@ impl State {
                 if let Some((label, panel)) = microphone {
                     skin.paint_microphone(dc, panel, label);
                 }
+                let toast_visible_in_paint = toast.as_ref().is_some_and(|(_, panel)| {
+                    !print_dc.is_null()
+                        || (update.rcPaint.left < panel.right
+                            && update.rcPaint.right > panel.left
+                            && update.rcPaint.top < panel.bottom
+                            && update.rcPaint.bottom > panel.top)
+                });
                 if let Some((hover, panel)) = drop_hover {
                     skin.paint_drop_hover(dc, panel, hover.file_count);
                 } else if let Some((snap, panel)) = toast.as_ref() {
                     skin.paint_toast(dc, *panel, &snap.message);
-                    if print_dc.is_null() {
+                    if print_dc.is_null() && toast_visible_in_paint {
                         if let Some(mark) =
                             crate::stream_bar::mark_hot_apply_toast_displayed(snap.revision)
                         {
@@ -617,6 +633,19 @@ impl State {
                 }
             }
             if print_dc.is_null() {
+                let recorded_toast_revision = toast.as_ref().and_then(|(snap, panel)| {
+                    let intersects = update.rcPaint.left < panel.right
+                        && update.rcPaint.right > panel.left
+                        && update.rcPaint.top < panel.bottom
+                        && update.rcPaint.bottom > panel.top;
+                    if intersects {
+                        Some(snap.revision)
+                    } else {
+                        self.last_chrome_layout
+                            .get()
+                            .and_then(|prev| prev.toast_revision)
+                    }
+                });
                 self.last_chrome_layout.set(Some(ChromeLayout {
                     client: rect_key(rect),
                     viewport: rect_key(viewport),
@@ -626,7 +655,7 @@ impl State {
                     borderless_window,
                     zoom_percent,
                     display_revision: crate::stream_bar::display_state_revision(),
-                    toast_revision: toast.as_ref().map(|(snap, _)| snap.revision),
+                    toast_revision: recorded_toast_revision,
                 }));
             }
         } else {

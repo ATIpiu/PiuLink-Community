@@ -7,8 +7,8 @@
       "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.2：全面升级 9 位数远控码直连与连接历史记录，优化双栈 IPv6/IPv4 与对称 NAT 穿透策略（无 LAN 提示纯 P2P 直连 ~200 ms）；改进 Host 编码能力协商与 Linux 采集路径；修复 Windows 播放器浮条提示定时、Linux X11 指针重新捕获与 YUV 渲染、macOS 伴随服务生命周期、Android 串流快捷栏/显示控制以及 iOS 虚拟摇杆布局与中心对齐。HarmonyOS 与 macOS x64 源码已同步至 0.8.2，本次暂未重打二进制。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.8.2 Released: 9-Digit Remote Code History, Faster P2P Hole-Punching & Cross-Platform Stream Fixes",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.2: adds 9-digit remote code history and faster direct resolution, tunes dual-stack IPv6/IPv4 and symmetric NAT hole-punching (~200 ms pure P2P), improves host codec negotiation and Linux capture, and fixes Windows stream bar toast timers, Linux X11 pointer recapture and YUV rendering, macOS companion lifecycle, Android stream shortcut rail/display controls, and iOS virtual joystick center alignment. HarmonyOS and macOS x64 source are synced to 0.8.2 without new binaries in this release."
+          "title": "PiuLink v0.8.2: 9-Digit Remote Code History, Faster P2P Punching & Stream Fixes",
+          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.2: adds 9-digit remote code history and faster direct resolution, tunes dual-stack IPv6/IPv4 and symmetric NAT punching (~200 ms pure P2P), improves host codec negotiation and Linux capture, and fixes Windows toast timers, Linux X11 pointer recapture and YUV rendering, macOS companion lifecycle, Android shortcut rail/display controls, and iOS joystick center alignment. HarmonyOS and macOS x64 source are synced to 0.8.2 (no new binaries)."
         },
         "zh-TW": {
           "title": "PiuLink v0.8.2 已發布（9 位數遠控碼直連與歷史記錄、P2P 打洞提速、多端串流與觸控體驗最佳化）",

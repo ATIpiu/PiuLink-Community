@@ -1031,10 +1031,13 @@ export class HostCompanionService {
     }
   }
 
+  private static cancelledUploadTaskIds: Set<number> = new Set<number>();
+
   static cancelTransferUpload(taskId: number): boolean {
     if (taskId <= 0) {
       return false;
     }
+    HostCompanionService.cancelledUploadTaskIds.add(taskId);
     return MoonBridge.mobileCancelSendFile(taskId);
   }
 
@@ -1140,6 +1143,11 @@ export class HostCompanionService {
       fileIo.closeSync(inFile);
       inFile = undefined;
 
+      if (taskId > 0 && HostCompanionService.cancelledUploadTaskIds.has(taskId)) {
+        HostCompanionService.cancelledUploadTaskIds.delete(taskId);
+        return { ok: false, error: '已取消文件上传' };
+      }
+
       const normalizedHost = host.trim().replace(/^\[/, '').replace(/\]$/, '');
       const deviceName = deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS';
       const nativeRes = await MoonBridge.mobileSendFile(
@@ -1154,6 +1162,9 @@ export class HostCompanionService {
         taskId > 0 ? taskId : 0,
         onProgress
       );
+      if (taskId > 0) {
+        HostCompanionService.cancelledUploadTaskIds.delete(taskId);
+      }
 
       if (!nativeRes || typeof nativeRes.code !== 'number') {
         return { ok: false, error: '底层文件传输返回值格式无效' };

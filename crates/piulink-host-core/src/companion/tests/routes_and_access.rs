@@ -1803,3 +1803,105 @@ fn clipboard_concurrent_stale_sequence_never_calls_writer() {
     server.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn device_access_temp_password_is_one_time_and_expires_after_single_use() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-comp-temp-once-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host_id = HostTlsIdentity::generate().unwrap();
+    let client_a = HostTlsIdentity::generate().unwrap();
+    let client_b = HostTlsIdentity::generate().unwrap();
+
+    let auth = Arc::new(Mutex::new(
+        DeviceAccessAuthority::open(dir.join("da-temp-once.json")).unwrap(),
+    ));
+    auth.lock()
+        .unwrap()
+        .set_password(None, "PermanentPass2026!")
+        .unwrap();
+    let first_temp = auth.lock().unwrap().temp_password();
+
+    let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+        .with_authority(auth.clone())
+        .with_tls_identity(&host_id);
+    let mut srv =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+
+    // 1. First use of temporary password succeeds without requesting owner approval.
+    let resp1 = send_device_access_tls_proof(
+        srv.local_addr(),
+        &client_a,
+        &serde_json::json!({
+            "name": "Client A",
+            "password": first_temp,
+            "requestApproval": false
+        }),
+    );
+    assert_eq!(resp1["status"], "Authorized");
+    assert_eq!(resp1["method"], "password");
+    assert!(resp1["launchPermit"].as_str().is_some());
+
+    // Temporary password must have rotated immediately after use.
+    let rotated_temp = auth.lock().unwrap().temp_password();
+    assert!(
+        !rotated_temp.eq_ignore_ascii_case(&first_temp),
+        "temporary password must rotate immediately after a single successful use"
+    );
+
+    // 2. Second use of the SAME temporary password must fail as expired/rejected.
+    let resp2 = send_device_access_tls_proof(
+        srv.local_addr(),
+        &client_b,
+        &serde_json::json!({
+            "name": "Client B",
+            "password": first_temp,
+            "requestApproval": false
+        }),
+    );
+    assert_eq!(resp2["status"], "PasswordRejected");
+    assert!(resp2["launchPermit"].is_null());
+
+    // 3. Permanent password must remain reusable and must NOT rotate the temporary password.
+    let resp_perm1 = send_device_access_tls_proof(
+        srv.local_addr(),
+        &client_b,
+        &serde_json::json!({
+            "name": "Client B",
+            "password": "PermanentPass2026!",
+            "requestApproval": false
+        }),
+    );
+    assert_eq!(resp_perm1["status"], "Authorized");
+    assert_eq!(auth.lock().unwrap().temp_password(), rotated_temp);
+
+    let resp_perm2 = send_device_access_tls_proof(
+        srv.local_addr(),
+        &client_b,
+        &serde_json::json!({
+            "name": "Client B",
+            "password": "PermanentPass2026!",
+            "requestApproval": false
+        }),
+    );
+    assert_eq!(resp_perm2["status"], "Authorized");
+
+    // 4. The newly rotated temporary password works once and then expires again.
+    let resp3 = send_device_access_tls_proof(
+        srv.local_addr(),
+        &client_b,
+        &serde_json::json!({
+            "name": "Client B",
+            "password": rotated_temp,
+            "requestApproval": false
+        }),
+    );
+    assert_eq!(resp3["status"], "Authorized");
+    let third_temp = auth.lock().unwrap().temp_password();
+    assert!(!third_temp.eq_ignore_ascii_case(&rotated_temp));
+
+    srv.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

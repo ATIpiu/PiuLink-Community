@@ -591,23 +591,38 @@ fn render_loop_with(
         let dirty = state.layout_dirty;
         let now = Instant::now();
         let retry_ready = retry_pending.is_some_and(|(_, due)| now >= due);
-        let frame_to_draw = if let Some(frame) = next_frame {
-            last_frame = Some(frame.clone());
-            retry_pending = None;
-            consecutive_skips = 0;
-            Some((frame, state.request_seq))
-        } else if dirty {
+        if let Some(frame) = next_frame {
+            last_frame = Some(frame);
+            if consecutive_skips == 0 {
+                retry_pending = None;
+            }
+        }
+        let frame_to_draw = if dirty {
             retry_pending = None;
             consecutive_skips = 0;
             last_frame
                 .as_ref()
                 .map(|frame| (frame.clone(), state.request_seq))
+        } else if consecutive_skips == 0 && retry_pending.is_none() {
+            if state.request_seq > state.completed_seq {
+                last_frame
+                    .as_ref()
+                    .map(|frame| (frame.clone(), state.request_seq))
+            } else {
+                None
+            }
         } else if retry_ready {
             let seq = retry_pending
                 .take()
                 .map(|(seq, _)| seq)
-                .unwrap_or(state.request_seq);
+                .unwrap_or(state.request_seq)
+                .max(state.request_seq);
             last_frame.as_ref().map(|frame| (frame.clone(), seq))
+        } else if retry_pending.is_none() && state.request_seq > state.completed_seq {
+            // Previous static frame exhausted retries; allow a fresh frame to probe recovery once.
+            last_frame
+                .as_ref()
+                .map(|frame| (frame.clone(), state.request_seq))
         } else {
             None
         };
@@ -676,14 +691,14 @@ fn render_loop_with(
                     consecutive_skips = 0;
                     state.completed_seq = state.completed_seq.max(seq);
                     shared.done.notify_all();
-                } else if state.pending.is_none() && !state.layout_dirty {
+                } else if !state.layout_dirty {
                     consecutive_skips = consecutive_skips.saturating_add(1);
                     if consecutive_skips <= MAX_CONSECUTIVE_SKIP_RETRIES {
                         let shift = consecutive_skips.saturating_sub(1).min(4);
                         let backoff = retry_interval
                             .saturating_mul(1u32 << shift)
                             .min(Duration::from_millis(250));
-                        retry_pending = Some((seq, Instant::now() + backoff));
+                        retry_pending = Some((seq.max(state.request_seq), Instant::now() + backoff));
                     } else {
                         retry_pending = None;
                         state.completed_seq = state.completed_seq.max(seq);
@@ -902,6 +917,80 @@ mod tests {
         // while on_presented callback fired only once (on Presented, never on Skipped).
         assert_eq!(*attempts.lock().unwrap(), vec![0x5Au8, 0x5Au8]);
         assert_eq!(*presented_events.lock().unwrap(), vec![(7, dur)]);
+    }
+
+    #[test]
+    fn continuous_skips_across_new_frames_keep_backoff_and_recover() {
+        let shared = Arc::new(RenderShared {
+            state: Mutex::new(RenderState {
+                pending: None,
+                target_size: (128, 72),
+                draw_viewport: None,
+                target_fps: 60,
+                vsync: false,
+                monitor_changed: false,
+                layout_dirty: false,
+                stopped: false,
+                request_seq: 0,
+                completed_seq: 0,
+                on_presented: None,
+                on_failure: None,
+            }),
+            wake: Condvar::new(),
+            done: Condvar::new(),
+            failed: AtomicBool::new(false),
+            painting: AtomicBool::new(true),
+        });
+        let presented_events = Arc::new(Mutex::new(Vec::new()));
+        let cb_events = Arc::clone(&presented_events);
+        let handle = VideoSurfaceHandle {
+            shared: Arc::clone(&shared),
+        };
+        handle.set_callbacks(
+            Arc::new(move |serial, dur| {
+                cb_events.lock().unwrap().push((serial, dur));
+            }),
+            Arc::new(|| {}),
+        );
+
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let presenter_attempts = Arc::clone(&attempts);
+        let worker_shared = Arc::clone(&shared);
+        let dur = Duration::from_millis(1);
+        let worker = thread::spawn(move || {
+            let mut mock = MockPresenter {
+                outcomes: std::collections::VecDeque::from([
+                    Ok(PresentOutcome::Skipped),
+                    Ok(PresentOutcome::Presented(dur)),
+                ]),
+                attempts: presenter_attempts,
+            };
+            render_loop_with(&worker_shared, &mut mock, Duration::from_millis(25));
+        });
+
+        // First frame skips; immediately submitting two more frames while in backoff should
+        // coalesce to the latest frame and wait for the backoff window instead of spinning.
+        handle.submit_frame(Arc::new(vec![0x11u8; 16]), (128, 72), 1);
+        thread::sleep(Duration::from_millis(5));
+        handle.submit_frame(Arc::new(vec![0x22u8; 16]), (128, 72), 2);
+        handle.submit_frame(Arc::new(vec![0x33u8; 16]), (128, 72), 3);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut state = shared.lock_state();
+        while state.completed_seq < 3 {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("timed out waiting for coalesced frame to present");
+            let (next, _) = shared.done.wait_timeout(state, remaining).unwrap();
+            state = next;
+        }
+        state.stopped = true;
+        shared.wake.notify_one();
+        drop(state);
+        worker.join().unwrap();
+
+        assert_eq!(*attempts.lock().unwrap(), vec![0x11u8, 0x33u8]);
+        assert_eq!(*presented_events.lock().unwrap(), vec![(3, dur)]);
     }
 
     #[test]

@@ -175,6 +175,7 @@ pub(super) fn play(
             settings: &settings,
             privacy,
             label: label.as_deref(),
+            initial_password: None,
             unlock_profile: profile,
             invite: route.tunnel.as_ref().map(stream::InviteAccess::from_route),
             auto_reconnect: false,
