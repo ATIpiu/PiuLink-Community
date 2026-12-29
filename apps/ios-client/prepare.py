@@ -1172,7 +1172,7 @@ def main():
             '        CGFloat diameter = MAX(1.0, 19.0 * ((CGFloat)scalePct / 100.0));\n'
             '        UIPointerShape *shape = [UIPointerShape shapeWithRoundedRect:CGRectMake(0.0, 0.0, diameter, diameter)\n'
             '                                                        cornerRadius:diameter * 0.5];\n'
-            '        return [UIPointerStyle styleWithShape:shape constrainedAxes:UIAxisNone];\n'
+            '        return [UIPointerStyle styleWithShape:shape constrainedAxes:UIAxisNeither];\n'
             '    }\n'
             '    return [UIPointerStyle hiddenPointerStyle];\n'
             '}'
