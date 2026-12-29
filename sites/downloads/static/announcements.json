@@ -2,17 +2,17 @@
   "version": 1,
   "items": [
     {
-      "id": "release-0.8.2",
-      "title": "PiuLink v0.8.2 已发布（9 位数远控码直连与历史记录、P2P 打洞提速、多端串流与触控体验优化）",
-      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.2：全面升级 9 位数远控码直连与连接历史记录，优化双栈 IPv6/IPv4 与对称 NAT 穿透策略（无 LAN 提示纯 P2P 直连 ~200 ms）；改进 Host 编码能力协商与 Linux 采集路径；修复 Windows 播放器浮条提示定时、Linux X11 指针重新捕获与 YUV 渲染、macOS 伴随服务生命周期、Android 串流快捷栏/显示控制以及 iOS 虚拟摇杆布局与中心对齐。HarmonyOS 与 macOS x64 源码已同步至 0.8.2，本次暂未重打二进制。",
+      "id": "release-0.8.3",
+      "title": "PiuLink v0.8.3 已发布（Windows 虚拟麦克风一键引导与识别、纯 P2P 双池打洞全量修复、iOS/Linux 体验升级）",
+      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.3：Windows Host 新增对齐虚拟显示器（VDD）的虚拟麦克风一键下载、验签与提权引导安装，安装前后自动保护并恢复系统默认扬声器，修复 VB-Cable 4.5 2ch/16ch 端点配对与 PiuLink 实时 WASAPI 识别；完成纯 P2P 双端口池 / MultiWan / 对称 CGNAT 与 Stage 2 多 Socket 胜出脑裂 8 项修复；修复 iOS 顶部吸附快捷栏布局与自定义组合键释放，以及 Linux 串流码率/分辨率回调与异常列表保护。HarmonyOS 与 macOS x64 源码已同步至 0.8.3，本次暂未重打二进制。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.8.2: 9-Digit Remote Code History, Faster P2P Punching & Stream Fixes",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.2: adds 9-digit remote code history and faster direct resolution, tunes dual-stack IPv6/IPv4 and symmetric NAT punching (~200 ms pure P2P), improves host codec negotiation and Linux capture, and fixes Windows toast timers, Linux X11 pointer recapture and YUV rendering, macOS companion lifecycle, Android shortcut rail/display controls, and iOS joystick center alignment. HarmonyOS and macOS x64 source are synced to 0.8.2 (no new binaries)."
+          "title": "PiuLink v0.8.3: Guided Windows Virtual Mic, Pure P2P Dual-Pool Fixes & iOS/Linux Updates",
+          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.3: adds guided one-click Windows virtual microphone setup with Authenticode verification, automatic default speaker restore, VB-Cable 4.5 2ch/16ch pairing and live WASAPI recognition; resolves 8 pure P2P dual-pool/MultiWan/symmetric CGNAT and Stage 2 socket split-brain issues; fixes iOS top-dock gamepad layout and overlapping custom modifier keys, plus Linux bitrate/resolution callback races. HarmonyOS and macOS x64 source are synced to 0.8.3 (no new binaries)."
         },
         "zh-TW": {
-          "title": "PiuLink v0.8.2 已發布（9 位數遠控碼直連與歷史記錄、P2P 打洞提速、多端串流與觸控體驗最佳化）",
-          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.8.2：全面升級 9 位數遠控碼直連與連線歷史記錄，最佳化雙棧 IPv6/IPv4 與對稱 NAT 穿透策略（無 LAN 提示純 P2P 直連約 200 ms）；改進 Host 編碼能力協商與 Linux 擷取路徑；修復 Windows 播放器浮條提示定時、Linux X11 指標重新捕獲與 YUV 渲染、macOS 伴隨服務生命週期、Android 串流快捷列/顯示控制以及 iOS 虛擬搖桿佈局與中心對齊。HarmonyOS 與 macOS x64 原始碼已同步至 0.8.2，本次暫未重打二進位檔。"
+          "title": "PiuLink v0.8.3 已發布（Windows 虛擬麥克風一鍵引導與識別、純 P2P 雙池打洞全量修復、iOS/Linux 體驗升級）",
+          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.8.3：Windows Host 新增對齊虛擬顯示器（VDD）的虛擬麥克風一鍵下載、驗簽與提權引導安裝，安裝前後自動保護並恢復系統預設揚聲器，修復 VB-Cable 4.5 2ch/16ch 端點配對與 PiuLink 即時 WASAPI 識別；完成純 P2P 雙連接埠池 / MultiWan / 對稱 CGNAT 與 Stage 2 多 Socket 勝出腦裂 8 項修復；修復 iOS 頂部吸附快捷列佈局與自訂組合鍵釋放，以及 Linux 串流碼率/解析度回呼與異常清單保護。HarmonyOS 與 macOS x64 原始碼已同步至 0.8.3，本次暫未重打二進位檔。"
         }
       }
     }
