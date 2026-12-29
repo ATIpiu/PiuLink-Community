@@ -192,9 +192,15 @@ pub(super) fn apply_refreshed_anchor(
         return (Some(fresh), primary_delta, secondaries);
     }
 
-    // Unknown new pool: append AFTER known `delta != 0` pools so we never evict
-    // a verified secondary pool from the top-2 scan slots.
-    if secondaries.len() < 3 {
+    // Unknown new pool: replace an existing stale `delta == 0` seed on the same IP first
+    // so drifting unknown-delta pools do not accumulate and crowd out scan slots; otherwise
+    // append AFTER known `delta != 0` pools so verified pools stay in the top-2 slots.
+    if let Some(stale_same_ip) = secondaries
+        .iter()
+        .position(|s| s.delta == 0 && s.anchor.ip() == fresh.ip())
+    {
+        secondaries[stale_same_ip].anchor = fresh;
+    } else if secondaries.len() < 3 {
         let insert_pos = secondaries
             .iter()
             .position(|s| s.delta == 0)
@@ -282,13 +288,13 @@ pub(super) async fn run_punch_loop(
     let mut confirm_failures: HashMap<(usize, SocketAddr), u8> = HashMap::new();
     let mut confirm_cooldown_until: HashMap<(usize, SocketAddr), tokio::time::Instant> =
         HashMap::new();
-    let mut source_acked: Option<(usize, SocketAddr)> = None;
+    let mut source_acked: Option<(usize, SocketAddr, Option<u32>)> = None;
     let mut host_acked: Option<(usize, SocketAddr)> = None;
     let mut host_ack_keepalive: Option<(usize, SocketAddr, PunchFrame, tokio::time::Instant, u8)> =
         None;
     let mut host_confirmed_pairs: std::collections::HashSet<(usize, SocketAddr)> =
         std::collections::HashSet::new();
-    let mut peer_punch_win: Option<SocketAddr> = None;
+    let mut peer_punch_win: Option<PunchWinPayload> = None;
     let mut remote_prior_consumed_ports: i32 = 0;
     let mut tx_seq: u64 = 1;
     let mut rx_packets: u64 = 0;
@@ -1340,7 +1346,7 @@ tokio::task::yield_now().await;
                             };
                             stage_timer = tokio::time::Instant::now() + Duration::from_millis(stage0_ms);
                             if role == Role::Source && !h.fingerprint.is_empty() {
-                                if let Some((win_idx, win_peer)) = source_acked {
+                                if let Some((win_idx, win_peer, host_cand_id)) = source_acked {
                                     telemetry.stage = stage;
                                     telemetry.win_path = Some(classify_win_path(
                                         win_peer,
@@ -1353,6 +1359,7 @@ tokio::task::yield_now().await;
                                             Duration::from_millis(1500),
                                             sig_win.send_punch_win(&PunchWinPayload {
                                                 cand_addr: win_peer,
+                                                host_cand_id,
                                             }),
                                         )
                                         .await;
@@ -1369,6 +1376,21 @@ tokio::task::yield_now().await;
                                 }
                             }
                             remote_hello = Some(h);
+                        } else if let Some(ref mut prev) = remote_hello {
+                            // Peer reclassified its NAT via extra_stun after initial Hello:
+                            // upgrade Unknown NAT or richer secondary/egress info immediately.
+                            let upgraded_from_unknown =
+                                prev.nat.v4_kind == NatKind::Unknown && h.nat.v4_kind != NatKind::Unknown;
+                            let richer_pools =
+                                h.nat.v4_secondary_pools.len() > prev.nat.v4_secondary_pools.len()
+                                    || h.nat.v4_egress.len() > prev.nat.v4_egress.len();
+                            if upgraded_from_unknown || richer_pools {
+                                prev.nat = h.nat;
+                                telemetry.remote_nat = Some(prev.nat.v4_kind);
+                                telemetry.remote_delta = Some(prev.nat.v4_delta);
+                                telemetry.remote_v6 = Some(prev.nat.v6_reachable);
+                                telemetry.remote_upnp = Some(prev.nat.upnp_mapped);
+                            }
                         }
                     }
                     Some(PeerSignalEvent::Candidates(cands)) => {
@@ -1518,8 +1540,21 @@ tokio::task::yield_now().await;
                                             }
                                         }
                                     } else if let Some(anchor) = sync.anchor_addr {
-                                        // Host is Cone, Source is SymEasy: promote stage, extend timer, and open cone filter immediately.
+                                        // Host is Cone, Source is SymEasy: promote stage, persist refreshed
+                                        // anchor/delta/secondary pools into remote_hello.nat, mark stage1_done,
+                                        // extend timer, and open cone filter immediately.
                                         stage = stage.max(sync.stage.max(1));
+                                        stage1_done = true;
+                                        if let Some(ref mut r_hello) = remote_hello {
+                                            r_hello.nat.v4_anchor = Some(anchor);
+                                            if sync.delta != 0 {
+                                                r_hello.nat.v4_delta = sync.delta;
+                                            }
+                                            if !sync.secondary_anchors.is_empty() {
+                                                r_hello.nat.v4_secondary_pools =
+                                                    sync.secondary_anchors.clone();
+                                            }
+                                        }
                                         let min_end = tokio::time::Instant::now()
                                             + Duration::from_millis(if factory.is_simulated() {
                                                 450
@@ -1628,6 +1663,7 @@ tokio::task::yield_now().await;
                                 };
                                 if role == Role::Host {
                                     stage = stage.max(sync.stage.max(1));
+                                    stage1_done = true;
                                     abort_all(&mut spray_tasks).await;
                                     if sync.probe_count == 256 {
                                         // Fast zero-RTT DualPredict: both sides already have Hello anchors.
@@ -1751,7 +1787,7 @@ tokio::task::yield_now().await;
                                             {
                                                 dual_predict_socket_count(factory.as_ref()) as i32
                                             } else if r_hello.nat.v4_kind.is_easy_sym() {
-                                                8
+                                                16
                                             } else {
                                                 0
                                             }
@@ -1807,9 +1843,31 @@ tokio::task::yield_now().await;
                         }
                     }
                     Some(PeerSignalEvent::PunchWin(pw)) => {
-                        peer_punch_win = Some(pw.cand_addr);
+                        let matched_pair = if role == Role::Host {
+                            pw.host_cand_id
+                                .and_then(|cid| cid.checked_sub(1).map(|i| i as usize))
+                                .and_then(|target_idx| {
+                                    host_confirmed_pairs
+                                        .iter()
+                                        .copied()
+                                        .find(|&(idx, _)| idx == target_idx)
+                                        .or_else(|| {
+                                            host_acked.filter(|&(idx, _)| idx == target_idx)
+                                        })
+                                })
+                                .or_else(|| {
+                                    host_confirmed_pairs
+                                        .iter()
+                                        .copied()
+                                        .find(|&(_, peer)| peer == pw.cand_addr)
+                                })
+                                .or(host_acked)
+                        } else {
+                            None
+                        };
+                        peer_punch_win = Some(pw);
                         if role == Role::Host {
-                            if let Some((win_idx, win_peer)) = host_acked {
+                            if let Some((win_idx, win_peer)) = matched_pair {
                                 telemetry.stage = stage;
                                 telemetry.win_path = Some(classify_win_path(
                                     win_peer,
@@ -1836,11 +1894,12 @@ tokio::task::yield_now().await;
                 let (sock_idx, src, frame) = match pkt {
                     Some(IncomingPacket::Punch { sock_idx, src, frame }) => (sock_idx, src, frame),
                     Some(IncomingPacket::Data { sock_idx, src, payload }) => {
-                        if role == Role::Host
-                            && (host_acked.is_some()
-                                || peer_punch_win.is_some()
-                                || host_confirmed_pairs.contains(&(sock_idx, src)))
-                        {
+                        let data_pair_allowed = if !host_confirmed_pairs.is_empty() {
+                            host_confirmed_pairs.contains(&(sock_idx, src))
+                        } else {
+                            host_acked.is_some() || peer_punch_win.is_some()
+                        };
+                        if role == Role::Host && data_pair_allowed {
                             telemetry.stage = stage;
                             telemetry.win_path = Some(classify_win_path(
                                 src,
@@ -2053,12 +2112,13 @@ tokio::task::yield_now().await;
                     FrameKind::Confirm => {
                         rx_confirm = rx_confirm.saturating_add(1);
                         if role == Role::Host {
+                            let host_cand_id = (sock_idx as u32).saturating_add(1);
                             let ack = PunchFrame {
                                 kind: FrameKind::ConfirmAck,
                                 stage: frame.stage,
                                 flags: 0,
                                 tx_id: frame.tx_id,
-                                cand_id: frame.cand_id,
+                                cand_id: host_cand_id,
                                 send_ts_ms: frame.send_ts_ms,
                             };
                             let sock = pool.entries[sock_idx].sock.clone();
@@ -2083,8 +2143,13 @@ tokio::task::yield_now().await;
                             host_confirmed_pairs.insert((sock_idx, src));
                             // Keep SocketPool alive and continue answering any new Confirm until
                             // Source sends either a valid non-punch packet (QUIC Initial) or
-                            // signaling PunchWin. If PunchWin already arrived, finalize now.
-                            if peer_punch_win.is_some() {
+                            // signaling PunchWin. If PunchWin already arrived and matches this
+                            // socket (or carries no host_cand_id), finalize now.
+                            let punch_win_matches = peer_punch_win.as_ref().is_some_and(|pw| {
+                                pw.host_cand_id
+                                    .is_none_or(|cid| cid == (sock_idx as u32).saturating_add(1))
+                            });
+                            if punch_win_matches {
                                 telemetry.stage = stage;
                                 telemetry.win_path = Some(classify_win_path(
                                     src,
@@ -2112,6 +2177,7 @@ tokio::task::yield_now().await;
                                 })
                                 || confirmed_peers.contains(&(sock_idx, src));
                             if matched_confirm {
+                                let host_cand_id = (frame.cand_id > 0).then_some(frame.cand_id);
                                 let Some(fp) = remote_hello
                                     .as_ref()
                                     .map(|h| h.fingerprint.as_str())
@@ -2120,7 +2186,7 @@ tokio::task::yield_now().await;
                                 else {
                                     // Record ConfirmAck and wait for Host's signaling Hello so we never return an empty TLS fingerprint.
                                     // Stop resending Confirm so we do not trigger a false confirm_timeout cooldown on the winning path.
-                                    source_acked = Some((sock_idx, src));
+                                    source_acked = Some((sock_idx, src, host_cand_id));
                                     confirming = None;
                                     continue;
                                 };
@@ -2137,6 +2203,7 @@ tokio::task::yield_now().await;
                                             Duration::from_millis(1500),
                                             sig_win.send_punch_win(&PunchWinPayload {
                                                 cand_addr: src,
+                                                host_cand_id,
                                             }),
                                         )
                                         .await;
@@ -2650,6 +2717,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(80)).await;
             let _ = host_sig_tx.send(PeerSignalEvent::PunchWin(PunchWinPayload {
                 cand_addr: src_addr,
+                host_cand_id: None,
             }));
         });
 

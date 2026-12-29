@@ -178,7 +178,6 @@ impl ProbeResult {
         self.profile.v4_port_hint = hint;
         self.profile.v4_anchor = anchor;
         if kind == NatKind::MultiWan {
-            self.profile.v4_secondary_pools.clear();
             if self.profile.v4_egress.is_empty() {
                 // First transition into MultiWan: rebuild the complete egress list from all
                 // deduplicated v4_srflx samples so the initial primary egress IP (IP_1) is
@@ -247,6 +246,11 @@ impl ProbeResult {
                     });
                 }
             }
+            self.profile.v4_secondary_pools = compute_multiwan_secondary_pools(
+                &observed,
+                self.v4_s2_mapped,
+                &self.profile.v4_egress,
+            );
         } else if kind.is_symmetric() {
             self.profile.v4_secondary_pools =
                 compute_secondary_pools(&observed, self.v4_s2_mapped, anchor);
@@ -431,16 +435,48 @@ pub async fn probe_nat_profile_with_deadline(
                     // s1 and s2 never interleave NAT port allocations; then probe s2 against a
                     // single target to verify cross-socket delta cleanly without burning 5 extra
                     // NAT ports.
-                    let batch_res =
+                    let mut batch_res =
                         probe_stun_batch_ordered(s1.as_ref(), &targets, DEFAULT_STUN_DELAYS_MS)
                             .await;
                     let s2_res = if let Some(ref sock2) = s2 {
-                        let s2_target = batch_res
+                        let first_t = batch_res
                             .first()
                             .map(|e| e.target)
                             .or_else(|| targets.first().copied());
-                        if let Some(target) = s2_target {
-                            probe_binding(sock2.as_ref(), target, &[120, 220]).await
+                        let second_t = first_t.and_then(|ft| {
+                            batch_res
+                                .iter()
+                                .map(|e| e.target)
+                                .chain(targets.iter().copied())
+                                .find(|t| t.ip() != ft.ip())
+                        });
+                        let s1_has_port_change = batch_res
+                            .first()
+                            .is_some_and(|f| batch_res.iter().any(|e| e.mapped.port() != f.mapped.port()));
+                        if let Some(t1) = first_t {
+                            let m1 = probe_binding(sock2.as_ref(), t1, &[120, 220]).await;
+                            // On symmetric/dual-pool NATs, probe a 2nd distinct-IP STUN from s2
+                            // so dual-pool secondary clusters get a 2nd sample and compute delta != 0.
+                            if s1_has_port_change {
+                                if let Some(t2) = second_t {
+                                    if let Some(m2) = probe_binding(sock2.as_ref(), t2, &[120, 200]).await {
+                                        let next_seq = batch_res
+                                            .iter()
+                                            .map(|e| e.send_seq)
+                                            .max()
+                                            .unwrap_or(0)
+                                            .saturating_add(1);
+                                        let next_idx = batch_res.len();
+                                        batch_res.push(StunBatchEntry {
+                                            target_idx: next_idx,
+                                            target: t2,
+                                            mapped: m2,
+                                            send_seq: next_seq,
+                                        });
+                                    }
+                                }
+                            }
+                            m1
                         } else {
                             None
                         }
@@ -791,7 +827,9 @@ pub async fn probe_nat_profile_with_deadline(
         } else {
             compute_v4_anchor(kind, delta, &observed, s2_mapped, v4_upnp.as_ref())
         };
-        let secondary_pools = if kind != NatKind::MultiWan && kind.is_symmetric() {
+        let secondary_pools = if kind == NatKind::MultiWan {
+            compute_multiwan_secondary_pools(&observed, s2_mapped, &egress)
+        } else if kind.is_symmetric() {
             compute_secondary_pools(&observed, s2_mapped, anchor)
         } else {
             Vec::new()
@@ -947,7 +985,7 @@ fn wrap_aware_min_port(samples: &[SocketAddr]) -> Option<SocketAddr> {
     Some(best)
 }
 
-fn compute_v4_anchor(
+pub(crate) fn compute_v4_anchor(
     kind: NatKind,
     delta: i16,
     observed: &[SocketAddr],
@@ -1000,6 +1038,38 @@ fn compute_v4_anchor(
 /// Extracts up to 3 secondary port-pool anchors (from non-primary sequential clusters
 /// and far-away singleton pool samples) so peers can target both pools of a dual-pool
 /// symmetric NAT gateway without starving the secondary pool.
+/// Computes per-egress secondary port pools for `NatKind::MultiWan` hosts so each
+/// public egress IP preserves its own dual-pool CGNAT anchors without cross-IP pollution.
+pub fn compute_multiwan_secondary_pools(
+    observed: &[SocketAddr],
+    s2_mapped: Option<SocketAddr>,
+    egress: &[EgressNatProfile],
+) -> Vec<SecondaryPoolAnchor> {
+    let mut out = Vec::new();
+    for e in egress {
+        if !e.kind.is_symmetric() {
+            continue;
+        }
+        let ip_obs: Vec<SocketAddr> = observed
+            .iter()
+            .copied()
+            .filter(|a| a.ip() == e.ip)
+            .collect();
+        let s2_for_ip = s2_mapped.filter(|a| a.ip() == e.ip);
+        for sec in compute_secondary_pools(&ip_obs, s2_for_ip, Some(e.anchor)) {
+            if !out.iter().any(|existing: &SecondaryPoolAnchor| {
+                existing.anchor == sec.anchor
+            }) {
+                out.push(sec);
+                if out.len() >= 4 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn compute_secondary_pools(
     observed: &[SocketAddr],
     s2_mapped: Option<SocketAddr>,
@@ -1152,7 +1222,7 @@ fn classify_v4_egress_profiles_inner(
     out
 }
 
-fn classify_v4_nat_with_distinct_ips(
+pub(crate) fn classify_v4_nat_with_distinct_ips(
     local: SocketAddr,
     observed: &[SocketAddr],
     s2_mapped: Option<SocketAddr>,

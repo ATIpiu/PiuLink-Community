@@ -229,7 +229,7 @@ pub async fn probe_stun_batch_ordered(
         let need_more_sym_samples = |res: &[Option<(SocketAddr, u64)>]| -> bool {
             targets.len() >= 4
                 && has_distinct_mapped_ports(res)
-                && replied_count(res) < targets.len().min(4)
+                && replied_count(res) < targets.len().min(6)
         };
         let effective_wait_ms = wait_ms;
         let base_deadline = tokio::time::Instant::now() + Duration::from_millis(effective_wait_ms);

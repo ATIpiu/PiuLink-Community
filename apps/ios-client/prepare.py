@@ -814,13 +814,16 @@ def main():
 - (void)syncGamepadBottomReservedHeight {
     if (!_gamepadLayoutView) return;
     CGFloat reserved = 0.0;
-    if (_bottomShortcutBar && !_bottomShortcutBar.hidden && _bottomShortcutBar.alpha > 0.01) {
+    NSString *shortcutMode = [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.BottomShortcutMode"];
+    BOOL isTopDock = [shortcutMode isEqualToString:@"top_dock"];
+    if (!isTopDock && _bottomShortcutBar && !_bottomShortcutBar.hidden && _bottomShortcutBar.alpha > 0.01) {
         CGRect barFrame = _bottomShortcutBar.frame;
-        if (!CGRectIsEmpty(barFrame)) {
+        CGFloat viewHeight = CGRectGetHeight(self.view.bounds);
+        if (!CGRectIsEmpty(barFrame) && viewHeight > 0.0 && CGRectGetMidY(barFrame) > CGRectGetMidY(self.view.bounds)) {
             CGFloat safeBottom = self.view.safeAreaInsets.bottom;
-            CGFloat fromBottom = CGRectGetHeight(self.view.bounds) - CGRectGetMinY(barFrame) - safeBottom;
+            CGFloat fromBottom = viewHeight - CGRectGetMinY(barFrame) - safeBottom;
             if (fromBottom > 0.0) {
-                reserved = fromBottom + 8.0;
+                reserved = MIN(fromBottom + 8.0, viewHeight * 0.45);
             }
         }
     }
@@ -1189,26 +1192,46 @@ def main():
                 "    float lsMinY = LS_CENTER_Y - STICK_OUTER_SIZE / 2;"
             )
             osc_ls_move_new = (
+                "#if !TARGET_OS_TV\n"
                 "    CGPoint lsCenter = [PLGamepadLayoutOverlayView effectiveCenterForLayer:_leftStickBackground fallback:CGPointMake(LS_CENTER_X, LS_CENTER_Y)];\n"
                 "    CGFloat lsRadius = [PLGamepadLayoutOverlayView effectiveRadiusForLayer:_leftStickBackground fallback:STICK_OUTER_SIZE / 2.0];\n"
                 "    float lsMaxX = (float)(lsCenter.x + lsRadius);\n"
                 "    float lsMaxY = (float)(lsCenter.y + lsRadius);\n"
                 "    float lsMinX = (float)(lsCenter.x - lsRadius);\n"
-                "    float lsMinY = (float)(lsCenter.y - lsRadius);"
+                "    float lsMinY = (float)(lsCenter.y - lsRadius);\n"
+                "#else\n"
+                + osc_ls_move_old
+                + "\n#endif"
             )
             if osc_ls_move_old in osc_text:
                 osc_text = osc_text.replace(osc_ls_move_old, osc_ls_move_new, 1)
+            osc_ls_place_old = "_leftStick.frame = CGRectMake(xLoc - STICK_INNER_SIZE / 2, yLoc - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);"
             osc_text = osc_text.replace(
-                "_leftStick.frame = CGRectMake(xLoc - STICK_INNER_SIZE / 2, yLoc - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);",
-                "[PLGamepadLayoutOverlayView placeStickLayer:_leftStick atCenter:CGPointMake(xLoc, yLoc) innerSize:STICK_INNER_SIZE];",
+                osc_ls_place_old,
+                "\n#if !TARGET_OS_TV\n"
+                "            [PLGamepadLayoutOverlayView placeStickLayer:_leftStick atCenter:CGPointMake(xLoc, yLoc) innerSize:STICK_INNER_SIZE];\n"
+                "#else\n"
+                "            " + osc_ls_place_old + "\n"
+                "#endif",
             )
+            osc_ls_val_old = "float xStickVal = (xLoc - LS_CENTER_X) / (lsMaxX - LS_CENTER_X);\n            float yStickVal = (yLoc - LS_CENTER_Y) / (lsMaxY - LS_CENTER_Y);"
             osc_text = osc_text.replace(
-                "float xStickVal = (xLoc - LS_CENTER_X) / (lsMaxX - LS_CENTER_X);\n            float yStickVal = (yLoc - LS_CENTER_Y) / (lsMaxY - LS_CENTER_Y);",
-                "float xStickVal = (float)((xLoc - lsCenter.x) / lsRadius);\n            float yStickVal = (float)((yLoc - lsCenter.y) / lsRadius);",
+                osc_ls_val_old,
+                "\n#if !TARGET_OS_TV\n"
+                "            float xStickVal = (float)((xLoc - lsCenter.x) / lsRadius);\n"
+                "            float yStickVal = (float)((yLoc - lsCenter.y) / lsRadius);\n"
+                "#else\n"
+                "            " + osc_ls_val_old + "\n"
+                "#endif",
             )
+            osc_ls_reset_old = "_leftStick.frame = CGRectMake(LS_CENTER_X - STICK_INNER_SIZE / 2, LS_CENTER_Y - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);"
             osc_text = osc_text.replace(
-                "_leftStick.frame = CGRectMake(LS_CENTER_X - STICK_INNER_SIZE / 2, LS_CENTER_Y - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);",
-                "[PLGamepadLayoutOverlayView placeStickLayer:_leftStick atCenter:[PLGamepadLayoutOverlayView effectiveCenterForLayer:_leftStickBackground fallback:CGPointMake(LS_CENTER_X, LS_CENTER_Y)] innerSize:STICK_INNER_SIZE];",
+                osc_ls_reset_old,
+                "\n#if !TARGET_OS_TV\n"
+                "            [PLGamepadLayoutOverlayView placeStickLayer:_leftStick atCenter:[PLGamepadLayoutOverlayView effectiveCenterForLayer:_leftStickBackground fallback:CGPointMake(LS_CENTER_X, LS_CENTER_Y)] innerSize:STICK_INNER_SIZE];\n"
+                "#else\n"
+                "            " + osc_ls_reset_old + "\n"
+                "#endif",
             )
             osc_rs_move_old = (
                 "    float rsMaxX = RS_CENTER_X + STICK_OUTER_SIZE / 2;\n"
@@ -1217,12 +1240,16 @@ def main():
                 "    float rsMinY = RS_CENTER_Y - STICK_OUTER_SIZE / 2;"
             )
             osc_rs_move_new = (
+                "#if !TARGET_OS_TV\n"
                 "    CGPoint rsCenter = [PLGamepadLayoutOverlayView effectiveCenterForLayer:_rightStickBackground fallback:CGPointMake(RS_CENTER_X, RS_CENTER_Y)];\n"
                 "    CGFloat rsRadius = [PLGamepadLayoutOverlayView effectiveRadiusForLayer:_rightStickBackground fallback:STICK_OUTER_SIZE / 2.0];\n"
                 "    float rsMaxX = (float)(rsCenter.x + rsRadius);\n"
                 "    float rsMaxY = (float)(rsCenter.y + rsRadius);\n"
                 "    float rsMinX = (float)(rsCenter.x - rsRadius);\n"
-                "    float rsMinY = (float)(rsCenter.y - rsRadius);"
+                "    float rsMinY = (float)(rsCenter.y - rsRadius);\n"
+                "#else\n"
+                + osc_rs_move_old
+                + "\n#endif"
             )
             if osc_rs_move_old in osc_text:
                 osc_text = osc_text.replace(osc_rs_move_old, osc_rs_move_new, 1)

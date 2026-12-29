@@ -603,7 +603,8 @@ static const char PLGamepadBaseBoundsKey = 0;
     if (w <= 0 || h <= 0) return;
 
     UIEdgeInsets safe = sv.safeAreaInsets;
-    CGFloat bottomMargin = safe.bottom + self.bottomReservedHeight + 8;
+    CGFloat clampedReserved = MAX(0.0, MIN(self.bottomReservedHeight, h * 0.45));
+    CGFloat bottomMargin = safe.bottom + clampedReserved + 8;
     CGFloat leftMargin = MAX(8, safe.left + 6);
     CGFloat rightMargin = MAX(8, safe.right + 6);
     CGFloat topMargin = MAX(8, safe.top + 6);
@@ -635,13 +636,18 @@ static const char PLGamepadBaseBoundsKey = 0;
         CGFloat halfW = baseBounds.size.width * scale * 0.5;
         CGFloat halfH = baseBounds.size.height * scale * 0.5;
         // Shift layers in bottom half upward to avoid bottom shortcut bar & home indicator
-        CGFloat safeShiftY = (basePos.y > h * 0.45) ? -self.bottomReservedHeight : 0;
+        CGFloat safeShiftY = (basePos.y > h * 0.45) ? -clampedReserved : 0;
         CGFloat mirroredX = _config.mirrorX ? (w - basePos.x) : basePos.x;
         CGFloat targetX = mirroredX + dx;
         CGFloat targetY = basePos.y + dy + safeShiftY;
 
-        targetX = MAX(leftMargin + halfW, MIN(w - rightMargin - halfW, targetX));
-        targetY = MAX(topMargin + halfH, MIN(h - bottomMargin - halfH, targetY));
+        CGFloat minX = leftMargin + halfW;
+        CGFloat maxX = w - rightMargin - halfW;
+        targetX = (minX > maxX) ? (minX + maxX) * 0.5 : MAX(minX, MIN(maxX, targetX));
+
+        CGFloat minY = topMargin + halfH;
+        CGFloat maxY = h - bottomMargin - halfH;
+        targetY = (minY > maxY) ? minY : MAX(minY, MIN(maxY, targetY));
 
         layer.position = CGPointMake(targetX, targetY);
         layer.transform = CATransform3DMakeScale(scale, scale, 1.0);

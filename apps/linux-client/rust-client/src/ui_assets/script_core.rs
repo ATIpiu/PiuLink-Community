@@ -291,9 +291,21 @@ pub(super) fn render_script_core(
         body: body === undefined ? undefined : JSON.stringify(body),
         signal
       }});
-      const data = await res.json().catch(() => ({{}}));
+      const rawText = await res.text();
+      let data = {{}};
+      let parseErr = null;
+      if (rawText && rawText.trim().length > 0) {{
+        try {{
+          data = JSON.parse(rawText);
+        }} catch (e) {{
+          parseErr = e;
+        }}
+      }}
       if (!res.ok) {{
-        throw new Error(data.error || ('HTTP ' + res.status));
+        throw new Error((data && data.error) || ('HTTP ' + res.status));
+      }}
+      if (parseErr) {{
+        throw new Error('Invalid JSON response from /api/' + path);
       }}
       return data;
     }}
@@ -653,9 +665,12 @@ pub(super) fn render_script_core(
     }}
 
     const CTRL_BITRATE_DIRTY = new Map();
+    const CTRL_BITRATE_REQ_GEN = new Map();
+    const CTRL_BITRATE_APPLIED_GEN = new Map();
     let CTRL_BITRATE_EDIT_GEN = 0;
     let LAST_CTRL_SESSION_ID = '';
     let REFRESH_SESSIONS_GEN = 0;
+    let PREFS_EDIT_GEN = 0;
 
     function activeControlSession() {{
       const sid = activeControlSessionId();
@@ -705,6 +720,13 @@ pub(super) fn render_script_core(
       let list;
       try {{
         list = await api('stream/sessions');
+        if (!Array.isArray(list)) {{
+          if (list && Array.isArray(list.sessions)) {{
+            list = list.sessions;
+          }} else {{
+            throw new Error('Invalid sessions response');
+          }}
+        }}
       }} catch (e) {{
         if (reqGen !== REFRESH_SESSIONS_GEN) return;
         const isZh = CURRENT_LANG.startsWith('zh');
@@ -716,10 +738,16 @@ pub(super) fn render_script_core(
         return;
       }}
       if (reqGen !== REFRESH_SESSIONS_GEN) return;
-      ACTIVE_SESSIONS = Array.isArray(list) ? list : [];
+      ACTIVE_SESSIONS = list;
       const runningIds = new Set(ACTIVE_SESSIONS.filter(s => s.running).map(s => s.sessionId));
       for (const sid of Array.from(CTRL_BITRATE_DIRTY.keys())) {{
         if (!runningIds.has(sid)) CTRL_BITRATE_DIRTY.delete(sid);
+      }}
+      for (const sid of Array.from(CTRL_BITRATE_REQ_GEN.keys())) {{
+        if (!runningIds.has(sid)) CTRL_BITRATE_REQ_GEN.delete(sid);
+      }}
+      for (const sid of Array.from(CTRL_BITRATE_APPLIED_GEN.keys())) {{
+        if (!runningIds.has(sid)) CTRL_BITRATE_APPLIED_GEN.delete(sid);
       }}
       const bar = document.getElementById('active-sessions-bar');
       const wrap = document.getElementById('active-sessions-list');
@@ -730,6 +758,8 @@ pub(super) fn render_script_core(
         if (panel) panel.style.display = 'none';
         LAST_CTRL_SESSION_ID = '';
         CTRL_BITRATE_DIRTY.clear();
+        CTRL_BITRATE_REQ_GEN.clear();
+        CTRL_BITRATE_APPLIED_GEN.clear();
         return;
       }}
       bar.style.display = 'block';
@@ -772,6 +802,8 @@ pub(super) fn render_script_core(
         }} else {{
           LAST_CTRL_SESSION_ID = '';
           CTRL_BITRATE_DIRTY.clear();
+          CTRL_BITRATE_REQ_GEN.clear();
+          CTRL_BITRATE_APPLIED_GEN.clear();
         }}
       }}
     }}

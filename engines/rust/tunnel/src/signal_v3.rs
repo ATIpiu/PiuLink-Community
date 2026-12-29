@@ -86,6 +86,10 @@ pub struct StageSyncPayload {
 #[serde(rename_all = "camelCase")]
 pub struct PunchWinPayload {
     pub cand_addr: SocketAddr,
+    /// Optional 1-based Host `sock_idx` echoed from `ConfirmAck.cand_id` so the Host
+    /// selects the exact winning socket in multi-socket Stage 2 pools without split-brain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cand_id: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

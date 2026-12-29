@@ -205,6 +205,29 @@ pub(super) async fn refresh_for_kind(
             .flatten()
             .or_else(|| batch.first().copied().flatten());
     }
+    // Dual-pool symmetric NATs alternate pools across STUN targets; when secondary pools
+    // are known, query both primary and secondary STUN so we can refresh across pools.
+    if !probe.profile.v4_secondary_pools.is_empty() {
+        if let Some(sec_stun) = probe.secondary_stun_v4 {
+            let batch =
+                crate::stun::probe_stun_batch(tmp_sock.as_ref(), &[primary, sec_stun], &[220, 350])
+                    .await;
+            let first = batch.first().copied().flatten();
+            let second = batch.get(1).copied().flatten();
+            if let (Some(a), Some(b)) = (first, second) {
+                let primary_port = probe.profile.v4_anchor.map(|p| p.port());
+                // Prefer the sample that belongs to the primary anchor's pool when both reply,
+                // otherwise return the fresher second sample.
+                if let Some(pp) = primary_port {
+                    let da = crate::nat_probe::signed_port_diff(pp, a.port()).abs();
+                    let db = crate::nat_probe::signed_port_diff(pp, b.port()).abs();
+                    return Some(if da <= db { a } else { b });
+                }
+                return Some(b);
+            }
+            return first.or(second);
+        }
+    }
     crate::nat_probe::refresh_anchor_port_with_backup(
         tmp_sock.as_ref(),
         primary,
@@ -712,10 +735,21 @@ pub(super) fn launch_birthday_side_with_opts(
             return;
         }
         let wave_ports = (hard_entries.len() * ports_per_sock).min(512);
-        // Generate two complementary <=512-port halves covering the full 1024-port PBA block
-        // so Wave 1 stays strictly <= 512 5-tuples while late retry waves cover the second half.
+        let mut hard_seed_ports: Vec<u16> = vec![target.port()];
+        for sec in &remote_nat.v4_secondary_pools {
+            if sec.anchor.port() >= 1024 && !hard_seed_ports.contains(&sec.anchor.port()) {
+                hard_seed_ports.push(sec.anchor.port());
+            }
+        }
+        for addr in &peer_srflx_list {
+            if addr.port() >= 1024 && !hard_seed_ports.contains(&addr.port()) {
+                hard_seed_ports.push(addr.port());
+            }
+        }
+        // Generate two complementary <=512-port halves covering the full 1024-port PBA blocks
+        // across primary and secondary pools while keeping Wave 1 strictly <= 512 5-tuples.
         let spray_ports =
-            build_hard_peer_ports(target.port(), remote_nat.v4_port_hint, wave_ports * 2);
+            build_hard_peer_ports(&hard_seed_ports, remote_nat.v4_port_hint, wave_ports * 2);
         let target_ips: Vec<IpAddr> = {
             let mut ips = Vec::new();
             let mut seen = HashSet::new();
@@ -1042,15 +1076,27 @@ pub(super) fn launch_birthday_side_with_opts(
         let mut extra_ports_by_ip: HashMap<IpAddr, Vec<u16>> = HashMap::new();
         {
             let mut seen = HashSet::new();
-            for addr in peer_srflx_list {
+            let mut push_addr = |addr: SocketAddr| {
                 if seen.insert(addr.ip()) {
                     target_ips.push(addr);
                 } else {
-                    extra_ports_by_ip
-                        .entry(addr.ip())
-                        .or_default()
-                        .push(addr.port());
+                    let list = extra_ports_by_ip.entry(addr.ip()).or_default();
+                    if !list.contains(&addr.port()) {
+                        list.push(addr.port());
+                    }
                 }
+            };
+            for addr in peer_srflx_list {
+                push_addr(addr);
+            }
+            if let Some(anchor) = remote_nat.v4_anchor {
+                push_addr(anchor);
+            }
+            for e in &remote_nat.v4_egress {
+                push_addr(e.anchor);
+            }
+            for sec in &remote_nat.v4_secondary_pools {
+                push_addr(sec.anchor);
             }
         }
         // Dual-sided 5-tuple budget for single-socket port-scan side:
@@ -1074,6 +1120,11 @@ pub(super) fn launch_birthday_side_with_opts(
                 ip_nat.v4_delta = egress.delta;
                 ip_nat.v4_anchor = Some(egress.anchor);
             }
+            // Keep only secondary pools belonging to this egress IP so MultiWan peers
+            // never cross-pollute port pools across different public IPs.
+            ip_nat
+                .v4_secondary_pools
+                .retain(|s| s.anchor.ip() == addr.ip());
             let anchor_port = ip_nat.v4_anchor.map(|a| a.port()).unwrap_or(addr.port());
             let mut ports = build_birthday_spray_ports_with_offset(
                 anchor_port,
@@ -1246,40 +1297,95 @@ pub(super) fn allocate_ip_budgets(total_budget: usize, num_ips: usize) -> Vec<us
 }
 
 /// Build target port list for bilateral `SymHard <-> SymHard` spray.
-/// Prioritizes two shuffled passes over the 1024-port aligned CGNAT block containing
-/// `anchor_port` (so multiple sockets probe each port in typical campus/ISP per-user port
-/// blocks), then fills the remaining budget with stratified random ports across `hint`.
-fn build_hard_peer_ports(anchor_port: u16, hint: PortPoolHint, count: usize) -> Vec<u16> {
+/// Scans ±64 neighborhoods around all primary/secondary pool seeds first, then interleaves
+/// shuffled 1024-port aligned CGNAT PBA blocks across every unique pool block, and fills
+/// any remaining budget with stratified random ports across `hint`.
+fn build_hard_peer_ports(seed_ports: &[u16], hint: PortPoolHint, count: usize) -> Vec<u16> {
     let count = count.max(1).min(64_512);
     let mut rng = rand::rngs::StdRng::from_entropy();
     let mut ports = Vec::with_capacity(count);
+    let mut seen = HashSet::with_capacity(count);
 
-    let block_lo = (anchor_port & !0x03FF).max(1024);
-    let block_hi = block_lo.saturating_add(1023);
-    // Under a tight <= 512 5-tuple budget, dedicate 15/16 of probes to the aligned 1024-port
-    // PBA block around anchor_port so bilateral SymHard(1k block) collisions remain reliable.
+    let seeds: Vec<u16> = seed_ports
+        .iter()
+        .copied()
+        .filter(|&p| p >= 1024)
+        .collect();
+
+    // 1) Interleaved ±64 neighborhood around each seed pool port.
+    for &p in &seeds {
+        if ports.len() >= count {
+            return ports;
+        }
+        if seen.insert(p) {
+            ports.push(p);
+        }
+    }
+    'nbr: for offset in 1i32..=64i32 {
+        for &a in &seeds {
+            for cand in [a as i32 + offset, a as i32 - offset] {
+                if ports.len() >= count {
+                    break 'nbr;
+                }
+                if (1024..=65535).contains(&cand) {
+                    let p = cand as u16;
+                    if seen.insert(p) {
+                        ports.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Interleaved shuffled 1024-port aligned PBA blocks across all unique seed blocks.
     let block_budget = if count <= 1024 {
         count
     } else {
         (count * 2) / 3
     };
-    let mut block: Vec<u16> = (block_lo..=block_hi).collect();
-    for _ in 0..2 {
-        block.shuffle(&mut rng);
-        for &p in &block {
-            if ports.len() >= block_budget {
-                break;
-            }
-            ports.push(p);
-        }
-        if ports.len() >= block_budget {
-            break;
+    let mut unique_blocks: Vec<u16> = Vec::new();
+    for &a in &seeds {
+        let block_lo = (a & !0x03FF).max(1024);
+        if !unique_blocks.contains(&block_lo) {
+            unique_blocks.push(block_lo);
         }
     }
+    let mut per_block: Vec<Vec<u16>> = unique_blocks
+        .into_iter()
+        .map(|block_lo| {
+            let block_hi = block_lo.saturating_add(1023);
+            let mut b: Vec<u16> = (block_lo..=block_hi)
+                .filter(|p| !seen.contains(p))
+                .collect();
+            b.shuffle(&mut rng);
+            b
+        })
+        .collect();
+    let max_blen = per_block.iter().map(Vec::len).max().unwrap_or(0);
+    'pba: for idx in 0..max_blen {
+        for blk in &per_block {
+            if ports.len() >= block_budget {
+                break 'pba;
+            }
+            if let Some(&p) = blk.get(idx) {
+                if seen.insert(p) {
+                    ports.push(p);
+                }
+            }
+        }
+    }
+    let _ = &mut per_block;
 
     let remaining = count.saturating_sub(ports.len());
     if remaining > 0 {
-        ports.extend(stratified_random_ports(hint, remaining));
+        for p in stratified_random_ports(hint, remaining * 2) {
+            if ports.len() >= count {
+                break;
+            }
+            if seen.insert(p) {
+                ports.push(p);
+            }
+        }
     }
     ports
 }
@@ -1462,16 +1568,37 @@ pub(super) fn build_birthday_spray_ports_with_offset(
         }
         ports.extend_from_slice(&predict_window);
 
-        // 2) Shuffled 1024-port aligned CGNAT Port Block Allocation (PBA) block around anchor
-        //    (~1s) catches carrier/campus per-user PBA blocks before full-range birthday spray.
+        // 2) Shuffled 1024-port aligned CGNAT Port Block Allocation (PBA) blocks interleaved
+        //    across all unique seed pool blocks so dual-pool SymHard gateways never starve.
         let mut rng = rand::rngs::StdRng::from_entropy();
-        let block_lo = (anchor_port & !0x03FF).max(1024);
-        let block_hi = block_lo.saturating_add(1023);
-        let mut block: Vec<u16> = (block_lo..=block_hi)
-            .filter(|p| seen.insert(*p))
+        let mut unique_blocks: Vec<u16> = Vec::new();
+        for &a in &seed_anchors {
+            let block_lo = (a & !0x03FF).max(1024);
+            if !unique_blocks.contains(&block_lo) {
+                unique_blocks.push(block_lo);
+            }
+        }
+        let per_block: Vec<Vec<u16>> = unique_blocks
+            .into_iter()
+            .map(|block_lo| {
+                let block_hi = block_lo.saturating_add(1023);
+                let mut b: Vec<u16> = (block_lo..=block_hi)
+                    .filter(|p| !seen.contains(p))
+                    .collect();
+                b.shuffle(&mut rng);
+                b
+            })
             .collect();
-        block.shuffle(&mut rng);
-        ports.extend(block);
+        let max_blen = per_block.iter().map(Vec::len).max().unwrap_or(0);
+        for idx in 0..max_blen {
+            for blk in &per_block {
+                if let Some(&p) = blk.get(idx) {
+                    if seen.insert(p) {
+                        ports.push(p);
+                    }
+                }
+            }
+        }
     }
 
     for port in stratified_random_ports(remote_nat.v4_port_hint, random_count) {
@@ -1633,7 +1760,7 @@ pub(super) fn build_hard_target_addrs_with_offset(
             _ => anchor,
         };
         let count = 256i32;
-        let mut primary_addrs = Vec::with_capacity(count as usize);
+        let mut primary_addrs = Vec::with_capacity((count + consumed) as usize);
         for k in 0..count {
             let p = match remote_nat.v4_kind {
                 NatKind::SymEasyDec => shifted - k * delta,
@@ -1641,6 +1768,22 @@ pub(super) fn build_hard_target_addrs_with_offset(
             };
             if (1024..=65535).contains(&p) {
                 primary_addrs.push(SocketAddr::new(target.ip(), p as u16));
+            }
+        }
+        // Backfill [anchor .. shifted) for ADM-style SymEasy peers that reuse their Stage 0
+        // s1 port mapping during Stage 2.
+        if consumed > 0 {
+            for k in 0..consumed {
+                let p = match remote_nat.v4_kind {
+                    NatKind::SymEasyDec => anchor - k * delta,
+                    _ => anchor + k * delta,
+                };
+                if (1024..=65535).contains(&p) {
+                    let addr = SocketAddr::new(target.ip(), p as u16);
+                    if !primary_addrs.contains(&addr) {
+                        primary_addrs.push(addr);
+                    }
+                }
             }
         }
 

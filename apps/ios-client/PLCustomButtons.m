@@ -10,6 +10,13 @@ static const char PLCBModCtrl  = 0x02;
 static const char PLCBModAlt   = 0x04;
 static const char PLCBModMeta  = 0x08;
 
+static const struct { char mask; short vk; } kPLCBModTable[4] = {
+    { PLCBModShift, 0xA0 },
+    { PLCBModCtrl,  0xA2 },
+    { PLCBModAlt,   0xA4 },
+    { PLCBModMeta,  0x5B },
+};
+
 @implementation PLCustomScreenButton
 
 + (instancetype)buttonWithLabel:(NSString *)label keyCode:(NSInteger)keyCode modifiers:(NSInteger)modifiers {
@@ -318,6 +325,8 @@ static const char PLCBModMeta  = 0x08;
     NSMutableArray<PLCustomScreenButton *> *_models;
     NSMutableArray<PLCustomButtonPadView *> *_pads;
     NSMutableDictionary<NSString *, NSMutableSet<NSValue *> *> *_activeHoldersByKey;
+    NSMutableDictionary<NSNumber *, NSMutableSet<NSValue *> *> *_activeHoldersByVK;
+    NSMutableDictionary<NSNumber *, NSMutableSet<NSValue *> *> *_activeHoldersByModBit;
     UIView *_editToolbar;
     UISlider *_sizeSlider;
     UISlider *_opacitySlider;
@@ -335,6 +344,8 @@ static const char PLCBModMeta  = 0x08;
         self.exclusiveTouch = NO;
         _pads = [NSMutableArray array];
         _activeHoldersByKey = [NSMutableDictionary dictionary];
+        _activeHoldersByVK = [NSMutableDictionary dictionary];
+        _activeHoldersByModBit = [NSMutableDictionary dictionary];
         _models = [self loadModels];
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
         _buttonsVisible = [defaults objectForKey:PLCustomButtonsVisibleKey] == nil ? YES : [defaults boolForKey:PLCustomButtonsVisibleKey];
@@ -514,23 +525,72 @@ static const char PLCBModMeta  = 0x08;
             if (!strongSelf.onKeyEvent) return;
             NSString *keyId = [NSString stringWithFormat:@"%d:%d", (int)vk, (int)mods];
             NSValue *holder = [NSValue valueWithNonretainedObject:p];
+            NSNumber *vkKey = @(vk);
             NSMutableSet<NSValue *> *holders = strongSelf->_activeHoldersByKey[keyId];
             if (pressed) {
+                if (holders && [holders containsObject:holder]) return;
                 if (!holders) {
                     holders = [NSMutableSet set];
                     strongSelf->_activeHoldersByKey[keyId] = holders;
                 }
-                BOOL shouldSendDown = (holders.count == 0);
                 [holders addObject:holder];
-                if (shouldSendDown) {
-                    strongSelf.onKeyEvent(vk, mods, YES);
+
+                for (int i = 0; i < 4; i++) {
+                    char mask = kPLCBModTable[i].mask;
+                    if (!(mods & mask)) continue;
+                    NSNumber *modKey = @(mask);
+                    NSMutableSet<NSValue *> *modHolders = strongSelf->_activeHoldersByModBit[modKey];
+                    if (!modHolders) {
+                        modHolders = [NSMutableSet set];
+                        strongSelf->_activeHoldersByModBit[modKey] = modHolders;
+                    }
+                    BOOL modWasEmpty = (modHolders.count == 0);
+                    [modHolders addObject:holder];
+                    if (modWasEmpty && strongSelf->_activeHoldersByVK[@(kPLCBModTable[i].vk)].count == 0) {
+                        strongSelf.onKeyEvent(kPLCBModTable[i].vk, [strongSelf activeModifierMask], YES);
+                    }
+                }
+
+                NSMutableSet<NSValue *> *vkHolders = strongSelf->_activeHoldersByVK[vkKey];
+                if (!vkHolders) {
+                    vkHolders = [NSMutableSet set];
+                    strongSelf->_activeHoldersByVK[vkKey] = vkHolders;
+                }
+                BOOL vkWasEmpty = (vkHolders.count == 0);
+                [vkHolders addObject:holder];
+                if (vkWasEmpty) {
+                    strongSelf.onKeyEvent(vk, [strongSelf activeModifierMask], YES);
                 }
             } else {
                 if (!holders || ![holders containsObject:holder]) return;
                 [holders removeObject:holder];
                 if (holders.count == 0) {
                     [strongSelf->_activeHoldersByKey removeObjectForKey:keyId];
-                    strongSelf.onKeyEvent(vk, mods, NO);
+                }
+
+                NSMutableSet<NSValue *> *vkHolders = strongSelf->_activeHoldersByVK[vkKey];
+                if (vkHolders && [vkHolders containsObject:holder]) {
+                    [vkHolders removeObject:holder];
+                    if (vkHolders.count == 0) {
+                        [strongSelf->_activeHoldersByVK removeObjectForKey:vkKey];
+                        strongSelf.onKeyEvent(vk, [strongSelf activeModifierMask], NO);
+                    }
+                }
+
+                for (int i = 3; i >= 0; i--) {
+                    char mask = kPLCBModTable[i].mask;
+                    if (!(mods & mask)) continue;
+                    NSNumber *modKey = @(mask);
+                    NSMutableSet<NSValue *> *modHolders = strongSelf->_activeHoldersByModBit[modKey];
+                    if (modHolders && [modHolders containsObject:holder]) {
+                        [modHolders removeObject:holder];
+                        if (modHolders.count == 0) {
+                            [strongSelf->_activeHoldersByModBit removeObjectForKey:modKey];
+                            if (strongSelf->_activeHoldersByVK[@(kPLCBModTable[i].vk)].count == 0) {
+                                strongSelf.onKeyEvent(kPLCBModTable[i].vk, [strongSelf activeModifierMask], NO);
+                            }
+                        }
+                    }
                 }
             }
         };
@@ -644,20 +704,35 @@ static const char PLCBModMeta  = 0x08;
     }
 }
 
+- (char)activeModifierMask {
+    char mask = 0;
+    for (int i = 0; i < 4; i++) {
+        if (_activeHoldersByModBit[@(kPLCBModTable[i].mask)].count > 0) {
+            mask |= kPLCBModTable[i].mask;
+        }
+    }
+    return mask;
+}
+
 - (void)releaseAllKeys {
     for (PLCustomButtonPadView *pad in _pads) {
         [pad forceRelease];
     }
-    if (_activeHoldersByKey.count > 0) {
-        NSArray<NSString *> *remainingKeys = [_activeHoldersByKey.allKeys copy];
+    if (_activeHoldersByKey.count > 0 || _activeHoldersByVK.count > 0 || _activeHoldersByModBit.count > 0) {
+        NSArray<NSNumber *> *remainingVKs = [_activeHoldersByVK.allKeys copy];
+        char activeMods = [self activeModifierMask];
         [_activeHoldersByKey removeAllObjects];
+        [_activeHoldersByVK removeAllObjects];
+        [_activeHoldersByModBit removeAllObjects];
         if (self.onKeyEvent) {
-            for (NSString *keyId in remainingKeys) {
-                NSArray<NSString *> *parts = [keyId componentsSeparatedByString:@":"];
-                if (parts.count == 2) {
-                    short vk = (short)parts[0].intValue;
-                    char mods = (char)parts[1].intValue;
-                    self.onKeyEvent(vk, mods, NO);
+            for (NSNumber *vkNum in remainingVKs) {
+                self.onKeyEvent((short)vkNum.intValue, activeMods, NO);
+            }
+            for (int i = 3; i >= 0; i--) {
+                char mask = kPLCBModTable[i].mask;
+                if (activeMods & mask) {
+                    activeMods &= (char)~mask;
+                    self.onKeyEvent(kPLCBModTable[i].vk, activeMods, NO);
                 }
             }
         }

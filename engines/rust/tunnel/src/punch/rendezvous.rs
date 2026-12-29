@@ -277,7 +277,13 @@ pub async fn rendezvous_v3_with_deps(
             if let Ok(Some((server, addr))) = tokio::time::timeout(Duration::from_millis(800), extra).await {
                 let already_advertised = local_cands.iter().any(|c| c.addr == addr);
                 let distinct_stun_ip = !primary.is_unspecified() && server.ip() != primary;
+                let prev_nat = probe.profile.clone();
                 probe.reclassify_with_extra_sample_from(addr, Some(server.ip()), distinct_stun_ip);
+                let nat_changed = probe.profile.v4_kind != prev_nat.v4_kind
+                    || probe.profile.v4_delta != prev_nat.v4_delta
+                    || probe.profile.v4_anchor != prev_nat.v4_anchor
+                    || probe.profile.v4_secondary_pools != prev_nat.v4_secondary_pools
+                    || probe.profile.v4_egress.len() != prev_nat.v4_egress.len();
                 if !already_advertised {
                     let candidate = SignalCandidate {
                         id: local_cands.iter().map(|candidate| candidate.id).max().unwrap_or(0) + 1,
@@ -293,6 +299,19 @@ pub async fn rendezvous_v3_with_deps(
                                 candidates: vec![candidate],
                             })
                             .await;
+                    });
+                }
+                if nat_changed {
+                    let updated_hello = HelloPayload {
+                        fingerprint: host_fingerprint.unwrap_or("").to_owned(),
+                        nat: probe.profile.clone(),
+                        signal_rtt_ms,
+                        candidates: local_cands.clone(),
+                        stage3_swap: true,
+                    };
+                    let signal = sig.clone();
+                    tokio::spawn(async move {
+                        let _ = signal.send_hello(&updated_hello).await;
                     });
                 }
             }
@@ -402,6 +421,9 @@ pub async fn rendezvous_v3_with_deps(
                 }
             }
             sock.tune_media_buffers();
+            let has_initial = initial_packet
+                .as_ref()
+                .is_some_and(|(pkt, _)| super::conn::is_likely_quic_or_raw(pkt));
             let mut buffered = std::collections::VecDeque::new();
             if let Some(pkt) = initial_packet {
                 buffered.push_back(pkt);
@@ -410,6 +432,7 @@ pub async fn rendezvous_v3_with_deps(
                 sock,
                 local,
                 peer: Arc::new(std::sync::RwLock::new(peer)),
+                peer_locked: std::sync::atomic::AtomicBool::new(has_initial),
                 crypto,
                 created_at: Instant::now(),
                 tx_lock: AsyncMutex::new(()),

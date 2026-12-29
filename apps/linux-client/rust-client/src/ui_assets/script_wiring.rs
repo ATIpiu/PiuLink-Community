@@ -143,6 +143,8 @@ pub(super) fn render_script_wiring() -> String {
       const kbps = Number(document.getElementById('ctrl-bitrate-select').value) || 20000;
       const submittedDraft = targetSid ? CTRL_BITRATE_DIRTY.get(targetSid) : null;
       const submittedGen = submittedDraft ? submittedDraft.gen : CTRL_BITRATE_EDIT_GEN;
+      const reqGen = targetSid ? ((CTRL_BITRATE_REQ_GEN.get(targetSid) || 0) + 1) : 0;
+      if (targetSid) CTRL_BITRATE_REQ_GEN.set(targetSid, reqGen);
       const ok = await sendStreamControl(
         {{ command: 'setBitrateKbps', value: kbps }},
         (CURRENT_LANG.startsWith('zh') ? '已调整码率至 ' : 'Bitrate set to ') + kbps + ' kbps',
@@ -150,13 +152,16 @@ pub(super) fn render_script_wiring() -> String {
       );
       if (ok && targetSid) {{
         const curDraft = CTRL_BITRATE_DIRTY.get(targetSid);
-        if (!curDraft || curDraft.gen === submittedGen) {{
+        if (curDraft && curDraft.gen === submittedGen) {{
           CTRL_BITRATE_DIRTY.delete(targetSid);
         }}
-        const sess = ACTIVE_SESSIONS.find(s => s.sessionId === targetSid);
-        if (sess) {{
-          sess.bitrateKbps = kbps;
-          sess.hasBitrateOverride = true;
+        if (reqGen >= (CTRL_BITRATE_APPLIED_GEN.get(targetSid) || 0)) {{
+          CTRL_BITRATE_APPLIED_GEN.set(targetSid, reqGen);
+          const sess = ACTIVE_SESSIONS.find(s => s.sessionId === targetSid);
+          if (sess) {{
+            sess.bitrateKbps = kbps;
+            sess.hasBitrateOverride = true;
+          }}
         }}
       }}
     }});
@@ -907,6 +912,7 @@ pub(super) fn render_script_wiring() -> String {
     const prefHEl = document.getElementById('pref-height');
     if (resPresetEl) {{
       resPresetEl.addEventListener('change', () => {{
+        PREFS_EDIT_GEN += 1;
         if (resPresetEl.value === 'match_client') {{
           const screen = currentClientScreenSize();
           if (prefWEl) {{ prefWEl.value = String(screen.width); prefWEl.disabled = true; }}
@@ -922,16 +928,24 @@ pub(super) fn render_script_wiring() -> String {
         }}
       }});
     }}
-    if (prefWEl) prefWEl.addEventListener('input', () => syncResPreset('fixed'));
-    if (prefHEl) prefHEl.addEventListener('input', () => syncResPreset('fixed'));
+    if (prefWEl) prefWEl.addEventListener('input', () => {{ PREFS_EDIT_GEN += 1; syncResPreset('fixed'); }});
+    if (prefHEl) prefHEl.addEventListener('input', () => {{ PREFS_EDIT_GEN += 1; syncResPreset('fixed'); }});
     const prefCursorScaleEl = document.getElementById('pref-cursor-scale');
     const prefCursorScaleValEl = document.getElementById('pref-cursor-scale-val');
     if (prefCursorScaleEl) {{
       prefCursorScaleEl.addEventListener('input', () => {{
+        PREFS_EDIT_GEN += 1;
         const val = Math.min(200, Math.max(1, Math.round(Number(prefCursorScaleEl.value) || 100)));
         if (prefCursorScaleValEl) prefCursorScaleValEl.textContent = `${{val}}%`;
       }});
     }}
+    ['pref-fps', 'pref-bitrate', 'pref-codec', 'pref-audio', 'pref-pacing', 'pref-hdr'].forEach((id) => {{
+      const el = document.getElementById(id);
+      if (el) {{
+        const evt = (el.tagName === 'SELECT' || el.type === 'checkbox') ? 'change' : 'input';
+        el.addEventListener(evt, () => {{ PREFS_EDIT_GEN += 1; }});
+      }}
+    }});
     document.getElementById('btn-prefs-save').addEventListener('click', async () => {{
       const isZh = CURRENT_LANG.startsWith('zh');
       const isMatchClient = resPresetEl && resPresetEl.value === 'match_client';
@@ -952,6 +966,7 @@ pub(super) fn render_script_wiring() -> String {
         return;
       }}
       const resolutionMode = resPresetEl && resPresetEl.value === 'match_client' ? 'match_client' : 'fixed';
+      const submittedGen = PREFS_EDIT_GEN;
       try {{
         const cursorScalePercent = prefCursorScaleEl
           ? Math.min(200, Math.max(1, Math.round(Number(prefCursorScaleEl.value) || 100)))
@@ -971,7 +986,9 @@ pub(super) fn render_script_wiring() -> String {
           payload.height = h;
         }}
         const saved = await api('prefs/save', payload);
-        syncResPreset((saved && saved.resolutionMode) ? saved.resolutionMode : resolutionMode);
+        if (PREFS_EDIT_GEN === submittedGen) {{
+          syncResPreset((saved && saved.resolutionMode) ? saved.resolutionMode : resolutionMode);
+        }}
         const sync = saved && saved.liveBitrateSync ? saved.liveBitrateSync : null;
         const appliedCount = sync && Array.isArray(sync.appliedSessionIds) ? sync.appliedSessionIds.length : 0;
         const skippedCount = sync && Array.isArray(sync.skippedOverriddenSessionIds) ? sync.skippedOverriddenSessionIds.length : 0;

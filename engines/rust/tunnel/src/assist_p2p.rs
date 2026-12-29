@@ -1,4 +1,7 @@
-use crate::{quic, stun, Role};
+use crate::{
+    nat_probe::{self, NatKind, NatProfile},
+    quic, stun, Role,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -41,6 +44,8 @@ pub struct PeerOffer {
     pub fingerprint: String,
     #[serde(default)]
     pub secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nat: Option<NatProfile>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,6 +54,8 @@ pub struct LocalOffer {
     pub candidates: Vec<String>,
     pub fingerprint: String,
     pub secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nat: Option<NatProfile>,
 }
 
 #[derive(Clone, Debug)]
@@ -140,45 +147,30 @@ async fn bind_physical_udp_socket() -> std::io::Result<(UdpSocket, bool)> {
     bind_unbound_udp_socket().map(|sock| (sock, false))
 }
 
-async fn bind_and_gather_candidates() -> std::io::Result<(Arc<UdpSocket>, Vec<String>)> {
+async fn bind_and_gather_candidates() -> std::io::Result<(Arc<UdpSocket>, Vec<String>, Option<NatProfile>)> {
     let (sock, bound_physical) = bind_physical_udp_socket().await?;
-    let (candidates, got_stun) = gather_candidates(&sock).await;
+    let (candidates, got_stun, nat) = gather_candidates(&sock).await;
     if !got_stun && bound_physical {
         if let Ok(fallback_sock) = bind_unbound_udp_socket() {
-            let (fallback_cands, fallback_got_stun) = gather_candidates(&fallback_sock).await;
+            let (fallback_cands, fallback_got_stun, fallback_nat) =
+                gather_candidates(&fallback_sock).await;
             if fallback_got_stun {
-                return Ok((Arc::new(fallback_sock), fallback_cands));
+                return Ok((Arc::new(fallback_sock), fallback_cands, fallback_nat));
             }
         }
     }
-    Ok((Arc::new(sock), candidates))
+    Ok((Arc::new(sock), candidates, nat))
 }
 
-async fn stun_probe_udp(sock: &UdpSocket, server: SocketAddr, timeout: Duration) -> Option<SocketAddr> {
-    let txid: [u8; 12] = rand::random();
-    let req = stun::build_binding_request(txid);
-    sock.send_to(&req, server).await.ok()?;
-    let mut buf = [0u8; 512];
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let Ok(Ok((n, from))) = tokio::time::timeout(left, sock.recv_from(&mut buf)).await else {
-            break;
-        };
-        if from == server {
-            if let Some(mapped) = stun::parse_binding_response(&buf[..n], &txid) {
-                return Some(mapped);
-            }
-        }
-    }
-    None
-}
-
-async fn gather_candidates(sock: &UdpSocket) -> (Vec<String>, bool) {
-    let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+/// Concurrently probes all default STUN servers from `sock` to discover multiple mapped
+/// ports / dual-pool CGNAT anchors and build an optional backward-compatible `NatProfile`.
+async fn gather_candidates(sock: &UdpSocket) -> (Vec<String>, bool, Option<NatProfile>) {
+    let local_addr = sock
+        .local_addr()
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let local_port = local_addr.port();
     let mut seen: HashSet<SocketAddr> = HashSet::new();
     let mut out = Vec::new();
-    let mut got_stun = false;
 
     for ip in gather_local_ipv4s() {
         let addr = SocketAddr::new(IpAddr::V4(ip), local_port);
@@ -187,19 +179,134 @@ async fn gather_candidates(sock: &UdpSocket) -> (Vec<String>, bool) {
         }
     }
 
+    // Resolve all STUN servers concurrently within a bounded budget.
+    let mut resolve_set = tokio::task::JoinSet::new();
     for &(host, port) in DEFAULT_STUN_SERVERS {
-        if let Some(server) = stun::resolve_ipv4_addr(host, port).await {
-            if let Some(mapped) = stun_probe_udp(sock, server, Duration::from_millis(650)).await {
-                got_stun = true;
-                if seen.insert(mapped) {
-                    out.push(mapped.to_string());
+        resolve_set.spawn(async move { stun::resolve_ipv4_addr(host, port).await });
+    }
+    let mut servers = Vec::new();
+    let mut server_ips = HashSet::new();
+    let resolve_deadline = Instant::now() + Duration::from_millis(550);
+    while Instant::now() < resolve_deadline {
+        let left = resolve_deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, resolve_set.join_next()).await {
+            Ok(Some(Ok(Some(addr)))) => {
+                if server_ips.insert(addr.ip()) {
+                    servers.push(addr);
                 }
-                break;
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    resolve_set.abort_all();
+
+    if servers.is_empty() {
+        return (out, false, None);
+    }
+
+    let mut pending: Vec<(SocketAddr, [u8; 12], Option<SocketAddr>)> = Vec::with_capacity(servers.len());
+    for server in servers {
+        let txid: [u8; 12] = rand::random();
+        let req = stun::build_binding_request(txid);
+        let _ = sock.send_to(&req, server).await;
+        pending.push((server, txid, None));
+    }
+
+    let mut buf = [0u8; 512];
+    let started = Instant::now();
+    let hard_deadline = started + Duration::from_millis(750);
+    let mut grace_deadline: Option<Instant> = None;
+    let mut resent = false;
+
+    loop {
+        if pending.iter().all(|(_, _, m)| m.is_some()) {
+            break;
+        }
+        let now = Instant::now();
+        let effective = grace_deadline.map_or(hard_deadline, |g| g.min(hard_deadline));
+        if now >= effective {
+            break;
+        }
+        if !resent && now.duration_since(started) >= Duration::from_millis(240) {
+            resent = true;
+            for (server, txid, mapped) in &pending {
+                if mapped.is_none() {
+                    let req = stun::build_binding_request(*txid);
+                    let _ = sock.send_to(&req, *server).await;
+                }
+            }
+        }
+        let wait = effective.saturating_duration_since(now).min(Duration::from_millis(120));
+        if let Ok(Ok((n, from))) = tokio::time::timeout(wait, sock.recv_from(&mut buf)).await {
+            for (server, txid, mapped) in &mut pending {
+                if mapped.is_none() && from == *server {
+                    if let Some(m) = stun::parse_binding_response(&buf[..n], txid) {
+                        *mapped = Some(m);
+                        break;
+                    }
+                }
+            }
+            let replied: Vec<SocketAddr> = pending.iter().filter_map(|(_, _, m)| *m).collect();
+            let distinct_ports: HashSet<u16> = replied.iter().map(|a| a.port()).collect();
+            if replied.len() >= 2 && distinct_ports.len() <= 1 {
+                // Cone NAT: 2 identical replies from distinct IPs is enough; brief grace for stragglers.
+                let g = Instant::now() + Duration::from_millis(40);
+                grace_deadline = Some(grace_deadline.map_or(g, |prev| prev.min(g)));
+            } else if distinct_ports.len() >= 2 && replied.len() >= pending.len().min(4) {
+                let g = Instant::now() + Duration::from_millis(60);
+                grace_deadline = Some(grace_deadline.map_or(g, |prev| prev.min(g)));
             }
         }
     }
 
-    (out, got_stun)
+    let observed: Vec<SocketAddr> = pending.iter().filter_map(|(_, _, m)| *m).collect();
+    let got_stun = !observed.is_empty();
+    for &mapped in &observed {
+        if seen.insert(mapped) {
+            out.push(mapped.to_string());
+        }
+    }
+
+    let nat = if got_stun {
+        let distinct_stun_ips = pending
+            .iter()
+            .filter(|(_, _, m)| m.is_some())
+            .map(|(s, _, _)| s.ip())
+            .collect::<HashSet<_>>()
+            .len();
+        let (kind, delta, hint) = nat_probe::classify_v4_nat_with_distinct_ips(
+            local_addr,
+            &observed,
+            None,
+            None,
+            distinct_stun_ips >= 2,
+        );
+        let anchor = nat_probe::compute_v4_anchor(kind, delta, &observed, None, None);
+        let secondary_pools = if kind.is_symmetric() {
+            nat_probe::compute_secondary_pools(&observed, None, anchor)
+        } else {
+            Vec::new()
+        };
+        let mut profile = NatProfile {
+            v4_kind: kind,
+            v4_delta: if kind.is_easy_sym() { delta } else { 0 },
+            v4_port_hint: hint,
+            v6_reachable: false,
+            upnp_mapped: false,
+            v4_anchor: anchor,
+            v4_egress: Vec::new(),
+            v4_secondary_pools: secondary_pools,
+        };
+        if profile.v4_kind == NatKind::Unknown && observed.len() == 1 {
+            profile.v4_anchor = Some(observed[0]);
+        }
+        Some(profile)
+    } else {
+        None
+    };
+
+    (out, got_stun, nat)
 }
 
 fn build_punch_packet(secret: &[u8; 32], kind: u8, role: Role, nonce: u64) -> [u8; PUNCH_FRAME_LEN] {
@@ -239,25 +346,75 @@ fn parse_punch_packet(secret: &[u8; 32], data: &[u8], expected_peer_role: Role) 
     Some((data[8], nonce))
 }
 
-const MAX_EXPANDED_CANDIDATES: usize = 160;
+const MAX_EXPANDED_CANDIDATES: usize = 384;
 
+#[cfg(test)]
 fn expand_candidates(raw: &[String]) -> Vec<SocketAddr> {
+    expand_candidates_with_nat(raw, None)
+}
+
+fn expand_candidates_with_nat(raw: &[String], peer_nat: Option<&NatProfile>) -> Vec<SocketAddr> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut public_bases = Vec::new();
+    let mut push_base = |addr: SocketAddr| {
+        if seen.insert(addr) {
+            out.push(addr);
+        }
+        if !is_rfc1918(addr.ip()) && !addr.ip().is_loopback() && !public_bases.contains(&addr) {
+            public_bases.push(addr);
+        }
+    };
     for item in raw {
         if let Ok(addr) = item.trim().parse::<SocketAddr>() {
-            if seen.insert(addr) {
-                out.push(addr);
+            push_base(addr);
+        }
+    }
+    if let Some(nat) = peer_nat {
+        if let Some(anchor) = nat.v4_anchor {
+            push_base(anchor);
+        }
+        for sec in &nat.v4_secondary_pools {
+            push_base(sec.anchor);
+        }
+        for e in &nat.v4_egress {
+            push_base(e.anchor);
+        }
+        // When the peer is a predictable symmetric NAT, prioritize its measured delta steps
+        // across primary and secondary pools ahead of generic ±step scanning.
+        if nat.v4_kind.is_easy_sym() && nat.v4_delta != 0 {
+            let mut pool_seeds: Vec<(SocketAddr, i16)> = Vec::new();
+            if let Some(anchor) = nat.v4_anchor {
+                pool_seeds.push((anchor, nat.v4_delta));
             }
-            if !is_rfc1918(addr.ip()) && !addr.ip().is_loopback() {
-                public_bases.push(addr);
+            for sec in &nat.v4_secondary_pools {
+                let d = if sec.delta != 0 {
+                    sec.delta
+                } else {
+                    nat.v4_delta
+                };
+                pool_seeds.push((sec.anchor, d));
+            }
+            'sym: for k in 1i32..=96i32 {
+                for &(base, raw_d) in &pool_seeds {
+                    if out.len() >= MAX_EXPANDED_CANDIDATES {
+                        break 'sym;
+                    }
+                    let step = raw_d.clamp(-64, 64) as i32;
+                    let p = base.port() as i32 + k * step;
+                    if (1024..=65535).contains(&p) {
+                        let extra = SocketAddr::new(base.ip(), p as u16);
+                        if seen.insert(extra) {
+                            out.push(extra);
+                        }
+                    }
+                }
             }
         }
     }
     // Symmetric/CGNAT port allocations frequently drift upward OR downward by 4..64+
     // ports (dual-pool / decrementing CGNAT) between the STUN probe and peer destination.
-    // Interleave symmetric +step/-step by increasing distance from base port.
+    // Interleave symmetric +step/-step by increasing distance from each base port.
     let mut deltas = Vec::with_capacity(128);
     for step in 1i32..=64i32 {
         deltas.push(step);
@@ -340,8 +497,8 @@ pub fn start_host_session(
                 return;
             };
             rt.block_on(async move {
-                let (sock, candidates) = match bind_and_gather_candidates().await {
-                    Ok(pair) => pair,
+                let (sock, candidates, local_nat) = match bind_and_gather_candidates().await {
+                    Ok(triple) => triple,
                     Err(e) => {
                         let _ = offer_tx.send(Err(format!("bind UDP failed: {e}")));
                         return;
@@ -351,14 +508,17 @@ pub fn start_host_session(
                     candidates,
                     fingerprint,
                     secret: peer_offer.secret.clone(),
+                    nat: local_nat.clone(),
                 };
                 let _ = offer_tx.send(Ok(local_offer));
 
                 run_p2p_session(
                     Role::Host,
                     sock,
+                    local_nat,
                     secret,
                     peer_offer.candidates,
+                    peer_offer.nat,
                     peer_offer.fingerprint,
                     Some(cert),
                     target_port,
@@ -410,8 +570,8 @@ pub fn start_source_session(
                 return;
             };
             rt.block_on(async move {
-                let (sock, candidates) = match bind_and_gather_candidates().await {
-                    Ok(pair) => pair,
+                let (sock, candidates, local_nat) = match bind_and_gather_candidates().await {
+                    Ok(triple) => triple,
                     Err(e) => {
                         on_offer(Err(format!("bind UDP failed: {e}")));
                         return;
@@ -421,6 +581,7 @@ pub fn start_source_session(
                     candidates,
                     fingerprint,
                     secret: secret_b64,
+                    nat: local_nat.clone(),
                 }));
 
                 let Ok(peer_offer) = peer_rx.await else {
@@ -431,8 +592,10 @@ pub fn start_source_session(
                 run_p2p_session(
                     Role::Source,
                     sock,
+                    local_nat,
                     secret,
                     peer_offer.candidates,
+                    peer_offer.nat,
                     peer_offer.fingerprint,
                     None,
                     0,
@@ -456,8 +619,10 @@ pub fn start_source_session(
 async fn run_p2p_session(
     role: Role,
     sock: Arc<UdpSocket>,
+    local_nat: Option<NatProfile>,
     secret: [u8; 32],
     peer_candidates: Vec<String>,
+    peer_nat: Option<NatProfile>,
     peer_fingerprint: String,
     host_cert: Option<quic::EphemeralCert>,
     target_port: u16,
@@ -465,7 +630,7 @@ async fn run_p2p_session(
     mut stop_rx: oneshot::Receiver<()>,
     on_ready: impl FnOnce(Result<AssistP2pReady, String>) + Send + 'static,
 ) {
-    let targets = expand_candidates(&peer_candidates);
+    let targets = expand_candidates_with_nat(&peer_candidates, peer_nat.as_ref());
     if targets.is_empty() {
         on_ready(Err("no valid peer UDP candidates".into()));
         return;
@@ -475,59 +640,114 @@ async fn run_p2p_session(
         Role::Host => Role::Source,
     };
 
+    // When either side is behind a symmetric / dual-pool NAT, open a small pool of
+    // ephemeral auxiliary UDP sockets for concurrent birthday collision and converge
+    // onto the winning socket once KIND_ACK arrives.
+    let need_multi_sock = local_nat
+        .as_ref()
+        .is_some_and(|n| n.v4_kind.is_symmetric() || !n.v4_secondary_pools.is_empty())
+        || peer_nat
+            .as_ref()
+            .is_some_and(|n| n.v4_kind.is_symmetric() || !n.v4_secondary_pools.is_empty());
+    let mut sockets: Vec<Arc<UdpSocket>> = vec![sock];
+    if need_multi_sock {
+        for _ in 0..8 {
+            if let Ok((aux, _)) = bind_physical_udp_socket().await {
+                sockets.push(Arc::new(aux));
+            }
+        }
+    }
+
+    let (rx_tx, mut rx_rx) = mpsc::unbounded_channel::<(usize, SocketAddr, u8, u64)>();
+    let mut reader_handles = Vec::with_capacity(sockets.len());
+    for (idx, s) in sockets.iter().enumerate() {
+        let s_clone = s.clone();
+        let tx_clone = rx_tx.clone();
+        reader_handles.push(tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let Ok((n, from)) = s_clone.recv_from(&mut buf).await else {
+                    break;
+                };
+                if let Some((kind, peer_nonce)) =
+                    parse_punch_packet(&secret, &buf[..n], peer_role)
+                {
+                    if tx_clone.send((idx, from, kind, peer_nonce)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+    drop(rx_tx);
+
     let punch_deadline = Instant::now() + Duration::from_secs(5);
     let mut nonce: u64 = 1;
-    let mut seen_nonces: HashSet<(u8, u64)> = HashSet::new();
-    let mut peer_addr: Option<SocketAddr> = None;
+    let mut seen_nonces: HashSet<(usize, u8, u64)> = HashSet::new();
+    let mut winning: Option<(usize, SocketAddr)> = None;
     let mut got_ack = false;
-    let mut buf = vec![0u8; 2048];
     let mut tick = tokio::time::interval(Duration::from_millis(90));
 
     while Instant::now() < punch_deadline && !cancelled.load(Ordering::Acquire) {
         tokio::select! {
             _ = &mut stop_rx => {
+                for h in reader_handles {
+                    h.abort();
+                }
                 on_ready(Err("cancelled".into()));
                 return;
             }
             _ = tick.tick() => {
                 let pkt = build_punch_packet(&secret, KIND_PING, role, nonce);
                 nonce += 1;
-                if let Some(pa) = peer_addr {
-                    let _ = sock.send_to(&pkt, pa).await;
+                if let Some((widx, pa)) = winning {
+                    let _ = sockets[widx].send_to(&pkt, pa).await;
                     let ack = build_punch_packet(&secret, KIND_ACK, role, nonce);
-                    let _ = sock.send_to(&ack, pa).await;
+                    let _ = sockets[widx].send_to(&ack, pa).await;
                     if got_ack {
                         break;
                     }
                 } else {
+                    // Primary socket sprays all expanded targets; auxiliary sockets spray
+                    // the top primary/secondary anchor ports to boost birthday collision.
                     for &t in &targets {
-                        let _ = sock.send_to(&pkt, t).await;
+                        let _ = sockets[0].send_to(&pkt, t).await;
+                    }
+                    let aux_limit = targets.len().min(32);
+                    for aux in sockets.iter().skip(1) {
+                        for &t in &targets[..aux_limit] {
+                            let _ = aux.send_to(&pkt, t).await;
+                        }
                     }
                 }
             }
-            recv = sock.recv_from(&mut buf) => {
-                if let Ok((n, from)) = recv {
-                    if let Some((kind, peer_nonce)) = parse_punch_packet(&secret, &buf[..n], peer_role) {
-                        if !seen_nonces.insert((kind, peer_nonce)) {
-                            continue;
-                        }
-                        peer_addr = Some(from);
-                        let ack = build_punch_packet(&secret, KIND_ACK, role, nonce);
-                        let _ = sock.send_to(&ack, from).await;
-                        if kind == KIND_ACK {
-                            got_ack = true;
-                            break;
-                        }
+            recv = rx_rx.recv() => {
+                if let Some((idx, from, kind, peer_nonce)) = recv {
+                    if !seen_nonces.insert((idx, kind, peer_nonce)) {
+                        continue;
+                    }
+                    winning = Some((idx, from));
+                    let ack = build_punch_packet(&secret, KIND_ACK, role, nonce);
+                    let _ = sockets[idx].send_to(&ack, from).await;
+                    if kind == KIND_ACK {
+                        got_ack = true;
+                        break;
                     }
                 }
             }
         }
     }
 
-    let Some(peer) = peer_addr else {
+    for h in reader_handles {
+        h.abort();
+    }
+
+    let Some((win_idx, peer)) = winning else {
         on_ready(Err("UDP hole-punching timed out".into()));
         return;
     };
+    let sock = sockets.swap_remove(win_idx);
+    drop(sockets);
 
     // Send a couple more ACKs so the peer exits its punch loop promptly too.
     let final_ack = build_punch_packet(&secret, KIND_ACK, role, nonce + 1);
@@ -790,6 +1010,7 @@ mod tests {
                 candidates: src_offer.candidates,
                 fingerprint: src_offer.fingerprint,
                 secret: src_offer.secret,
+                nat: src_offer.nat,
             },
             echo_port,
             move |r| {
@@ -802,6 +1023,7 @@ mod tests {
             candidates: host_offer.candidates,
             fingerprint: host_offer.fingerprint,
             secret: String::new(),
+            nat: host_offer.nat,
         });
 
         let src_ready = src_ready_rx
@@ -895,8 +1117,10 @@ mod tests {
             let src_task = tokio::spawn(run_p2p_session(
                 Role::Source,
                 src_sock,
+                None,
                 secret,
                 vec![host_addr.to_string()],
+                None,
                 host_fp,
                 None,
                 0,

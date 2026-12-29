@@ -7,7 +7,10 @@ use crate::{
 use std::{
     collections::VecDeque,
     net::SocketAddr,
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -33,6 +36,7 @@ pub(crate) struct PunchedConn {
     pub(super) sock: Arc<dyn UdpSocketLike>,
     pub(super) local: SocketAddr,
     pub(super) peer: Arc<RwLock<SocketAddr>>,
+    pub(super) peer_locked: AtomicBool,
     pub(super) crypto: PunchCrypto,
     pub(super) created_at: Instant,
     pub(super) tx_lock: AsyncMutex<()>,
@@ -88,6 +92,9 @@ impl Conn for PunchedConn {
         {
             let mut q = self.buffered.lock().await;
             if let Some((pkt, src)) = q.pop_front() {
+                if is_likely_quic_or_raw(&pkt) {
+                    self.peer_locked.store(true, Ordering::Release);
+                }
                 let n = pkt.len().min(buf.len());
                 buf[..n].copy_from_slice(&pkt[..n]);
                 return Ok((n, src));
@@ -113,7 +120,9 @@ impl Conn for PunchedConn {
                     if frame.kind == FrameKind::Confirm
                         && self.created_at.elapsed() < Duration::from_secs(3)
                     {
-                        self.update_peer(src);
+                        if !self.peer_locked.load(Ordering::Acquire) {
+                            self.update_peer(src);
+                        }
                         let ack = PunchFrame {
                             kind: FrameKind::ConfirmAck,
                             stage: frame.stage,
@@ -129,6 +138,9 @@ impl Conn for PunchedConn {
             }
             if n >= 20 && buf[0] <= 0x03 && buf[4..8] == STUN_MAGIC_COOKIE {
                 continue;
+            }
+            if is_likely_quic_or_raw(&buf[..n]) {
+                self.peer_locked.store(true, Ordering::Release);
             }
             // Allow packets from any peer address of the same IP family so upper layers
             // (quinn QUIC with Connection ID + TLS 1.3 and raw::Receiver with AES-256-GCM)
