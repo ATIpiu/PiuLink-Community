@@ -2,17 +2,17 @@
   "version": 1,
   "items": [
     {
-      "id": "release-0.8.3",
-      "title": "PiuLink v0.8.3 已发布（Windows 虚拟麦克风一键引导与识别、纯 P2P 双池打洞全量修复、iOS/Linux 体验升级）",
-      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.3：Windows Host 新增对齐虚拟显示器（VDD）的虚拟麦克风一键下载、验签与提权引导安装，安装前后自动保护并恢复系统默认扬声器，修复 VB-Cable 4.5 2ch/16ch 端点配对与 PiuLink 实时 WASAPI 识别；完成纯 P2P 双端口池 / MultiWan / 对称 CGNAT 与 Stage 2 多 Socket 胜出脑裂 8 项修复；修复 iOS 顶部吸附快捷栏布局与自定义组合键释放，以及 Linux 串流码率/分辨率回调与异常列表保护。HarmonyOS 与 macOS x64 源码已同步至 0.8.3，本次暂未重打二进制。",
+      "id": "release-0.8.4",
+      "title": "PiuLink v0.8.4 已发布（macOS/Linux 手柄震动、局域网防误降码率优化、Windows 虚拟麦克风引导与 P2P 审计全量修复）",
+      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.4：新增 macOS CoreHaptics（双马达 + 扳机）与 Linux evdev FF_RUMBLE 手柄震动支持，与 Windows/Android 全端对齐；修复高速局域网设 20 Mbps 被误判为 WAN 触发 IDR 降码率导致画面模糊的问题及同类冷却阈值 Bug；同步 Windows Host 虚拟麦克风一键下载验签引导、默认扬声器自动恢复与 VB-Cable 4.5 2ch/16ch 精准识别；合入纯 P2P 双池打洞 8 项与 B456/B457/B458 全部审计修复。HarmonyOS 与 macOS x64 源码已同步至 0.8.4，本次暂未重打二进制。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.8.3: Guided Windows Virtual Mic, Pure P2P Dual-Pool Fixes & iOS/Linux Updates",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.3: adds guided one-click Windows virtual microphone setup with Authenticode verification, automatic default speaker restore, VB-Cable 4.5 2ch/16ch pairing and live WASAPI recognition; resolves 8 pure P2P dual-pool/MultiWan/symmetric CGNAT and Stage 2 socket split-brain issues; fixes iOS top-dock gamepad layout and overlapping custom modifier keys, plus Linux bitrate/resolution callback races. HarmonyOS and macOS x64 source are synced to 0.8.3 (no new binaries)."
+          "title": "PiuLink v0.8.4: macOS/Linux Gamepad Rumble, LAN Bitrate Fix, Guided Virtual Mic & P2P Audit Fixes",
+          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.4: adds gamepad rumble for macOS (CoreHaptics handles & triggers) and Linux (evdev FF_RUMBLE) alongside Windows/Android; fixes LAN bitrate drops caused by misclassifying direct private LAN peers below 30 Mbps as WAN links during IDR recovery; includes guided one-click Windows virtual microphone setup with automatic default speaker restore and VB-Cable 4.5 2ch/16ch pairing; and ships all 8 pure P2P dual-pool fixes plus B456/B457/B458 audit fixes. HarmonyOS and macOS x64 source are synced to 0.8.4 (no new binaries)."
         },
         "zh-TW": {
-          "title": "PiuLink v0.8.3 已發布（Windows 虛擬麥克風一鍵引導與識別、純 P2P 雙池打洞全量修復、iOS/Linux 體驗升級）",
-          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.8.3：Windows Host 新增對齊虛擬顯示器（VDD）的虛擬麥克風一鍵下載、驗簽與提權引導安裝，安裝前後自動保護並恢復系統預設揚聲器，修復 VB-Cable 4.5 2ch/16ch 端點配對與 PiuLink 即時 WASAPI 識別；完成純 P2P 雙連接埠池 / MultiWan / 對稱 CGNAT 與 Stage 2 多 Socket 勝出腦裂 8 項修復；修復 iOS 頂部吸附快捷列佈局與自訂組合鍵釋放，以及 Linux 串流碼率/解析度回呼與異常清單保護。HarmonyOS 與 macOS x64 原始碼已同步至 0.8.3，本次暫未重打二進位檔。"
+          "title": "PiuLink v0.8.4 已發布（macOS/Linux 手把震動、區域網路防誤降碼率最佳化、Windows 虛擬麥克風引導與 P2P 審計全量修復）",
+          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.8.4：新增 macOS CoreHaptics（雙馬達 + 扳機）與 Linux evdev FF_RUMBLE 手把震動支援，與 Windows/Android 全端對齊；修復高速區域網路設 20 Mbps 被誤判為 WAN 觸發 IDR 降碼率導致畫面模糊的問題及同類冷卻閾值 Bug；同步 Windows Host 虛擬麥克風一鍵下載驗簽引導、預設揚聲器自動恢復與 VB-Cable 4.5 2ch/16ch 精準識別；合入純 P2P 雙池打洞 8 項與 B456/B457/B458 全部審計修復。HarmonyOS 與 macOS x64 原始碼已同步至 0.8.4，本次暫未重打二進位檔。"
         }
       }
     }
