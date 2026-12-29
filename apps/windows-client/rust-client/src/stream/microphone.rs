@@ -34,7 +34,7 @@ impl Failure {
             Self::InactiveSession => "请重新连接主机后再开启麦克风。",
             Self::UpdateHost => "请更新 PiuLink 被控端后再使用麦克风。",
             Self::HostBusy => "主机麦克风正在使用，请稍后重试。",
-            Self::VirtualInput => "主机缺少可用的虚拟录音设备。",
+            Self::VirtualInput => "被控端缺少已激活的虚拟麦克风：请在被控端「本机被控 → 显示与运行」点击「一键安装虚拟麦克风」，装完后若仍未识别请重启被控端电脑或在声音设置中启用设备。",
             Self::SecureConnection => "无法验证麦克风连接，请确认主机在线并已配对。",
             Self::LocalCapture => {
                 "无法使用本机麦克风，请检查 Windows 权限、默认录音设备和静音设置。"

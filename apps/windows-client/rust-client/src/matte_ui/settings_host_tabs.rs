@@ -357,6 +357,17 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                             button {
                                 r#type: "button",
                                 class: "p-btn p-secondary",
+                                "data-act": "host-refresh-mic",
+                                disabled: busy,
+                                onclick: move |_| {
+                                    spawn_refresh_host_all(state);
+                                    announce(state, "正在重新探测虚拟麦克风与 PiuLink 音频设备识别状态…");
+                                },
+                                "重新检测"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-secondary",
                                 disabled: busy,
                                 onclick: move |_| { spawn_host_action(state, "openSoundSettings", "已打开 Windows 声音设置"); },
                                 "Windows 声音设置"
@@ -411,6 +422,17 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                                     },
                                     "官方驱动页"
                                 }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-secondary",
+                                "data-act": "host-refresh-speaker",
+                                disabled: busy,
+                                onclick: move |_| {
+                                    spawn_refresh_host_all(state);
+                                    announce(state, "正在重新探测虚拟扬声器与音频驱动状态…");
+                                },
+                                "重新检测"
                             }
                             button {
                                 r#type: "button",

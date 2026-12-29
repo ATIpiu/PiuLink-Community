@@ -251,8 +251,8 @@ impl VirtualDeviceManager {
         let speaker_has_package = self.has_speaker_package();
         let vdd_installed = vdd_info.installed || !probed.vdd_devices.is_empty();
         let vdd_enabled = vdd_info.installed && vdd_info.enabled;
-        let wasapi_mic_ready = crate::microphone::has_wasapi_virtual_microphone();
-        let mic_ready = !probed.mic_devices.is_empty() || wasapi_mic_ready;
+        let detected_wasapi_mic = crate::microphone::detected_wasapi_virtual_microphone_name();
+        let mic_ready = detected_wasapi_mic.is_some();
         let speaker_ready = !probed.speaker_devices.is_empty();
 
         let vdd_devices = if vdd_info.installed {
@@ -272,14 +272,25 @@ impl VirtualDeviceManager {
         } else {
             "Not installed".to_string()
         };
-        let mic_status = if !probed.mic_devices.is_empty() {
-            format!("Ready ({})", probed.mic_devices.join(", "))
-        } else if wasapi_mic_ready {
-            "Ready (WASAPI Virtual Mic)".to_string()
+        let mut mic_devices = probed.mic_devices;
+        let mic_status = if let Some(ref name) = detected_wasapi_mic {
+            if !name.is_empty() && !mic_devices.iter().any(|d| d.eq_ignore_ascii_case(name)) {
+                mic_devices.insert(0, name.clone());
+            }
+            if name.is_empty() {
+                "已就绪 · PiuLink 已识别 (WASAPI 虚拟麦克风)".to_string()
+            } else {
+                format!("已就绪 · PiuLink 已识别：{name}")
+            }
+        } else if !mic_devices.is_empty() {
+            format!(
+                "已安装驱动但 PiuLink 暂未识别到活跃端点（{}），请重启电脑或在声音设置中启用设备",
+                mic_devices.join(", ")
+            )
         } else if mic_has_package {
-            "Package ready (not installed)".to_string()
+            "驱动包已就绪（未安装）".to_string()
         } else {
-            "Not installed".to_string()
+            "未安装".to_string()
         };
 
         let speaker_status = if !probed.speaker_devices.is_empty() {
@@ -298,7 +309,7 @@ impl VirtualDeviceManager {
             mic_ready,
             mic_has_package,
             mic_status,
-            mic_devices: probed.mic_devices,
+            mic_devices,
             speaker_ready,
             speaker_has_package,
             speaker_status,

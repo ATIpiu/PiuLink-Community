@@ -62,9 +62,14 @@ pub fn upsample_16k_to_48k_mono(
     Ok(())
 }
 
+pub(crate) fn is_vb_cable_16ch_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("16ch") || lower.contains("16 ch")
+}
+
 pub(crate) fn is_vb_cable_render_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("cable output") {
+    if lower.contains("cable output") || lower.contains("cable out ") {
         return false;
     }
     lower.contains("cable input")
@@ -74,7 +79,12 @@ pub(crate) fn is_vb_cable_render_name(name: &str) -> bool {
 
 pub(crate) fn is_vb_cable_capture_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.contains("cable output") || lower.contains("vb-audio virtual cable")
+    if lower.contains("cable input") || lower.contains("cable in ") {
+        return false;
+    }
+    lower.contains("cable output")
+        || lower.contains("vb-audio virtual cable")
+        || lower.contains("cable out ")
 }
 
 pub(crate) fn is_steam_mic_name(name: &str) -> bool {
@@ -85,8 +95,9 @@ pub(crate) fn is_steam_mic_name(name: &str) -> bool {
 #[cfg(windows)]
 mod win {
     use super::{
-        is_steam_mic_name, is_vb_cable_capture_name, is_vb_cable_render_name,
-        upsample_16k_to_48k_mono, BITS_PER_SAMPLE, CHANNELS, FRAME_BYTES, SAMPLE_RATE,
+        is_steam_mic_name, is_vb_cable_16ch_name, is_vb_cable_capture_name,
+        is_vb_cable_render_name, upsample_16k_to_48k_mono, BITS_PER_SAMPLE, CHANNELS, FRAME_BYTES,
+        SAMPLE_RATE,
     };
     use anyhow::{anyhow, bail, Result};
     use std::ffi::c_void;
@@ -371,8 +382,8 @@ mod win {
     fn find_virtual_mic_endpoints(enumerator: &IMMDeviceEnumerator) -> Result<MatchedEndpoints> {
         let mut owned_renders: Vec<IMMDevice> = Vec::new();
         let mut owned_captures: Vec<(IMMDevice, String, String)> = Vec::new();
-        let mut vb_renders: Vec<IMMDevice> = Vec::new();
-        let mut vb_capture: Option<(IMMDevice, String, String)> = None;
+        let mut vb_renders: Vec<(IMMDevice, bool)> = Vec::new();
+        let mut vb_captures: Vec<(IMMDevice, String, String, bool)> = Vec::new();
         let mut steam_render: Option<IMMDevice> = None;
         let mut steam_capture: Option<(IMMDevice, String, String)> = None;
 
@@ -388,14 +399,18 @@ mod win {
                 owned_renders.push(dev);
             } else if is_vb_cable_render_name(&name) {
                 let lower = name.to_ascii_lowercase();
-                let is_16ch = lower.contains("16ch") || lower.contains("16 ch");
+                let is_16ch = is_vb_cable_16ch_name(&name);
                 if lower.contains("cable input") && !is_16ch {
-                    vb_renders.insert(0, dev);
+                    vb_renders.insert(0, (dev, is_16ch));
                 } else if !is_16ch {
-                    vb_renders.push(dev);
+                    let pos = vb_renders
+                        .iter()
+                        .position(|(_, ch16)| *ch16)
+                        .unwrap_or(vb_renders.len());
+                    vb_renders.insert(pos, (dev, is_16ch));
                 } else {
                     // Always keep 16-channel endpoints last; 2-ch CABLE Input is far more reliable for 16kHz mono PCM.
-                    vb_renders.push(dev);
+                    vb_renders.push((dev, is_16ch));
                 }
             } else if is_steam_mic_name(&name) && steam_render.is_none() {
                 steam_render = Some(dev);
@@ -412,8 +427,20 @@ mod win {
             let name = device_friendly_name(&dev);
             if owns_piulink_mic_endpoint(&id) {
                 owned_captures.push((dev, id, name));
-            } else if is_vb_cable_capture_name(&name) && vb_capture.is_none() {
-                vb_capture = Some((dev, id, name));
+            } else if is_vb_cable_capture_name(&name) {
+                let lower = name.to_ascii_lowercase();
+                let is_16ch = is_vb_cable_16ch_name(&name);
+                if lower.contains("cable output") && !is_16ch {
+                    vb_captures.insert(0, (dev, id, name, is_16ch));
+                } else if !is_16ch {
+                    let pos = vb_captures
+                        .iter()
+                        .position(|(_, _, _, ch16)| *ch16)
+                        .unwrap_or(vb_captures.len());
+                    vb_captures.insert(pos, (dev, id, name, is_16ch));
+                } else {
+                    vb_captures.push((dev, id, name, is_16ch));
+                }
             } else if is_steam_mic_name(&name) && steam_capture.is_none() {
                 steam_capture = Some((dev, id, name));
             }
@@ -446,9 +473,25 @@ mod win {
                 recording_device_name,
             });
         }
-        // 2. VB-Cable fallback.
-        if let (Some(render), Some((capture, capture_id, recording_device_name))) =
-            (vb_renders.into_iter().next(), vb_capture)
+        // 2. VB-Cable fallback: pair 2ch-with-2ch (or 16ch-with-16ch) so Pack45 16ch endpoints never mismatch.
+        if let Some((render_idx, capture_idx)) = vb_renders.iter().enumerate().find_map(|(ri, (_, r16))| {
+            vb_captures
+                .iter()
+                .enumerate()
+                .find(|(_, (_, _, _, c16))| *c16 == *r16)
+                .map(|(ci, _)| (ri, ci))
+        }) {
+            let (render, _) = vb_renders.remove(render_idx);
+            let (capture, capture_id, recording_device_name, _) = vb_captures.remove(capture_idx);
+            return Ok(MatchedEndpoints {
+                render,
+                capture,
+                capture_id,
+                recording_device_name,
+            });
+        }
+        if let (Some((render, _)), Some((capture, capture_id, recording_device_name, _))) =
+            (vb_renders.into_iter().next(), vb_captures.into_iter().next())
         {
             return Ok(MatchedEndpoints {
                 render,
@@ -483,14 +526,20 @@ mod win {
         hr.ok().map_err(|e| anyhow!("SetDefaultEndpoint failed: {e}"))
     }
 
-    pub fn has_wasapi_virtual_microphone() -> bool {
+    /// Returns the friendly recording-device name of the active WASAPI virtual microphone
+    /// pair that PiuLink will use for `/v1/microphone` (PiuLinkMic, VB-Cable, or Steam).
+    pub fn detected_wasapi_virtual_microphone_name() -> Option<String> {
         let _com = ComInit::enter();
-        let Ok(enumerator) = (unsafe {
+        let enumerator = unsafe {
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        }) else {
-            return false;
-        };
-        find_virtual_mic_endpoints(&enumerator).is_ok()
+        }
+        .ok()?;
+        let matched = find_virtual_mic_endpoints(&enumerator).ok()?;
+        Some(matched.recording_device_name)
+    }
+
+    pub fn has_wasapi_virtual_microphone() -> bool {
+        detected_wasapi_virtual_microphone_name().is_some()
     }
 
     /// Checks whether any Windows application has an active capture audio session on
@@ -1460,6 +1509,10 @@ mod non_win {
         }
     }
 
+    pub fn detected_wasapi_virtual_microphone_name() -> Option<String> {
+        None
+    }
+
     pub fn has_wasapi_virtual_microphone() -> bool {
         false
     }
@@ -1479,17 +1532,18 @@ mod non_win {
 
 #[cfg(windows)]
 pub use win::{
-    available_microphone_backends, has_wasapi_virtual_microphone,
-    is_wasapi_virtual_microphone_in_use, recover_pending_default_capture_endpoints,
-    usb_microphone_available, MicrophoneOutput, RemoteMicrophoneOutput,
+    available_microphone_backends, detected_wasapi_virtual_microphone_name,
+    has_wasapi_virtual_microphone, is_wasapi_virtual_microphone_in_use,
+    recover_pending_default_capture_endpoints, usb_microphone_available, MicrophoneOutput,
+    RemoteMicrophoneOutput,
 };
 #[cfg(not(windows))]
 pub fn recover_pending_default_capture_endpoints() {}
 #[cfg(not(windows))]
 pub use non_win::{
-    available_microphone_backends, has_wasapi_virtual_microphone,
-    is_wasapi_virtual_microphone_in_use, usb_microphone_available, MicrophoneOutput,
-    RemoteMicrophoneOutput,
+    available_microphone_backends, detected_wasapi_virtual_microphone_name,
+    has_wasapi_virtual_microphone, is_wasapi_virtual_microphone_in_use, usb_microphone_available,
+    MicrophoneOutput, RemoteMicrophoneOutput,
 };
 
 #[cfg(test)]
@@ -1520,9 +1574,18 @@ mod tests {
     #[test]
     fn endpoint_name_classifiers_avoid_speaker_collisions() {
         assert!(is_vb_cable_render_name("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(is_vb_cable_render_name("CABLE In 16ch (VB-Audio Virtual Cable)"));
         assert!(is_vb_cable_render_name("扬声器 (VB-Audio Virtual Cable)"));
         assert!(!is_vb_cable_render_name("CABLE Output (VB-Audio Virtual Cable)"));
+        assert!(!is_vb_cable_render_name("CABLE Out 16ch (VB-Audio Virtual Cable)"));
         assert!(is_vb_cable_capture_name("CABLE Output (VB-Audio Virtual Cable)"));
+        assert!(is_vb_cable_capture_name("CABLE Out 16ch (VB-Audio Virtual Cable)"));
+        assert!(!is_vb_cable_capture_name("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(!is_vb_cable_capture_name("CABLE In 16ch (VB-Audio Virtual Cable)"));
+        assert!(is_vb_cable_16ch_name("CABLE In 16ch (VB-Audio Virtual Cable)"));
+        assert!(is_vb_cable_16ch_name("CABLE Out 16ch (VB-Audio Virtual Cable)"));
+        assert!(!is_vb_cable_16ch_name("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(!is_vb_cable_16ch_name("CABLE Output (VB-Audio Virtual Cable)"));
         assert!(is_steam_mic_name("麦克风 (Steam Streaming Microphone)"));
         assert!(is_steam_mic_name("扬声器 (Steam Streaming Microphone)"));
         assert!(!is_steam_mic_name("扬声器 (Steam Streaming Speakers)"));
