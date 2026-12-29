@@ -612,6 +612,7 @@ pub(super) struct State {
     pub(super) surface_monitor: Cell<isize>,
     pub(super) last_gpu_present: Cell<Option<GpuPresentKey>>,
     pub(super) last_chrome_layout: Cell<Option<ChromeLayout>>,
+    pub(super) armed_toast_revision: Cell<Option<u64>>,
     pub(super) paint_buffer: RefCell<PaintBuffer>,
     pub(super) full_color_range: bool,
     pub(super) enable_vsync: bool,
@@ -994,6 +995,7 @@ pub(super) fn new_state(
         drop_receiver: RefCell::new(None),
         lmb_drag_origin: Cell::new(None),
         drag_out_emitted: Cell::new(false),
+        armed_toast_revision: Cell::new(None),
         fullscreen_on_ready: Cell::new(matches!(
             config.display_mode.as_str(),
             "fullscreen" | "borderless"

@@ -611,25 +611,48 @@ fn connect(invite: &Invite<'_>, cancelled: &AtomicBool) -> Result<native::Tunnel
             ordered_servers.push(base);
         }
     }
-    let (winning_base, winning_id, ticket) = open_sequential(
-        &ordered_servers,
-        invite.room,
-        server_clock,
-        &peer_key,
-        &identity,
-        &secret,
-        cancelled,
-    )?;
     let address = loopback_for_host(invite.host_id);
-    let route = native::Tunnel::start(
-        &winning_base,
-        &winning_id,
-        &ticket,
-        &secret,
-        address,
-        cancelled,
-    )
-    .map_err(|failure| -> String { match failure {
+    let mut punch_result = Err(native::Failure::Negotiation("not started".into()));
+    for attempt in 0..2 {
+        if attempt > 0 {
+            check(cancelled)?;
+            thread::sleep(Duration::from_millis(350));
+            OsRng
+                .try_fill_bytes(secret.as_mut())
+                .map_err(|_| "无法生成直连会话密钥。".to_owned())?;
+        }
+        let (winning_base, winning_id, ticket) = open_sequential(
+            &ordered_servers,
+            invite.room,
+            server_clock,
+            &peer_key,
+            &identity,
+            &secret,
+            cancelled,
+        )?;
+        match native::Tunnel::start(
+            &winning_base,
+            &winning_id,
+            &ticket,
+            &secret,
+            address,
+            cancelled,
+        ) {
+            Ok(tun) => {
+                punch_result = Ok(tun);
+                break;
+            }
+            Err(native::Failure::Negotiation(detail)) if attempt == 0 && !cancelled.load(Ordering::Acquire) => {
+                punch_result = Err(native::Failure::Negotiation(detail));
+                continue;
+            }
+            Err(other) => {
+                punch_result = Err(other);
+                break;
+            }
+        }
+    }
+    let route = punch_result.map_err(|failure| -> String { match failure {
         native::Failure::Cancelled => CANCELLED.into(),
         native::Failure::LocalPortConflict(detail) => {
             format!("P2P 通道已建立，但本机转发端口被占用或无权绑定（{detail}）。常见原因是本机正在运行 PiuLink Host / 被控端服务（占用了 48984 / 48989 / 49010 等端口）；请先停止本机被控端服务后重试。")

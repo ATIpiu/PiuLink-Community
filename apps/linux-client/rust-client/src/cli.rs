@@ -599,12 +599,18 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                     }
                     "--codec" => {
                         i += 1;
-                        prefs.codec = match next_arg(rest, i, "--codec")?.to_ascii_lowercase().as_str() {
-                            "h264" => VideoCodecPref::H264,
+                        let raw = next_arg(rest, i, "--codec")?;
+                        let normalized: String = raw
+                            .chars()
+                            .filter(|c| !matches!(c, '.' | '-' | '_' | ' ' | '\t'))
+                            .map(|c| c.to_ascii_lowercase())
+                            .collect();
+                        prefs.codec = match normalized.as_str() {
+                            "h264" | "avc" => VideoCodecPref::H264,
                             "hevc" | "h265" => VideoCodecPref::Hevc,
                             "av1" => VideoCodecPref::Av1,
                             "auto" => VideoCodecPref::Auto,
-                            other => bail!("Unsupported codec: {other}"),
+                            _ => bail!("Unsupported codec: {raw}"),
                         };
                     }
                     "--hdr" => {

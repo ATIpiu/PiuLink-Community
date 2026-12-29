@@ -319,9 +319,9 @@
   border: none !important; color: #ffffff !important;
   padding: 24px 28px 26px !important; min-height: 242px;
   box-shadow: 0 8px 24px rgba(18, 54, 121, .16) !important;
-  position: relative; overflow: hidden; display: flex; flex-direction: column;
+  position: relative; overflow: visible; display: flex; flex-direction: column;
 }
-.v6-hero-bg { position: absolute; inset: 0; z-index: 0; pointer-events: none; }
+.v6-hero-bg { position: absolute; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; border-radius: inherit; }
 .v6-hero-bg svg { width: 100%; height: 100%; display: block; }
 #piulink-demo .p-hero-card .p-hero {
   position: relative; z-index: 1; display: flex !important; flex-direction: column !important;
@@ -351,7 +351,26 @@
 .v6-hero-chip { font-size: 11.5px; font-weight: 520; color: rgba(235, 244, 255, .90); background: rgba(255, 255, 255, .14); border: 1px solid rgba(255, 255, 255, .22); border-radius: 999px; padding: 3px 10px; backdrop-filter: blur(6px); }
 .v6-hero-code-form { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
 .v6-hero-input-row, .v6-hero-pwd-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.v6-hero-code-input { width: 100%; height: 46px; border-radius: 12px; border: 1px solid rgba(255, 255, 255, .28); background: rgba(8, 22, 54, .34); color: #ffffff; padding: 0 16px; font-size: 18px; font-weight: 640; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 1.2px; outline: none; box-sizing: border-box; }
+.v6-hero-code-wrap { position: relative; flex: 1; width: 100%; display: flex; align-items: center; }
+.v6-hero-code-input { width: 100%; height: 46px; border-radius: 12px; border: 1px solid rgba(255, 255, 255, .28); background: rgba(8, 22, 54, .34); color: #ffffff; padding: 0 56px 0 16px; font-size: 18px; font-weight: 640; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 1.2px; outline: none; box-sizing: border-box; }
+.v6-hero-history-btn { position: absolute; right: 6px; height: 34px; padding: 0 9px; border: 1px solid rgba(255, 255, 255, .18); border-radius: 9px; background: rgba(255, 255, 255, .10); color: rgba(240, 246, 255, .92); display: inline-flex; align-items: center; gap: 3px; cursor: pointer; }
+.v6-hero-history-btn:hover, .v6-hero-history-btn.is-open { background: rgba(255, 255, 255, .22); border-color: rgba(255, 255, 255, .42); }
+.v6-hero-history-dropdown { position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 40; border-radius: 14px; background: rgba(14, 24, 48, .96); border: 1px solid rgba(255, 255, 255, .20); box-shadow: 0 14px 36px rgba(6, 12, 28, .48); -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px); padding: 6px; max-height: 290px; overflow-y: auto; }
+.v6-hero-history-empty { padding: 16px 12px; text-align: center; font-size: 12.5px; color: rgba(215, 228, 252, .72); }
+.v6-hero-history-row { display: flex; align-items: center; gap: 4px; border-radius: 10px; padding: 2px; }
+.v6-hero-history-row:hover { background: rgba(255, 255, 255, .09); }
+.v6-hero-history-item { flex: 1; min-width: 0; border: 0; background: transparent; color: #ffffff; text-align: left; padding: 7px 9px; border-radius: 8px; cursor: pointer; display: flex; flex-direction: column; gap: 2px; }
+.v6-hero-history-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.v6-hero-history-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; font-weight: 650; letter-spacing: 0.6px; color: #ffffff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v6-hero-history-badge { flex-shrink: 0; font-size: 10.5px; padding: 1px 6px; border-radius: 999px; background: rgba(96, 165, 250, .24); color: #dbeafe; border: 1px solid rgba(147, 197, 253, .30); }
+.v6-hero-history-sub { font-size: 11.5px; color: rgba(215, 228, 252, .72); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v6-hero-history-act { width: 28px; height: 28px; flex-shrink: 0; border: 0; border-radius: 7px; background: transparent; color: rgba(226, 238, 255, .82); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.v6-hero-history-act:hover { background: rgba(255, 255, 255, .16); color: #ffffff; }
+.v6-hero-history-act.is-del:hover { background: rgba(239, 68, 68, .28); color: #fecaca; }
+.v6-hero-history-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; padding: 6px 8px 2px; border-top: 1px solid rgba(255, 255, 255, .12); }
+.v6-hero-history-foot-btn { border: 0; background: transparent; color: rgba(219, 234, 254, .90); font-size: 12px; cursor: pointer; padding: 3px 6px; border-radius: 6px; }
+.v6-hero-history-foot-btn:hover { background: rgba(255, 255, 255, .12); }
+.v6-hero-history-foot-btn.is-danger { color: #fca5a5; }
 .v6-hero-code-input::placeholder { color: rgba(226, 238, 255, .64); font-family: inherit; font-size: 13.5px; font-weight: 450; letter-spacing: 0; }
 .v6-hero-code-input:focus { border-color: rgba(255, 255, 255, .72); background: rgba(8, 22, 54, .48); }
 .v6-hero-pwd-wrap { position: relative; flex: 1; min-width: 180px; display: flex; align-items: center; }
@@ -394,24 +413,49 @@
 #piulink-demo .p-host-home-card {
   background: var(--v6-paper) !important; border: 1px solid var(--v6-line) !important;
   border-radius: 18px !important; box-shadow: var(--v6-shadow) !important;
-  padding: 16px 18px 0 !important; display: flex; flex-direction: column; justify-content: space-between; min-height: 0;
+  padding: 20px 20px 8px !important; display: flex; flex-direction: column; justify-content: space-between; gap: 14px; min-height: 0;
 }
-#piulink-demo .p-host-home-head h2 { margin: 0; font-size: 16.5px; font-weight: 650; color: var(--v6-text); }
+#piulink-demo .p-host-home-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+#piulink-demo .p-host-home-head h2 { margin: 0; font-size: 17px; font-weight: 660; color: var(--v6-text); }
 #piulink-demo .p-host-sub { color: var(--v6-sub); font-size: 12.5px; }
-#piulink-demo .p-qr-inline-frame {
-  width: 104px !important; height: 104px !important; flex: none;
-  background: #ffffff; border: 1px solid var(--v6-line); border-radius: 12px;
-  padding: 6px; display: inline-flex; align-items: center; justify-content: center; margin-bottom: 0;
-  cursor: pointer;
+#piulink-demo .p-host-cred-card {
+  margin-top: 14px; background: var(--v6-soft); border: 1px solid var(--v6-line);
+  border-radius: 14px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;
 }
-#piulink-demo .p-invite-inline {
-  display: flex; flex-direction: row; align-items: center; justify-content: flex-start;
-  gap: 12px; padding: 4px 0 8px;
+#piulink-demo .p-host-cred-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
 }
-#piulink-demo .p-invite-inline-actions {
-  display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: auto; flex: 1; min-width: 0;
+#piulink-demo .p-host-cred-row + .p-host-cred-row {
+  padding-top: 12px; border-top: 1px solid var(--v6-line);
 }
-#piulink-demo .p-host-footer-rows { margin-top: 8px; border-top: 1px solid var(--v6-line); padding: 6px 0 10px; }
+#piulink-demo .p-host-cred-label {
+  display: block; font-size: 11.5px; color: var(--v6-mute); margin-bottom: 3px;
+}
+#piulink-demo .p-host-cred-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 18px;
+  font-weight: 680; letter-spacing: 0.06em; color: var(--v6-text);
+}
+#piulink-demo .p-host-cred-pwd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 15px;
+  font-weight: 620; letter-spacing: 0.08em; color: var(--v6-text);
+}
+#piulink-demo .p-host-meta-list {
+  margin-top: 12px; display: flex; flex-direction: column; gap: 8px; padding: 0 2px;
+}
+#piulink-demo .p-host-meta-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px;
+}
+#piulink-demo .p-host-meta-key { color: var(--v6-mute); white-space: nowrap; }
+#piulink-demo .p-host-meta-val {
+  color: var(--v6-text); font-weight: 540; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#piulink-demo .p-host-share-bar {
+  margin-top: 14px; display: flex; align-items: center; gap: 8px;
+}
+#piulink-demo .p-host-share-bar .p-btn.p-primary { flex: 1; justify-content: center; }
+#piulink-demo .p-host-footer-rows { margin-top: 4px; border-top: 1px solid var(--v6-line); padding: 6px 0 4px; }
 #piulink-demo .p-host-row-btn {
   background: transparent !important; border: none !important; padding: 10px 6px !important;
   color: var(--v6-text) !important; font-size: 13.5px; font-weight: 560; border-radius: 10px;
@@ -739,7 +783,90 @@ const kmLabel = vk => {
 };
 let routeAddress = '', routeName = '', routeTunnel = false, renameRouteId = '', renameRouteValue = '';
 let remarkDraft = '', addressDraft = '', wakeMacDraft = '', hostPwdDraft = '', hostPortDraft = '48989', opener = '', lastMenu = false;
-let heroCodeDraft = '', heroPwdDraft = '', heroPwdVisible = false, heroRememberPwd = false, hostTempPwdEditing = false, hostTempPwdDraft = '';
+let heroCodeDraft = '', heroPwdDraft = '', heroPwdVisible = false, heroRememberPwd = false, heroHistoryOpen = false, hostTempPwdEditing = false, hostTempPwdDraft = '';
+const REMOTE_CODE_HISTORY_KEY = 'piulink_remote_code_history_v1';
+const MAX_REMOTE_CODE_HISTORY = 20;
+function loadRemoteCodeHistory() {
+  try {
+    const raw = localStorage.getItem(REMOTE_CODE_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter(i => i && typeof i.target === 'string' && i.target.trim()).slice(0, MAX_REMOTE_CODE_HISTORY) : [];
+  } catch (_) { return []; }
+}
+let remoteCodeHistory = loadRemoteCodeHistory();
+function saveRemoteCodeHistory(list) {
+  remoteCodeHistory = (list || []).slice(0, MAX_REMOTE_CODE_HISTORY);
+  try { localStorage.setItem(REMOTE_CODE_HISTORY_KEY, JSON.stringify(remoteCodeHistory)); } catch (_) {}
+}
+function normalizeRemoteCodeTarget(raw) {
+  const trimmed = String(raw || '').trim();
+  const digits = trimmed.replace(/[\s-]+/g, '');
+  if (/^[1-9]\d{8}$/.test(digits)) return { target: digits, kind: 'remote_code' };
+  if (trimmed.includes('/piulink/join#') || /^https?:\/\//i.test(trimmed)) return { target: trimmed, kind: 'invite' };
+  return { target: trimmed, kind: 'direct' };
+}
+function recordRemoteCodeHistory(raw, label) {
+  const { target, kind } = normalizeRemoteCodeTarget(raw);
+  if (!target) return;
+  const key = target.toLowerCase();
+  const existing = remoteCodeHistory.find(i => String(i.target || '').toLowerCase() === key);
+  const nextLabel = String(label || '').trim() || (existing && existing.label) || (kind === 'remote_code' ? ('远程设备 ' + formatRemoteCode(target)) : (kind === 'invite' ? 'PiuLink 邀请连接' : target));
+  const next = [{ target, kind, label: nextLabel, lastUsedMs: Date.now() }, ...remoteCodeHistory.filter(i => String(i.target || '').toLowerCase() !== key)];
+  saveRemoteCodeHistory(next);
+}
+function removeRemoteCodeHistory(target) {
+  const key = String(target || '').trim().toLowerCase();
+  saveRemoteCodeHistory(remoteCodeHistory.filter(i => String(i.target || '').toLowerCase() !== key));
+}
+function clearRemoteCodeHistory() {
+  saveRemoteCodeHistory([]);
+}
+function formatHistoryTargetText(item) {
+  if (!item) return '';
+  return item.kind === 'remote_code' ? formatRemoteCode(item.target) : String(item.target || '');
+}
+function historyKindBadgeText(kind) {
+  if (kind === 'remote_code') return '9位远控码';
+  if (kind === 'invite') return '邀请链接';
+  return '直连地址';
+}
+function formatHistoryRelativeTime(ms) {
+  const t = Number(ms || 0);
+  if (!t) return '';
+  const diff = Math.max(0, Math.floor((Date.now() - t) / 1000));
+  if (diff < 60) return '刚刚';
+  if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前';
+  if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前';
+  return Math.floor(diff / 86400) + ' 天前';
+}
+function heroHistoryDropdownHtml() {
+  if (!heroHistoryOpen) return '';
+  const rows = remoteCodeHistory.length
+    ? remoteCodeHistory.slice(0, 10).map((item, i) => {
+        const display = formatHistoryTargetText(item);
+        const badge = historyKindBadgeText(item.kind);
+        const rel = formatHistoryRelativeTime(item.lastUsedMs);
+        const sub = (item.label && item.label !== display && !String(item.label).endsWith(display))
+          ? (rel ? item.label + ' · ' + rel : item.label)
+          : rel;
+        return '<div class="v6-hero-history-row">' +
+          '<button type="button" class="v6-hero-history-item" data-action="hero-pick-history" data-index="'+i+'">' +
+            '<div class="v6-hero-history-main"><span class="v6-hero-history-code">'+esc(display)+'</span><span class="v6-hero-history-badge">'+esc(badge)+'</span></div>' +
+            (sub ? '<span class="v6-hero-history-sub">'+esc(sub)+'</span>' : '') +
+          '</button>' +
+          '<button type="button" class="v6-hero-history-act" data-action="hero-connect-history" data-index="'+i+'" title="立即连接">'+glyph('ArrowUpRight',14)+'</button>' +
+          '<button type="button" class="v6-hero-history-act is-del" data-action="hero-remove-history" data-index="'+i+'" title="移除此记录">'+glyph('X',13)+'</button>' +
+        '</div>';
+      }).join('')
+    : '<div class="v6-hero-history-empty">暂无 9 位远控码或连接历史</div>';
+  return '<div class="v6-hero-history-dropdown" role="listbox" aria-label="9 位远控码连接历史">' +
+    rows +
+    '<div class="v6-hero-history-foot">' +
+      '<button type="button" class="v6-hero-history-foot-btn" data-action="history">查看全部历史</button>' +
+      (remoteCodeHistory.length ? '<button type="button" class="v6-hero-history-foot-btn is-danger" data-action="hero-clear-history">清空历史</button>' : '') +
+    '</div></div>';
+}
 let customPortEnabled = false, customPortDraft = '48989', hostPwdRevealed = false, hostPwdEditing = false, hostPwdSaving = false, hostPortCustom = false, inviteCopied = false;
 let liveResDraft = '', liveFpsDraft = '', trustPwdTargetId = '', trustPwdDraft = '';
 let vddWidthDraft = '1920', vddHeightDraft = '1080', vddFpsDraft = '120', rendezvousDraft = '';
@@ -873,10 +1000,10 @@ function hostHomeCard() {
       (appTranslocated
         ? '请先将 PiuLink.app 移入「应用程序」目录后再授权'
         : hs.screenAccessAllowed === false && hs.inputAccessAllowed === false
-          ? '缺少录屏与辅助功能权限（系统设置 → 隐私与安全性 → 辅助功能 / 屏幕录制）'
+          ? '缺少录屏与辅助功能权限（隐私与安全性 → 录屏与系统录音 / 辅助功能或「系统与 App 保护覆盖」）'
           : hs.screenAccessAllowed === false
-            ? '未开启录屏权限（系统设置 → 隐私与安全性 → 屏幕录制）'
-            : '未开启辅助功能权限（系统设置 → 隐私与安全性 → 辅助功能，开启后支持远程键鼠及 Cmd+Tab / Alt+Tab 透传）') +
+            ? '未开启录屏权限（系统设置 → 隐私与安全性 → 录屏与系统录音）'
+            : '未开启键鼠控制权限（隐私与安全性 → 辅助功能 / 新版「系统与 App 保护覆盖」中点 PiuLink 右侧 (i) 放行）') +
       '</strong></span>' +
       '<div class="p-banner-actions">' +
       (appTranslocated
@@ -891,99 +1018,82 @@ function hostHomeCard() {
       '<button type="button" class="p-btn p-ghost p-compact-pill" data-action="host-settings-cmd" data-cmd="recheck-permissions" ' + disabled(!!hs.checkingPermissions) + '>重检</button>' +
       '</div></div>'
     : '';
-  const switchRowHtml = '<div class="p-host-toggle-row" style="margin-top:8px">' +
-    '<span><strong>远程邀请与 P2P 直连</strong></span>' +
-    '<span class="p-badge">' + (running ? (hs.hasPassword === false ? '设密码后自动开启' : '默认已开启') : '正在自动启动…') + '</span>' +
-    '</div>';
   const primaryLanAddr = (Array.isArray(hostSettings.addresses) && hostSettings.addresses.length)
     ? hostSettings.addresses[0]
     : ('127.0.0.1:' + (hostSettings.port || state.defaultPort || 48989));
   const pairedCount = Number(hostSettings.authorizedDeviceCount || (Array.isArray(hostSettings.authorizedDevices) ? hostSettings.authorizedDevices.length : 0) || 0);
-  const localInfoBoxHtml = '<div class="p-summary-box" style="margin-top:8px;padding:8px 10px;display:flex;flex-direction:column;gap:6px">' +
-    '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">' +
-      '<span style="display:inline-flex;align-items:center;gap:6px;font-weight:600">' +
-        '<span class="p-host-dot ' + (running ? 'is-running' : '') + '"></span>' +
-        '<span>' + (running ? '本机服务运行中' : '本机服务已暂停') + '</span>' +
-      '</span>' +
-      '<span class="p-badge">' + (hs.activeSessionPeer ? '已连接' : ('待机 · ' + pairedCount + ' 台已配对')) + '</span>' +
-    '</div>' +
-    '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
-      '<div><small class="p-note" style="display:block;margin:0">局域网直连地址</small><strong style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px">' + esc(primaryLanAddr) + '</strong></div>' +
-      '<div class="p-inline-actions" style="margin-top:0">' +
-        withAction('host-copy-address', '复制地址', 'Copy', 'p-btn p-secondary p-compact-pill') +
-        (!running ? withAction('host-toggle-service', '启动服务', null, 'p-btn p-primary p-compact-pill', disabled(changing || state.busy)) : '') +
-      '</div>' +
-    '</div>' +
-  '</div>';
+  const statusPillHtml = '<span class="p-badge" style="display:inline-flex;align-items:center;gap:6px">' +
+    '<span class="p-host-dot ' + (running ? 'is-running' : '') + '"></span>' +
+    '<span>' + (running ? (hs.activeSessionPeer ? '已连接' : ('运行中 · ' + pairedCount + ' 台已配对')) : '已暂停') + '</span>' +
+    '</span>';
   const remoteCodeRaw = hs.remoteCode || hostSettings.remoteCode || '';
   const remoteCodeText = formatRemoteCode(remoteCodeRaw) || '生成中…';
   const tempPwdText = hs.tempPassword || hostSettings.tempPassword || '生成中…';
   const hasFixedPwd = !!(hs.hasPassword || hostSettings.hasPassword);
   const tempPwdRowHtml = hostTempPwdEditing
-    ? '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">' +
-        '<input id="p-host-temp-pwd-input" class="v6-host-temp-input" value="' + esc(hostTempPwdDraft) + '" placeholder="4-32 位临时密码" maxlength="32">' +
-        '<div class="p-inline-actions" style="margin-top:0;gap:4px">' +
+    ? '<div class="p-host-cred-row" style="flex-wrap:wrap">' +
+        '<input id="p-host-temp-pwd-input" class="v6-host-temp-input" style="flex:1;min-width:120px" value="' + esc(hostTempPwdDraft) + '" placeholder="4-32 位临时密码" maxlength="32">' +
+        '<div class="p-inline-actions" style="margin-top:0;gap:6px">' +
           withAction('host-save-temp-password', '保存', null, 'p-btn p-primary p-compact-pill', disabled(changing || state.busy)) +
           withAction('host-cancel-temp-password', '取消', null, 'p-btn p-ghost p-compact-pill') +
         '</div>' +
       '</div>'
-    : '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
-        '<div><small class="p-note" style="display:block;margin:0">临时密码</small><strong style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;letter-spacing:0.08em">' + esc(tempPwdText) + '</strong></div>' +
-        '<div class="p-inline-actions" style="margin-top:0">' +
+    : '<div class="p-host-cred-row">' +
+        '<div style="min-width:0"><span class="p-host-cred-label">临时密码</span><span class="p-host-cred-pwd">' + esc(tempPwdText) + '</span></div>' +
+        '<div class="p-inline-actions" style="margin-top:0;gap:6px">' +
           withAction('host-edit-temp-password', '修改', null, 'p-btn p-secondary p-compact-pill', disabled(changing || state.busy)) +
           withAction('host-copy-temp-password', '复制', 'Copy', 'p-btn p-secondary p-compact-pill', disabled(changing || state.busy)) +
           withAction('host-rotate-temp-password', '', 'RefreshCw', 'p-icon-button', 'title="刷新临时密码" aria-label="刷新临时密码" ' + disabled(changing || state.busy)) +
         '</div>' +
       '</div>';
-  const quickAccessBoxHtml = '<div class="p-summary-box" style="margin-top:8px;padding:8px 10px;display:flex;flex-direction:column;gap:8px">' +
-    '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
-      '<div><small class="p-note" style="display:block;margin:0">本机远控码</small><strong style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:15px;letter-spacing:0.06em">' + esc(remoteCodeText) + '</strong></div>' +
+  const quickAccessBoxHtml = '<div class="p-host-cred-card">' +
+    '<div class="p-host-cred-row">' +
+      '<div style="min-width:0"><span class="p-host-cred-label">本机远控码</span><span class="p-host-cred-code">' + esc(remoteCodeText) + '</span></div>' +
       '<div class="p-inline-actions" style="margin-top:0">' +
         withAction('host-copy-remote-code', '复制', 'Copy', 'p-btn p-secondary p-compact-pill', disabled(changing || state.busy)) +
       '</div>' +
     '</div>' +
     tempPwdRowHtml +
-    '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
-      '<div><small class="p-note" style="display:block;margin:0">固定密码</small><strong style="font-size:12.5px">' + (hasFixedPwd ? '已设置' : '未设置') + '</strong></div>' +
-      '<div class="p-inline-actions" style="margin-top:0">' +
-        withAction('host-settings', hasFixedPwd ? '修改' : '设置', null, 'p-btn p-secondary p-compact-pill') +
+  '</div>';
+  const metaListHtml = '<div class="p-host-meta-list">' +
+    '<div class="p-host-meta-row">' +
+      '<span class="p-host-meta-key">固定密码</span>' +
+      '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
+        '<span class="p-host-meta-val">' + (hasFixedPwd ? '已设置' : '未设置') + '</span>' +
+        withAction('host-settings', hasFixedPwd ? '修改' : '设置', null, 'p-btn p-ghost p-compact-pill') +
+      '</div>' +
+    '</div>' +
+    '<div class="p-host-meta-row">' +
+      '<span class="p-host-meta-key">局域网地址</span>' +
+      '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
+        '<span class="p-host-meta-val" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace">' + esc(primaryLanAddr) + '</span>' +
+        withAction('host-copy-address', '复制', null, 'p-btn p-ghost p-compact-pill') +
       '</div>' +
     '</div>' +
   '</div>';
   const activeSessionHtml = hs.activeSessionPeer
-    ? '<div class="p-banner is-success" role="status" style="margin:8px 0 0">' +
+    ? '<div class="p-banner is-success" role="status" style="margin:12px 0 0">' +
       '<span><strong>正在被远程连接</strong>' + (typeof hs.activeSessionPeer === 'string' && hs.activeSessionPeer !== 'true' ? ' · ' + esc(hs.activeSessionPeer) : '') + '</span>' +
       '<div class="p-banner-actions">' + withAction('host-disconnect-session', '断开串流', null, 'p-btn p-danger p-compact-pill') + '</div></div>'
     : '';
   const approvalHtml = '';
-  const qrSize = Number(hs.inviteQrSize || 0);
-  const qrPath = typeof hs.inviteQrPath === 'string' && /^[MmHhVvZz0-9.,\s-]+$/.test(hs.inviteQrPath) ? hs.inviteQrPath : '';
-  const inlineInviteHtml = (running && (inviteActive || inviteLink))
-    ? '<div class="p-invite-inline">' +
-        ((inviteLink && qrSize > 0 && qrPath)
-          ? '<button type="button" class="p-qr-inline-frame" data-action="host-invite-view" title="点击放大二维码"><svg width="92" height="92" viewBox="0 0 ' + qrSize + ' ' + qrSize + '" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><path fill="#0E151B" d="' + qrPath + '"/></svg></button>'
-          : '<div class="p-qr-inline-wait" style="width:104px;height:104px;flex:none">' + glyph('LoaderCircle', 20, 'p-spinner') + '<span>生成中…</span></div>') +
-        (inviteLink
-          ? '<div class="p-invite-inline-actions">' +
-            withAction('host-invite-copy', inviteCopied ? '已复制' : '复制邀请链接', inviteCopied ? 'CircleCheck' : null, 'p-btn p-primary p-compact-pill', disabled(inviteBusy)) +
-            '<div style="display:flex;gap:6px;align-items:center">' +
-            withAction('host-invite-view', '放大二维码', null, 'p-btn p-secondary p-compact-pill') +
-            withAction('host-invite-rotate', '', 'RefreshCw', 'p-icon-button', 'title="刷新二维码" aria-label="刷新二维码" ' + disabled(inviteBusy)) +
-            '</div>' +
-            '</div>'
-          : '') +
+  const shareBarHtml = !running
+    ? '<div class="p-host-share-bar">' +
+        withAction('host-toggle-service', '启动本机被控服务', null, 'p-btn p-primary p-compact-pill', disabled(changing || state.busy)) +
       '</div>'
-    : '';
+    : '<div class="p-host-share-bar">' +
+        withAction('host-invite-copy', inviteCopied ? '已复制邀请链接' : (inviteLink ? '复制邀请链接' : '生成邀请中…'), inviteCopied ? 'CircleCheck' : 'Copy', 'p-btn p-primary p-compact-pill', disabled(inviteBusy || !inviteLink)) +
+        withAction('host-invite-view', '二维码', null, 'p-btn p-secondary p-compact-pill', disabled(inviteBusy)) +
+      '</div>';
   const footerRows = '<button type="button" class="p-host-row-btn" id="p-host-settings-btn" data-action="host-settings">' + glyph('Shield', 16) +
     '<span>本机被控中心</span>' +
     glyph('ChevronRight', 15) + '</button>';
 
   return '<aside class="p-host-home-card" aria-label="接收连接">' +
     '<div><div class="p-host-home-head">' +
-    '<h2>接收连接</h2>' +
-    '<small class="p-host-sub" style="display:block;margin-top:4px">' + esc(subText) + '</small>' +
+    '<h2>接收连接</h2>' + statusPillHtml +
     '</div>' +
-    hostErrHtml + permBannerHtml + localInfoBoxHtml + quickAccessBoxHtml + switchRowHtml + inlineInviteHtml + activeSessionHtml + approvalHtml +
+    hostErrHtml + permBannerHtml + quickAccessBoxHtml + metaListHtml + shareBarHtml + activeSessionHtml + approvalHtml +
     '</div>' +
     '<div class="p-host-footer-rows">' + footerRows + '</div></aside>';
 }
@@ -1071,7 +1181,11 @@ function home() {
       '<div class="p-hero-text"><h1>控制远程电脑</h1>' +
       '<form id="p-hero-code-form" class="v6-hero-code-form">' +
         '<div class="v6-hero-input-row">' +
-          '<input id="p-hero-code-input" class="v6-hero-code-input" type="text" autocomplete="off" placeholder="输入对方 9 位远控码（或邀请链接 / IP）" value="'+esc(heroCodeDraft)+'" '+disabled(state.busy)+'>' +
+          '<div class="v6-hero-code-wrap">' +
+            '<input id="p-hero-code-input" class="v6-hero-code-input" type="text" autocomplete="off" placeholder="输入对方 9 位远控码（或邀请链接 / IP）" value="'+esc(heroCodeDraft)+'" '+disabled(state.busy)+'>' +
+            '<button type="button" id="p-hero-history-toggle" class="v6-hero-history-btn'+(heroHistoryOpen ? ' is-open' : '')+'" data-action="hero-toggle-history" title="历史 9 位远控码与连接记录" aria-label="连接历史" '+disabled(state.busy)+'>'+glyph('History',15)+glyph('ChevronDown',13)+'</button>' +
+            heroHistoryDropdownHtml() +
+          '</div>' +
         '</div>' +
         '<div class="v6-hero-pwd-row">' +
           '<div class="v6-hero-pwd-wrap">' +
@@ -1113,6 +1227,7 @@ function home() {
   const shellClass = totalDevices <= 3 ? 'p-home-shell is-few-devices' : 'p-home-shell is-many-devices';
   return '<div class="' + shellClass + '">' +
     '<div class="v6-title-row"><h1>远程控制</h1><div class="v6-title-actions">' +
+      withAction('history', '连接历史', 'History', 'p-btn p-secondary v6-sm', disabled(state.busy)) +
       withAction('discover', '发现附近电脑', 'Radar', 'p-btn p-secondary v6-sm', disabled(state.busy)) +
       withAction('new', '新建连接', 'Plus', 'p-btn p-primary v6-sm', disabled(state.busy)) +
     '</div></div>' +
@@ -1330,6 +1445,7 @@ function renderHostSettingsBody() {
         '</select></div>' +
         '<div class="p-setting-row"><span>视频编码引擎<small>推荐自动或 VideoToolbox 硬件编码</small></span><div class="v6-seg" role="group" aria-label="视频编码引擎">' + encoderBtns + '</div></div>') +
       secRow('虚拟显示器管理', '为手机、平板或超宽屏动态创建定制分辨率与刷新率的虚拟屏（最高 240Hz）。',
+        '<div class="p-setting-row"><span>macOS 原生虚拟屏 (CGVirtualDisplay)<small>' + esc(hs.virtualDisplayStatus || '支持虚拟显示器（最高 240Hz）') + '</small></span><span class="p-badge' + (hs.canCreateVirtualDisplay ? '' : ' p-badge-warn') + '">' + (hs.canCreateVirtualDisplay ? '原生就绪' : '暂不支持') + '</span></div>' +
         '<div class="v6-row-block"><div class="p-vdd-form">' +
           '<input class="p-field" id="p-vdd-w" type="number" min="320" max="8192" step="2" value="' + esc(vddWidthDraft) + '" placeholder="宽" aria-label="虚拟屏宽度">' +
           '<span>×</span>' +
@@ -1378,6 +1494,21 @@ function renderHostSettingsBody() {
           ).join('') +
         '</select></div>' +
         '<div class="p-setting-row"><span>主机音频输出设备<small>指定本机音频采集/输出设备（留空或 default 表示默认，重启主机生效）</small></span><input class="p-field" id="p-host-audio-sink" value="' + esc(curHostAudioSink) + '" placeholder="default" style="width:196px;max-width:52%"></div>' +
+        '<div class="p-setting-row"><span>虚拟麦克风驱动 (BlackHole 2ch / VB-Cable)<small>' + esc(hs.microphoneStatus || '未安装虚拟音频驱动（推荐安装 BlackHole 2ch 或 VB-Cable）') + '。安装后可接收控制端语音回传（支持 brew install blackhole-2ch）。</small></span>' +
+          '<div class="p-inline-actions" style="margin-top:0;flex-wrap:wrap">' +
+            '<span class="p-badge' + (hs.virtualMicInstalled ? '' : ' p-badge-warn') + '">' + (hs.virtualMicInstalled ? '已就绪' : '未安装') + '</span>' +
+            (!hs.virtualMicInstalled ? '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-blackhole-download">下载 BlackHole</button>' : '') +
+            (!hs.virtualMicInstalled ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-vbcable-download">下载 VB-Cable</button>' : '') +
+            '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-sound-settings">声音设置</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="p-setting-row"><span>虚拟扬声器驱动 (BlackHole 2ch / 虚拟音频输出)<small>' + esc(hs.virtualSpeakerStatus || '未安装虚拟音频输出驱动（推荐安装 BlackHole 2ch 或 VB-Cable）') + '。无外接音箱或需要独立虚拟音频输出时安装，并在上方音频输出设备选择。</small></span>' +
+          '<div class="p-inline-actions" style="margin-top:0;flex-wrap:wrap">' +
+            '<span class="p-badge' + (hs.virtualSpeakerInstalled ? '' : ' p-badge-warn') + '">' + (hs.virtualSpeakerInstalled ? '已就绪' : '未安装') + '</span>' +
+            (!hs.virtualSpeakerInstalled ? '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-blackhole-download">下载 BlackHole</button>' : '') +
+            '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-sound-settings">声音设置</button>' +
+          '</div>' +
+        '</div>' +
         '<div class="p-setting-row"><span>输入驱动</span><span class="p-badge' + (hs.inputAccessAllowed !== false ? '' : ' p-badge-warn') + '"><span class="p-host-dot ' + (hs.inputAccessAllowed !== false ? 'is-running' : 'is-changing') + '"></span><span>' + esc(macInputStatus) + '</span></span></div>' +
         '<label class="p-setting-row"><span>开机自启<small>登录 macOS 后自动在后台启动被控服务</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-autostart" ' + (hs.autoStart ? 'checked' : '') + '></label>' +
         '<label class="p-setting-row"><span>静默启动<small>自启时保持在菜单栏，不主动弹出主窗口</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-silentstart" ' + (hs.silentStart ? 'checked' : '') + '></label>' +
@@ -1446,6 +1577,11 @@ function renderHostSettingsBody() {
         ).join('') +
       '</select></div>' +
       '<div class="v6-mini-row"><span>音频输出设备</span><input class="p-field" id="p-host-audio-sink" value="' + esc(curHostAudioSink) + '" placeholder="default" style="min-width:120px;max-width:150px"></div>' +
+      '<div class="v6-mini-row"><span>虚拟音频驱动</span>' +
+        (hs.virtualMicInstalled && hs.virtualSpeakerInstalled
+          ? '<span class="p-badge">虚拟麦/扬声器就绪</span>'
+          : '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-tab" data-tab="files">安装驱动引导 &gt;</button>') +
+      '</div>' +
       '<div class="v6-mini-row"><span>P2P 跨网穿透</span><span class="p-badge">' + (hs.hasPassword ? '默认已开启' : '设密码后自动开启') + '</span></div>' +
       '<label class="v6-mini-row"><span>Wi-Fi 低抖动 (AWDL)</span><input class="p-switch" type="checkbox" data-host-toggle="toggle-awdl-suppress" ' + (hs.awdlSuppressEnabled ? 'checked' : '') + '></label>' +
     '</section>';
@@ -1895,10 +2031,10 @@ function selfCheckModal() {
     installAlertHtml +
     '<div class="v6-selfcheck-grid">' +
       checkCard('Monitor', '屏幕录制权限', sc.screenOk ? '已授权 · ScreenCaptureKit' : '未授权', sc.screenOk,
-        sc.screenOk ? '可正常采集 macOS 桌面与虚拟屏画面' : '请前往「系统设置 → 隐私与安全性 → 屏幕录制」勾选 PiuLink；未开启时远端连接将黑屏，开启后请点击「退出并重新打开」',
+        sc.screenOk ? '可正常采集 macOS 桌面与虚拟屏画面' : '请前往「系统设置 → 隐私与安全性 → 录屏与系统录音」添加并开启 PiuLink；未开启时远端连接将黑屏，开启后请点击「退出并重新打开」',
         sc.screenOk ? '' : '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-screen-access" ' + disabled(sc.appTranslocated) + '>打开隐私设置</button>') +
-      checkCard('Shield', '辅助功能权限', sc.inputOk ? '已授权 · 键鼠控制就绪' : '未授权', sc.inputOk,
-        sc.inputOk ? '可正常接收远端键鼠控制，且作为客户端时可将 Cmd+Tab / Alt+Tab 等系统快捷键完整透传给远程电脑' : '请前往「系统设置 → 隐私与安全性 → 辅助功能」勾选 PiuLink；开启后不仅支持远程键鼠控制，还能将 Cmd+Tab / Alt+Tab 完整透传给远程电脑',
+      checkCard('Shield', '辅助功能 / 保护覆盖权限', sc.inputOk ? '已授权 · 键鼠控制就绪' : '未授权', sc.inputOk,
+        sc.inputOk ? '可正常接收远端键鼠控制，且作为客户端时可将 Cmd+Tab / Alt+Tab 等系统快捷键完整透传给远程电脑' : '请前往「系统设置 → 隐私与安全性 → 辅助功能」（macOS 26/27+ 为「系统与 App 保护覆盖」）：添加 PiuLink 后开启开关，新版系统需点击 PiuLink 右侧「(i)」图标放行控制权限并点「完成」',
         sc.inputOk ? '' : '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="request-input-access" ' + disabled(sc.appTranslocated) + '>一键跳转授权</button>') +
       checkCard('Sparkles', 'VideoToolbox 硬件编码', sc.hostRunning ? ('运行中 · ' + encMode) : '被控服务已暂停', sc.hostRunning,
         sc.hostRunning ? 'Apple Silicon / Intel VideoToolbox 编码通道就绪' : '启动被控服务后即可接收局域网与 P2P 串流',
@@ -2248,13 +2384,13 @@ function hostOnboardingModal() {
   let content = '';
   if (s === 0) {
     content = '<p class="p-note" style="margin-top:0">这台 Mac 既可以做客户端，也可以做「被控端（Host）」。先花 30 秒了解核心功能：</p>' +
-      card('1. 串流引擎与 macOS 权限', '使用 ScreenCaptureKit 采集屏幕、VideoToolbox 硬件编码（H.264 / HEVC / HDR）。首次使用请前往「系统设置 → 隐私与安全性 → 辅助功能 / 屏幕录制」勾选 PiuLink（开启辅助功能后不仅支持远程键鼠控制，还能将 Cmd+Tab / Alt+Tab 完整透传给远程电脑）。') +
+      card('1. 串流引擎与 macOS 权限', '使用 ScreenCaptureKit 采集屏幕、VideoToolbox 硬件编码（H.264 / HEVC / HDR）。首次使用请在「系统设置 → 隐私与安全性」开启「录屏与系统录音」与「辅助功能」（macOS 26/27+ 为「系统与 App 保护覆盖」：添加 PiuLink 后点右侧 (i) 图标放行控制权限并点完成）。') +
       card('2. 安全连接与设备授权（本机被控中心）', '设置「连接密码」或在新设备首次连接时通过弹窗确认，只有受信任设备可控制这台 Mac，随时可暂停或撤销。') +
       card('3. 虚拟屏幕与多屏切换', '支持串流物理屏幕或创建虚拟屏适配手机/平板比例，断开后自动清理临时虚拟屏并恢复原显示设置。') +
       card('4. 文件传输、剪贴板、麦克风与远程唤醒', '支持局域网与 P2P 互传文件/文件夹（保存到「下载 → PiuLink」）、双向剪贴板同步、麦克风回传与远程唤醒。');
   } else if (s === 1) {
     content = card('为什么先试局域网（同 Wi-Fi）连接？', '手机和 Mac 连在同一个路由器/Wi-Fi 下延迟最低、最稳，建议新装后先在局域网跑通，再试异地连接。') +
-      card('第 1 步：确认主机已启动并授齐权限', '进入顶部「本机主机」，确认主机处于运行状态，并在「系统设置 → 隐私与安全性 → 辅助功能 / 屏幕录制」中允许 PiuLink。') +
+      card('第 1 步：确认主机已启动并授齐权限', '进入「本机被控中心」，确认主机处于运行状态，并在「系统设置 → 隐私与安全性」开启「录屏与系统录音」与「辅助功能 / 系统与 App 保护覆盖」（macOS 26/27+ 点 PiuLink 右侧 (i) 放行）。') +
       card('第 2 步：客户端自动发现或填写本机地址', '同一 Wi-Fi 下客户端会自动发现这台 Mac；若未自动出现，在客户端输入本机局域网 IP（默认端口 ' + esc(state.defaultPort || 48989) + '）。') +
       card('第 3 步：完成连接授权', '输入你在 Mac 设置的「连接密码」，或在 Mac 弹出的「收到远程连接请求」窗口点击同意，即可选择 Desktop 开始串流。') +
       card('连接小贴士', '• 确保手机和 Mac 连的是同一个路由器（不要连访客 Wi-Fi 或开启 AP 隔离）。<br>• 如果 macOS 弹窗询问「本地网络」权限，请务必点「允许」。');
@@ -2370,9 +2506,29 @@ function modal() {
       '<p class="p-note">点击下方任意主机将其添加到设备列表：</p>'+state.discovered.map((d,i)=>row('save-found',d.name,d.address,'Monitor','data-index="'+i+'"','ArrowRight')).join('') :
       '<div class="p-empty-state">'+glyph('MonitorOff',30)+'<p>未在当前局域网发现可用的 PiuLink Host</p><small class="p-note">请确认目标电脑已启动 PiuLink Host 并处于同一子网。</small></div>')+
     formError()+'</div>'+foot(withAction('new','返回',null,'p-btn p-ghost')+withAction('discover','重新扫描',null,'p-btn p-secondary',disabled(state.busy)));
-  else if (overlayMode==='history') body='<div class="p-modal-body">'+((state.history||[]).map((item,i)=>
-    row('use-history',item.name,item.detail+(item.available?'':' · 线路已删除'),'Link','data-index="'+i+'" '+disabled(!item.available||state.busy),'ArrowRight')).join('')||
-    '<div class="p-empty-state">'+glyph('History',28)+'<p>暂无历史连接线路</p></div>')+formError()+'</div>'+foot(close());
+  else if (overlayMode==='history') {
+    const remoteRows = remoteCodeHistory.map((item, i) => {
+      const display = formatHistoryTargetText(item);
+      const badge = historyKindBadgeText(item.kind);
+      const rel = formatHistoryRelativeTime(item.lastUsedMs);
+      const sub = rel ? (badge + ' · ' + rel) : badge;
+      const label = (item.label && item.label !== display && !String(item.label).endsWith(display)) ? (item.label + ' · ' + display) : display;
+      return '<div style="display:flex;align-items:center;gap:6px">' +
+        row('hero-connect-history', label, sub, 'History', 'data-index="'+i+'" style="flex:1" '+disabled(state.busy), 'ArrowRight') +
+        '<button type="button" class="p-icon-button" data-action="hero-remove-history" data-index="'+i+'" title="移除此记录" aria-label="移除此记录">'+glyph('X',14)+'</button>' +
+      '</div>';
+    }).join('');
+    const routeRows = (state.history||[]).map((item,i)=>
+      row('use-history',item.name,item.detail+(item.available?'':' · 线路已删除'),'Link','data-index="'+i+'" '+disabled(!item.available||state.busy),'ArrowRight')).join('');
+    const remoteSection = remoteRows
+      ? '<div class="p-section-head" style="margin:0 0 8px 0"><span>9 位远控码与快速连接历史</span><button type="button" class="p-text-button" data-action="hero-clear-history">清空记录</button></div>' + remoteRows
+      : '';
+    const routeSection = routeRows
+      ? (remoteRows ? '<div class="p-section-head" style="margin:14px 0 8px 0"><span>已保存设备连接线路</span></div>' : '') + routeRows
+      : '';
+    body='<div class="p-modal-body">'+(remoteSection || routeSection ? (remoteSection + routeSection) :
+      '<div class="p-empty-state">'+glyph('History',28)+'<p>暂无历史连接记录</p><small class="p-note">通过 9 位远控码、邀请链接或直连地址连接后，记录会自动保存在这里。</small></div>')+formError()+'</div>'+foot(close());
+  }
   else return;
   const closeAction = localModal ? 'close-local-modal' : ((overlayMode === 'authorization' && state.prompt?.waiting) ? 'cancel-startup' : 'close');
   const hideHeadClose = overlayMode === 'host-approval';
@@ -2927,6 +3083,62 @@ document.addEventListener('click', event => {
     paintWorkspace();
     return;
   }
+  if(action==='hero-toggle-history') {
+    heroHistoryOpen = !heroHistoryOpen;
+    seen.delete($('#p-home-content'));
+    paintWorkspace();
+    return;
+  }
+  if(action==='hero-pick-history') {
+    const idx = Number(node.dataset.index);
+    const item = remoteCodeHistory[idx];
+    if (item) {
+      heroCodeDraft = formatHistoryTargetText(item);
+      heroHistoryOpen = false;
+      seen.delete($('#p-home-content'));
+      paintWorkspace();
+    }
+    return;
+  }
+  if(action==='hero-connect-history') {
+    const idx = Number(node.dataset.index);
+    const item = remoteCodeHistory[idx];
+    if (item && !state.busy) {
+      heroCodeDraft = formatHistoryTargetText(item);
+      heroHistoryOpen = false;
+      recordRemoteCodeHistory(item.target, item.label);
+      if (state.modal === 'history') msg('close');
+      state.busy = true;
+      state.connecting = true;
+      state.error = '';
+      state.formError = '';
+      state.status = '正在查询远控码并连接主机…';
+      seen.delete($('#p-home-content'));
+      paintWorkspace();
+      msg('connect-remote-code', { code: item.target, password: String(heroPwdDraft || '').trim(), remember: !!heroRememberPwd });
+    }
+    return;
+  }
+  if(action==='hero-remove-history') {
+    const idx = Number(node.dataset.index);
+    const item = remoteCodeHistory[idx];
+    if (item) {
+      removeRemoteCodeHistory(item.target);
+      seen.delete($('#p-home-content'));
+      seen.delete($('#p-modal-content'));
+      paintWorkspace();
+      modal();
+    }
+    return;
+  }
+  if(action==='hero-clear-history') {
+    clearRemoteCodeHistory();
+    seen.delete($('#p-home-content'));
+    seen.delete($('#p-modal-content'));
+    paintWorkspace();
+    modal();
+    return;
+  }
   if(action==='host-edit-temp-password') {
     const hs = state.hostStatus || {};
     hostTempPwdDraft = hs.tempPassword || state.hostSettings?.tempPassword || '';
@@ -3237,6 +3449,8 @@ document.addEventListener('submit', event => {
       toast('请输入对方 9 位远控码、邀请链接或局域网 IP');
       return;
     }
+    heroHistoryOpen = false;
+    recordRemoteCodeHistory(code, '');
     state.busy = true;
     state.connecting = true;
     state.error = '';
@@ -3257,6 +3471,7 @@ document.addEventListener('submit', event => {
       else if (!addr.includes(':')) addr = addr + ':' + port;
     }
     if (addr) {
+      recordRemoteCodeHistory(addr, newName);
       state.busy = true;
       state.status = (newMode === 'invite' || addr.includes('://') || isRemoteCode) ? '正在解析远控码/邀请并连接主机…' : '正在验证并连接主机…';
       seen.delete($('#p-modal-content'));
@@ -3464,15 +3679,20 @@ document.addEventListener('keydown', event => {
       msg('open-updates');
     }
   });
+  function utf8ByteLength(str) {
+    if (typeof TextEncoder === 'function') {
+      return new TextEncoder().encode(str).length;
+    }
+    return unescape(encodeURIComponent(str)).length;
+  }
   async function fetchAnnouncements() {
     const dismissed = loadDismissed();
     for (const url of ANN_URLS) {
       try {
-        const res = await fetch(url, { cache: 'no-store' });
-        if (!res.ok) continue;
-        const data = await res.json();
+        const data = await fetchJsonWithTimeout(url, 5000);
         if (!data || data.version !== 1 || !Array.isArray(data.items)) continue;
         const items = [];
+        let validCount = 0;
         for (const entry of data.items) {
           if (!entry) continue;
           const lang = (navigator.language || 'zh-CN').toLowerCase();
@@ -3494,11 +3714,14 @@ document.addEventListener('keydown', event => {
             }
           }
           if (!title || !body) continue;
-          const id = (typeof entry.id === 'string' && entry.id.trim().length > 0 && entry.id.trim().length <= 64)
-            ? entry.id.trim()
+          validCount++;
+          const trimmedId = typeof entry.id === 'string' ? entry.id.trim() : '';
+          const id = (trimmedId.length > 0 && utf8ByteLength(trimmedId) <= 64)
+            ? trimmedId
             : itemId(title, body);
           if (!dismissed.includes(id)) items.push({ id, title, body });
         }
+        if (data.items.length > 0 && validCount === 0) continue;
         appleAnnouncements = items;
         repaintHome();
         return;

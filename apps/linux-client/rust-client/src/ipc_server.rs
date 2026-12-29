@@ -92,6 +92,12 @@ struct FileQueueWorker {
     store_lock: Mutex<()>,
 }
 
+#[derive(Debug, Default)]
+struct PendingGlobalBitrateRetry {
+    target_bitrate_kbps: u32,
+    failed_session_ids: std::collections::HashSet<String>,
+}
+
 struct ServerState {
     paths: ClientPaths,
     token: String,
@@ -101,6 +107,7 @@ struct ServerState {
     active_p2p_tunnels: Mutex<HashMap<String, p2p_tunnel::P2pTunnelHandle>>,
     file_queue: Arc<FileQueueWorker>,
     picker_tokens: Mutex<HashMap<String, PathBuf>>,
+    pending_global_bitrate_retry: Mutex<PendingGlobalBitrateRetry>,
     smoke_ack: Arc<Mutex<Option<SmokeAck>>>,
     on_smoke_ack: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
 }
@@ -595,6 +602,7 @@ pub fn start_ipc_server_with_options(
         active_p2p_tunnels: Mutex::new(HashMap::new()),
         file_queue: file_queue.clone(),
         picker_tokens: Mutex::new(HashMap::new()),
+        pending_global_bitrate_retry: Mutex::new(PendingGlobalBitrateRetry::default()),
         smoke_ack: smoke_ack.clone(),
         on_smoke_ack: on_smoke_ack.clone(),
     });
@@ -2257,9 +2265,14 @@ fn dispatch_api(
                 prefs.hdr_enabled = v;
             }
             if let Some(v) = body.get("codec").and_then(Value::as_str) {
-                prefs.codec = match v.trim().to_ascii_lowercase().as_str() {
-                    "h264" | "h.264" | "avc" => VideoCodecPref::H264,
-                    "hevc" | "h265" | "h.265" => VideoCodecPref::Hevc,
+                let normalized: String = v
+                    .chars()
+                    .filter(|c| !matches!(c, '.' | '-' | '_' | ' ' | '\t'))
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                prefs.codec = match normalized.as_str() {
+                    "h264" | "avc" => VideoCodecPref::H264,
+                    "hevc" | "h265" => VideoCodecPref::Hevc,
                     "av1" => VideoCodecPref::Av1,
                     _ => VideoCodecPref::Auto,
                 };
@@ -2280,8 +2293,34 @@ fn dispatch_api(
             }
             save_prefs(&state.paths, &prefs)?;
             let mut out = serde_json::to_value(&prefs)?;
-            if prefs.bitrate_kbps != prev_bitrate {
+            let bitrate_changed = prefs.bitrate_kbps != prev_bitrate;
+            let retry_targets: Option<std::collections::HashSet<String>> = {
+                let mut pending = state
+                    .pending_global_bitrate_retry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if bitrate_changed {
+                    None
+                } else if pending.target_bitrate_kbps == prefs.bitrate_kbps
+                    && !pending.failed_session_ids.is_empty()
+                {
+                    Some(pending.failed_session_ids.clone())
+                } else {
+                    if pending.target_bitrate_kbps != prefs.bitrate_kbps {
+                        pending.failed_session_ids.clear();
+                    }
+                    None
+                }
+            };
+            if bitrate_changed || retry_targets.is_some() {
                 let sessions = state.players.list();
+                let target_sessions: Vec<_> = match retry_targets.as_ref() {
+                    Some(only_ids) => sessions
+                        .into_iter()
+                        .filter(|s| s.running && only_ids.contains(&s.session_id))
+                        .collect(),
+                    None => sessions,
+                };
                 let (reg_opt, reg_err) = match load_registry(&state.paths) {
                     Ok(reg) => (Some(reg), None),
                     Err(err) => {
@@ -2297,7 +2336,7 @@ fn dispatch_api(
                     "value": prefs.bitrate_kbps,
                 });
                 let report = apply_global_bitrate_to_sessions(
-                    &sessions,
+                    &target_sessions,
                     reg_opt.as_ref(),
                     reg_err.as_deref(),
                     |sid| {
@@ -2311,6 +2350,18 @@ fn dispatch_api(
                         Ok(())
                     },
                 );
+                {
+                    let mut pending = state
+                        .pending_global_bitrate_retry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    pending.target_bitrate_kbps = prefs.bitrate_kbps;
+                    pending.failed_session_ids = report
+                        .failed_sessions
+                        .iter()
+                        .map(|f| f.session_id.clone())
+                        .collect();
+                }
                 for fail in &report.failed_sessions {
                     crate::append_client_log(&format!(
                         "[WARN] prefs/save live bitrate sync failed for session {}: {}",
@@ -2997,6 +3048,7 @@ mod tests {
             active_p2p_tunnels: Mutex::new(HashMap::new()),
             file_queue: Arc::new(FileQueueWorker::default()),
             picker_tokens: Mutex::new(HashMap::new()),
+            pending_global_bitrate_retry: Mutex::new(PendingGlobalBitrateRetry::default()),
             smoke_ack: Arc::new(Mutex::new(None)),
             on_smoke_ack: Arc::new(Mutex::new(None)),
         };

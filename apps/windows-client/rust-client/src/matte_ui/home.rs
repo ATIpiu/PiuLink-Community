@@ -118,6 +118,8 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
     let hero_pwd = s.hero_pwd_input.clone();
     let hero_pwd_visible = s.hero_pwd_visible;
     let hero_remember_pwd = s.hero_remember_password;
+    let hero_history_open = s.hero_history_open;
+    let remote_code_history = s.remote_code_history.clone();
     let connecting = s.connecting;
     let busy = s.busy;
     let progress = s.progress;
@@ -151,6 +153,23 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                 div { class: "v6-title-row",
                     h1 { "远程控制" }
                     div { class: "v6-title-actions",
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-secondary v6-sm",
+                                "data-act": "history",
+                                onclick: move |_| {
+                                    let entries = routes::connection_history(None).unwrap_or_default();
+                                    let mut st = state.write();
+                                    st.hero_history_open = false;
+                                    st.history_entries = entries;
+                                    st.navigate_to_modal(ModalKind::HistoryRoutes {
+                                        profile_filter: None,
+                                        retry_reason: None,
+                                    });
+                                },
+                                Icon { kind: IconKind::History, size: 15 }
+                                span { "连接历史" }
+                            }
                             button {
                                 r#type: "button",
                                 class: "p-btn p-secondary v6-sm",
@@ -294,43 +313,152 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                             h1 { "控制远程电脑" }
                                             div { class: "v6-hero-code-form",
                                                 div { class: "v6-hero-input-row",
-                                                    input {
-                                                        r#type: "text",
-                                                        id: "p-hero-code-input",
-                                                        class: "v6-hero-code-input",
-                                                        placeholder: "输入对方 9 位远控码（或邀请链接 / IP）",
-                                                        autocomplete: "off",
-                                                        value: "{hero_code}",
-                                                        disabled: busy,
-                                                        oninput: move |e| {
-                                                            let raw = e.value();
-                                                            let digits_only: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-                                                            let formatted = if raw.chars().all(|c| c.is_ascii_digit() || c == ' ' || c == '-')
-                                                                && !digits_only.is_empty()
-                                                                && digits_only.len() <= 9
-                                                            {
-                                                                let mut out = String::new();
-                                                                for (i, ch) in digits_only.chars().enumerate() {
-                                                                    if i > 0 && i % 3 == 0 {
-                                                                        out.push(' ');
+                                                    div { class: "v6-hero-code-wrap",
+                                                        input {
+                                                            r#type: "text",
+                                                            id: "p-hero-code-input",
+                                                            class: "v6-hero-code-input",
+                                                            placeholder: "输入对方 9 位远控码（或邀请链接 / IP）",
+                                                            autocomplete: "off",
+                                                            value: "{hero_code}",
+                                                            disabled: busy,
+                                                            oninput: move |e| {
+                                                                let raw = e.value();
+                                                                let digits_only: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+                                                                let formatted = if raw.chars().all(|c| c.is_ascii_digit() || c == ' ' || c == '-')
+                                                                    && !digits_only.is_empty()
+                                                                    && digits_only.len() <= 9
+                                                                {
+                                                                    let mut out = String::new();
+                                                                    for (i, ch) in digits_only.chars().enumerate() {
+                                                                        if i > 0 && i % 3 == 0 {
+                                                                            out.push(' ');
+                                                                        }
+                                                                        out.push(ch);
                                                                     }
-                                                                    out.push(ch);
+                                                                    out
+                                                                } else {
+                                                                    raw
+                                                                };
+                                                                state.write().hero_code_input = formatted;
+                                                            },
+                                                            onkeydown: move |e| {
+                                                                if e.key() == Key::Enter && !busy {
+                                                                    spawn_connect_by_remote_code(
+                                                                        state,
+                                                                        hero_code_enter.clone(),
+                                                                        hero_pwd_enter.clone(),
+                                                                    );
+                                                                } else if e.key() == Key::Escape {
+                                                                    state.write().hero_history_open = false;
                                                                 }
-                                                                out
-                                                            } else {
-                                                                raw
-                                                            };
-                                                            state.write().hero_code_input = formatted;
-                                                        },
-                                                        onkeydown: move |e| {
-                                                            if e.key() == Key::Enter && !busy {
-                                                                spawn_connect_by_remote_code(
-                                                                    state,
-                                                                    hero_code_enter.clone(),
-                                                                    hero_pwd_enter.clone(),
-                                                                );
+                                                            },
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            id: "p-hero-history-toggle",
+                                                            class: if hero_history_open { "v6-hero-history-btn is-open" } else { "v6-hero-history-btn" },
+                                                            title: "历史 9 位远控码与连接记录",
+                                                            "aria-label": "连接历史",
+                                                            disabled: busy,
+                                                            onclick: move |_| {
+                                                                let next = !state.read().hero_history_open;
+                                                                state.write().hero_history_open = next;
+                                                            },
+                                                            Icon { kind: IconKind::History, size: 15 }
+                                                            Icon { kind: IconKind::ChevronDown, size: 13 }
+                                                        }
+                                                        if hero_history_open {
+                                                            div { class: "v6-hero-history-dropdown", role: "listbox", "aria-label": "9 位远控码连接历史",
+                                                                if remote_code_history.is_empty() {
+                                                                    div { class: "v6-hero-history-empty",
+                                                                        "暂无 9 位远控码或连接历史"
+                                                                    }
+                                                                } else {
+                                                                    for item in remote_code_history.iter().take(10).cloned() {
+                                                                        {
+                                                                            let display_code = format_history_target(&item);
+                                                                            let fill_code = display_code.clone();
+                                                                            let connect_target = item.target.clone();
+                                                                            let remove_target = item.target.clone();
+                                                                            let badge = history_kind_badge(&item.kind);
+                                                                            let rel_time = format_history_relative_time(item.last_used_ms);
+                                                                            let sub_text = if !item.label.is_empty() && item.label != display_code && !item.label.ends_with(&display_code) {
+                                                                                if rel_time.is_empty() { item.label.clone() } else { format!("{} · {}", item.label, rel_time) }
+                                                                            } else {
+                                                                                rel_time
+                                                                            };
+                                                                            rsx! {
+                                                                                div { class: "v6-hero-history-row",
+                                                                                    button {
+                                                                                        r#type: "button",
+                                                                                        class: "v6-hero-history-item",
+                                                                                        onclick: move |_| {
+                                                                                            let mut st = state.write();
+                                                                                            st.hero_code_input = fill_code.clone();
+                                                                                            st.hero_history_open = false;
+                                                                                        },
+                                                                                        div { class: "v6-hero-history-main",
+                                                                                            span { class: "v6-hero-history-code", "{display_code}" }
+                                                                                            span { class: "v6-hero-history-badge", "{badge}" }
+                                                                                        }
+                                                                                        if !sub_text.is_empty() {
+                                                                                            span { class: "v6-hero-history-sub", "{sub_text}" }
+                                                                                        }
+                                                                                    }
+                                                                                    button {
+                                                                                        r#type: "button",
+                                                                                        class: "v6-hero-history-act",
+                                                                                        title: "立即连接",
+                                                                                        onclick: move |_| {
+                                                                                            let pwd = state.read().hero_pwd_input.clone();
+                                                                                            spawn_connect_by_remote_code(state, connect_target.clone(), pwd);
+                                                                                        },
+                                                                                        Icon { kind: IconKind::ArrowUpRight, size: 14 }
+                                                                                    }
+                                                                                    button {
+                                                                                        r#type: "button",
+                                                                                        class: "v6-hero-history-act is-del",
+                                                                                        title: "移除此记录",
+                                                                                        onclick: move |_| {
+                                                                                            remove_remote_code_history_in_state(&mut state.write(), &remove_target);
+                                                                                        },
+                                                                                        Icon { kind: IconKind::X, size: 13 }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                div { class: "v6-hero-history-foot",
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "v6-hero-history-foot-btn",
+                                                                        onclick: move |_| {
+                                                                            let entries = routes::connection_history(None).unwrap_or_default();
+                                                                            let mut st = state.write();
+                                                                            st.hero_history_open = false;
+                                                                            st.history_entries = entries;
+                                                                            st.navigate_to_modal(ModalKind::HistoryRoutes {
+                                                                                profile_filter: None,
+                                                                                retry_reason: None,
+                                                                            });
+                                                                        },
+                                                                        "查看全部历史"
+                                                                    }
+                                                                    if !remote_code_history.is_empty() {
+                                                                        button {
+                                                                            r#type: "button",
+                                                                            class: "v6-hero-history-foot-btn is-danger",
+                                                                            onclick: move |_| {
+                                                                                clear_remote_code_history_in_state(&mut state.write());
+                                                                            },
+                                                                            "清空历史"
+                                                                        }
+                                                                    }
+                                                                }
                                                             }
-                                                        },
+                                                        }
                                                     }
                                                 }
                                                 div { class: "v6-hero-pwd-row",

@@ -66,6 +66,8 @@ pub(super) struct MatteUiState {
     pub(super) hero_pwd_input: String,
     pub(super) hero_pwd_visible: bool,
     pub(super) hero_remember_password: bool,
+    pub(super) hero_history_open: bool,
+    pub(super) remote_code_history: Vec<RemoteCodeHistoryItem>,
     pub(super) hero_auto_connect_after_save: bool,
     pub(super) hero_pending_password: Option<Zeroizing<String>>,
     pub(super) hero_pending_target: Option<String>,
@@ -329,6 +331,146 @@ pub(super) fn save_notices_prefs(prefs: &NoticesPrefs) {
     }
 }
 
+pub(super) const MAX_REMOTE_CODE_HISTORY: usize = 20;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RemoteCodeHistoryItem {
+    pub(super) target: String,
+    #[serde(default = "default_history_kind")]
+    pub(super) kind: String,
+    #[serde(default)]
+    pub(super) label: String,
+    #[serde(default)]
+    pub(super) last_used_ms: u64,
+}
+
+fn default_history_kind() -> String {
+    "remote_code".to_string()
+}
+
+fn remote_code_history_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|dir| PathBuf::from(dir).join("PiuLink").join("remote-code-history.json"))
+}
+
+pub(super) fn load_remote_code_history() -> Vec<RemoteCodeHistoryItem> {
+    let Some(path) = remote_code_history_path() else {
+        return Vec::new();
+    };
+    let mut items: Vec<RemoteCodeHistoryItem> = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    items.retain(|i| !i.target.trim().is_empty());
+    items.truncate(MAX_REMOTE_CODE_HISTORY);
+    items
+}
+
+pub(super) fn save_remote_code_history(items: &[RemoteCodeHistoryItem]) {
+    let Some(path) = remote_code_history_path() else {
+        return;
+    };
+    if let Ok(json) = serde_json::to_string_pretty(items) {
+        let _ = atomic_write_file(&path, json.as_bytes());
+    }
+}
+
+pub(super) fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(super) fn format_history_target(item: &RemoteCodeHistoryItem) -> String {
+    if item.kind == "remote_code" {
+        if let Some(code) = piulink_tunnel::mobile_compat::normalize_remote_code(&item.target) {
+            return piulink_tunnel::mobile_compat::format_remote_code(&code);
+        }
+    }
+    item.target.clone()
+}
+
+pub(super) fn history_kind_badge(kind: &str) -> &'static str {
+    match kind {
+        "remote_code" => "9位远控码",
+        "invite" => "邀请链接",
+        _ => "直连地址",
+    }
+}
+
+pub(super) fn format_history_relative_time(last_used_ms: u64) -> String {
+    if last_used_ms == 0 {
+        return String::new();
+    }
+    let now = now_epoch_ms();
+    if now <= last_used_ms {
+        return "刚刚".to_string();
+    }
+    let diff_secs = (now - last_used_ms) / 1000;
+    if diff_secs < 60 {
+        "刚刚".to_string()
+    } else if diff_secs < 3600 {
+        format!("{} 分钟前", diff_secs / 60)
+    } else if diff_secs < 86_400 {
+        format!("{} 小时前", diff_secs / 3600)
+    } else {
+        format!("{} 天前", diff_secs / 86_400)
+    }
+}
+
+pub(super) fn record_remote_code_history_in_state(
+    state: &mut MatteUiState,
+    target: String,
+    kind: String,
+    label: String,
+) {
+    let trimmed = target.trim().to_string();
+    if trimmed.is_empty() {
+        return;
+    }
+    let norm_key = trimmed.to_lowercase();
+    let existing_label = state
+        .remote_code_history
+        .iter()
+        .find(|item| item.target.trim().to_lowercase() == norm_key)
+        .map(|item| item.label.clone())
+        .unwrap_or_default();
+    state
+        .remote_code_history
+        .retain(|item| item.target.trim().to_lowercase() != norm_key);
+    let effective_label = if !label.trim().is_empty() {
+        label.trim().to_string()
+    } else {
+        existing_label
+    };
+    state.remote_code_history.insert(
+        0,
+        RemoteCodeHistoryItem {
+            target: trimmed,
+            kind,
+            label: effective_label,
+            last_used_ms: now_epoch_ms(),
+        },
+    );
+    state.remote_code_history.truncate(MAX_REMOTE_CODE_HISTORY);
+    save_remote_code_history(&state.remote_code_history);
+}
+
+pub(super) fn remove_remote_code_history_in_state(state: &mut MatteUiState, target: &str) {
+    let norm_key = target.trim().to_lowercase();
+    state
+        .remote_code_history
+        .retain(|item| item.target.trim().to_lowercase() != norm_key);
+    save_remote_code_history(&state.remote_code_history);
+}
+
+pub(super) fn clear_remote_code_history_in_state(state: &mut MatteUiState) {
+    state.remote_code_history.clear();
+    save_remote_code_history(&state.remote_code_history);
+}
+
 impl MatteUiState {
     pub(super) fn new(exe_path: PathBuf, tx: tokio_mpsc::UnboundedSender<UiEvent>, open_host_on_start: bool) -> Self {
         let installed = settings::local_host_installed(&exe_path);
@@ -379,6 +521,8 @@ impl MatteUiState {
             hero_pwd_input: String::new(),
             hero_pwd_visible: false,
             hero_remember_password: false,
+            hero_history_open: false,
+            remote_code_history: load_remote_code_history(),
             hero_auto_connect_after_save: false,
             hero_pending_password: None,
             hero_pending_target: None,

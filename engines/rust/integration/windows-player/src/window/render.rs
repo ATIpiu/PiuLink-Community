@@ -2,7 +2,7 @@ use super::{
     client_area,
     layout::{visible_video_rect, zoomed_video_rect},
     state::{Picture, PictureFormat, State},
-    NEW_FRAME,
+    NEW_FRAME, TOAST_EXPIRE,
 };
 use crate::{chrome::Chrome, ipc::MicrophoneState};
 use piulink_windows_player::{Packed444Format, PresentOutcome, VideoSurface};
@@ -22,7 +22,7 @@ use windows_sys::Win32::{
         SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR,
         DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
     },
-    UI::WindowsAndMessaging::{IsZoomed, PostMessageW},
+    UI::WindowsAndMessaging::{IsZoomed, KillTimer, PostMessageW, SetTimer},
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -35,6 +35,7 @@ pub(super) struct ChromeLayout {
     borderless_window: bool,
     zoom_percent: u16,
     display_revision: u64,
+    toast_revision: Option<u64>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -121,6 +122,21 @@ impl Drop for PaintBuffer {
 }
 
 impl State {
+    pub(super) unsafe fn arm_toast_expiry_timer(
+        &self,
+        window: HWND,
+        revision: u64,
+        remaining_ms: u64,
+    ) {
+        if self.armed_toast_revision.get() == Some(revision) {
+            return;
+        }
+        let delay_ms = remaining_ms.saturating_add(16).clamp(16, u32::MAX as u64) as u32;
+        if SetTimer(window, TOAST_EXPIRE, delay_ms, None) != 0 {
+            self.armed_toast_revision.set(Some(revision));
+        }
+    }
+
     pub(super) fn reset_surface_retry(&self) {
         let mut retry = self.surface_retry.get();
         retry.reset();
@@ -337,13 +353,16 @@ impl State {
             .drop_hover
             .get()
             .and_then(|_| chrome.as_ref()?.drop_hover_panel(viewport));
-        let toast_panel = drop_hover_panel
+        let toast_info = drop_hover_panel
             .is_none()
             .then(|| {
-                crate::stream_bar::current_hot_apply_toast()
-                    .and_then(|_| chrome.as_ref()?.toast_panel(viewport))
+                let snap = crate::stream_bar::peek_hot_apply_toast()?;
+                let panel = chrome.as_ref()?.toast_panel(viewport)?;
+                Some((snap.revision, panel))
             })
             .flatten();
+        let toast_panel = toast_info.map(|(_, panel)| panel);
+        let toast_revision = toast_info.map(|(rev, _)| rev);
         let guide_panel = chrome
             .as_ref()
             .filter(|_| {
@@ -365,6 +384,7 @@ impl State {
             borderless_window,
             zoom_percent,
             display_revision: crate::stream_bar::display_state_revision(),
+            toast_revision,
         };
         drop(chrome);
         let on_gpu = self.draw_surface(window, &frame, target, zoomed, overlays);
@@ -452,8 +472,8 @@ impl State {
             .get()
             .and_then(|hover| Some((hover, chrome.as_ref()?.drop_hover_panel(viewport)?)));
         let toast = if drop_hover.is_none() {
-            crate::stream_bar::current_hot_apply_toast()
-                .and_then(|msg| Some((msg, chrome.as_ref()?.toast_panel(viewport)?)))
+            crate::stream_bar::peek_hot_apply_toast()
+                .and_then(|snap| Some((snap, chrome.as_ref()?.toast_panel(viewport)?)))
         } else {
             None
         };
@@ -577,10 +597,23 @@ impl State {
                 }
                 if let Some((hover, panel)) = drop_hover {
                     skin.paint_drop_hover(dc, panel, hover.file_count);
-                } else if let Some((msg, panel)) = toast.as_ref() {
-                    skin.paint_toast(dc, *panel, msg);
+                } else if let Some((snap, panel)) = toast.as_ref() {
+                    skin.paint_toast(dc, *panel, &snap.message);
+                    if print_dc.is_null() {
+                        if let Some(mark) =
+                            crate::stream_bar::mark_hot_apply_toast_displayed(snap.revision)
+                        {
+                            self.arm_toast_expiry_timer(window, snap.revision, mark.remaining_ms);
+                        }
+                    }
                 } else if let Some(panel) = guide_panel {
                     skin.paint_guide(dc, panel, fullscreen, self.hovered.get());
+                }
+            }
+            if print_dc.is_null() && toast.is_none() && self.armed_toast_revision.get().is_some() {
+                if crate::stream_bar::peek_hot_apply_toast().is_none() {
+                    KillTimer(window, TOAST_EXPIRE);
+                    self.armed_toast_revision.set(None);
                 }
             }
             if print_dc.is_null() {
@@ -593,6 +626,7 @@ impl State {
                     borderless_window,
                     zoom_percent,
                     display_revision: crate::stream_bar::display_state_revision(),
+                    toast_revision: toast.as_ref().map(|(snap, _)| snap.revision),
                 }));
             }
         } else {

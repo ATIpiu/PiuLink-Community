@@ -719,16 +719,20 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     self.permissionGuideKind = kind;
 
     NSURL *bundleURL = [self resolvedMacAppBundleURL];
-    NSString *pane = isScreen ? @"录屏与系统录音" : @"辅助功能";
+    NSOperatingSystemVersion osVer = NSProcessInfo.processInfo.operatingSystemVersion;
+    BOOL isModernProtectionUi = osVer.majorVersion >= 26;
+    NSString *pane = isScreen
+        ? @"录屏与系统录音"
+        : (isModernProtectionUi ? @"系统与 App 保护覆盖（原辅助功能）" : @"辅助功能");
 
-    NSRect panelRect = NSMakeRect(0, 0, 312, 232);
+    NSRect panelRect = NSMakeRect(0, 0, 356, isModernProtectionUi && !isScreen ? 286 : 254);
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                               NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskNonactivatingPanel;
     NSPanel *panel = [[NSPanel alloc] initWithContentRect:panelRect
                                                 styleMask:style
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
-    panel.title = isScreen ? @"允许录屏" : @"允许远程键鼠";
+    panel.title = isScreen ? @"允许录屏与系统录音" : @"允许远程键鼠控制";
     panel.floatingPanel = YES;
     panel.level = NSFloatingWindowLevel;
     panel.hidesOnDeactivate = NO;
@@ -743,34 +747,51 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     }
 
     NSView *content = [[NSView alloc] initWithFrame:panelRect];
+    CGFloat contentH = panelRect.size.height;
 
     BOOL translocated = [self isRunningFromAppTranslocation];
-    NSString *promptText = translocated
-        ? @"当前正运行在 macOS 临时沙盒路径（App Translocation），请先退出并将 PiuLink.app 移入 /Applications 后再授权。"
-        : (bundleURL
+    NSString *promptText;
+    if (translocated) {
+        promptText = @"当前正运行在 macOS 临时沙盒路径（App Translocation），请先退出并将 PiuLink.app 移入 /Applications 后再授权。";
+    } else if (!isScreen && isModernProtectionUi) {
+        promptText = bundleURL
+            ? @"新版 macOS 路径为「系统与 App 保护覆盖」：先把下方 PiuLink 拖入列表（或点「＋」添加），再点 PiuLink 右侧「(i)」图标，放行控制权限并点「完成」。"
+            : @"新版 macOS 路径为「系统与 App 保护覆盖」：点列表「＋」添加 /Applications/PiuLink.app，再点 PiuLink 右侧「(i)」图标放行控制权限并点「完成」。";
+    } else if (isScreen) {
+        promptText = bundleURL
+            ? @"把下面的 PiuLink 拖到「录屏与系统录音」列表并打开开关；授权后点击「退出并重新打开」立即生效。"
+            : @"在「录屏与系统录音」列表点「＋」选择 PiuLink 并打开开关；授权后点击「退出并重新打开」立即生效。";
+    } else {
+        promptText = bundleURL
             ? [NSString stringWithFormat:@"把下面的 PiuLink 拖到「%@」列表，然后打开它的开关。", pane]
-            : [NSString stringWithFormat:@"在「%@」列表点「＋」，选择 PiuLink 并打开开关。", pane]);
+            : [NSString stringWithFormat:@"在「%@」列表点「＋」，选择 PiuLink 并打开开关。", pane];
+    }
+    CGFloat promptH = (!isScreen && isModernProtectionUi) ? 74.0 : 52.0;
     NSTextField *prompt = [NSTextField wrappingLabelWithString:promptText];
-    prompt.frame = NSMakeRect(18.0, 174.0, 276.0, 42.0);
-    prompt.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+    prompt.frame = NSMakeRect(18.0, contentH - promptH - 14.0, 320.0, promptH);
+    prompt.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
     if (translocated) {
         prompt.textColor = NSColor.systemOrangeColor;
     }
     [content addSubview:prompt];
 
-    PLPermissionDragTileView *tile = [[PLPermissionDragTileView alloc] initWithFrame:NSMakeRect(96.0, 82.0, 120.0, 84.0)
+    CGFloat tileY = (!isScreen && isModernProtectionUi) ? 102.0 : 94.0;
+    PLPermissionDragTileView *tile = [[PLPermissionDragTileView alloc] initWithFrame:NSMakeRect(118.0, tileY, 120.0, 84.0)
                                                                            bundleURL:bundleURL];
     [content addSubview:tile];
 
-    NSTextField *fallback = [NSTextField wrappingLabelWithString:@"也可以点列表下方的「＋」选择 /Applications/PiuLink.app。"];
-    fallback.frame = NSMakeRect(18.0, 44.0, 276.0, 30.0);
+    NSString *fallbackText = (!isScreen && isModernProtectionUi)
+        ? @"提示：在 PiuLink 的「(i)」详情页可点「＋」添加需放行的 App 或允许控制 Mac；覆盖升级后若无效请先点「重置旧版权限记录」。"
+        : @"也可以点列表下方的「＋」选择 /Applications/PiuLink.app；覆盖升级后若开关已开但无效，请先点「重置旧版权限记录」。";
+    NSTextField *fallback = [NSTextField wrappingLabelWithString:fallbackText];
+    fallback.frame = NSMakeRect(18.0, 44.0, 320.0, 46.0);
     fallback.font = [NSFont systemFontOfSize:11.5];
     fallback.textColor = NSColor.secondaryLabelColor;
     [content addSubview:fallback];
 
     NSButton *closeBtn = [NSButton buttonWithTitle:@"关闭" target:self action:@selector(closePermissionGuideFromButton:)];
     closeBtn.bezelStyle = NSBezelStyleRounded;
-    closeBtn.frame = NSMakeRect(226.0, 10.0, 68.0, 28.0);
+    closeBtn.frame = NSMakeRect(270.0, 10.0, 68.0, 28.0);
     [content addSubview:closeBtn];
 
     panel.contentView = content;

@@ -687,7 +687,7 @@ public final class MatteHomeController {
                     java.net.HttpURLConnection conn = null;
                     try {
                         java.net.URL url = new java.net.URL(ep);
-                        conn = (java.net.HttpURLConnection) url.openConnection();
+                        conn = (java.net.HttpURLConnection) url.openConnection(java.net.Proxy.NO_PROXY);
                         conn.setInstanceFollowRedirects(false);
                         conn.setUseCaches(false);
                         conn.setRequestMethod("POST");

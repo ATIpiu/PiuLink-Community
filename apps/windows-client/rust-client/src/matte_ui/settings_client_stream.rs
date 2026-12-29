@@ -47,18 +47,60 @@ fn custom_shortcuts_path() -> Option<PathBuf> {
     })
 }
 
-fn load_custom_shortcuts() -> Vec<CustomShortcut> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CustomShortcutsLoad {
+    Ok(Vec<CustomShortcut>),
+    Missing,
+    Invalid(String),
+    IoError(String),
+}
+
+fn load_custom_shortcuts_from_path(path: &std::path::Path) -> CustomShortcutsLoad {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return CustomShortcutsLoad::Missing;
+        }
+        Err(err) => {
+            return CustomShortcutsLoad::IoError(format!(
+                "无法读取自定义快捷组合键配置（{err}）。原文件已保留，未做覆盖。"
+            ));
+        }
+    };
+    match serde_json::from_str::<Vec<CustomShortcut>>(&text) {
+        Ok(items) => CustomShortcutsLoad::Ok(
+            items
+                .into_iter()
+                .filter(|item| !item.label.trim().is_empty() && item.vk != 0)
+                .collect(),
+        ),
+        Err(err) => CustomShortcutsLoad::Invalid(format!(
+            "自定义快捷组合键配置文件解析失败（{err}）。原文件已保留，避免覆盖丢失。"
+        )),
+    }
+}
+
+fn load_custom_shortcuts() -> CustomShortcutsLoad {
     let Some(path) = custom_shortcuts_path() else {
-        return Vec::new();
+        return CustomShortcutsLoad::IoError("无法定位本机配置目录。".into());
     };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+    load_custom_shortcuts_from_path(&path)
+}
+
+fn backup_and_reset_custom_shortcuts() -> Result<(), String> {
+    let Some(path) = custom_shortcuts_path() else {
+        return Err("无法定位本机配置目录。".into());
     };
-    serde_json::from_str::<Vec<CustomShortcut>>(&text)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|item| !item.label.trim().is_empty() && item.vk != 0)
-        .collect()
+    if path.exists() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let backup_path = path.with_extension(format!("json.bak-{ts}"));
+        std::fs::rename(&path, &backup_path)
+            .map_err(|err| format!("无法备份原快捷组合键配置（{err}）。"))?;
+    }
+    save_custom_shortcuts(&[])
 }
 
 fn save_custom_shortcuts(items: &[CustomShortcut]) -> Result<(), String> {
@@ -1171,44 +1213,105 @@ pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
                 div { class: "sec-card",
                     div { class: "v6-card-rows",
                         {
-                            let list = shortcuts.read().clone();
-                            rsx! {
-                                if list.is_empty() {
+                            let sc_state = shortcuts.read().clone();
+                            match sc_state {
+                                CustomShortcutsLoad::Invalid(err_msg) => rsx! {
+                                    div { class: "v6-field-block", style: "display: flex; flex-direction: column; gap: 8px;",
+                                        p { class: "p-form-error", style: "margin: 0;", "{err_msg}" }
+                                        div { style: "display: flex; gap: 8px; flex-wrap: wrap;",
+                                            button {
+                                                r#type: "button",
+                                                class: "p-btn p-ghost v6-sm",
+                                                onclick: move |_| {
+                                                    shortcuts.set(load_custom_shortcuts());
+                                                    new_sc_err.set(String::new());
+                                                },
+                                                "重新加载"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "p-btn p-tint v6-sm",
+                                                onclick: move |_| {
+                                                    match backup_and_reset_custom_shortcuts() {
+                                                        Ok(()) => {
+                                                            shortcuts.set(CustomShortcutsLoad::Ok(Vec::new()));
+                                                            new_sc_err.set(String::new());
+                                                            announce(state, "已备份原配置文件并重置快捷组合键");
+                                                        }
+                                                        Err(err) => new_sc_err.set(err),
+                                                    }
+                                                },
+                                                "备份并重置"
+                                            }
+                                        }
+                                    }
+                                },
+                                CustomShortcutsLoad::IoError(err_msg) => rsx! {
+                                    div { class: "v6-field-block", style: "display: flex; flex-direction: column; gap: 8px;",
+                                        p { class: "p-form-error", style: "margin: 0;", "{err_msg}" }
+                                        div { style: "display: flex; gap: 8px;",
+                                            button {
+                                                r#type: "button",
+                                                class: "p-btn p-ghost v6-sm",
+                                                onclick: move |_| {
+                                                    shortcuts.set(load_custom_shortcuts());
+                                                    new_sc_err.set(String::new());
+                                                },
+                                                "重新加载"
+                                            }
+                                        }
+                                    }
+                                },
+                                CustomShortcutsLoad::Missing => rsx! {
                                     div { class: "v6-field-block",
                                         p { class: "p-note", style: "margin: 0;", "暂未添加自定义快捷组合键（已内置 Ctrl+Alt+Del、Win+L、Alt+Tab 等常用热键）。" }
                                     }
-                                } else {
-                                    for item in list {
-                                        {
-                                            let id_to_remove = item.id.clone();
-                                            let combo = format_shortcut_combo(item.vk, item.modifiers);
-                                            rsx! {
-                                                div { class: "p-setting-row",
-                                                    span {
-                                                        "{item.label}"
-                                                        small { "{combo}" }
-                                                    }
-                                                    button {
-                                                        r#type: "button",
-                                                        class: "p-btn p-ghost v6-sm",
-                                                        onclick: move |_| {
-                                                            let mut next = shortcuts.read().clone();
-                                                            next.retain(|sc| sc.id != id_to_remove);
-                                                            match save_custom_shortcuts(&next) {
-                                                                Ok(()) => {
-                                                                    shortcuts.set(next);
-                                                                    announce(state, "已删除快捷组合键");
+                                },
+                                CustomShortcutsLoad::Ok(list) => rsx! {
+                                    if list.is_empty() {
+                                        div { class: "v6-field-block",
+                                            p { class: "p-note", style: "margin: 0;", "暂未添加自定义快捷组合键（已内置 Ctrl+Alt+Del、Win+L、Alt+Tab 等常用热键）。" }
+                                        }
+                                    } else {
+                                        for item in list {
+                                            {
+                                                let id_to_remove = item.id.clone();
+                                                let combo = format_shortcut_combo(item.vk, item.modifiers);
+                                                rsx! {
+                                                    div { class: "p-setting-row",
+                                                        span {
+                                                            "{item.label}"
+                                                            small { "{combo}" }
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "p-btn p-ghost v6-sm",
+                                                            onclick: move |_| {
+                                                                let mut next = match shortcuts.read().clone() {
+                                                                    CustomShortcutsLoad::Ok(items) => items,
+                                                                    CustomShortcutsLoad::Missing => Vec::new(),
+                                                                    CustomShortcutsLoad::Invalid(_) | CustomShortcutsLoad::IoError(_) => {
+                                                                        new_sc_err.set("原配置文件异常，已禁止覆盖保存。请先重新加载或备份重置。".into());
+                                                                        return;
+                                                                    }
+                                                                };
+                                                                next.retain(|sc| sc.id != id_to_remove);
+                                                                match save_custom_shortcuts(&next) {
+                                                                    Ok(()) => {
+                                                                        shortcuts.set(CustomShortcutsLoad::Ok(next));
+                                                                        announce(state, "已删除快捷组合键");
+                                                                    }
+                                                                    Err(err) => new_sc_err.set(err),
                                                                 }
-                                                                Err(err) => new_sc_err.set(err),
-                                                            }
-                                                        },
-                                                        "删除"
+                                                            },
+                                                            "删除"
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
                                     }
-                                }
+                                },
                             }
                         }
                         div { class: "v6-field-block", style: "display: flex; flex-direction: column; gap: 8px; padding-top: 6px;",
@@ -1282,7 +1385,14 @@ pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
                                         } else {
                                             raw_label
                                         };
-                                        let mut next = shortcuts.read().clone();
+                                        let mut next = match shortcuts.read().clone() {
+                                            CustomShortcutsLoad::Ok(items) => items,
+                                            CustomShortcutsLoad::Missing => Vec::new(),
+                                            CustomShortcutsLoad::Invalid(_) | CustomShortcutsLoad::IoError(_) => {
+                                                new_sc_err.set("原快捷组合键配置文件读取异常，已阻止保存以保护原文件。请先重新加载或备份重置。".into());
+                                                return;
+                                            }
+                                        };
                                         if next.len() >= 32 {
                                             new_sc_err.set("最多支持保存 32 个自定义快捷组合键。".into());
                                             return;
@@ -1295,7 +1405,7 @@ pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
                                         });
                                         match save_custom_shortcuts(&next) {
                                             Ok(()) => {
-                                                shortcuts.set(next);
+                                                shortcuts.set(CustomShortcutsLoad::Ok(next));
                                                 new_sc_label.set(String::new());
                                                 new_sc_err.set(String::new());
                                                 announce(state, format!("已添加快捷组合键：{label}"));

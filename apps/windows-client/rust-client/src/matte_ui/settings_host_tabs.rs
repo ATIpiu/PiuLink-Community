@@ -312,23 +312,77 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                     }
                     div { class: "p-setting-row",
                         span {
-                            "虚拟麦克风 (PiuLinkMic · WASAPI)"
-                            small { "状态：{host.mic_status}。安装后可在远端通话中直接回传控制端语音。" }
+                            "虚拟麦克风 (PiuLinkMic / VB-Cable · WASAPI)"
+                            small { "状态：{host.mic_status}。安装后可在远端通话中直接回传控制端语音；支持内置 PiuLinkMic、VB-Cable 或 Steam Streaming Microphone。" }
                         }
-                        div { class: "p-inline-actions", style: "margin-top: 0;",
+                        div { class: "p-inline-actions", style: "margin-top: 0; flex-wrap: wrap;",
+                            span {
+                                class: if host.mic_ready { "p-badge" } else { "p-badge p-badge-warn" },
+                                if host.mic_ready { "已就绪" } else { "未安装" }
+                            }
                             if host.mic_has_package && !host.mic_ready {
                                 button {
                                     r#type: "button",
                                     class: "p-btn p-primary",
+                                    "data-act": "host-install-mic",
                                     disabled: busy || !host.ready,
                                     onclick: move |_| { spawn_host_action(state, "installMic", "已完成虚拟麦克风安装"); },
-                                    "安装 PiuLinkMic"
+                                    "一键安装 PiuLinkMic"
+                                }
+                            }
+                            if !host.mic_ready {
+                                button {
+                                    r#type: "button",
+                                    class: if host.mic_has_package { "p-btn p-secondary" } else { "p-btn p-primary" },
+                                    "data-act": "host-open-mic-driver",
+                                    disabled: busy,
+                                    onclick: move |_| { spawn_host_action(state, "openMicDriverPage", "已打开 VB-Cable 虚拟麦克风/音频驱动下载页"); },
+                                    "下载 VB-Cable 驱动"
                                 }
                             }
                             button {
                                 r#type: "button",
                                 class: "p-btn p-secondary",
-                                disabled: busy || !host.ready,
+                                disabled: busy,
+                                onclick: move |_| { spawn_host_action(state, "openSoundSettings", "已打开 Windows 声音设置"); },
+                                "Windows 声音设置"
+                            }
+                        }
+                    }
+                    div { class: "p-setting-row",
+                        span {
+                            "虚拟扬声器 (PiuLinkSpeaker / VB-Cable · WASAPI)"
+                            small { "状态：{host.speaker_status}。无物理音箱、无头主机或需要独立虚拟音频输出时安装；支持 PiuLinkSpeaker、Steam Streaming Speakers 或 VB-Cable (CABLE Input)。" }
+                        }
+                        div { class: "p-inline-actions", style: "margin-top: 0; flex-wrap: wrap;",
+                            span {
+                                class: if host.speaker_ready { "p-badge" } else { "p-badge p-badge-warn" },
+                                if host.speaker_ready { "已就绪" } else { "未安装" }
+                            }
+                            if host.speaker_has_package && !host.speaker_ready {
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-primary",
+                                    "data-act": "host-install-speaker",
+                                    disabled: busy || !host.ready,
+                                    onclick: move |_| { spawn_host_action(state, "installSpeaker", "已完成虚拟扬声器安装"); },
+                                    "一键安装虚拟扬声器"
+                                }
+                            }
+                            if !host.speaker_ready {
+                                button {
+                                    r#type: "button",
+                                    class: if host.speaker_has_package { "p-btn p-secondary" } else { "p-btn p-primary" },
+                                    "data-act": "host-open-speaker-driver",
+                                    disabled: busy,
+                                    onclick: move |_| { spawn_host_action(state, "openSpeakerDriverPage", "已打开虚拟扬声器驱动下载页 (VB-Cable)"); },
+                                    "下载虚拟扬声器驱动"
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-secondary",
+                                disabled: busy,
                                 onclick: move |_| { spawn_host_action(state, "openSoundSettings", "已打开 Windows 声音设置"); },
                                 "Windows 声音设置"
                             }
@@ -339,9 +393,28 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                             "ViGEmBus 虚拟游戏手柄驱动"
                             small { "用于将远端 Xbox / DualShock 手柄输入透传至本机游戏" }
                         }
-                        span {
-                            class: if host.ready { "p-badge" } else { "p-badge p-badge-warn" },
-                            if host.ready { "ViGEm 就绪" } else { "等待服务" }
+                        div { class: "p-inline-actions", style: "margin-top: 0; flex-wrap: wrap;",
+                            {
+                                let (vigem_cls, vigem_text) = match host.vigembus_installed {
+                                    Some(true) => ("p-badge", "ViGEm 已安装"),
+                                    Some(false) => ("p-badge p-badge-warn", "未安装"),
+                                    None if host.ready => ("p-badge", "检测中"),
+                                    None => ("p-badge p-badge-warn", "等待服务"),
+                                };
+                                rsx! {
+                                    span { class: "{vigem_cls}", "{vigem_text}" }
+                                }
+                            }
+                            if host.vigembus_installed != Some(true) {
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-secondary",
+                                    "data-act": "host-open-vigem-driver",
+                                    disabled: busy,
+                                    onclick: move |_| { spawn_host_action(state, "openVigemReleases", "已打开 ViGEmBus 官方驱动下载页"); },
+                                    "下载 ViGEmBus 驱动"
+                                }
+                            }
                         }
                     }
                     }

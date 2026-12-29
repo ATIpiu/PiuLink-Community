@@ -78,6 +78,10 @@ typedef NS_ENUM(NSInteger, PLVirtualControlKind) {
 - (void)setEditing:(BOOL)editing animated:(BOOL)animated;
 - (void)resetCurrentOrientationLayout;
 
++ (CGPoint)effectiveCenterForLayer:(nullable CALayer *)layer fallback:(CGPoint)fallback;
++ (CGFloat)effectiveRadiusForLayer:(nullable CALayer *)layer fallback:(CGFloat)fallback;
++ (void)placeStickLayer:(nullable CALayer *)stickLayer atCenter:(CGPoint)center innerSize:(CGFloat)innerSize;
+
 @end
 
 NS_ASSUME_NONNULL_END

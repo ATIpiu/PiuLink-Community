@@ -725,6 +725,22 @@ pub(super) fn spawn_connect_by_remote_code(
         if s.busy {
             return;
         }
+        s.hero_history_open = false;
+        let (hist_target, hist_kind, hist_label) = if let Some(ref code) = normalized_code {
+            (
+                code.clone(),
+                "remote_code".to_string(),
+                format!("远程设备 {}", piulink_tunnel::mobile_compat::format_remote_code(code)),
+            )
+        } else if trimmed.contains("/piulink/join#")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+        {
+            (trimmed.clone(), "invite".to_string(), "PiuLink 邀请连接".to_string())
+        } else {
+            (trimmed.clone(), "direct".to_string(), trimmed.clone())
+        };
+        record_remote_code_history_in_state(&mut s, hist_target, hist_kind, hist_label);
         let cancel = Arc::new(AtomicBool::new(false));
         s.active_cancel = Some(cancel.clone());
         s.busy = true;
@@ -800,6 +816,13 @@ pub(super) fn spawn_save_remote_code(
         if s.busy {
             return;
         }
+        s.hero_history_open = false;
+        let hist_label = if name_input.trim().is_empty() {
+            format!("远程设备 {}", piulink_tunnel::mobile_compat::format_remote_code(&code))
+        } else {
+            name_input.trim().to_string()
+        };
+        record_remote_code_history_in_state(&mut s, code.clone(), "remote_code".to_string(), hist_label);
         let cancel = Arc::new(AtomicBool::new(false));
         s.active_cancel = Some(cancel.clone());
         s.clear_hero_connect_state();

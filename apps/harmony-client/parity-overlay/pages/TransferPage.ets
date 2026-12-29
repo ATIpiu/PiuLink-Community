@@ -124,6 +124,8 @@ struct TransferPage {
 
   @State textInput: string = '';
   @State isSendingText: boolean = false;
+  private textDraftRevision: number = 0;
+  private pasteRequestSeq: number = 0;
   @State isPickingFiles: boolean = false;
   @State isUploadingFiles: boolean = false;
   @State uploadProgressLabel: string = '';
@@ -444,7 +446,12 @@ struct TransferPage {
   }
 
   private async pasteTextFromClipboard(): Promise<void> {
+    const startRev = this.textDraftRevision;
+    const pasteSeq = ++this.pasteRequestSeq;
     const granted = await this.ensureClipboardPermissionGranted();
+    if (this.pasteRequestSeq !== pasteSeq) {
+      return;
+    }
     if (!granted) {
       ToastQueue.show({ message: '未授予剪贴板权限，无法读取剪贴板', duration: 2000 });
       return;
@@ -452,15 +459,25 @@ struct TransferPage {
     try {
       const board = pasteboard.getSystemPasteboard();
       const data = await board.getData();
+      if (this.pasteRequestSeq !== pasteSeq) {
+        return;
+      }
       const text = data.getPrimaryText();
       if (!text || text.trim().length === 0) {
         ToastQueue.show({ message: '剪贴板中没有文本内容', duration: 1500 });
         return;
       }
+      if (this.textDraftRevision !== startRev) {
+        ToastQueue.show({ message: '输入框内容已变更，已跳过旧剪贴板覆盖', duration: 1600 });
+        return;
+      }
       this.textInput = text;
+      this.textDraftRevision += 1;
       ToastQueue.show({ message: '已粘贴剪贴板文本', duration: 1200 });
     } catch (_err) {
-      ToastQueue.show({ message: '读取剪贴板失败', duration: 1500 });
+      if (this.pasteRequestSeq === pasteSeq) {
+        ToastQueue.show({ message: '读取剪贴板失败', duration: 1500 });
+      }
     }
   }
 
@@ -473,18 +490,19 @@ struct TransferPage {
       ToastQueue.show({ message: '未找到有效主机地址', duration: 1800 });
       return;
     }
-    const privacyFilter = await PreferencesUtil.get<boolean>(SettingsKeys.CLIPBOARD_PRIVACY_FILTER, true);
-    if (privacyFilter && isSensitiveClipboardText(content)) {
-      ToastQueue.show({
-        message: '已拦截疑似敏感密钥/令牌内容（可在设置中关闭剪贴板隐私过滤）',
-        duration: 2400
-      });
-      this.appendLog('text', '已拦截敏感剪贴板文本', '隐私过滤已启用', 'error');
-      return;
-    }
     this.isSendingText = true;
+    const sendRev = this.textDraftRevision;
     const preview = content.length > 48 ? `${content.substring(0, 48)}…` : content;
     try {
+      const privacyFilter = await PreferencesUtil.get<boolean>(SettingsKeys.CLIPBOARD_PRIVACY_FILTER, true);
+      if (privacyFilter && isSensitiveClipboardText(content)) {
+        ToastQueue.show({
+          message: '已拦截疑似敏感密钥/令牌内容（可在设置中关闭剪贴板隐私过滤）',
+          duration: 2400
+        });
+        this.appendLog('text', '已拦截敏感剪贴板文本', '隐私过滤已启用', 'error');
+        return;
+      }
       let expectedSeq: number | null = this.remoteClipboardSequence;
       if (expectedSeq === null) {
         const currentState = await HostCompanionService.syncClipboard(
@@ -535,7 +553,10 @@ struct TransferPage {
       if (res !== null && res.applied === true) {
         ToastQueue.show({ message: '文本已发送到主机剪贴板', duration: 1800 });
         this.appendLog('text', '发送文本到主机剪贴板', preview, 'success');
-        this.textInput = '';
+        if (this.textDraftRevision === sendRev) {
+          this.textInput = '';
+          this.textDraftRevision += 1;
+        }
       } else if (res !== null && res.applied === false) {
         ToastQueue.show({ message: '主机剪贴板同步冲突，请重试', duration: 2200 });
         this.appendLog('text', '发送文本冲突', '主机返回 applied=false', 'error');
@@ -1076,7 +1097,10 @@ struct TransferPage {
         .border({ width: 1, color: this.cLine() })
         .padding(12)
         .onChange((value: string) => {
-          this.textInput = value;
+          if (value !== this.textInput) {
+            this.textInput = value;
+            this.textDraftRevision += 1;
+          }
         })
 
       Button({ type: ButtonType.Normal }) {

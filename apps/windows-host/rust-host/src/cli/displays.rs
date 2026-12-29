@@ -259,7 +259,7 @@ pub(super) fn cmd_vdev(args: &mut Vec<String>, as_json: bool, pipe_name: &str, c
             }
             Ok(0)
         }
-        "create-vdd" | "disable-vdd" | "install-vdd" | "install-mic" => {
+        "create-vdd" | "disable-vdd" | "install-vdd" | "install-mic" | "install-speaker" => {
             #[cfg(windows)]
             {
                 let action_name = match action.as_str() {
@@ -267,6 +267,7 @@ pub(super) fn cmd_vdev(args: &mut Vec<String>, as_json: bool, pipe_name: &str, c
                     "disable-vdd" => "disableVdd",
                     "install-vdd" => "wingetVdd",
                     "install-mic" => "installMic",
+                    "install-speaker" => "installSpeaker",
                     _ => unreachable!(),
                 };
                 let mut req = WireRequest::simple("hostAction");

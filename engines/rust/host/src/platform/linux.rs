@@ -848,7 +848,7 @@ fn build_ffmpeg_encoder_args(
     bitrate_kbps: u32,
     fps: u32,
 ) -> Vec<String> {
-    let gop = (fps.max(1) / 2).max(15);
+    let gop = (fps.max(1) * 2).max(60);
     let mut args = vec![
         "-c:v".to_string(),
         encoder.to_string(),
@@ -913,8 +913,12 @@ fn build_ffmpeg_encoder_args(
                 "ultrafast",
                 "-tune",
                 "zerolatency",
+                "-slices",
+                "4",
+                "-rc-lookahead",
+                "0",
                 "-x264-params",
-                "repeat-headers=1:scenecut=0",
+                "repeat-headers=1:scenecut=0:sync-lookahead=0",
             ]
             .into_iter()
             .map(String::from),
@@ -3262,7 +3266,7 @@ fn spawn_diagnostic_slate_annexb(
         req.bitrate_kbps.min(4_000),
         fps,
     ));
-    cmd.args(["-f", muxer, "pipe:1"])
+    cmd.args(["-flush_packets", "1", "-max_delay", "0", "-f", muxer, "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
@@ -3505,6 +3509,70 @@ fn find_kms_dri_card() -> Option<String> {
     fallback
 }
 
+fn vaapi_meets_realtime(
+    ffmpeg: &Path,
+    encoder: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> bool {
+    use std::collections::HashMap;
+    if !encoder.ends_with("_vaapi") || u64::from(width) * u64::from(height) < 1920 * 1080 || fps < 45 {
+        return true;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<(String, u32, u32, u32), bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (encoder.to_string(), width, height, fps);
+    if let Ok(guard) = cache.lock() {
+        if let Some(&ok) = guard.get(&key) {
+            return ok;
+        }
+    }
+    let Some(render_dev) = find_vaapi_render_device() else {
+        return true;
+    };
+    const PROBE_FRAMES: u32 = 24;
+    let started = Instant::now();
+    let status = Command::new(ffmpeg)
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc2=size={width}x{height}:rate={fps}"),
+            "-frames:v",
+            &PROBE_FRAMES.to_string(),
+            "-vaapi_device",
+            &render_dev,
+            "-vf",
+            "format=nv12,hwupload",
+            "-c:v",
+            encoder,
+            "-bf",
+            "0",
+            "-rc_mode",
+            "VBR",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    // Budget for 24 frames at target fps + 250ms ffmpeg/VA-API init overhead.
+    // Slow VCN 1.0 iGPUs (e.g. AMD Picasso/Raven 2 at 2560x1600) take >1200ms here
+    // and would accumulate severe frame backlog at 60fps; fall back to zerolatency libx264.
+    let budget_ms = (u64::from(PROBE_FRAMES) * 1000 / u64::from(fps.max(1))) * 125 / 100 + 250;
+    let ok = status.is_ok_and(|s| s.success()) && elapsed_ms <= budget_ms;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, ok);
+    }
+    ok
+}
+
 fn spawn_kmsgrab_annexb(
     req: &VideoCaptureRequest,
     ffmpeg: &str,
@@ -3514,7 +3582,7 @@ fn spawn_kmsgrab_annexb(
 
     wake_linux_display_dpms();
     let card = find_kms_dri_card()?;
-    let (encoder, muxer) = resolve_ffmpeg_encoder_choice(preferred_enc, req.codec, |codec| {
+    let (mut encoder, muxer) = resolve_ffmpeg_encoder_choice(preferred_enc, req.codec, |codec| {
         detect_ffmpeg_hw_encoder(Path::new(ffmpeg), codec)
     })
     .ok()?;
@@ -3522,10 +3590,21 @@ fn spawn_kmsgrab_annexb(
     if Path::new(ffmpeg) != Path::new(&trusted_ffmpeg) {
         return None;
     }
+    let fps = req.fps.max(1);
+    let auto_encoder = preferred_enc.trim().is_empty() || preferred_enc.eq_ignore_ascii_case("auto");
+    if auto_encoder
+        && encoder == "h264_vaapi"
+        && !vaapi_meets_realtime(Path::new(&trusted_ffmpeg), &encoder, req.width, req.height, fps)
+    {
+        eprintln!(
+            "[piulink-linux] VA-API ({encoder}) 在 {}x{}@{}fps 下低于实时帧率，已自动切换至低延迟 libx264 编码",
+            req.width, req.height, fps
+        );
+        encoder = "libx264".to_string();
+    }
     let safe_vaapi_driver = env::var("LIBVA_DRIVER_NAME")
         .ok()
         .filter(|v| !v.is_empty() && v.len() <= 32 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
-    let fps = req.fps.max(1);
     let mut cmd = Command::new(&trusted_ffmpeg);
     // Ambient capabilities across execve do NOT set AT_SECURE in ld.so(8); clear inherited
     // environment so LD_PRELOAD / LD_LIBRARY_PATH / LIBVA_DRIVERS_PATH cannot be injected.
@@ -3573,7 +3652,7 @@ fn spawn_kmsgrab_annexb(
         req.bitrate_kbps,
         fps,
     ));
-    cmd.args(["-f", muxer, "pipe:1"])
+    cmd.args(["-flush_packets", "1", "-max_delay", "0", "-f", muxer, "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
@@ -3801,17 +3880,11 @@ impl HostPlatformBackend for LinuxHostBackend {
                     Err(reason) => {
                         eprintln!("[piulink-linux] {}", reason.chinese_log());
                         let ffmpeg = explicit_ffmpeg.unwrap_or_else(resolve_media_helper);
-                        if matches!(
-                            reason,
-                            PortalBlockReason::ScreenLocked(_) | PortalBlockReason::Inhibited
-                        ) {
-                            if let Some(child) = spawn_kmsgrab_annexb(req, &ffmpeg, &preferred_enc)
-                            {
-                                eprintln!(
-                                    "[piulink-linux] 锁屏/登录界面已自动切换为 DRM/KMS 硬件采集（可直接键鼠操作解锁）"
-                                );
-                                return Ok(child);
-                            }
+                        if let Some(child) = spawn_kmsgrab_annexb(req, &ffmpeg, &preferred_enc) {
+                            eprintln!(
+                                "[piulink-linux] Wayland 录屏门户暂不可用/锁屏，已自动切换为 DRM/KMS 硬件采集"
+                            );
+                            return Ok(child);
                         }
                         let (zh_title, zh_sub) = reason.slate_zh();
                         let (en_title, en_sub) = reason.slate_en();
@@ -3956,7 +4029,7 @@ impl HostPlatformBackend for LinuxHostBackend {
             req.bitrate_kbps,
             fps,
         ));
-        cmd.args(["-f", muxer, "pipe:1"])
+        cmd.args(["-flush_packets", "1", "-max_delay", "0", "-f", muxer, "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());

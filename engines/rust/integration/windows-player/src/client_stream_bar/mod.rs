@@ -55,12 +55,13 @@ pub(crate) use theme::{
 #[allow(unused_imports)]
 pub use theme::{
     compute_drawer_layout, compute_shortcut_rail_layout, current_hot_apply_toast,
-    pl_client_stream_drawer_layout, pl_client_stream_toast_active, pl_client_stream_toast_push,
-    push_hot_apply_toast, DrawerLayout, PLAN_B_ACCENT_GLACIER, PLAN_B_BAR_BG, PLAN_B_BAR_EDGE,
-    PLAN_B_CARD_BG, PLAN_B_COCKPIT_TABS, PLAN_B_DANGER_BG, PLAN_B_DANGER_RIM, PLAN_B_DANGER_TEXT,
-    PLAN_B_DRAWER_MAX_WIDTH_PX, PLAN_B_DRAWER_MIN_WIDTH_PX, PLAN_B_DRAWER_RADIUS_PX,
-    PLAN_B_DRAWER_WIDTH_PERCENT, PLAN_B_GLASS_RIM_ARGB, PLAN_B_HAIRLINE, PLAN_B_HAIRLINE_ARGB,
-    PLAN_B_ON_GLACIER, PLAN_B_QUICK_ACTIONS, PLAN_B_SHORTCUT_RAIL_WIDTH_PX, PLAN_B_SURFACE_DEEP,
-    PLAN_B_TEXT_PRIMARY, PLAN_B_TEXT_SECONDARY, PLAN_B_TOAST_BG, PLAN_B_TOAST_DURATION_MS,
-    PLAN_B_TOAST_EDGE,
+    mark_hot_apply_toast_displayed, peek_hot_apply_toast, pl_client_stream_drawer_layout,
+    pl_client_stream_toast_active, pl_client_stream_toast_push, push_hot_apply_toast,
+    ActiveToastSnapshot, DrawerLayout, ToastDisplayMark, PLAN_B_ACCENT_GLACIER, PLAN_B_BAR_BG,
+    PLAN_B_BAR_EDGE, PLAN_B_CARD_BG, PLAN_B_COCKPIT_TABS, PLAN_B_DANGER_BG, PLAN_B_DANGER_RIM,
+    PLAN_B_DANGER_TEXT, PLAN_B_DRAWER_MAX_WIDTH_PX, PLAN_B_DRAWER_MIN_WIDTH_PX,
+    PLAN_B_DRAWER_RADIUS_PX, PLAN_B_DRAWER_WIDTH_PERCENT, PLAN_B_GLASS_RIM_ARGB, PLAN_B_HAIRLINE,
+    PLAN_B_HAIRLINE_ARGB, PLAN_B_ON_GLACIER, PLAN_B_QUICK_ACTIONS, PLAN_B_SHORTCUT_RAIL_WIDTH_PX,
+    PLAN_B_SURFACE_DEEP, PLAN_B_TEXT_PRIMARY, PLAN_B_TEXT_SECONDARY, PLAN_B_TOAST_BG,
+    PLAN_B_TOAST_DURATION_MS, PLAN_B_TOAST_EDGE,
 };

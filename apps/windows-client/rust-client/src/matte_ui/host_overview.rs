@@ -928,6 +928,42 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                     }
                     div { class: "p-bento-control-row",
                         span { class: "p-bento-label-col",
+                            span { "虚拟音视频驱动" }
+                            small {
+                                {
+                                    let vdd_txt = if host.vdd_installed { "虚拟屏 ✓" } else { "虚拟屏 ○" };
+                                    let mic_txt = if host.mic_ready { "虚拟麦 ✓" } else { "虚拟麦 ○" };
+                                    let spk_txt = if host.speaker_ready { "虚拟扬声器 ✓" } else { "虚拟扬声器 ○" };
+                                    format!("{vdd_txt} · {mic_txt} · {spk_txt}")
+                                }
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-vigem-pill",
+                            "data-act": "bento-driver-guide",
+                            title: "查看并安装虚拟显示器、虚拟麦克风、虚拟扬声器与虚拟手柄驱动",
+                            onclick: move |_| {
+                                state.write().set_host_tab(HostSettingsTab::DisplayRuntime);
+                            },
+                            span {
+                                class: if host.vdd_installed && host.mic_ready && host.speaker_ready {
+                                    "p-dot online"
+                                } else {
+                                    "p-dot warning"
+                                },
+                            }
+                            span {
+                                if host.vdd_installed && host.mic_ready && host.speaker_ready {
+                                    "驱动全部就绪"
+                                } else {
+                                    "安装驱动引导 →"
+                                }
+                            }
+                        }
+                    }
+                    div { class: "p-bento-control-row",
+                        span { class: "p-bento-label-col",
                             span { "虚拟手柄" }
                             small { "让远端游戏手柄在本机被识别为标准手柄" }
                         }

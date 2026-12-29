@@ -89,6 +89,7 @@ fn notify_running_host_disconnect(
     };
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(3)))
+        .proxy(None)
         .build()
         .new_agent();
     let Ok(mut resp) = agent
@@ -451,10 +452,13 @@ fn detect_environment_probes(session_mode: &str, paths: &XdgPaths) -> serde_json
     let portal_token_exists = std::fs::read_to_string(&portal_token_path)
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
+    let pactl_available = find_binary_in_path("pactl").is_some();
+    let pacat_available = find_binary_in_path("pacat").is_some();
+    let wpctl_available = find_binary_in_path("wpctl").is_some();
     let pipewire_available = Path::new("/usr/lib/x86_64-linux-gnu/libpipewire-0.3.so.0").exists()
         || Path::new("/usr/lib/aarch64-linux-gnu/libpipewire-0.3.so.0").exists()
         || find_binary_in_path("pw-record").is_some()
-        || find_binary_in_path("pactl").is_some();
+        || pactl_available;
     let vaapi_available = Path::new("/dev/dri/renderD128").exists()
         && (Path::new("/usr/lib/x86_64-linux-gnu/libva.so.2").exists()
             || Path::new("/usr/lib/aarch64-linux-gnu/libva.so.2").exists());
@@ -462,6 +466,35 @@ fn detect_environment_probes(session_mode: &str, paths: &XdgPaths) -> serde_json
     let ffmpeg_available = find_binary_in_path("ffmpeg").is_some();
     let gstreamer_available = find_binary_in_path("gst-launch-1.0").is_some();
     let vdd = virtual_display_status();
+    let vmic_ready = pipewire_available && pactl_available && pacat_available;
+    let vmic_install_cmd = "sudo apt install -y pipewire-pulse pulseaudio-utils";
+    let virtual_microphone = serde_json::json!({
+        "available": vmic_ready,
+        "ready": vmic_ready,
+        "pactlAvailable": pactl_available,
+        "pacatAvailable": pacat_available,
+        "wpctlAvailable": wpctl_available,
+        "message": if vmic_ready {
+            "PipeWire / PulseAudio 虚拟麦克风依赖已就绪（pactl + pacat）"
+        } else {
+            "未检测到 pactl / pacat 或 PipeWire-Pulse 服务，安装 pulseaudio-utils 与 pipewire-pulse 后可启用远端虚拟麦克风"
+        },
+        "installCommand": vmic_install_cmd,
+    });
+    let vspeaker_ready = pipewire_available && pactl_available;
+    let vspeaker_setup_cmd = "pactl load-module module-null-sink sink_name=piulink_virtual_speaker sink_properties=device.description=PiuLink_Virtual_Speaker";
+    let virtual_speaker = serde_json::json!({
+        "available": vspeaker_ready,
+        "ready": vspeaker_ready,
+        "pactlAvailable": pactl_available,
+        "message": if vspeaker_ready {
+            "支持通过 PipeWire / PulseAudio (module-null-sink) 创建虚拟扬声器输出"
+        } else {
+            "未检测到 pactl 或 PipeWire-Pulse 音频服务，安装 pipewire-pulse 与 pulseaudio-utils 后可启用无头虚拟扬声器"
+        },
+        "installCommand": vmic_install_cmd,
+        "setupCommand": vspeaker_setup_cmd,
+    });
 
     serde_json::json!({
         "sessionMode": session_mode,
@@ -470,11 +503,15 @@ fn detect_environment_probes(session_mode: &str, paths: &XdgPaths) -> serde_json
         "inputBackend": input_backend,
         "inputDeviceWritable": uinput_writable,
         "inputHint": input_hint,
+        "uinputSetupCommand": "sudo usermod -aG input $USER",
         "screenLocked": screen_locked,
         "waylandPortalTokenExists": portal_token_exists,
         "waylandDisplay": wayland_display,
         "x11Display": x11_display,
         "pipewireAvailable": pipewire_available,
+        "pactlAvailable": pactl_available,
+        "pacatAvailable": pacat_available,
+        "wpctlAvailable": wpctl_available,
         "vaapiAvailable": vaapi_available,
         "ffmpegAvailable": ffmpeg_available,
         "gstreamerAvailable": gstreamer_available,
@@ -482,7 +519,10 @@ fn detect_environment_probes(session_mode: &str, paths: &XdgPaths) -> serde_json
         "streamHostBinary": stream_host_bin,
         "vkmsAvailable": vdd.available,
         "vkmsActive": vdd.active,
+        "vkmsInstallCommand": "sudo apt install -y linux-modules-extra-$(uname -r) && sudo modprobe vkms",
         "virtualDisplay": vdd,
+        "virtualMicrophone": virtual_microphone,
+        "virtualSpeaker": virtual_speaker,
     })
 }
 

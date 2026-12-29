@@ -89,13 +89,22 @@ public final class StreamLayoutSettings {
                     panel.setOnShowListener(shown -> panel.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
                         SharedPreferences.Editor editor = prefs.edit();
                         java.util.Set<String> keys = new java.util.HashSet<>(prefs.getAll().keySet());
+                        keys.addAll(before.keySet());
                         for (int i=0; i<group.getPreferenceCount(); i++) {
                             String key = group.getPreference(i).getKey();
                             if (key != null) keys.add(key);
                         }
+                        if (index == 0) {
+                            keys.add("checkbox_shortcut_rail");
+                            keys.add("bottom_shortcut_mode");
+                        }
                         for (String key : keys) {
-                            if (group.findPreference(key) == null && !(index == 0 &&
-                                    (key.equals("stream.shortcut.order") || key.startsWith("stream.chord.")))) continue;
+                            boolean shortcutPanelKey = index == 0 && (
+                                    key.equals("stream.shortcut.order")
+                                    || key.startsWith("stream.chord.")
+                                    || key.equals("checkbox_shortcut_rail")
+                                    || key.equals("bottom_shortcut_mode"));
+                            if (group.findPreference(key) == null && !shortcutPanelKey) continue;
                             Object old = before.get(key);
                             if (old instanceof Boolean) editor.putBoolean(key, (Boolean)old);
                             else if (old instanceof Integer) editor.putInt(key, (Integer)old);
@@ -103,9 +112,6 @@ public final class StreamLayoutSettings {
                             else editor.remove(key);
                         }
                         editor.apply();
-                        if (index == 0) {
-                            StreamLayout.syncBarEnabled(prefs, StreamLayout.barEnabled(prefs));
-                        }
                         for (StreamLayout field : StreamLayout.values()) {
                             Preference item = group.findPreference(field.key());
                             if (item != null) item.setSummary(field.read(prefs) + " " + field.unit);

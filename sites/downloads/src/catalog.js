@@ -1,7 +1,7 @@
 export const repository = "https://github.com/ATIpiu/PiuLink-Community";
 export const edition = {
-  date: "2026-12-28",
-  displayDate: "2026.12.28",
+  date: "2026-12-29",
+  displayDate: "2026.12.29",
   channel: "全端纯 Rust 串流主线",
 };
 

@@ -90,7 +90,6 @@ pub(super) fn render_script_wiring() -> String {
       ctrlSel.addEventListener('change', () => {{
         const sid = activeControlSessionId();
         LAST_CTRL_SESSION_ID = sid;
-        CTRL_BITRATE_DIRTY = false;
         applySessionCtrlUi(sid);
         syncInStreamControlsFromSession(activeControlSession(), true);
       }});
@@ -98,7 +97,11 @@ pub(super) fn render_script_wiring() -> String {
     const ctrlBrSel = document.getElementById('ctrl-bitrate-select');
     if (ctrlBrSel) {{
       ctrlBrSel.addEventListener('change', () => {{
-        CTRL_BITRATE_DIRTY = true;
+        const sid = activeControlSessionId();
+        if (sid) {{
+          CTRL_BITRATE_EDIT_GEN += 1;
+          CTRL_BITRATE_DIRTY.set(sid, {{ gen: CTRL_BITRATE_EDIT_GEN, value: String(ctrlBrSel.value) }});
+        }}
       }});
     }}
     document.getElementById('ctrl-privacy-screen').addEventListener('change', async (e) => {{
@@ -138,13 +141,18 @@ pub(super) fn render_script_wiring() -> String {
     document.getElementById('btn-ctrl-bitrate').addEventListener('click', async () => {{
       const targetSid = activeControlSessionId();
       const kbps = Number(document.getElementById('ctrl-bitrate-select').value) || 20000;
+      const submittedDraft = targetSid ? CTRL_BITRATE_DIRTY.get(targetSid) : null;
+      const submittedGen = submittedDraft ? submittedDraft.gen : CTRL_BITRATE_EDIT_GEN;
       const ok = await sendStreamControl(
         {{ command: 'setBitrateKbps', value: kbps }},
         (CURRENT_LANG.startsWith('zh') ? '已调整码率至 ' : 'Bitrate set to ') + kbps + ' kbps',
         targetSid
       );
-      if (ok) {{
-        CTRL_BITRATE_DIRTY = false;
+      if (ok && targetSid) {{
+        const curDraft = CTRL_BITRATE_DIRTY.get(targetSid);
+        if (!curDraft || curDraft.gen === submittedGen) {{
+          CTRL_BITRATE_DIRTY.delete(targetSid);
+        }}
         const sess = ACTIVE_SESSIONS.find(s => s.sessionId === targetSid);
         if (sess) {{
           sess.bitrateKbps = kbps;
@@ -269,6 +277,30 @@ pub(super) fn render_script_wiring() -> String {
         finally {{ btnVddRemove.disabled = false; }}
       }});
     }}
+    async function copyCommandText(cmd, okMsg) {{
+      const v = String(cmd || '').trim();
+      if (!v) return;
+      try {{
+        await api('clipboard/write', {{ text: v }});
+        toast(okMsg);
+      }} catch (_e) {{
+        try {{
+          await navigator.clipboard.writeText(v);
+          toast(okMsg);
+        }} catch (_) {{ toast(v); }}
+      }}
+    }}
+    for (const [btnId, msg] of [
+      ['btn-lh-vdd-install-guide', '已复制 VKMS 虚拟屏驱动安装命令，请在终端执行'],
+      ['btn-lh-vmic-guide', '已复制虚拟麦克风依赖安装命令，请在终端执行'],
+      ['btn-lh-vspeaker-guide', '已复制虚拟扬声器命令，请在终端执行'],
+      ['btn-lh-uinput-guide', '已复制 /dev/uinput 授权命令，请在终端执行后重新登录'],
+    ]) {{
+      const btn = document.getElementById(btnId);
+      if (btn) {{
+        btn.addEventListener('click', () => copyCommandText(btn.dataset.cmd, msg));
+      }}
+    }}
     async function copyInputValue(inputId, emptyMsg, okMsg) {{
       const inp = document.getElementById(inputId);
       const v = inp ? inp.value.trim() : '';
@@ -304,6 +336,221 @@ pub(super) fn render_script_wiring() -> String {
     const heroCodeInp = document.getElementById('hero-remote-code');
     const heroPwdInp = document.getElementById('hero-remote-password');
     const heroConnectBtn = document.getElementById('btn-hero-connect-code');
+    const heroHistBtn = document.getElementById('btn-hero-history-toggle');
+    const heroHistDrop = document.getElementById('hero-history-dropdown');
+    const openHistModalBtn = document.getElementById('btn-open-history');
+    const histModal = document.getElementById('modal-history');
+    const histModalList = document.getElementById('history-modal-list');
+    const closeHistModalBtn = document.getElementById('btn-close-history-modal');
+    const clearHistModalBtn = document.getElementById('btn-clear-history-modal');
+
+    const LINUX_REMOTE_HIST_KEY = 'piulink_remote_code_history_v1';
+    function loadLinuxRemoteHistory() {{
+      try {{
+        const raw = localStorage.getItem(LINUX_REMOTE_HIST_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.filter(i => i && typeof i.target === 'string' && i.target.trim()).slice(0, 20) : [];
+      }} catch (_) {{ return []; }}
+    }}
+    function saveLinuxRemoteHistory(list) {{
+      try {{ localStorage.setItem(LINUX_REMOTE_HIST_KEY, JSON.stringify((list || []).slice(0, 20))); }} catch (_) {{}}
+    }}
+    function formatLinuxHistoryTarget(item) {{
+      if (!item) return '';
+      if (item.kind === 'remote_code') {{
+        const d = String(item.target || '').replace(/\D/g, '');
+        if (d.length === 9) return d.replace(/(\d{{3}})(?=\d)/g, '$1 ');
+      }}
+      return String(item.target || '');
+    }}
+    function linuxHistoryBadge(kind) {{
+      if (kind === 'remote_code') return '9位远控码';
+      if (kind === 'invite') return '邀请链接';
+      return '直连地址';
+    }}
+    function linuxHistoryRelTime(ms) {{
+      const t = Number(ms || 0);
+      if (!t) return '';
+      const diff = Math.max(0, Math.floor((Date.now() - t) / 1000));
+      if (diff < 60) return '刚刚';
+      if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前';
+      if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前';
+      return Math.floor(diff / 86400) + ' 天前';
+    }}
+    function recordLinuxRemoteHistory(raw, label) {{
+      const trimmed = String(raw || '').trim();
+      if (!trimmed) return;
+      const digits = trimmed.replace(/[\s-]+/g, '');
+      const isCode = /^[1-9]\d{{8}}$/.test(digits);
+      const target = isCode ? digits : trimmed;
+      const kind = isCode ? 'remote_code' : ((trimmed.includes('/piulink/join#') || /^https?:\/\//i.test(trimmed)) ? 'invite' : 'direct');
+      const cur = loadLinuxRemoteHistory();
+      const key = target.toLowerCase();
+      const prev = cur.find(i => String(i.target || '').toLowerCase() === key);
+      const nextLabel = String(label || '').trim() || (prev && prev.label) || (isCode ? ('远程设备 ' + digits.replace(/(\d{{3}})(?=\d)/g, '$1 ')) : (kind === 'invite' ? 'PiuLink 邀请连接' : target));
+      const next = [{{ target, kind, label: nextLabel, lastUsedMs: Date.now() }}, ...cur.filter(i => String(i.target || '').toLowerCase() !== key)];
+      saveLinuxRemoteHistory(next);
+      renderLinuxHistoryUI();
+    }}
+    function removeLinuxRemoteHistory(target) {{
+      const key = String(target || '').trim().toLowerCase();
+      saveLinuxRemoteHistory(loadLinuxRemoteHistory().filter(i => String(i.target || '').toLowerCase() !== key));
+      renderLinuxHistoryUI();
+    }}
+    function clearLinuxRemoteHistory() {{
+      saveLinuxRemoteHistory([]);
+      renderLinuxHistoryUI();
+    }}
+    function closeHeroHistoryDrop() {{
+      if (heroHistDrop) heroHistDrop.style.display = 'none';
+      if (heroHistBtn) heroHistBtn.classList.remove('is-open');
+    }}
+    function renderLinuxHistoryUI() {{
+      const list = loadLinuxRemoteHistory();
+      if (heroHistDrop) {{
+        heroHistDrop.innerHTML = '';
+        if (!list.length) {{
+          const empty = document.createElement('div');
+          empty.className = 'v6-hero-history-empty';
+          empty.textContent = '暂无 9 位远控码或连接历史';
+          heroHistDrop.appendChild(empty);
+        }} else {{
+          list.slice(0, 10).forEach(item => {{
+            const display = formatLinuxHistoryTarget(item);
+            const row = document.createElement('div');
+            row.className = 'v6-hero-history-row';
+            const pickBtn = document.createElement('button');
+            pickBtn.type = 'button';
+            pickBtn.className = 'v6-hero-history-item';
+            const rel = linuxHistoryRelTime(item.lastUsedMs);
+            const sub = (item.label && item.label !== display && !String(item.label).endsWith(display))
+              ? (rel ? item.label + ' · ' + rel : item.label)
+              : rel;
+            pickBtn.innerHTML = '<div class="v6-hero-history-main"><span class="v6-hero-history-code">' + esc(display) + '</span><span class="v6-hero-history-badge">' + esc(linuxHistoryBadge(item.kind)) + '</span></div>' + (sub ? '<span class="v6-hero-history-sub">' + esc(sub) + '</span>' : '');
+            pickBtn.addEventListener('click', () => {{
+              if (heroCodeInp) heroCodeInp.value = display;
+              closeHeroHistoryDrop();
+            }});
+            const connBtn = document.createElement('button');
+            connBtn.type = 'button';
+            connBtn.className = 'v6-hero-history-act';
+            connBtn.title = '立即连接';
+            connBtn.textContent = '↗';
+            connBtn.addEventListener('click', () => {{
+              if (heroCodeInp) heroCodeInp.value = display;
+              closeHeroHistoryDrop();
+              connectByHeroRemoteCode();
+            }});
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'v6-hero-history-act is-del';
+            delBtn.title = '移除此记录';
+            delBtn.textContent = '×';
+            delBtn.addEventListener('click', () => removeLinuxRemoteHistory(item.target));
+            row.appendChild(pickBtn);
+            row.appendChild(connBtn);
+            row.appendChild(delBtn);
+            heroHistDrop.appendChild(row);
+          }});
+        }}
+        const foot = document.createElement('div');
+        foot.className = 'v6-hero-history-foot';
+        const allBtn = document.createElement('button');
+        allBtn.type = 'button';
+        allBtn.className = 'v6-hero-history-foot-btn';
+        allBtn.textContent = '查看全部历史';
+        allBtn.addEventListener('click', () => {{
+          closeHeroHistoryDrop();
+          if (histModal) histModal.style.display = 'flex';
+          renderLinuxHistoryUI();
+        }});
+        foot.appendChild(allBtn);
+        if (list.length) {{
+          const clrBtn = document.createElement('button');
+          clrBtn.type = 'button';
+          clrBtn.className = 'v6-hero-history-foot-btn is-danger';
+          clrBtn.textContent = '清空历史';
+          clrBtn.addEventListener('click', clearLinuxRemoteHistory);
+          foot.appendChild(clrBtn);
+        }}
+        heroHistDrop.appendChild(foot);
+      }}
+      if (histModalList) {{
+        histModalList.innerHTML = '';
+        if (!list.length) {{
+          const empty = document.createElement('div');
+          empty.className = 'pl-muted';
+          empty.style.cssText = 'padding:22px 12px;text-align:center;';
+          empty.textContent = '暂无历史连接记录。通过 9 位远控码、邀请链接或直连地址连接后会自动保存在这里。';
+          histModalList.appendChild(empty);
+        }} else {{
+          list.forEach(item => {{
+            const display = formatLinuxHistoryTarget(item);
+            const rel = linuxHistoryRelTime(item.lastUsedMs);
+            const row = document.createElement('div');
+            row.className = 'pl-display-pill';
+            const left = document.createElement('div');
+            left.style.cssText = 'min-width:0;flex:1;';
+            left.innerHTML = '<div style="font-weight:620;font-family:Consolas,monospace;">' + esc(display) + ' <span class="pl-badge" style="margin-left:6px;">' + esc(linuxHistoryBadge(item.kind)) + '</span></div>' +
+              '<div class="pl-muted" style="font-size:12px;">' + esc((item.label || display) + (rel ? (' · ' + rel) : '')) + '</div>';
+            const acts = document.createElement('div');
+            acts.className = 'pl-actions';
+            const goBtn = document.createElement('button');
+            goBtn.type = 'button';
+            goBtn.className = 'p-btn p-primary pl-mini-btn';
+            goBtn.textContent = '连接';
+            goBtn.addEventListener('click', () => {{
+              if (heroCodeInp) heroCodeInp.value = display;
+              if (histModal) histModal.style.display = 'none';
+              connectByHeroRemoteCode();
+            }});
+            const rmBtn = document.createElement('button');
+            rmBtn.type = 'button';
+            rmBtn.className = 'p-btn pl-mini-btn';
+            rmBtn.textContent = '删除';
+            rmBtn.addEventListener('click', () => removeLinuxRemoteHistory(item.target));
+            acts.appendChild(goBtn);
+            acts.appendChild(rmBtn);
+            row.appendChild(left);
+            row.appendChild(acts);
+            histModalList.appendChild(row);
+          }});
+        }}
+      }}
+    }}
+    if (heroHistBtn && heroHistDrop) {{
+      heroHistBtn.addEventListener('click', (ev) => {{
+        ev.stopPropagation();
+        const isOpen = heroHistDrop.style.display === 'block';
+        if (isOpen) {{
+          closeHeroHistoryDrop();
+        }} else {{
+          renderLinuxHistoryUI();
+          heroHistDrop.style.display = 'block';
+          heroHistBtn.classList.add('is-open');
+        }}
+      }});
+      document.addEventListener('click', (ev) => {{
+        if (!heroHistDrop.contains(ev.target) && ev.target !== heroHistBtn) {{
+          closeHeroHistoryDrop();
+        }}
+      }});
+    }}
+    if (openHistModalBtn && histModal) {{
+      openHistModalBtn.addEventListener('click', () => {{
+        closeHeroHistoryDrop();
+        renderLinuxHistoryUI();
+        histModal.style.display = 'flex';
+      }});
+    }}
+    if (closeHistModalBtn && histModal) {{
+      closeHistModalBtn.addEventListener('click', () => {{ histModal.style.display = 'none'; }});
+    }}
+    if (clearHistModalBtn) {{
+      clearHistModalBtn.addEventListener('click', clearLinuxRemoteHistory);
+    }}
+    renderLinuxHistoryUI();
     if (heroCodeInp) {{
       heroCodeInp.addEventListener('input', () => {{
         const raw = heroCodeInp.value;
@@ -321,6 +568,8 @@ pub(super) fn render_script_wiring() -> String {
         toast('请输入对方 9 位远控码、邀请链接或局域网 IP', true);
         return;
       }}
+      closeHeroHistoryDrop();
+      recordLinuxRemoteHistory(code, '');
       heroConnectBtn.disabled = true;
       heroConnectBtn.textContent = '正在连接…';
       try {{
@@ -638,8 +887,8 @@ pub(super) fn render_script_wiring() -> String {
         }}
       }});
     }}
-    if (prefWEl) prefWEl.addEventListener('input', () => syncResPreset());
-    if (prefHEl) prefHEl.addEventListener('input', () => syncResPreset());
+    if (prefWEl) prefWEl.addEventListener('input', () => syncResPreset('fixed'));
+    if (prefHEl) prefHEl.addEventListener('input', () => syncResPreset('fixed'));
     document.getElementById('btn-prefs-save').addEventListener('click', async () => {{
       const isZh = CURRENT_LANG.startsWith('zh');
       const isMatchClient = resPresetEl && resPresetEl.value === 'match_client';
@@ -675,7 +924,7 @@ pub(super) fn render_script_wiring() -> String {
           payload.height = h;
         }}
         const saved = await api('prefs/save', payload);
-        syncResPreset();
+        syncResPreset((saved && saved.resolutionMode) ? saved.resolutionMode : resolutionMode);
         const sync = saved && saved.liveBitrateSync ? saved.liveBitrateSync : null;
         const appliedCount = sync && Array.isArray(sync.appliedSessionIds) ? sync.appliedSessionIds.length : 0;
         const skippedCount = sync && Array.isArray(sync.skippedOverriddenSessionIds) ? sync.skippedOverriddenSessionIds.length : 0;
@@ -801,7 +1050,7 @@ pub(super) fn render_script_wiring() -> String {
           obCard('1. 被控服务与会话模式（Desktop / Niri / Headless）', '内置纯 Rust 串流引擎，支持 X11 / Wayland / Niri / 无头模式，低延迟硬件编码桌面画面。') +
           obCard('2. 连接访问密码与设备授权', '在「本机被控」设置连接访问密码，或在新设备首次连接时弹窗确认，支持随时管理已授权设备。') +
           obCard('3. 异地 P2P 远程邀请链接', '无需公网 IP 或路由器端口映射，一键开启 P2P 邀请链接，出门在外也能直接加密连回本机。') +
-          obCard('4. SSH 终端与双向文件传输', '支持远程命令行与双向文件传输，方便日常开发与文件互传。');
+          obCard('4. 虚拟驱动与外设引导（虚拟屏 / 虚拟麦克风 / 虚拟扬声器）', '在「本机被控」可一键检测并引导配置 VKMS 虚拟显示器、PipeWire / PulseAudio 虚拟麦克风与虚拟扬声器，以及 /dev/uinput 虚拟输入权限。');
       }} else if (s === 1) {{
         html = obCard('为什么先试局域网（同 Wi-Fi）连接？', '手机和电脑连在同一个路由器/Wi-Fi 下延迟最低、最稳，建议首次使用先在局域网跑通，再试异地 P2P。') +
           obCard('第 1 步：启动「本机被控」并选择会话模式', '进入「设置 → 本机被控」，按当前桌面环境选择 Desktop / Niri / Headless，并点击「启动被控端」。') +

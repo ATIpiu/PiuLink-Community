@@ -29,7 +29,7 @@ const PRESENCE_RENEW_INTERVAL: Duration = Duration::from_secs(60);
 const PUBLISH_BACKOFF_SECS: &[u64] = &[5, 15, 30, 60];
 const ERROR_LOG_THROTTLE: Duration = Duration::from_secs(60);
 const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
-const UNREADY_SLOT_TIMEOUT: Duration = Duration::from_secs(45);
+const UNREADY_SLOT_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1042,7 +1042,7 @@ fn run_server_worker(
         }
 
         if at_capacity {
-            sleep_interruptible_dual(Duration::from_secs(10), &global_stop, &worker_stop);
+            sleep_interruptible_dual(Duration::from_secs(2), &global_stop, &worker_stop);
         } else if !waited {
             sleep_interruptible_dual(Duration::from_millis(2500), &global_stop, &worker_stop);
         }

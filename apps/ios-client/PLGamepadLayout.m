@@ -656,14 +656,35 @@ static const char PLGamepadBaseBoundsKey = 0;
     [self reapplyLayout];
 }
 
++ (CGPoint)effectiveCenterForLayer:(nullable CALayer *)layer fallback:(CGPoint)fallback {
+    if (!layer || !layer.superlayer || CGRectIsEmpty(layer.bounds)) {
+        return fallback;
+    }
+    return layer.position;
+}
+
++ (CGFloat)effectiveRadiusForLayer:(nullable CALayer *)layer fallback:(CGFloat)fallback {
+    if (!layer || !layer.superlayer || layer.frame.size.width <= 1.0) {
+        return MAX(1.0, fallback);
+    }
+    return MAX(1.0, layer.frame.size.width * 0.5);
+}
+
++ (void)placeStickLayer:(nullable CALayer *)stickLayer atCenter:(CGPoint)center innerSize:(CGFloat)innerSize {
+    if (!stickLayer) return;
+    if (CGRectIsEmpty(stickLayer.bounds) && innerSize > 0) {
+        stickLayer.bounds = CGRectMake(0, 0, innerSize, innerSize);
+    }
+    stickLayer.position = center;
+}
+
 - (void)setEditing:(BOOL)editing animated:(BOOL)animated {
     _editing = editing;
     self.userInteractionEnabled = editing;
     self.backgroundColor = editing ? [UIColor colorWithWhite:0 alpha:0.22] : UIColor.clearColor;
     if (editing) {
         _config = [PLGamepadLayoutConfig loadForLandscape:[self isLandscape]];
-        _scaleSlider.value = (float)_config.scale;
-        _opacitySlider.value = (float)_config.opacity;
+        [self syncControlsFromConfig];
         [self reapplyLayout];
     } else {
         [_config saveForLandscape:[self isLandscape]];
@@ -696,6 +717,13 @@ static const char PLGamepadBaseBoundsKey = 0;
         CGPoint cur = [pan locationInView:self];
         _config.offsetX = MAX(-0.25, MIN(0.25, _dragStartOffsetX + (cur.x - _dragStartPoint.x) / w));
         _config.offsetY = MAX(-0.35, MIN(0.25, _dragStartOffsetY + (cur.y - _dragStartPoint.y) / h));
+        if (_config.preset != PLGamepadLayoutPresetCustom) {
+            _config.preset = PLGamepadLayoutPresetCustom;
+            _presetControl.selectedSegmentIndex = UISegmentedControlNoSegment;
+            if (self.onPresetChanged) {
+                self.onPresetChanged(PLGamepadLayoutPresetCustom);
+            }
+        }
         [self reapplyLayout];
     } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
         [_config saveForLandscape:[self isLandscape]];
@@ -704,6 +732,13 @@ static const char PLGamepadBaseBoundsKey = 0;
 
 - (void)scaleChanged:(UISlider *)slider {
     _config.scale = slider.value;
+    if (_config.preset != PLGamepadLayoutPresetCustom) {
+        _config.preset = PLGamepadLayoutPresetCustom;
+        _presetControl.selectedSegmentIndex = UISegmentedControlNoSegment;
+        if (self.onPresetChanged) {
+            self.onPresetChanged(PLGamepadLayoutPresetCustom);
+        }
+    }
     [self reapplyLayout];
     [_config saveForLandscape:[self isLandscape]];
 }

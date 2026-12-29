@@ -7,6 +7,15 @@ pub(crate) struct NvidiaProfiles {
     global: Mutex<Option<crate::nvprefs::GlobalProfile>>,
 }
 
+fn is_missing_nvapi_dll(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            == Some(126)
+    })
+}
+
 impl NvidiaProfiles {
     pub(crate) fn start(high_power: bool, global_dxgi: bool) -> Self {
         let profiles = Self {
@@ -20,13 +29,17 @@ impl NvidiaProfiles {
 
     fn refresh(&self) {
         if let Err(error) = crate::nvprefs::configure_application(self.high_power) {
-            eprintln!("NVIDIA application profile: {error:#}");
+            if !is_missing_nvapi_dll(&error) {
+                eprintln!("NVIDIA application profile: {error:#}");
+            }
         }
         if let Err(error) = crate::nvprefs::GlobalProfile::refresh(
             &mut self.global.lock().unwrap(),
             self.global_dxgi,
         ) {
-            eprintln!("NVIDIA global profile: {error:#}");
+            if !is_missing_nvapi_dll(&error) {
+                eprintln!("NVIDIA global profile: {error:#}");
+            }
         }
     }
 

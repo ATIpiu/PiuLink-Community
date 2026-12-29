@@ -220,6 +220,25 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                         .spawn()
                         .map_err(|e| format!("打开 MttVDD 下载页失败：{e}"))?;
                 }
+                "openMicDriverPage" | "openSpeakerDriverPage" => {
+                    let _ = std::process::Command::new("cmd")
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .args(["/C", "start", "", "https://vb-audio.com/Cable/"])
+                        .spawn()
+                        .map_err(|e| format!("打开 VB-Cable 虚拟音频驱动下载页失败：{e}"))?;
+                }
+                "openVigemReleases" => {
+                    let _ = std::process::Command::new("cmd")
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .args([
+                            "/C",
+                            "start",
+                            "",
+                            "https://github.com/nefarius/ViGEmBus/releases",
+                        ])
+                        .spawn()
+                        .map_err(|e| format!("打开 ViGEmBus 驱动下载页失败：{e}"))?;
+                }
                 "openSoundSettings" => {
                     let _ = std::process::Command::new("cmd")
                         .creation_flags(CREATE_NO_WINDOW)
@@ -265,7 +284,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                         .spawn()
                         .map_err(|e| format!("打开收件目录失败：{e}"))?;
                 }
-                "recoverWindows" | "repairDesktop" | "installMic"
+                "recoverWindows" | "repairDesktop" | "installMic" | "installSpeaker"
                 | "enableSsh" | "disableSsh" | "disconnectStream" | "openWebAccess"
                 | "openSendFiles" | "openHostConsole" => {
                     return Err("请先启动 PiuLink Host 后再执行此操作。".to_string());
@@ -438,6 +457,10 @@ fn build_state() -> State {
         mic_ready: vdev.mic_ready,
         mic_has_package: vdev.mic_has_package,
         mic_status: vdev.mic_status,
+        speaker_ready: vdev.speaker_ready,
+        speaker_has_package: vdev.speaker_has_package,
+        speaker_status: vdev.speaker_status,
+        vigembus_installed: Some(vdev.vigembus_installed),
         file_inbox: host_prefs.file_inbox.clone(),
         languages: Some(Languages {
             selected: selected_lang,

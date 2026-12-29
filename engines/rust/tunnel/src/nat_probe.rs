@@ -1,8 +1,8 @@
 use crate::{
     net_iface::{V4IfaceAddr, V6IfaceAddr},
     stun::{
-        probe_binding, probe_stun_batch_ordered, resolve_fallback_stun_v6, resolve_ipv4_addr,
-        resolve_ipv6_addr, resolve_secondary_stun_v4_many, StunBatchEntry, DEFAULT_STUN_DELAYS_MS,
+        probe_binding, probe_stun_batch_ordered, resolve_ipv4_addr, resolve_secondary_stun_v4_many,
+        resolve_stun_v6_many, StunBatchEntry, DEFAULT_STUN_DELAYS_MS,
         STUN_ALT_PORT, STUN_PRIMARY_PORT,
     },
     transport::{UdpSocketFactory, UdpSocketLike},
@@ -107,6 +107,8 @@ pub struct ProbeResult {
     pub lan_v4: Vec<SocketAddr>,
     pub extra_v4_socks: Vec<(Arc<dyn UdpSocketLike>, SocketAddr)>,
     pub primary_stun_v4: Option<SocketAddr>,
+    pub secondary_stun_v4: Option<SocketAddr>,
+    pub v4_observed_ordered: Vec<SocketAddr>,
     pub v4_samples: usize,
     pub v4_s2_mapped: Option<SocketAddr>,
     pub v4_egress_stun_ips: HashMap<IpAddr, HashSet<IpAddr>>,
@@ -134,8 +136,11 @@ impl ProbeResult {
                 .or_default()
                 .insert(sip);
         }
-        let mut observed = self.v4_srflx.clone();
-        observed.push(mapped);
+        if self.v4_observed_ordered.is_empty() && !self.v4_srflx.is_empty() {
+            self.v4_observed_ordered = self.v4_srflx.clone();
+        }
+        self.v4_observed_ordered.push(mapped);
+        let observed = self.v4_observed_ordered.clone();
         if !self.v4_srflx.contains(&mapped) {
             self.v4_srflx.push(mapped);
         }
@@ -251,14 +256,8 @@ impl ProbeResult {
     }
 }
 
-async fn resolve_stun_v6_target(host: &str, extra_stun: &[String]) -> Option<SocketAddr> {
-    if host.parse::<std::net::Ipv4Addr>().is_ok() {
-        return resolve_fallback_stun_v6(extra_stun).await;
-    }
-    if let Some(addr) = resolve_ipv6_addr(host, STUN_PRIMARY_PORT).await {
-        return Some(addr);
-    }
-    resolve_fallback_stun_v6(extra_stun).await
+async fn resolve_stun_v6_targets(host: &str, extra_stun: &[String]) -> Vec<SocketAddr> {
+    resolve_stun_v6_many(Some(host), extra_stun, 3).await
 }
 
 /// Default total wall-clock budget for `probe_nat_profile` so stalled DNS/STUN/UPnP
@@ -303,8 +302,8 @@ pub async fn probe_nat_profile_with_deadline(
         .saturating_duration_since(tokio::time::Instant::now())
         .min(DEFAULT_DNS_RESOLVE_TIMEOUT);
     let has_stun_override = stun_override.is_some();
-    let (resolved_v4_p1, stun_v6_target, resolved_v4_secs) = if dns_budget.is_zero() {
-        (None, stun_v6_override, Vec::new())
+    let (resolved_v4_p1, stun_v6_targets, resolved_v4_secs) = if dns_budget.is_zero() {
+        (None, stun_v6_override.into_iter().collect::<Vec<_>>(), Vec::new())
     } else {
         // Timeout each DNS lookup independently so a stalled secondary or IPv6 STUN lookup
         // never discards an already-resolved primary STUN endpoint (e.g. IP literal 47.93.41.226).
@@ -321,15 +320,15 @@ pub async fn probe_nat_profile_with_deadline(
         };
         let v6_fut = async {
             if let Some(ov) = stun_v6_override {
-                Some(ov)
+                vec![ov]
             } else if v6_ifaces.is_empty() {
-                None
+                Vec::new()
             } else if let Some(host) = stun_host {
-                tokio::time::timeout(dns_budget, resolve_stun_v6_target(host, extra_stun))
+                tokio::time::timeout(dns_budget, resolve_stun_v6_targets(host, extra_stun))
                     .await
-                    .unwrap_or(None)
+                    .unwrap_or_default()
             } else {
-                None
+                Vec::new()
             }
         };
         let sec_fut = async {
@@ -569,7 +568,8 @@ pub async fn probe_nat_profile_with_deadline(
             SocketAddr,
             Option<SocketAddr>,
         )> = None;
-        if let Some(stun6) = stun_v6_target {
+        if !stun_v6_targets.is_empty() {
+            let stun6_list = Arc::new(stun_v6_targets);
             let mut set = tokio::task::JoinSet::new();
             let mut spawned_v6 = 0usize;
             for v6_iface in &v6_ifaces {
@@ -578,8 +578,16 @@ pub async fn probe_nat_profile_with_deadline(
                         let idx = spawned_v6;
                         spawned_v6 += 1;
                         let iface_c = v6_iface.clone();
+                        let targets_c = stun6_list.clone();
                         set.spawn(async move {
-                            let mapped = probe_binding(sock.as_ref(), stun6, &[200, 350]).await;
+                            let mut mapped = None;
+                            for (t_i, &stun6) in targets_c.iter().enumerate() {
+                                let delays: &[u64] = if t_i == 0 { &[180, 300] } else { &[180, 260] };
+                                if let Some(hit) = probe_binding(sock.as_ref(), stun6, delays).await {
+                                    mapped = Some(hit);
+                                    break;
+                                }
+                            }
                             (idx, sock, iface_c, local, mapped)
                         });
                     }
@@ -734,6 +742,7 @@ pub async fn probe_nat_profile_with_deadline(
         v4_iface,
         v4_local,
         v4_srflx,
+        v4_observed_ordered,
         v4_kind,
         v4_delta,
         v4_port_hint,
@@ -814,6 +823,7 @@ pub async fn probe_nat_profile_with_deadline(
                 }
             }
         }
+        let observed_ordered = observed.clone();
         for addr in observed {
             if seen.insert(addr) {
                 unique_srflx.push(addr);
@@ -831,6 +841,7 @@ pub async fn probe_nat_profile_with_deadline(
             Some(iface),
             Some(local),
             unique_srflx,
+            observed_ordered,
             kind,
             delta,
             hint,
@@ -843,6 +854,7 @@ pub async fn probe_nat_profile_with_deadline(
             None,
             None,
             None,
+            Vec::new(),
             Vec::new(),
             NatKind::Unknown,
             0,
@@ -860,6 +872,14 @@ pub async fn probe_nat_profile_with_deadline(
 
     let v6_reachable = v6_srflx.is_some();
     let upnp_mapped = v4_upnp.is_some();
+
+    let primary_stun_v4 = first_replied_stun.or_else(|| stun_targets.first().copied());
+    let secondary_stun_v4 = primary_stun_v4.and_then(|p| {
+        stun_targets
+            .iter()
+            .copied()
+            .find(|t| t.ip() != p.ip())
+    });
 
     ProbeResult {
         profile: NatProfile {
@@ -884,7 +904,9 @@ pub async fn probe_nat_profile_with_deadline(
         v6_srflx,
         lan_v4,
         extra_v4_socks,
-        primary_stun_v4: first_replied_stun.or_else(|| stun_targets.first().copied()),
+        primary_stun_v4,
+        secondary_stun_v4,
+        v4_observed_ordered,
         v4_samples,
         v4_s2_mapped,
         v4_egress_stun_ips,
@@ -892,23 +914,37 @@ pub async fn probe_nat_profile_with_deadline(
 }
 
 fn wrap_aware_max_port(samples: &[SocketAddr]) -> Option<SocketAddr> {
-    samples.iter().copied().reduce(|best, cand| {
-        if signed_port_diff(best.port(), cand.port()) > 0 {
-            cand
-        } else {
-            best
+    let first = *samples.first()?;
+    let mut best = first;
+    let mut best_off: i64 = 0;
+    let mut cur_off: i64 = 0;
+    let mut prev_port = first.port();
+    for &cand in samples.iter().skip(1) {
+        cur_off += signed_port_diff(prev_port, cand.port()) as i64;
+        prev_port = cand.port();
+        if cur_off > best_off {
+            best_off = cur_off;
+            best = cand;
         }
-    })
+    }
+    Some(best)
 }
 
 fn wrap_aware_min_port(samples: &[SocketAddr]) -> Option<SocketAddr> {
-    samples.iter().copied().reduce(|best, cand| {
-        if signed_port_diff(best.port(), cand.port()) < 0 {
-            cand
-        } else {
-            best
+    let first = *samples.first()?;
+    let mut best = first;
+    let mut best_off: i64 = 0;
+    let mut cur_off: i64 = 0;
+    let mut prev_port = first.port();
+    for &cand in samples.iter().skip(1) {
+        cur_off += signed_port_diff(prev_port, cand.port()) as i64;
+        prev_port = cand.port();
+        if cur_off < best_off {
+            best_off = cur_off;
+            best = cand;
         }
-    })
+    }
+    Some(best)
 }
 
 fn compute_v4_anchor(
@@ -978,23 +1014,26 @@ pub fn compute_secondary_pools(
     }
     let clusters = extract_sequential_clusters(&all_samples);
     let mut out: Vec<SecondaryPoolAnchor> = Vec::new();
-    let mut covered_ports: Vec<u16> = Vec::new();
+    let mut covered: Vec<(IpAddr, u16, i16)> = Vec::new();
+    let primary_delta = clusters.first().map(|c| c.delta).unwrap_or(0);
     if let Some(pa) = primary_anchor {
-        covered_ports.push(pa.port());
+        covered.push((pa.ip(), pa.port(), primary_delta));
     }
     if let Some(primary) = clusters.first() {
         for m in &primary.members {
-            covered_ports.push(m.port());
+            covered.push((m.ip(), m.port(), primary.delta));
         }
     }
     for sec in clusters.into_iter().skip(1) {
-        if covered_ports
-            .iter()
-            .all(|&p| signed_port_diff(p, sec.anchor.port()).abs() > 128)
-        {
-            covered_ports.push(sec.anchor.port());
+        let overlaps_same_dir = covered.iter().any(|&(ip, p, d)| {
+            ip == sec.anchor.ip()
+                && signed_port_diff(p, sec.anchor.port()).abs() <= 128
+                && (d == 0 || sec.delta == 0 || d.signum() == sec.delta.signum())
+        });
+        if !overlaps_same_dir {
+            covered.push((sec.anchor.ip(), sec.anchor.port(), sec.delta));
             for m in &sec.members {
-                covered_ports.push(m.port());
+                covered.push((m.ip(), m.port(), sec.delta));
             }
             out.push(SecondaryPoolAnchor {
                 anchor: sec.anchor,
@@ -1008,11 +1047,11 @@ pub fn compute_secondary_pools(
     // Include far-away singleton samples (e.g. a 3+1 dual-pool split where the secondary pool
     // only received 1 STUN sample) with delta = 0 so peers still probe its neighborhood.
     for sample in all_samples {
-        if covered_ports
+        if covered
             .iter()
-            .all(|&p| signed_port_diff(p, sample.port()).abs() > 128)
+            .all(|&(ip, p, _)| ip != sample.ip() || signed_port_diff(p, sample.port()).abs() > 128)
         {
-            covered_ports.push(sample.port());
+            covered.push((sample.ip(), sample.port(), 0));
             out.push(SecondaryPoolAnchor {
                 anchor: sample,
                 delta: 0,
@@ -1271,19 +1310,37 @@ fn extract_sequential_clusters(samples: &[SocketAddr]) -> Vec<SequentialCluster>
         return Vec::new();
     }
     // Each cluster stores (chronological samples, last sample index in `samples`).
+    // Enforce same-IP and directional monotonicity once a cluster has >= 2 distinct-port
+    // samples so nearby opposite-sign pools (e.g. -2 and +3 within 128 ports) never merge.
     let mut clusters: Vec<(Vec<SocketAddr>, usize)> = Vec::new();
     for (idx, &addr) in samples.iter().enumerate() {
-        let mut matched: Option<usize> = None;
+        let mut matched: Option<(usize, i32)> = None;
         for (c_idx, (members, _)) in clusters.iter().enumerate() {
-            if members
-                .iter()
-                .any(|m| signed_port_diff(m.port(), addr.port()).abs() <= 128)
-            {
-                matched = Some(c_idx);
-                break;
+            let last = match members.last() {
+                Some(&m) if m.ip() == addr.ip() => m,
+                _ => continue,
+            };
+            let diff_from_last = signed_port_diff(last.port(), addr.port());
+            if diff_from_last.abs() > 128 {
+                continue;
+            }
+            // Check established cluster direction if >= 2 samples with non-zero diff exist
+            let established_sign = members
+                .windows(2)
+                .map(|w| signed_port_diff(w[0].port(), w[1].port()))
+                .find(|&d| d != 0)
+                .map(|d| d.signum());
+            if let Some(sign) = established_sign {
+                if diff_from_last != 0 && diff_from_last.signum() != sign {
+                    continue;
+                }
+            }
+            let dist = diff_from_last.abs();
+            if matched.map_or(true, |(_, best_d)| dist < best_d) {
+                matched = Some((c_idx, dist));
             }
         }
-        if let Some(c_idx) = matched {
+        if let Some((c_idx, _)) = matched {
             clusters[c_idx].0.push(addr);
             clusters[c_idx].1 = idx;
         } else {
@@ -1366,7 +1423,7 @@ fn robust_neg_delta(samples: &[Option<i32>]) -> i16 {
 
 /// Computes the signed port delta from `a` to `b`, accounting for ephemeral port
 /// wrap-around across 65535 <-> standard pool bases (49152, 32768, 1024).
-fn signed_port_diff(a: u16, b: u16) -> i32 {
+pub(crate) fn signed_port_diff(a: u16, b: u16) -> i32 {
     let raw = b as i32 - a as i32;
     if raw.abs() <= 128 {
         return raw;
@@ -1413,6 +1470,23 @@ pub async fn refresh_anchor_port(
     stun_server: SocketAddr,
 ) -> Option<SocketAddr> {
     probe_binding(sock, stun_server, &[220, 350]).await
+}
+
+/// Refreshes the NAT anchor port via `primary`, falling back to `backup` (a distinct-IP
+/// STUN server) if `primary` times out so a single-server transient drop never trips the
+/// conntrack blackhole circuit breaker.
+pub async fn refresh_anchor_port_with_backup(
+    sock: &dyn UdpSocketLike,
+    primary: SocketAddr,
+    backup: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    if let Some(mapped) = probe_binding(sock, primary, &[220, 300]).await {
+        return Some(mapped);
+    }
+    if let Some(alt) = backup.filter(|b| b.ip() != primary.ip()) {
+        return probe_binding(sock, alt, &[250]).await;
+    }
+    None
 }
 
 static BEST_V4_PORTS: OnceLock<Mutex<HashMap<Ipv4Addr, u16>>> = OnceLock::new();
@@ -1811,6 +1885,8 @@ mod tests {
             lan_v4: vec![local],
             extra_v4_socks: Vec::new(),
             primary_stun_v4: None,
+            secondary_stun_v4: None,
+            v4_observed_ordered: Vec::new(),
             v4_samples: 1,
             v4_s2_mapped: None,
             v4_egress_stun_ips: HashMap::new(),
@@ -1843,6 +1919,8 @@ mod tests {
             lan_v4: vec![local],
             extra_v4_socks: Vec::new(),
             primary_stun_v4: None,
+            secondary_stun_v4: None,
+            v4_observed_ordered: Vec::new(),
             v4_samples: 1,
             v4_s2_mapped: None,
             v4_egress_stun_ips: HashMap::new(),
@@ -1904,6 +1982,8 @@ mod tests {
             lan_v4: vec![local],
             extra_v4_socks: Vec::new(),
             primary_stun_v4: Some(SocketAddr::new(stun_a, 3478)),
+            secondary_stun_v4: None,
+            v4_observed_ordered: Vec::new(),
             v4_samples: 2,
             v4_s2_mapped: None,
             v4_egress_stun_ips: egress_stun_ips,
@@ -1990,6 +2070,8 @@ mod tests {
             lan_v4: vec![local],
             extra_v4_socks: Vec::new(),
             primary_stun_v4: Some(stun_a),
+            secondary_stun_v4: None,
+            v4_observed_ordered: Vec::new(),
             v4_samples: 2,
             v4_s2_mapped: Some(SocketAddr::new(ip2, 42004)),
             v4_egress_stun_ips: HashMap::from([(ip2, HashSet::from([stun_a.ip()]))]),
@@ -2193,6 +2275,8 @@ mod tests {
             lan_v4: vec![local],
             extra_v4_socks: Vec::new(),
             primary_stun_v4: Some(SocketAddr::new(stun_a, 3478)),
+            secondary_stun_v4: None,
+            v4_observed_ordered: Vec::new(),
             v4_samples: 1,
             v4_s2_mapped: None,
             v4_egress_stun_ips: HashMap::from([(ip1, HashSet::from([stun_a]))]),
@@ -2289,5 +2373,133 @@ mod tests {
         assert_eq!(entries[0].mapped.port(), 40000);
         assert_eq!(entries[1].mapped.port(), 40001);
         assert!(entries[0].send_seq < entries[1].send_seq);
+    }
+
+    #[tokio::test]
+    async fn ipv6_stun_falls_back_to_second_target_when_first_times_out() {
+        use crate::stun::STUN_MAGIC_COOKIE;
+        use crate::transport::{OsSocketFactory, UdpSocketFactory};
+        use std::net::Ipv6Addr;
+
+        let Ok(dead_srv) = tokio::net::UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
+        let dead_addr = dead_srv.local_addr().unwrap();
+        let live_srv = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+        let live_addr = live_srv.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            if let Ok((n, peer)) = live_srv.recv_from(&mut buf).await {
+                if n >= 20 && buf[0..2] == [0x00, 0x01] && buf[4..8] == STUN_MAGIC_COOKIE {
+                    let mut txid = [0u8; 12];
+                    txid.copy_from_slice(&buf[8..20]);
+                    let SocketAddr::V6(peer6) = peer else { return };
+                    let mut resp = Vec::with_capacity(44);
+                    resp.extend_from_slice(&0x0101u16.to_be_bytes());
+                    resp.extend_from_slice(&24u16.to_be_bytes());
+                    resp.extend_from_slice(&STUN_MAGIC_COOKIE);
+                    resp.extend_from_slice(&txid);
+                    resp.extend_from_slice(&0x0020u16.to_be_bytes());
+                    resp.extend_from_slice(&20u16.to_be_bytes());
+                    resp.push(0);
+                    resp.push(0x02);
+                    let xport = peer6.port() ^ 0x2112;
+                    resp.extend_from_slice(&xport.to_be_bytes());
+                    let mut mask = [0u8; 16];
+                    mask[0..4].copy_from_slice(&STUN_MAGIC_COOKIE);
+                    mask[4..16].copy_from_slice(&txid);
+                    let octs = Ipv6Addr::new(0x2409, 0x8a00, 0x1234, 1, 0, 0, 0, 0x88).octets();
+                    for i in 0..16 {
+                        resp.push(octs[i] ^ mask[i]);
+                    }
+                    let _ = live_srv.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        let client_sock = OsSocketFactory::new(None).bind_v6(Ipv6Addr::LOCALHOST, 0, 0).unwrap();
+        let targets = [dead_addr, live_addr];
+        let mut mapped = None;
+        for (i, &stun6) in targets.iter().enumerate() {
+            let delays: &[u64] = if i == 0 { &[80, 120] } else { &[80, 120] };
+            if let Some(hit) = probe_binding(client_sock.as_ref(), stun6, delays).await {
+                mapped = Some(hit);
+                break;
+            }
+        }
+        let _ = srv_task.await;
+        drop(dead_srv);
+        assert!(mapped.is_some(), "backup IPv6 STUN server must recover after primary timeout");
+    }
+
+    #[test]
+    fn extract_sequential_clusters_separates_nearby_opposite_sign_pools() {
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 30));
+        // Pool A decrementing (-2): 40050 -> 40048 -> 40046
+        // Pool B incrementing (+3): 40100 -> 40103 -> 40106 (only 50 ports away, <= 128!)
+        let samples = vec![
+            SocketAddr::new(ip, 40050),
+            SocketAddr::new(ip, 40100),
+            SocketAddr::new(ip, 40048),
+            SocketAddr::new(ip, 40103),
+            SocketAddr::new(ip, 40046),
+            SocketAddr::new(ip, 40106),
+        ];
+        let clusters = extract_sequential_clusters(&samples);
+        assert_eq!(clusters.len(), 2, "opposite-sign nearby pools must stay separate");
+        let deltas: Vec<i16> = clusters.iter().map(|c| c.delta).collect();
+        assert!(deltas.contains(&-2));
+        assert!(deltas.contains(&3));
+    }
+
+    #[test]
+    fn reclassify_uses_ordered_observations_not_reordered_srflx() {
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 31));
+        let ordered = vec![
+            SocketAddr::new(ip, 41000),
+            SocketAddr::new(ip, 41002),
+            SocketAddr::new(ip, 41004),
+        ];
+        // Deliberately reordered v4_srflx (anchor 41004 first!) like production probe_nat_profile does
+        let reordered = vec![
+            SocketAddr::new(ip, 41004),
+            SocketAddr::new(ip, 41000),
+            SocketAddr::new(ip, 41002),
+        ];
+        let mut probe = ProbeResult {
+            profile: NatProfile {
+                v4_kind: NatKind::SymEasyInc,
+                v4_delta: 2,
+                v4_port_hint: PortPoolHint::High32k,
+                v6_reachable: false,
+                upnp_mapped: false,
+                v4_anchor: Some(SocketAddr::new(ip, 41004)),
+                v4_egress: Vec::new(),
+                v4_secondary_pools: Vec::new(),
+            },
+            v4_sock: None,
+            v4_iface: None,
+            v4_local: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 50000)),
+            v4_srflx: reordered,
+            v4_upnp: None,
+            pending_upnp: None,
+            v6_sock: None,
+            v6_iface: None,
+            v6_local: None,
+            v6_srflx: None,
+            lan_v4: Vec::new(),
+            extra_v4_socks: Vec::new(),
+            primary_stun_v4: None,
+            secondary_stun_v4: None,
+            v4_observed_ordered: ordered,
+            v4_samples: 3,
+            v4_s2_mapped: None,
+            v4_egress_stun_ips: HashMap::new(),
+        };
+        probe.reclassify_with_extra_sample(SocketAddr::new(ip, 41006), true);
+        assert_eq!(probe.profile.v4_kind, NatKind::SymEasyInc);
+        assert_eq!(probe.profile.v4_delta, 2);
+        assert_eq!(probe.profile.v4_anchor, Some(SocketAddr::new(ip, 41006)));
     }
 }

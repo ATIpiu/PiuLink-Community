@@ -321,16 +321,7 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
 }
 
 pub(super) fn usable(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, _, _] = ip.octets();
-            (1..224).contains(&a)
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !(a == 198 && matches!(b, 18 | 19))
-        }
-        IpAddr::V6(ip) => is_global_ipv6(ip) || ip.is_unique_local(),
-    }
+    crate::net_iface::usable(ip)
 }
 
 pub(super) fn first_physical_ipv4() -> Option<Ipv4Addr> {

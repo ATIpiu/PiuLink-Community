@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 const MAX_CONCURRENT_PUNCHES: usize = 4;
 const PRESENCE_RENEW_INTERVAL: Duration = Duration::from_secs(60);
 const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
-const UNREADY_SLOT_TIMEOUT: Duration = Duration::from_secs(45);
+const UNREADY_SLOT_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1480,7 +1480,7 @@ fn run_server_worker(
         }
 
         if at_capacity {
-            sleep_interruptible_pair(Duration::from_secs(10), &global_stop, &worker_stop);
+            sleep_interruptible_pair(Duration::from_secs(2), &global_stop, &worker_stop);
         } else if !waited {
             sleep_interruptible_pair(Duration::from_millis(2500), &global_stop, &worker_stop);
         }

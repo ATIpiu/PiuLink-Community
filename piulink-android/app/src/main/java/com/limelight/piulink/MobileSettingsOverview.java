@@ -64,8 +64,9 @@ public final class MobileSettingsOverview extends LinearLayout {
         FilterTab(int labelRes) { this.labelRes = labelRes; }
     }
 
-    private static final int BITRATE_MIN_MBPS = 5;
-    private static final int BITRATE_MAX_MBPS = 150;
+    private static final int BITRATE_MIN_KBPS = 500;
+    private static final int BITRATE_MAX_KBPS = 150000;
+    private static final int BITRATE_STEP_KBPS = 500;
     private static final String[] QUICK_RES_VALUES = {"smart", "1920x1080", "2560x1440", "3840x2160"};
     private static final String[] QUICK_RES_LABELS = {"Smart", "1080p", "2K", "4K"};
     private static final String[] AUDIO_CHANNEL_VALUES = {"2", "51", "71"};
@@ -362,13 +363,13 @@ public final class MobileSettingsOverview extends LinearLayout {
             studioCard.addView(presetRow, presetLp);
         }
 
-        // Glacier Bitrate Slider row (5..150 Mbps + live value label)
+        // Glacier Bitrate Slider row (0.5..150 Mbps, 0.5 Mbps step matching detail page)
         LinearLayout sliderRow = new LinearLayout(activity);
         sliderRow.setOrientation(HORIZONTAL);
         sliderRow.setGravity(Gravity.CENTER_VERTICAL);
         sliderRow.setPaddingRelative(dp(16), dp(2), dp(16), dp(8));
         bitrateSlider = new SeekBar(activity);
-        bitrateSlider.setMax(BITRATE_MAX_MBPS - BITRATE_MIN_MBPS);
+        bitrateSlider.setMax((BITRATE_MAX_KBPS - BITRATE_MIN_KBPS) / BITRATE_STEP_KBPS);
         int accentTint = ContextCompat.getColor(activity, R.color.piulink_blue);
         int trackTint = ContextCompat.getColor(activity, R.color.airbuddy_mode_track);
         bitrateSlider.setProgressTintList(ColorStateList.valueOf(accentTint));
@@ -388,12 +389,12 @@ public final class MobileSettingsOverview extends LinearLayout {
         bitrateSlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                int mbps = BITRATE_MIN_MBPS + progress;
-                bitrateSliderValue.setText(mbps + " Mbps");
+                int kbps = BITRATE_MIN_KBPS + progress * BITRATE_STEP_KBPS;
+                bitrateSliderValue.setText(formatBitrateMbps(kbps));
                 if (fromUser && !updatingSlider) {
                     PreferenceManager.getDefaultSharedPreferences(activity).edit()
                             .putBoolean("checkbox_auto_bitrate", false)
-                            .putInt("seekbar_bitrate_kbps", mbps * 1000)
+                            .putInt("seekbar_bitrate_kbps", kbps)
                             .apply();
                 }
             }
@@ -672,10 +673,11 @@ public final class MobileSettingsOverview extends LinearLayout {
         int selectedMode = Arrays.asList(modeValues).indexOf(prefs.autoBitrateMode);
         modes.select(selectedMode >= 0 ? selectedMode : Arrays.asList(modeValues).indexOf("balanced"), animate);
 
-        int currentMbps = Math.max(BITRATE_MIN_MBPS, Math.min(BITRATE_MAX_MBPS, Math.round(prefs.bitrate / 1000f)));
+        int clampedKbps = Math.max(BITRATE_MIN_KBPS, Math.min(BITRATE_MAX_KBPS, prefs.bitrate));
+        int sliderProgress = Math.round((clampedKbps - BITRATE_MIN_KBPS) / (float) BITRATE_STEP_KBPS);
         updatingSlider = true;
-        bitrateSlider.setProgress(currentMbps - BITRATE_MIN_MBPS);
-        bitrateSliderValue.setText(currentMbps + " Mbps");
+        bitrateSlider.setProgress(sliderProgress);
+        bitrateSliderValue.setText(formatBitrateMbps(clampedKbps));
         updatingSlider = false;
 
         String currentRes = prefs.width + "x" + prefs.height;
@@ -1077,6 +1079,13 @@ public final class MobileSettingsOverview extends LinearLayout {
         return value;
     }
 
+    private static String formatBitrateMbps(int kbps) {
+        if (kbps % 1000 == 0) {
+            return (kbps / 1000) + " Mbps";
+        }
+        return String.format(java.util.Locale.US, "%.1f Mbps", kbps / 1000.0);
+    }
+
     private static boolean streamLayoutSwitchState(SharedPreferences store, String prefKey, boolean defaultVal) {
         if (StreamLayout.BAR.equals(prefKey)) {
             return StreamLayout.barEnabled(store);
@@ -1145,6 +1154,8 @@ public final class MobileSettingsOverview extends LinearLayout {
                 MonitorSelection.setGlobalDefaultVirtualScreen(activity, next);
             } else if (HudPreferences.KEY_ENABLE_PERF_OVERLAY.equals(prefKey)) {
                 HudPreferences.setEnabled(store, next);
+            } else if (StreamLayout.BAR.equals(prefKey)) {
+                StreamLayout.syncBarEnabled(store, next);
             } else {
                 store.edit().putBoolean(prefKey, next).apply();
             }

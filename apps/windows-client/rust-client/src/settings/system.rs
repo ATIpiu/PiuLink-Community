@@ -184,12 +184,17 @@ impl MatteTheme {
         }
     }
 
-    pub(crate) fn from_attr(raw: &str) -> Self {
+    pub(crate) fn parse_attr(raw: &str) -> Option<Self> {
         match raw.trim() {
-            "dark" | "Dark" | "night" | "Night" => Self::Dark,
-            "system" | "System" => Self::System,
-            _ => Self::Light,
+            "dark" | "Dark" | "night" | "Night" => Some(Self::Dark),
+            "light" | "Light" | "day" | "Day" => Some(Self::Light),
+            "system" | "System" => Some(Self::System),
+            _ => None,
         }
+    }
+
+    pub(crate) fn from_attr(raw: &str) -> Self {
+        Self::parse_attr(raw).unwrap_or(Self::Dark)
     }
 
     pub(crate) fn is_dark(self) -> bool {
@@ -207,11 +212,21 @@ pub(crate) fn system_prefers_dark() -> bool {
         == Some(0)
 }
 
-pub(crate) fn load_matte_theme() -> MatteTheme {
-    Key::open(HKEY_CURRENT_USER, APPEARANCE, 0)
-        .and_then(|key| key.string("MatteTheme"))
-        .map(|val| MatteTheme::from_attr(&val))
+pub(crate) fn resolve_matte_theme(
+    matte_raw: Option<&str>,
+    legacy_raw: Option<&str>,
+) -> MatteTheme {
+    matte_raw
+        .and_then(MatteTheme::parse_attr)
+        .or_else(|| legacy_raw.and_then(MatteTheme::parse_attr))
         .unwrap_or(MatteTheme::Dark)
+}
+
+pub(crate) fn load_matte_theme() -> MatteTheme {
+    let key = Key::open(HKEY_CURRENT_USER, APPEARANCE, 0);
+    let matte = key.as_ref().and_then(|key| key.string("MatteTheme"));
+    let legacy = key.as_ref().and_then(|key| key.string("Theme"));
+    resolve_matte_theme(matte.as_deref(), legacy.as_deref())
 }
 
 pub(crate) fn save_matte_theme(theme: MatteTheme) -> Result<(), String> {
@@ -240,7 +255,7 @@ pub(crate) fn save_matte_theme(theme: MatteTheme) -> Result<(), String> {
         MatteTheme::Light => "Day",
         MatteTheme::System => "System",
     };
-    let _ = key.set("Theme", legacy);
+    key.set("Theme", legacy)?;
     Ok(())
 }
 
@@ -260,18 +275,13 @@ impl Appearance {
     pub(crate) fn load() -> Self {
         let key = Key::open(HKEY_CURRENT_USER, APPEARANCE, 0);
         let value = |field| key.as_ref().and_then(|key| key.string(field));
-        let theme = if let Some(matte) = value("MatteTheme") {
-            match MatteTheme::from_attr(&matte) {
-                MatteTheme::Dark => Theme::Night,
-                MatteTheme::Light => Theme::Day,
-                MatteTheme::System => Theme::System,
-            }
-        } else {
-            match value("Theme").as_deref() {
-                Some("System") => Theme::System,
-                Some("Day") => Theme::Day,
-                _ => Theme::Night,
-            }
+        let theme = match resolve_matte_theme(
+            value("MatteTheme").as_deref(),
+            value("Theme").as_deref(),
+        ) {
+            MatteTheme::Dark => Theme::Night,
+            MatteTheme::Light => Theme::Day,
+            MatteTheme::System => Theme::System,
         };
         let layout = if value("Layout").as_deref() == Some("B") {
             Layout::Presets
@@ -312,6 +322,14 @@ impl Appearance {
             return Err(format!("无法打开本机外观设置（{result}）。"));
         }
         let key = Key(key);
+        key.set(
+            "MatteTheme",
+            match self.theme {
+                Theme::System => "system",
+                Theme::Day => "light",
+                Theme::Night => "dark",
+            },
+        )?;
         key.set(
             "Theme",
             match self.theme {

@@ -317,6 +317,8 @@ struct SettingsPageV2 {
   // 备份
   @State autoBackupEnabled: boolean = false;
   @State autoBackupLoadFailed: boolean = false;
+  @State autoBackupBusy: boolean = false;
+  private autoBackupOpSeq: number = 0;
   
   // UI 设置
   @StorageLink('smallIconMode') smallIconMode: boolean = false;
@@ -829,14 +831,27 @@ struct SettingsPageV2 {
   }
 
   private async refreshAutoBackupStatus(): Promise<boolean> {
+    const opSeq = ++this.autoBackupOpSeq;
+    this.autoBackupBusy = true;
     try {
-      this.autoBackupEnabled = await SettingsBackupService.isAutoBackupEnabled();
+      const enabled = await SettingsBackupService.isAutoBackupEnabled();
+      if (this.autoBackupOpSeq !== opSeq) {
+        return false;
+      }
+      this.autoBackupEnabled = enabled;
       this.autoBackupLoadFailed = false;
       return true;
     } catch (err) {
+      if (this.autoBackupOpSeq !== opSeq) {
+        return false;
+      }
       Logger.warn('SettingsPageV2', `读取自动备份状态失败: ${err}`);
       this.autoBackupLoadFailed = true;
       return false;
+    } finally {
+      if (this.autoBackupOpSeq === opSeq) {
+        this.autoBackupBusy = false;
+      }
     }
   }
 
@@ -2878,12 +2893,18 @@ struct SettingsPageV2 {
             items: [
               {
                 title: '自动备份',
-                subtitle: this.autoBackupLoadFailed
-                  ? '状态未知 / 读取失败（点击重试）'
-                  : (this.autoBackupEnabled ? '已开启，设置变更时自动保存' : '开启后每次修改设置自动备份到文件'),
+                subtitle: this.autoBackupBusy
+                  ? '正在同步自动备份状态...'
+                  : (this.autoBackupLoadFailed
+                    ? '状态未知 / 读取失败（点击重试）'
+                    : (this.autoBackupEnabled ? '已开启，设置变更时自动保存' : '开启后每次修改设置自动备份到文件')),
                 type: this.autoBackupLoadFailed ? 'action' : 'toggle',
                 value: this.autoBackupEnabled,
+                disabled: this.autoBackupBusy,
                 action: async () => {
+                  if (this.autoBackupBusy) {
+                    return;
+                  }
                   if (this.autoBackupLoadFailed) {
                     const loaded = await this.refreshAutoBackupStatus();
                     if (!loaded) {
@@ -2891,12 +2912,30 @@ struct SettingsPageV2 {
                     }
                     return;
                   }
-                  if (!this.autoBackupEnabled) {
-                    const ok = await SettingsBackupService.enableAutoBackup();
-                    this.autoBackupEnabled = ok;
-                  } else {
-                    await SettingsBackupService.disableAutoBackup();
-                    this.autoBackupEnabled = false;
+                  const opSeq = ++this.autoBackupOpSeq;
+                  const targetEnable = !this.autoBackupEnabled;
+                  this.autoBackupBusy = true;
+                  try {
+                    if (targetEnable) {
+                      const ok = await SettingsBackupService.enableAutoBackup();
+                      if (this.autoBackupOpSeq === opSeq) {
+                        this.autoBackupEnabled = ok;
+                      }
+                    } else {
+                      await SettingsBackupService.disableAutoBackup();
+                      if (this.autoBackupOpSeq === opSeq) {
+                        this.autoBackupEnabled = false;
+                      }
+                    }
+                  } catch (err) {
+                    if (this.autoBackupOpSeq === opSeq) {
+                      Logger.warn('SettingsPageV2', `切换自动备份状态失败: ${err}`);
+                      this.showToast('切换自动备份失败，请稍后重试');
+                    }
+                  } finally {
+                    if (this.autoBackupOpSeq === opSeq) {
+                      this.autoBackupBusy = false;
+                    }
                   }
                 }
               } as SettingItem,

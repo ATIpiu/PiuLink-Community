@@ -2801,10 +2801,7 @@ pub fn sync_companion_clipboard(
         parse_clipboard_snapshot(&val)
     };
 
-    let read_local = || -> Option<String> {
-        if privacy_filter && local_pasteboard_is_sensitive() {
-            return None;
-        }
+    let read_local_raw = || -> Option<String> {
         let out = Command::new("/usr/bin/pbpaste").output().ok()?;
         if !out.status.success() {
             return None;
@@ -2830,7 +2827,7 @@ pub fn sync_companion_clipboard(
         }
     };
 
-    let mut last_local = read_local();
+    let mut last_local = read_local_raw();
     let mut last_remote_seq = poll_clipboard(None).map(|snap| snap.sequence);
 
     while !cancel.load(Ordering::Acquire) {
@@ -2838,15 +2835,16 @@ pub fn sync_companion_clipboard(
         if cancel.load(Ordering::Acquire) {
             break;
         }
-        if privacy_filter && local_pasteboard_is_sensitive() {
-            if let Some(snap) = poll_clipboard(last_remote_seq) {
-                last_remote_seq = Some(snap.sequence);
-            }
-            continue;
-        }
-        let current_local = read_local();
+        let current_local = read_local_raw();
         if let Some(ref local_text) = current_local {
             if !local_text.is_empty() && last_local.as_ref() != Some(local_text) {
+                if privacy_filter && local_pasteboard_is_sensitive() {
+                    last_local = Some(local_text.clone());
+                    if let Some(snap) = poll_clipboard(last_remote_seq) {
+                        last_remote_seq = Some(snap.sequence);
+                    }
+                    continue;
+                }
                 let target_seq = last_remote_seq
                     .or_else(|| poll_clipboard(None).map(|snap| snap.sequence));
                 if let Some(remote_seq) = target_seq {

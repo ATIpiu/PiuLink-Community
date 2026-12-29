@@ -81,7 +81,21 @@ impl Host {
     }
 
     fn video_support(&self) -> Result<codec_support::CodecSupport> {
-        Ok(self.video_selection()?.map_or(codec_support::CodecSupport::AVC_ONLY, |selection| selection.support))
+        Ok(self.video_support_and_availability()?.0)
+    }
+
+    fn video_support_and_availability(
+        &self,
+    ) -> Result<(codec_support::CodecSupport, codec_support::EncoderAvailability)> {
+        let selection = self.video_selection()?;
+        let support = selection.map_or(codec_support::CodecSupport::AVC_ONLY, |sel| sel.support);
+        let availability = codec_support::CodecSupport::availability(selection.is_some(), support);
+        if availability == codec_support::EncoderAvailability::Unavailable {
+            eprintln!(
+                "Host discovery: no usable video encoder available (advertising AVC_ONLY flags for GameStream compatibility; stream launch will reject until an encoder is ready)"
+            );
+        }
+        Ok((support, availability))
     }
 
     fn server_info(
@@ -91,11 +105,15 @@ impl Host {
         local: HostAddress,
     ) -> Result<String> {
         let (current_app, _) = self.sessions.status();
-        let codecs = self.video_support()?;
+        let (codecs, encoder_availability) = self.video_support_and_availability()?;
         let mac = adapter_mac::server_info_mac(authenticated, local);
         let paired_tags = if authenticated {
-            format!("<PiuLinkLocked>{}</PiuLinkLocked><PiuLinkGamepadModes>{}</PiuLinkGamepadModes>",
-                u8::from(auto_unlock::can_auto_unlock()), self.catalog.input.client_gamepad_modes())
+            format!(
+                "<PiuLinkLocked>{}</PiuLinkLocked><PiuLinkGamepadModes>{}</PiuLinkGamepadModes><PiuLinkEncoderState>{}</PiuLinkEncoderState>",
+                u8::from(auto_unlock::can_auto_unlock()),
+                self.catalog.input.client_gamepad_modes(),
+                encoder_availability.as_str()
+            )
         } else {
             String::new()
         };

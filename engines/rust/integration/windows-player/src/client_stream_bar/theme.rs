@@ -224,15 +224,49 @@ pub(crate) fn load_custom_shortcuts() -> Vec<CustomShortcut> {
         .join("PiuLink")
         .join("Client")
         .join("custom_shortcuts.json");
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            eprintln!(
+                "PiuLink player: failed to read custom shortcuts ({}): {err}",
+                path.display()
+            );
+            return Vec::new();
+        }
     };
-    serde_json::from_str::<Vec<CustomShortcut>>(&text)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|sc| !sc.label.trim().is_empty() && sc.vk != 0)
-        .take(MAX_CUSTOM_SHORTCUTS)
-        .collect()
+    match serde_json::from_str::<Vec<serde_json::Value>>(&text) {
+        Ok(items) => {
+            let mut parsed = Vec::new();
+            let mut invalid_count = 0usize;
+            for item in items {
+                match serde_json::from_value::<CustomShortcut>(item) {
+                    Ok(sc) if !sc.label.trim().is_empty() && sc.vk != 0 => {
+                        parsed.push(sc);
+                        if parsed.len() >= MAX_CUSTOM_SHORTCUTS {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => invalid_count += 1,
+                }
+            }
+            if invalid_count > 0 {
+                eprintln!(
+                    "PiuLink player: skipped {invalid_count} invalid custom shortcut entries in {}",
+                    path.display()
+                );
+            }
+            parsed
+        }
+        Err(err) => {
+            eprintln!(
+                "PiuLink player: custom shortcuts file is corrupted ({}): {err}",
+                path.display()
+            );
+            Vec::new()
+        }
+    }
 }
 
 pub(crate) const DISPLAY_PENDING: i32 = 1;
@@ -242,6 +276,7 @@ pub(crate) const REFRESH_DISPLAY_MENU: i32 = -1;
 pub(super) const FIRST_DISPLAY_TOKEN: i32 = 1000;
 pub(super) const MAX_DISPLAY_ITEMS: usize = 128;
 pub(super) const MAX_DISPLAY_TITLE_BYTES: usize = 160;
+const MAX_UNSHOWN_TOAST_AGE_MS: u64 = 30_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -254,46 +289,116 @@ pub struct DrawerLayout {
     pub margin: i32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveToastSnapshot {
+    pub revision: u64,
+    pub message: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToastDisplayMark {
+    pub newly_shown: bool,
+    pub remaining_ms: u64,
+}
+
 #[derive(Clone, Debug)]
 struct ActiveToast {
+    revision: u64,
     message: String,
+    queued_at: Instant,
     first_shown_at: Option<Instant>,
     duration_ms: u64,
 }
 
 #[derive(Default)]
 struct ToastSlot {
+    next_revision: u64,
     active: Option<ActiveToast>,
 }
 
 impl ToastSlot {
-    fn push(&mut self, message: impl Into<String>, duration_ms: u64) {
+    fn push_at(&mut self, message: impl Into<String>, duration_ms: u64, now: Instant) -> Option<u64> {
         let msg = message.into();
         if msg.trim().is_empty() {
-            return;
+            return None;
         }
+        self.next_revision = self.next_revision.wrapping_add(1);
+        if self.next_revision == 0 {
+            self.next_revision = 1;
+        }
+        let revision = self.next_revision;
         self.active = Some(ActiveToast {
+            revision,
             message: msg,
+            queued_at: now,
             first_shown_at: None,
             duration_ms,
         });
+        Some(revision)
     }
 
-    /// Returns the active toast message, starting its expiry countdown on first visible
-    /// read so a toast queued before it can be painted still displays for its full duration.
-    fn current_at(&mut self, now: Instant) -> Option<String> {
-        let active = self.active.as_mut()?;
-        let shown_at = *active.first_shown_at.get_or_insert(now);
-        if now.saturating_duration_since(shown_at) <= Duration::from_millis(active.duration_ms) {
-            Some(active.message.clone())
-        } else {
+    fn push(&mut self, message: impl Into<String>, duration_ms: u64) -> Option<u64> {
+        self.push_at(message, duration_ms, Instant::now())
+    }
+
+    /// Peeks the active toast without starting its visible display countdown.
+    /// Expires toasts that have already exceeded their visible duration or sat
+    /// unshown past the maximum queue age.
+    fn peek_at(&mut self, now: Instant) -> Option<ActiveToastSnapshot> {
+        let active = self.active.as_ref()?;
+        if let Some(shown_at) = active.first_shown_at {
+            if now.saturating_duration_since(shown_at) > Duration::from_millis(active.duration_ms) {
+                self.active = None;
+                return None;
+            }
+        } else if now.saturating_duration_since(active.queued_at)
+            > Duration::from_millis(MAX_UNSHOWN_TOAST_AGE_MS)
+        {
             self.active = None;
-            None
+            return None;
         }
+        Some(ActiveToastSnapshot {
+            revision: active.revision,
+            message: active.message.clone(),
+            duration_ms: active.duration_ms,
+        })
+    }
+
+    /// Marks the active toast matching `revision` as visibly displayed on a real frame,
+    /// starting its expiry countdown on the first paint and returning the remaining duration.
+    fn mark_displayed_at(&mut self, revision: u64, now: Instant) -> Option<ToastDisplayMark> {
+        let active = self.active.as_mut()?;
+        if active.revision != revision {
+            return None;
+        }
+        let newly_shown = active.first_shown_at.is_none();
+        let shown_at = *active.first_shown_at.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(shown_at);
+        let duration = Duration::from_millis(active.duration_ms);
+        if elapsed > duration {
+            self.active = None;
+            return None;
+        }
+        let remaining_ms = duration.saturating_sub(elapsed).as_millis() as u64;
+        Some(ToastDisplayMark {
+            newly_shown,
+            remaining_ms,
+        })
+    }
+
+    /// Legacy combined read+mark helper for FFI callers (`pl_client_stream_toast_active`).
+    fn current_at(&mut self, now: Instant) -> Option<String> {
+        let snap = self.peek_at(now)?;
+        let _ = self.mark_displayed_at(snap.revision, now)?;
+        Some(snap.message)
     }
 }
 
-static ACTIVE_TOAST: Mutex<ToastSlot> = Mutex::new(ToastSlot { active: None });
+static ACTIVE_TOAST: Mutex<ToastSlot> = Mutex::new(ToastSlot {
+    next_revision: 0,
+    active: None,
+});
 
 /// Computes the Plan B left-side floating Mist-Teal IDE glass drawer geometry:
 /// - Operation logic: Left = menu/drawer, Right = shortcut rail.
@@ -359,6 +464,20 @@ pub fn push_hot_apply_toast(message: impl Into<String>) {
         .push(message, PLAN_B_TOAST_DURATION_MS);
 }
 
+pub fn peek_hot_apply_toast() -> Option<ActiveToastSnapshot> {
+    ACTIVE_TOAST
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .peek_at(Instant::now())
+}
+
+pub fn mark_hot_apply_toast_displayed(revision: u64) -> Option<ToastDisplayMark> {
+    ACTIVE_TOAST
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .mark_displayed_at(revision, Instant::now())
+}
+
 pub fn current_hot_apply_toast() -> Option<String> {
     ACTIVE_TOAST
         .lock()
@@ -417,25 +536,61 @@ mod toast_tests {
     fn toast_countdown_starts_on_first_visible_paint_and_lasts_full_duration() {
         let mut slot = ToastSlot::default();
         let queued_at = Instant::now();
-        slot.push("部分虚拟文件暂存失败（成功 0/1，失败 1）", PLAN_B_TOAST_DURATION_MS);
+        let rev = slot
+            .push_at(
+                "部分虚拟文件暂存失败（成功 0/1，失败 1）",
+                PLAN_B_TOAST_DURATION_MS,
+                queued_at,
+            )
+            .expect("toast pushed");
 
-        // Even if the toast waits 5 seconds (e.g. while another overlay is active)
-        // before its first visible render, it must not expire prematurely.
+        // Peeking during waiting screen / narrow window / pre-paint must NOT start countdown.
+        let peek_early = queued_at + Duration::from_secs(1);
+        let snap = slot.peek_at(peek_early).expect("still pending");
+        assert_eq!(snap.revision, rev);
+
+        // Even 5 seconds later, the toast is still pending and has not expired.
         let first_paint = queued_at + Duration::from_secs(5);
-        assert_eq!(
-            slot.current_at(first_paint).as_deref(),
-            Some("部分虚拟文件暂存失败（成功 0/1，失败 1）")
-        );
+        let snap = slot.peek_at(first_paint).expect("still pending before paint");
+        assert_eq!(snap.revision, rev);
+        let mark = slot
+            .mark_displayed_at(rev, first_paint)
+            .expect("marked displayed");
+        assert!(mark.newly_shown);
+        assert_eq!(mark.remaining_ms, PLAN_B_TOAST_DURATION_MS);
 
         // Still visible at the end of its full 2200ms visibility window.
         let at_edge = first_paint + Duration::from_millis(PLAN_B_TOAST_DURATION_MS);
         assert_eq!(
-            slot.current_at(at_edge).as_deref(),
+            slot.peek_at(at_edge).map(|s| s.message).as_deref(),
             Some("部分虚拟文件暂存失败（成功 0/1，失败 1）")
         );
 
         // Expires immediately after the full 2200ms visibility window.
         let expired = first_paint + Duration::from_millis(PLAN_B_TOAST_DURATION_MS + 1);
-        assert_eq!(slot.current_at(expired), None);
+        assert_eq!(slot.peek_at(expired), None);
+    }
+
+    #[test]
+    fn replacing_toast_advances_revision_and_ignores_stale_mark() {
+        let mut slot = ToastSlot::default();
+        let t0 = Instant::now();
+        let rev_a = slot.push_at("Toast A", PLAN_B_TOAST_DURATION_MS, t0).unwrap();
+        let rev_b = slot
+            .push_at("Toast B", PLAN_B_TOAST_DURATION_MS, t0 + Duration::from_millis(100))
+            .unwrap();
+        assert_ne!(rev_a, rev_b);
+
+        // Stale paint of rev_a must not start rev_b's countdown.
+        assert!(slot
+            .mark_displayed_at(rev_a, t0 + Duration::from_millis(200))
+            .is_none());
+
+        // rev_b still has its full duration when visibly painted at t0 + 3000ms.
+        let mark_b = slot
+            .mark_displayed_at(rev_b, t0 + Duration::from_millis(3000))
+            .expect("rev_b marked");
+        assert!(mark_b.newly_shown);
+        assert_eq!(mark_b.remaining_ms, PLAN_B_TOAST_DURATION_MS);
     }
 }

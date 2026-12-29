@@ -652,8 +652,10 @@ pub(super) fn render_script_core(
       }} catch (e) {{ dispEl.textContent = e.message; }}
     }}
 
-    let CTRL_BITRATE_DIRTY = false;
+    const CTRL_BITRATE_DIRTY = new Map();
+    let CTRL_BITRATE_EDIT_GEN = 0;
     let LAST_CTRL_SESSION_ID = '';
+    let REFRESH_SESSIONS_GEN = 0;
 
     function activeControlSession() {{
       const sid = activeControlSessionId();
@@ -664,15 +666,28 @@ pub(super) fn render_script_core(
     function syncInStreamControlsFromSession(session, force) {{
       if (!session) return;
       const ctrlBr = document.getElementById('ctrl-bitrate-select');
-      if (ctrlBr && session.bitrateKbps && (force || !CTRL_BITRATE_DIRTY)) {{
-        const brVal = String(session.bitrateKbps);
-        if (!Array.from(ctrlBr.options).some(o => o.value === brVal)) {{
-          const opt = document.createElement('option');
-          opt.value = brVal;
-          opt.textContent = (Number(session.bitrateKbps) / 1000).toFixed(session.bitrateKbps % 1000 === 0 ? 0 : 1) + ' Mbps';
-          ctrlBr.appendChild(opt);
+      if (ctrlBr && session.bitrateKbps) {{
+        const draft = CTRL_BITRATE_DIRTY.get(session.sessionId);
+        if (draft) {{
+          if (force) {{
+            if (!Array.from(ctrlBr.options).some(o => o.value === draft.value)) {{
+              const opt = document.createElement('option');
+              opt.value = draft.value;
+              opt.textContent = (Number(draft.value) / 1000).toFixed(Number(draft.value) % 1000 === 0 ? 0 : 1) + ' Mbps';
+              ctrlBr.appendChild(opt);
+            }}
+            ctrlBr.value = draft.value;
+          }}
+        }} else {{
+          const brVal = String(session.bitrateKbps);
+          if (!Array.from(ctrlBr.options).some(o => o.value === brVal)) {{
+            const opt = document.createElement('option');
+            opt.value = brVal;
+            opt.textContent = (Number(session.bitrateKbps) / 1000).toFixed(session.bitrateKbps % 1000 === 0 ? 0 : 1) + ' Mbps';
+            ctrlBr.appendChild(opt);
+          }}
+          ctrlBr.value = brVal;
         }}
-        ctrlBr.value = brVal;
       }}
       const ctrlPs = document.getElementById('ctrl-privacy-screen');
       if (ctrlPs && typeof session.privacyScreen === 'boolean') {{
@@ -686,8 +701,26 @@ pub(super) fn render_script_core(
 
     async function refreshSessions() {{
       if (!TOKEN) return;
-      const list = await api('stream/sessions').catch(() => []);
+      const reqGen = ++REFRESH_SESSIONS_GEN;
+      let list;
+      try {{
+        list = await api('stream/sessions');
+      }} catch (e) {{
+        if (reqGen !== REFRESH_SESSIONS_GEN) return;
+        const isZh = CURRENT_LANG.startsWith('zh');
+        toast(
+          (isZh ? '刷新活动会话失败，已保留上次状态：' : 'Failed to refresh sessions (keeping last snapshot): ')
+            + (e && e.message ? e.message : 'network error'),
+          true
+        );
+        return;
+      }}
+      if (reqGen !== REFRESH_SESSIONS_GEN) return;
       ACTIVE_SESSIONS = Array.isArray(list) ? list : [];
+      const runningIds = new Set(ACTIVE_SESSIONS.filter(s => s.running).map(s => s.sessionId));
+      for (const sid of Array.from(CTRL_BITRATE_DIRTY.keys())) {{
+        if (!runningIds.has(sid)) CTRL_BITRATE_DIRTY.delete(sid);
+      }}
       const bar = document.getElementById('active-sessions-bar');
       const wrap = document.getElementById('active-sessions-list');
       const panel = document.getElementById('stream-control-panel');
@@ -696,7 +729,7 @@ pub(super) fn render_script_core(
         bar.style.display = 'none';
         if (panel) panel.style.display = 'none';
         LAST_CTRL_SESSION_ID = '';
-        CTRL_BITRATE_DIRTY = false;
+        CTRL_BITRATE_DIRTY.clear();
         return;
       }}
       bar.style.display = 'block';
@@ -734,12 +767,11 @@ pub(super) fn render_script_core(
           const currentSid = activeControlSessionId();
           const sessionChanged = currentSid !== LAST_CTRL_SESSION_ID;
           LAST_CTRL_SESSION_ID = currentSid;
-          if (sessionChanged) CTRL_BITRATE_DIRTY = false;
           syncInStreamControlsFromSession(activeControlSession(), sessionChanged);
           refreshCustomShortcuts().catch(() => {{}});
         }} else {{
           LAST_CTRL_SESSION_ID = '';
-          CTRL_BITRATE_DIRTY = false;
+          CTRL_BITRATE_DIRTY.clear();
         }}
       }}
     }}
@@ -820,15 +852,19 @@ pub(super) fn render_script_core(
       }});
 
       const envStrip = document.getElementById('lh-env-strip');
+      const env = (st.rawStatus && st.rawStatus.environment) || {{}};
+      const vdd = st.virtualDisplay || env.virtualDisplay || {{}};
+      const vmic = env.virtualMicrophone || {{}};
+      const vspk = env.virtualSpeaker || {{}};
       if (envStrip) {{
-        const env = (st.rawStatus && st.rawStatus.environment) || {{}};
-        const vdd = st.virtualDisplay || env.virtualDisplay || {{}};
         const pills = [
           [st.serviceActive ? '✓ systemd 运行中' : '○ systemd 未启动', st.serviceActive ? 'is-ok' : 'is-warn'],
           [env.waylandDisplay ? '✓ Wayland / PipeWire' : (env.x11Display ? '✓ X11 桌面' : '○ Headless'), (env.waylandDisplay || env.x11Display) ? 'is-ok' : ''],
           [env.vaapiAvailable ? '✓ VA-API 硬编' : '○ 软件编码', env.vaapiAvailable ? 'is-ok' : ''],
-          [env.pipewireAvailable ? '✓ PipeWire 音频' : '○ 音频未就绪', env.pipewireAvailable ? 'is-ok' : ''],
+          [env.pipewireAvailable ? '✓ PipeWire 音频' : '○ 音频未就绪', env.pipewireAvailable ? 'is-ok' : 'is-warn'],
           [vdd.active ? '✓ VKMS 超级屏运行中' : (vdd.available ? '✓ VKMS 虚拟屏就绪' : '○ 无 VKMS 模块'), vdd.active ? 'is-ok' : (vdd.available ? '' : 'is-warn')],
+          [vmic.ready ? '✓ 虚拟麦克风就绪' : '○ 虚拟麦待安装', vmic.ready ? 'is-ok' : 'is-warn'],
+          [vspk.ready ? '✓ 虚拟扬声器就绪' : '○ 虚拟扬声器待安装', vspk.ready ? 'is-ok' : 'is-warn'],
           [st.companionReachable ? '✓ Companion 48011' : '○ Companion 离线', st.companionReachable ? 'is-ok' : 'is-warn'],
         ];
         envStrip.innerHTML = pills.map(([label, cls]) => `<span class="pl-env-pill ${{cls}}">${{escapeHtml(label)}}</span>`).join('');
@@ -837,8 +873,8 @@ pub(super) fn render_script_core(
       const vddStatusEl = document.getElementById('lh-vdd-status');
       const vddCreateBtn = document.getElementById('btn-lh-vdd-create');
       const vddRemoveBtn = document.getElementById('btn-lh-vdd-remove');
+      const vddGuideBtn = document.getElementById('btn-lh-vdd-install-guide');
       const vddResSel = document.getElementById('lh-vdd-res');
-      const vdd = st.virtualDisplay || (st.rawStatus && st.rawStatus.environment && st.rawStatus.environment.virtualDisplay) || null;
       if (vddStatusEl) {{
         vddStatusEl.textContent = (vdd && vdd.message) || '等待检测到本机 piulink-linux-host';
       }}
@@ -848,6 +884,61 @@ pub(super) fn render_script_core(
       }}
       if (vddCreateBtn) vddCreateBtn.disabled = !st.hostBinaryFound || (vdd && !vdd.available);
       if (vddRemoveBtn) vddRemoveBtn.disabled = !st.hostBinaryFound || !(vdd && vdd.active);
+      if (vddGuideBtn) {{
+        vddGuideBtn.style.display = (vdd && !vdd.available) ? '' : 'none';
+        vddGuideBtn.dataset.cmd = env.vkmsInstallCommand || 'sudo apt install -y linux-modules-extra-$(uname -r) && sudo modprobe vkms';
+      }}
+
+      const vmicStatusEl = document.getElementById('lh-vmic-status');
+      const vmicBadgeEl = document.getElementById('lh-vmic-badge');
+      const vmicGuideBtn = document.getElementById('btn-lh-vmic-guide');
+      if (vmicStatusEl) {{
+        vmicStatusEl.textContent = vmic.message || (env.pipewireAvailable ? 'PipeWire / PulseAudio 虚拟麦克风依赖已就绪' : '请安装 pipewire-pulse 与 pulseaudio-utils 以启用远端虚拟麦克风');
+      }}
+      if (vmicBadgeEl) {{
+        vmicBadgeEl.textContent = vmic.ready ? '已就绪' : '待安装';
+        vmicBadgeEl.className = 'pl-badge ' + (vmic.ready ? 'ok' : '');
+      }}
+      if (vmicGuideBtn) {{
+        vmicGuideBtn.dataset.cmd = vmic.installCommand || 'sudo apt install -y pipewire-pulse pulseaudio-utils';
+        vmicGuideBtn.textContent = vmic.ready ? '复制依赖命令' : '复制安装命令';
+        vmicGuideBtn.className = vmic.ready ? 'p-btn pl-mini-btn' : 'p-btn p-primary pl-mini-btn';
+      }}
+
+      const vspkStatusEl = document.getElementById('lh-vspeaker-status');
+      const vspkBadgeEl = document.getElementById('lh-vspeaker-badge');
+      const vspkGuideBtn = document.getElementById('btn-lh-vspeaker-guide');
+      if (vspkStatusEl) {{
+        vspkStatusEl.textContent = vspk.message || '安装 pipewire-pulse 与 pulseaudio-utils 后可通过 module-null-sink 创建虚拟扬声器输出';
+      }}
+      if (vspkBadgeEl) {{
+        vspkBadgeEl.textContent = vspk.ready ? '已就绪' : '待安装';
+        vspkBadgeEl.className = 'pl-badge ' + (vspk.ready ? 'ok' : '');
+      }}
+      if (vspkGuideBtn) {{
+        vspkGuideBtn.dataset.cmd = vspk.ready
+          ? (vspk.setupCommand || 'pactl load-module module-null-sink sink_name=piulink_virtual_speaker sink_properties=device.description=PiuLink_Virtual_Speaker')
+          : (vspk.installCommand || 'sudo apt install -y pipewire-pulse pulseaudio-utils');
+        vspkGuideBtn.textContent = vspk.ready ? '复制创建虚拟扬声器命令' : '复制安装命令';
+        vspkGuideBtn.className = vspk.ready ? 'p-btn pl-mini-btn' : 'p-btn p-primary pl-mini-btn';
+      }}
+
+      const uinputStatusEl = document.getElementById('lh-uinput-status');
+      const uinputBadgeEl = document.getElementById('lh-uinput-badge');
+      const uinputGuideBtn = document.getElementById('btn-lh-uinput-guide');
+      if (uinputStatusEl) {{
+        uinputStatusEl.textContent = env.inputDeviceWritable
+          ? '/dev/uinput 写权限正常，支持低延迟虚拟键鼠与手柄输入'
+          : (env.inputHint || '当前用户暂无 /dev/uinput 写权限，建议加入 input 组并重新登录');
+      }}
+      if (uinputBadgeEl) {{
+        uinputBadgeEl.textContent = env.inputDeviceWritable ? '已就绪' : '需授权';
+        uinputBadgeEl.className = 'pl-badge ' + (env.inputDeviceWritable ? 'ok' : '');
+      }}
+      if (uinputGuideBtn) {{
+        uinputGuideBtn.style.display = env.inputDeviceWritable ? 'none' : '';
+        uinputGuideBtn.dataset.cmd = env.uinputSetupCommand || 'sudo usermod -aG input $USER';
+      }}
 
       const dispListEl = document.getElementById('lh-displays-list');
       if (dispListEl) {{
@@ -1108,10 +1199,18 @@ pub(super) fn render_script_core(
       const prefWEl = document.getElementById('pref-width');
       const prefHEl = document.getElementById('pref-height');
       if (!resPresetEl || !prefWEl || !prefHEl) return;
-      if (modeOverride === 'match_client') {{
+      const effectiveMode = modeOverride || (resPresetEl.value === 'match_client' ? 'match_client' : 'fixed');
+      if (effectiveMode === 'match_client') {{
+        const screen = currentClientScreenSize();
+        prefWEl.value = String(screen.width);
+        prefHEl.value = String(screen.height);
+        prefWEl.disabled = true;
+        prefHEl.disabled = true;
         resPresetEl.value = 'match_client';
         return;
       }}
+      prefWEl.disabled = false;
+      prefHEl.disabled = false;
       const val = `${{Number(prefWEl.value)}}x${{Number(prefHEl.value)}}`;
       const matched = Array.from(resPresetEl.options).some(o => o.value === val);
       resPresetEl.value = matched ? val : 'custom';

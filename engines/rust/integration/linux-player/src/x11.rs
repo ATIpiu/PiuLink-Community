@@ -816,6 +816,21 @@ impl X11Window {
         }
     }
 
+    pub fn maybe_recapture_pointer_on_canvas_click(&mut self) {
+        if self.view_only || !self.has_focus {
+            return;
+        }
+        if self.desktop_mouse_mode && self.remote_cursor_locked {
+            self.auto_capture_escaped = false;
+            if !self.pointer_grabbed && self.grab_pointer() {
+                self.relative_mouse = true;
+                self.auto_relative_grab = true;
+            }
+        } else if self.relative_mouse && !self.pointer_grabbed {
+            let _ = self.grab_pointer();
+        }
+    }
+
     pub fn toggle_mouse_capture(&mut self) {
         if self.view_only {
             self.auto_relative_grab = false;
@@ -1084,21 +1099,6 @@ impl X11Window {
                 }
                 BUTTON_PRESS | BUTTON_RELEASE => {
                     let be = unsafe { &*(&raw as *const XEventRaw as *const XButtonEvent) };
-                    if ev_type == BUTTON_PRESS
-                        && !self.view_only
-                        && self.has_focus
-                        && be.y >= self.effective_top_bar_height() as c_int
-                    {
-                        if self.desktop_mouse_mode && self.remote_cursor_locked {
-                            self.auto_capture_escaped = false;
-                            if !self.pointer_grabbed && self.grab_pointer() {
-                                self.relative_mouse = true;
-                                self.auto_relative_grab = true;
-                            }
-                        } else if self.relative_mouse && !self.pointer_grabbed {
-                            let _ = self.grab_pointer();
-                        }
-                    }
                     if let Some(event) = process_x11_button_event(
                         ev_type == BUTTON_PRESS,
                         be.button as u32,

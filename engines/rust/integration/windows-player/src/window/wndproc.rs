@@ -12,7 +12,7 @@ use super::{
     start_wait_animation,
     state::{HotkeyAction, State},
     AUTO_FIT_DEBOUNCE, DROP_EVENT, FINISH_FOR_RECONNECT, GUIDE_HIDE, MOUSE_LEAVE, NEW_FRAME,
-    SESSION_ENDED, SPINNER, STARTUP_PHASE,
+    SESSION_ENDED, SPINNER, STARTUP_PHASE, TOAST_EXPIRE,
 };
 use crate::{
     chrome::{self, Button, Chrome},
@@ -379,6 +379,23 @@ unsafe fn wndproc_inner(
         WM_TIMER if wparam == AUTO_FIT_DEBOUNCE => {
             state.flush_auto_fit(window);
         }
+        WM_TIMER if wparam == TOAST_EXPIRE => {
+            KillTimer(window, TOAST_EXPIRE);
+            let armed = state.armed_toast_revision.replace(None);
+            if let Some(snap) = crate::stream_bar::peek_hot_apply_toast() {
+                if Some(snap.revision) == armed {
+                    if let Some(mark) =
+                        crate::stream_bar::mark_hot_apply_toast_displayed(snap.revision)
+                    {
+                        if mark.remaining_ms > 0 {
+                            state.arm_toast_expiry_timer(window, snap.revision, mark.remaining_ms);
+                            return 0;
+                        }
+                    }
+                }
+            }
+            InvalidateRect(window, null(), 0);
+        }
         WM_TIMER if wparam == GUIDE_HIDE => {
             KillTimer(window, GUIDE_HIDE);
             state.show_guide.set(false);
@@ -438,6 +455,8 @@ unsafe fn wndproc_inner(
             }
             KillTimer(window, SPINNER);
             KillTimer(window, GUIDE_HIDE);
+            KillTimer(window, TOAST_EXPIRE);
+            state.armed_toast_revision.set(None);
             state.show_guide.set(false);
             state.playing.set(false);
             if let Ok(mut hud) = state.stats_hud.try_borrow_mut() {
@@ -565,6 +584,8 @@ unsafe fn wndproc_inner(
             }
         }
         WM_DESTROY => {
+            KillTimer(window, TOAST_EXPIRE);
+            state.armed_toast_revision.set(None);
             clear_toolbar_pinned(window);
             revoke_drop_target(window);
             PostQuitMessage(0);

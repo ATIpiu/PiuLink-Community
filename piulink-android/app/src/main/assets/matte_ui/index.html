@@ -574,7 +574,7 @@ html, body {
 }
 .p-hero-alpine {
   position: relative;
-  overflow: hidden;
+  overflow: visible;
   border-radius: 20px;
   padding: 22px 20px 20px;
   background:
@@ -589,6 +589,7 @@ html, body {
   inset: 0;
   width: 100%;
   height: 100%;
+  border-radius: inherit;
   pointer-events: none;
   opacity: 0.9;
 }
@@ -670,6 +671,136 @@ html, body {
   font-weight: 650;
   letter-spacing: 0.08em;
   font-variant-numeric: tabular-nums;
+  padding-right: 56px;
+}
+.p-hero-history-toggle {
+  position: absolute;
+  right: 6px;
+  height: 34px;
+  padding: 0 9px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.10);
+  color: rgba(240, 246, 255, 0.92);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+}
+.p-hero-history-toggle.is-open {
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.44);
+}
+.p-hero-history-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 60;
+  border-radius: 14px;
+  background: rgba(14, 24, 48, 0.97);
+  border: 1px solid rgba(255, 255, 255, 0.20);
+  box-shadow: 0 14px 36px rgba(6, 12, 28, 0.52);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  padding: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.p-hero-history-empty {
+  padding: 16px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: rgba(215, 228, 252, 0.72);
+}
+.p-hero-history-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 10px;
+  padding: 2px;
+}
+.p-hero-history-item {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: #ffffff;
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: 8px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.p-hero-history-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.p-hero-history-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  color: #ffffff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.p-hero-history-badge {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(96, 165, 250, 0.24);
+  color: #dbeafe;
+  border: 1px solid rgba(147, 197, 253, 0.30);
+}
+.p-hero-history-sub {
+  font-size: 11.5px;
+  color: rgba(215, 228, 252, 0.72);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.p-hero-history-act {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(226, 238, 255, 0.85);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.p-hero-history-act.is-del {
+  color: #fca5a5;
+}
+.p-hero-history-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 4px;
+  padding: 6px 8px 2px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+.p-hero-history-foot-btn {
+  border: 0;
+  background: transparent;
+  color: rgba(219, 234, 254, 0.92);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 6px;
+}
+.p-hero-history-foot-btn.is-danger {
+  color: #fca5a5;
 }
 .p-hero-pwd-input {
   padding-right: 44px;
@@ -2210,6 +2341,135 @@ function toggleHeroPwdVisible() {
   }, 0);
 }
 
+const REMOTE_CODE_HISTORY_KEY = 'piulink_remote_code_history_v1';
+const MAX_REMOTE_CODE_HISTORY = 20;
+
+function loadRemoteCodeHistory() {
+  try {
+    const raw = localStorage.getItem(REMOTE_CODE_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter(i => i && typeof i.target === 'string' && i.target.trim()).slice(0, MAX_REMOTE_CODE_HISTORY)
+      : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function saveRemoteCodeHistory(list) {
+  state.remoteCodeHistory = (list || []).slice(0, MAX_REMOTE_CODE_HISTORY);
+  try { localStorage.setItem(REMOTE_CODE_HISTORY_KEY, JSON.stringify(state.remoteCodeHistory)); } catch (_) {}
+}
+
+function recordRemoteCodeHistory(raw, label) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return;
+  const digits = trimmed.replace(/[\s\-]+/g, '');
+  const isCode = /^[1-9]\d{8}$/.test(digits);
+  const target = isCode ? digits : trimmed;
+  const kind = isCode ? 'remote_code' : ((trimmed.includes('/piulink/join#') || /^https?:\/\//i.test(trimmed)) ? 'invite' : 'direct');
+  const cur = Array.isArray(state.remoteCodeHistory) ? state.remoteCodeHistory : loadRemoteCodeHistory();
+  const key = target.toLowerCase();
+  const prev = cur.find(i => String(i.target || '').toLowerCase() === key);
+  const nextLabel = String(label || '').trim() || (prev && prev.label) || (isCode ? ('远程设备 ' + formatRemoteCodeDisplay(digits)) : (kind === 'invite' ? 'PiuLink 邀请连接' : target));
+  saveRemoteCodeHistory([{ target, kind, label: nextLabel, lastUsedMs: Date.now() }, ...cur.filter(i => String(i.target || '').toLowerCase() !== key)]);
+}
+
+function removeRemoteCodeHistory(idx) {
+  const list = Array.isArray(state.remoteCodeHistory) ? state.remoteCodeHistory : loadRemoteCodeHistory();
+  const item = list[idx];
+  if (!item) return;
+  const key = String(item.target || '').toLowerCase();
+  saveRemoteCodeHistory(list.filter(i => String(i.target || '').toLowerCase() !== key));
+  renderHome();
+  if (state.modal === 'remote_history') renderModal();
+}
+
+function clearRemoteCodeHistory() {
+  saveRemoteCodeHistory([]);
+  renderHome();
+  if (state.modal === 'remote_history') renderModal();
+}
+
+function historyKindBadge(kind) {
+  if (kind === 'remote_code') return '9位远控码';
+  if (kind === 'invite') return '邀请链接';
+  return '直连地址';
+}
+
+function historyRelTime(ms) {
+  const t = Number(ms || 0);
+  if (!t) return '';
+  const diff = Math.max(0, Math.floor((Date.now() - t) / 1000));
+  if (diff < 60) return '刚刚';
+  if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前';
+  if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前';
+  return Math.floor(diff / 86400) + ' 天前';
+}
+
+function toggleHeroHistoryDropdown() {
+  state.remoteCodeHistory = loadRemoteCodeHistory();
+  state.heroHistoryOpen = !state.heroHistoryOpen;
+  renderHome();
+}
+
+function pickHeroHistory(idx) {
+  const list = Array.isArray(state.remoteCodeHistory) ? state.remoteCodeHistory : loadRemoteCodeHistory();
+  const item = list[idx];
+  if (!item) return;
+  state.heroCode = item.kind === 'remote_code' ? formatRemoteCodeDisplay(item.target) : item.target;
+  state.heroHistoryOpen = false;
+  state.heroError = '';
+  renderHome();
+}
+
+function connectHeroHistory(idx) {
+  const list = Array.isArray(state.remoteCodeHistory) ? state.remoteCodeHistory : loadRemoteCodeHistory();
+  const item = list[idx];
+  if (!item) return;
+  state.heroCode = item.kind === 'remote_code' ? formatRemoteCodeDisplay(item.target) : item.target;
+  state.heroHistoryOpen = false;
+  if (state.modal === 'remote_history') closeModal();
+  renderHome();
+  submitHeroRemoteCode();
+}
+
+function renderHeroHistoryDropdownHtml() {
+  if (!state.heroHistoryOpen) return '';
+  const list = Array.isArray(state.remoteCodeHistory) ? state.remoteCodeHistory : loadRemoteCodeHistory();
+  const rows = list.length
+    ? list.slice(0, 10).map((item, idx) => {
+        const display = item.kind === 'remote_code' ? formatRemoteCodeDisplay(item.target) : item.target;
+        const badge = historyKindBadge(item.kind);
+        const rel = historyRelTime(item.lastUsedMs);
+        const sub = (item.label && item.label !== display && !String(item.label).endsWith(display))
+          ? (rel ? `${item.label} · ${rel}` : item.label)
+          : rel;
+        return `
+          <div class="p-hero-history-row">
+            <button class="p-hero-history-item" type="button" onclick="pickHeroHistory(${idx})">
+              <div class="p-hero-history-main">
+                <span class="p-hero-history-code">${esc(display)}</span>
+                <span class="p-hero-history-badge">${esc(badge)}</span>
+              </div>
+              ${sub ? `<span class="p-hero-history-sub">${esc(sub)}</span>` : ''}
+            </button>
+            <button class="p-hero-history-act" type="button" aria-label="立即连接" onclick="connectHeroHistory(${idx})">${ico('arrowUpRight', 15)}</button>
+            <button class="p-hero-history-act is-del" type="button" aria-label="移除" onclick="removeRemoteCodeHistory(${idx})">${ico('x', 14)}</button>
+          </div>`;
+      }).join('')
+    : '<div class="p-hero-history-empty">暂无 9 位远控码或连接历史</div>';
+  return `
+    <div class="p-hero-history-dropdown" role="listbox" aria-label="9 位远控码连接历史">
+      ${rows}
+      <div class="p-hero-history-foot">
+        <button class="p-hero-history-foot-btn" type="button" onclick="state.heroHistoryOpen=false; openModal('remote_history');">查看全部历史</button>
+        ${list.length ? '<button class="p-hero-history-foot-btn is-danger" type="button" onclick="clearRemoteCodeHistory()">清空历史</button>' : ''}
+      </div>
+    </div>`;
+}
+
 function submitHeroRemoteCode() {
   if (state.heroBusy || state.connectingUuid) return;
   const codeEl = document.getElementById('hero-remote-code');
@@ -2227,6 +2487,8 @@ function submitHeroRemoteCode() {
     }, 0);
     return;
   }
+  state.heroHistoryOpen = false;
+  recordRemoteCodeHistory(rawCode, '');
   state.heroError = '';
   state.heroBusy = true;
   state.heroPendingPassword = pwd;
@@ -2314,6 +2576,8 @@ function renderHome() {
           <div class="p-hero-input-row">
             <div class="p-hero-input-wrap">
               <input id="hero-remote-code" class="p-hero-input p-hero-code-input" type="text" inputmode="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="例如 123 456 789" value="${esc(state.heroCode)}" oninput="onHeroCodeInput(this)" onkeydown="if(event.key==='Enter')submitHeroRemoteCode()">
+              <button class="p-hero-history-toggle ${state.heroHistoryOpen ? 'is-open' : ''}" type="button" aria-label="连接历史" onclick="toggleHeroHistoryDropdown()">${ico('clock', 15)}<span style="font-size:11px;">▾</span></button>
+              ${renderHeroHistoryDropdownHtml()}
             </div>
             <div class="p-hero-input-wrap">
               <input id="hero-remote-pwd" class="p-hero-input p-hero-pwd-input" type="${state.heroShowPwd ? 'text' : 'password'}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="临时密码 / 固定密码（可选）" value="${esc(state.heroPassword)}" oninput="onHeroPwdInput(this)" onkeydown="if(event.key==='Enter')submitHeroRemoteCode()">
@@ -2336,6 +2600,7 @@ function renderHome() {
               <span>${isConn ? '正在连接…' : '连接桌面'}</span>
             </button>
             <button class="p-hero-ghost-btn pl-interactive" type="button" onclick="triggerScanQr()">${ico('qr', 16)}<span>扫码</span></button>
+            <button class="p-hero-ghost-btn pl-interactive" type="button" onclick="state.heroHistoryOpen=false; state.remoteCodeHistory=loadRemoteCodeHistory(); openModal('remote_history');">${ico('clock', 16)}<span>历史</span></button>
             <button class="p-hero-ghost-btn pl-interactive" type="button" onclick="openModal('discovering'); if(native()) native().refreshDiscovery();">${ico('radar', 16)}<span>附近</span></button>
           </div>
         </div>
@@ -2363,7 +2628,10 @@ function updateHomeScrollCue() {
   const scroller = document.getElementById('p-home-scroll');
   const cue = document.getElementById('home-scroll-cue');
   if (!scroller || !cue) return;
-  const hasMore = (scroller.scrollHeight - scroller.clientHeight) > 12;
+  const overflow = scroller.scrollHeight - scroller.clientHeight;
+  const bottomBar = scroller.querySelector('.p-mobile-bottom-bar');
+  const barBelowFold = !bottomBar || (bottomBar.getBoundingClientRect().top >= scroller.getBoundingClientRect().bottom - 20);
+  const hasMore = overflow > 72 && barBelowFold;
   const nearTop = scroller.scrollTop < 24;
   const visible = hasMore && nearTop;
   cue.classList.toggle('is-hidden', !visible);
@@ -2637,6 +2905,7 @@ function submitNewConn() {
     return;
   }
   state.addressError = '';
+  recordRemoteCodeHistory(val, '');
   closeModal();
   if (native()) native().addManual(val);
 }
@@ -2885,9 +3154,9 @@ function renderModal() {
             <span><strong>发现附近的电脑</strong><small>搜索同一局域网下的 PiuLink Host</small></span>
             ${ico('chevronRight', 17)}
           </button>
-          <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openHistory();">
+          <button class="p-list-item" type="button" onclick="state.remoteCodeHistory=loadRemoteCodeHistory(); openModal('remote_history');">
             ${ico('clock', 19)}
-            <span><strong>连接历史与路线</strong><small>查看并选择已保存的直连或 P2P 路线</small></span>
+            <span><strong>连接历史与路线</strong><small>查看 9 位远控码历史及已保存的直连/P2P 路线</small></span>
             ${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openTailscale();">
@@ -2898,6 +3167,45 @@ function renderModal() {
           <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openSetupWizard();">
             ${ico('shield', 19)}
             <span><strong>三步连接向导</strong><small>手把手完成电脑端准备与首次配对</small></span>
+            ${ico('chevronRight', 17)}
+          </button>
+        </div>
+      </div>`;
+    return;
+  }
+
+  if (state.modal === 'remote_history') {
+    const list = Array.isArray(state.remoteCodeHistory) ? state.remoteCodeHistory : loadRemoteCodeHistory();
+    modal.innerHTML = `
+      <div class="p-modal-head">
+        <h2>连接历史</h2>
+        <button class="p-icon-button" type="button" onclick="closeModal()">${ico('x', 19)}</button>
+      </div>
+      <div class="p-modal-body">
+        <div class="p-section-head" style="margin:0 0 8px 0;">
+          <span>9 位远控码与快速连接历史</span>
+          ${list.length ? '<button class="p-text-button" type="button" onclick="clearRemoteCodeHistory()">清空记录</button>' : ''}
+        </div>
+        ${list.length ? `<div class="p-modal-group">${list.map((item, idx) => {
+          const display = item.kind === 'remote_code' ? formatRemoteCodeDisplay(item.target) : item.target;
+          const badge = historyKindBadge(item.kind);
+          const rel = historyRelTime(item.lastUsedMs);
+          const sub = rel ? `${badge} · ${rel}` : badge;
+          const title = (item.label && item.label !== display && !String(item.label).endsWith(display)) ? `${item.label} · ${display}` : display;
+          return `<div style="display:flex;align-items:center;gap:6px;">
+            <button class="p-list-item" style="flex:1;" type="button" onclick="connectHeroHistory(${idx})">
+              ${ico('clock', 18)}
+              <span><strong>${esc(title)}</strong><small>${esc(sub)}</small></span>
+              ${ico('chevronRight', 16)}
+            </button>
+            <button class="p-icon-button" type="button" aria-label="删除" onclick="removeRemoteCodeHistory(${idx})">${ico('x', 16)}</button>
+          </div>`;
+        }).join('')}</div>` : '<div class="p-empty-state"><p>暂无 9 位远控码连接历史</p><small>通过 9 位远程代码、邀请链接或直连地址连接后会自动保存在这里。</small></div>'}
+        <div class="p-divider-label">已保存设备路线</div>
+        <div class="p-modal-group">
+          <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openHistory();">
+            ${ico('link', 19)}
+            <span><strong>查看设备历史线路</strong><small>切换已保存主机的局域网直连或 P2P 邀请路线</small></span>
             ${ico('chevronRight', 17)}
           </button>
         </div>

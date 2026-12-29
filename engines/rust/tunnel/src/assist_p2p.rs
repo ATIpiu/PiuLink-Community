@@ -28,9 +28,10 @@ const PUNCH_FRAME_LEN: usize = 8 + 1 + 1 + 8 + 16; // magic + kind + role + nonc
 
 const DEFAULT_STUN_SERVERS: &[(&str, u16)] = &[
     ("piulink.atipiu.org", 3478),
-    ("stun.miwifi.com", 3478),
-    ("stun.l.google.com", 19302),
+    ("stun.hitv.com", 3478),
+    ("stun.chat.bilibili.com", 3478),
     ("stun.cloudflare.com", 3478),
+    ("stun.l.google.com", 19302),
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,6 +108,10 @@ fn gather_local_ipv4s() -> Vec<Ipv4Addr> {
                 }
             }
         }
+    }
+    #[cfg(test)]
+    if ips.is_empty() {
+        ips.push(Ipv4Addr::LOCALHOST);
     }
     ips
 }
@@ -234,7 +239,7 @@ fn parse_punch_packet(secret: &[u8; 32], data: &[u8], expected_peer_role: Role) 
     Some((data[8], nonce))
 }
 
-const MAX_EXPANDED_CANDIDATES: usize = 96;
+const MAX_EXPANDED_CANDIDATES: usize = 160;
 
 fn expand_candidates(raw: &[String]) -> Vec<SocketAddr> {
     let mut seen = HashSet::new();
@@ -245,21 +250,18 @@ fn expand_candidates(raw: &[String]) -> Vec<SocketAddr> {
             if seen.insert(addr) {
                 out.push(addr);
             }
-            if !is_rfc1918(addr.ip()) {
+            if !is_rfc1918(addr.ip()) && !addr.ip().is_loopback() {
                 public_bases.push(addr);
             }
         }
     }
-    // Symmetric/CGNAT port allocations frequently drift upward by 4..32+
-    // ports between the STUN probe and the direct peer destination.
-    // Interleave by increasing distance from base port and cap total candidates
-    // to prevent probe storms when multiple public addresses are present.
-    let mut deltas = Vec::with_capacity(64);
-    for step in 1i32..=48i32 {
+    // Symmetric/CGNAT port allocations frequently drift upward OR downward by 4..64+
+    // ports (dual-pool / decrementing CGNAT) between the STUN probe and peer destination.
+    // Interleave symmetric +step/-step by increasing distance from base port.
+    let mut deltas = Vec::with_capacity(128);
+    for step in 1i32..=64i32 {
         deltas.push(step);
-        if step <= 16 {
-            deltas.push(-step);
-        }
+        deltas.push(-step);
     }
     'outer: for delta in deltas {
         for &addr in &public_bases {
@@ -627,7 +629,11 @@ async fn run_p2p_session(
         Err(e) => {
             send_task.abort();
             recv_task.abort();
-            on_ready(Err(e));
+            if cancelled.load(Ordering::Acquire) {
+                on_ready(Err("cancelled".into()));
+            } else {
+                on_ready(Err(e));
+            }
             return;
         }
     };

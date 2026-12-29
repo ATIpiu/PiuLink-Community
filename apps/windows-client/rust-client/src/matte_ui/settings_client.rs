@@ -387,9 +387,13 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                                 r#type: "button",
                                                 class: if current_theme == theme_opt { "p-theme-card is-active pl-interactive" } else { "p-theme-card pl-interactive" },
                                                 onclick: move |_| {
-                                                    state.write().matte_theme = theme_opt;
-                                                    if let Err(err) = settings::save_matte_theme(theme_opt) {
-                                                        announce(state, err);
+                                                    match settings::save_matte_theme(theme_opt) {
+                                                        Ok(()) => {
+                                                            state.write().matte_theme = theme_opt;
+                                                        }
+                                                        Err(err) => {
+                                                            announce(state, err);
+                                                        }
                                                     }
                                                 },
                                                 div { class: "{thumb_cls}",

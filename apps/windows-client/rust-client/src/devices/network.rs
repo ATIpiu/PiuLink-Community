@@ -619,49 +619,92 @@ impl<'a> Invite<'a> {
         cancelled: &AtomicBool,
     ) -> Result<Endpoint, DirectInviteError> {
         use DirectInviteError::{Invalid, Unavailable};
-        let direct = direct_http(Duration::from_secs(3));
+        // Fast 750ms LAN/Overlay probe budget so unreachable cross-network hints never stall
+        // P2P hole-punching by 3s + 3s = 6s before v2/open starts.
+        let direct = direct_http(Duration::from_millis(750));
         check_cancelled(cancelled).map_err(Invalid)?;
+        let local_ifaces = ipv4_interfaces().unwrap_or_default();
+        let is_plausible_direct = |ip: IpAddr| -> bool {
+            let ip = ip.to_canonical();
+            if !is_candidate(ip) {
+                return false;
+            }
+            match ip {
+                IpAddr::V4(v4) if v4.is_private() => {
+                    // Only probe RFC1918 hints if we actually share a local IPv4 subnet (or have no interface list).
+                    local_ifaces.is_empty()
+                        || local_ifaces.iter().any(|iface| {
+                            iface.active
+                                && (1..=32).contains(&iface.prefix)
+                                && (u32::from(v4) ^ u32::from(iface.address))
+                                    & subnet_mask(iface.prefix)
+                                    == 0
+                        })
+                }
+                // Un-punched public IPv6 TCP :48989 is dropped by Windows/ONT stateful firewalls for 3s;
+                // let P2P UDP Stage 0 punch IPv6 directly in <200ms instead of blocking here.
+                IpAddr::V6(v6) if !v6.is_unique_local() => false,
+                _ => true,
+            }
+        };
+        let mut probed: BTreeSet<HintEndpoint> = BTreeSet::new();
         let hint_port = self.hints.iter().find_map(|hint| hint.port);
-        if let Some(cached) = cached
+        if let Some(cached_ip) = cached
             .trim_matches(['[', ']'])
             .parse::<IpAddr>()
             .ok()
-            .filter(|ip| is_candidate(*ip))
+            .map(|ip| ip.to_canonical())
+            .filter(|&ip| is_plausible_direct(ip))
         {
+            let h = HintEndpoint {
+                address: cached_ip,
+                port: hint_port,
+            };
+            probed.insert(h);
+            if let Some(endpoint) = self.probe(&direct, [h], cancelled).map_err(Invalid)? {
+                return Ok(endpoint);
+            }
+        }
+        let initial_hints: Vec<HintEndpoint> = self
+            .hints
+            .iter()
+            .copied()
+            .map(|h| HintEndpoint {
+                address: h.address.to_canonical(),
+                port: h.port,
+            })
+            .filter(|h| is_plausible_direct(h.address) && probed.insert(*h))
+            .collect();
+        if !initial_hints.is_empty() {
             if let Some(endpoint) = self
-                .probe(
-                    &direct,
-                    [HintEndpoint {
-                        address: cached,
-                        port: hint_port,
-                    }],
-                    cancelled,
-                )
+                .probe(&direct, initial_hints, cancelled)
                 .map_err(Invalid)?
             {
                 return Ok(endpoint);
             }
-        }
-        if let Some(endpoint) = self
-            .probe(&direct, self.hints.iter().copied(), cancelled)
-            .map_err(Invalid)?
-        {
-            return Ok(endpoint);
         }
 
         let candidates = crate::devices::candidate_rendezvous_servers(&self.service_base());
         let resolved_addresses =
             resolve_v1_from_candidates(&candidates, self.room, self.host_id, cancelled)?;
 
-        let addresses = resolved_addresses.iter().filter_map(|address| {
-            address
-                .parse::<IpAddr>()
-                .ok()
-                .map(|ip| HintEndpoint {
-                    address: ip,
-                    port: hint_port,
-                })
-        });
+        let addresses: Vec<HintEndpoint> = resolved_addresses
+            .iter()
+            .filter_map(|address| {
+                address
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(|ip| HintEndpoint {
+                        address: ip.to_canonical(),
+                        port: hint_port,
+                    })
+            })
+            .filter(|h| is_plausible_direct(h.address) && probed.insert(*h))
+            .collect();
+        if addresses.is_empty() {
+            return Err(Unavailable);
+        }
         self.probe(&direct, addresses, cancelled)
             .map_err(Invalid)?
             .ok_or(Unavailable)
@@ -681,25 +724,45 @@ impl<'a> Invite<'a> {
             })
             .filter(|hint| is_candidate(hint.address))
             .collect();
+        if addresses.is_empty() {
+            return Ok(None);
+        }
+        let total = addresses.len();
         let (tx, rx) = mpsc::channel();
-        thread::scope(|scope| {
-            for hint in addresses {
-                let tx = tx.clone();
-                scope.spawn(move || {
-                    if !cancelled.load(Ordering::Acquire) {
-                        let endpoint = Endpoint {
-                            host: hint.address.to_string(),
-                            port: hint.port.unwrap_or_else(configured_default_port),
-                        };
-                        if server_info(agent, &endpoint, parse_host_id) == Some(self.host_id) {
-                            let _ = tx.send(endpoint);
-                        }
-                    }
-                });
+        let expected_host_id = self.host_id;
+        for hint in addresses {
+            let tx = tx.clone();
+            let agent = agent.clone();
+            let is_cancelled = cancelled.load(Ordering::Acquire);
+            thread::spawn(move || {
+                if is_cancelled {
+                    let _ = tx.send(None);
+                    return;
+                }
+                let endpoint = Endpoint {
+                    host: hint.address.to_string(),
+                    port: hint.port.unwrap_or_else(configured_default_port),
+                };
+                if server_info(&agent, &endpoint, parse_host_id) == Some(expected_host_id) {
+                    let _ = tx.send(Some(endpoint));
+                } else {
+                    let _ = tx.send(None);
+                }
+            });
+        }
+        drop(tx);
+        let mut remaining = total;
+        while remaining > 0 {
+            check_cancelled(cancelled)?;
+            match rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(Some(endpoint)) => return Ok(Some(endpoint)),
+                Ok(None) => remaining -= 1,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-        });
+        }
         check_cancelled(cancelled)?;
-        Ok(rx.try_recv().ok())
+        Ok(None)
     }
 }
 
@@ -740,7 +803,8 @@ fn resolve_v1_from_candidates(
             let directory: Agent = Agent::config_builder()
                 .max_redirects(0)
                 .http_status_as_error(false)
-                .timeout_global(Some(Duration::from_secs(6)))
+                .timeout_global(Some(Duration::from_millis(2500)))
+                .proxy(None)
                 .build()
                 .into();
             let service = format!("{base}v1/resolve");

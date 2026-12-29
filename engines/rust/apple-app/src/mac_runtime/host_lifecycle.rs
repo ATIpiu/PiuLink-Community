@@ -322,8 +322,13 @@ impl MacRuntime {
         } else {
             ""
         };
+        let receipt_suffix = state
+            .diagnostics_summary
+            .find(" · 最近上传回执：")
+            .map(|idx| state.diagnostics_summary[idx..].to_owned())
+            .unwrap_or_default();
         state.diagnostics_summary = format!(
-            "macOS 主机：{host_state} · 录屏权限：{screen} · 辅助功能：{input}{install_note}"
+            "macOS 主机：{host_state} · 录屏权限：{screen} · 辅助功能：{input}{install_note}{receipt_suffix}"
         );
     }
 
@@ -538,11 +543,38 @@ impl MacRuntime {
             // macOS client microphone uplink is not implemented yet; keep live_stream.mic_available
             // aligned with MacStreamBar.mm so MatteWorkspace does not enable an unsupported toggle.
             state.live_stream.mic_available = false;
-            state.host_settings.microphone_status = if out.trim().starts_with('[') {
-                "就绪".into()
+            if let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(out.trim()) {
+                let names: Vec<String> = list
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| item.get("uid").and_then(serde_json::Value::as_str))
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .collect();
+                if !names.is_empty() {
+                    let joined = names.join("、");
+                    state.host_settings.virtual_mic_installed = true;
+                    state.host_settings.virtual_speaker_installed = true;
+                    state.host_settings.microphone_status = format!("已就绪（{joined}）");
+                    state.host_settings.virtual_speaker_status = format!("已就绪（{joined}）");
+                } else {
+                    state.host_settings.virtual_mic_installed = false;
+                    state.host_settings.virtual_speaker_installed = false;
+                    state.host_settings.microphone_status =
+                        "未安装虚拟音频驱动（推荐安装 BlackHole 2ch 或 VB-Cable）".into();
+                    state.host_settings.virtual_speaker_status =
+                        "未安装虚拟音频输出驱动（推荐安装 BlackHole 2ch 或 VB-Cable）".into();
+                }
             } else {
-                out.trim().to_owned()
-            };
+                state.host_settings.virtual_mic_installed = false;
+                state.host_settings.virtual_speaker_installed = false;
+                state.host_settings.microphone_status = out.trim().to_owned();
+                state.host_settings.virtual_speaker_status =
+                    "未检测到虚拟音频输出驱动（推荐安装 BlackHole 2ch 或 VB-Cable）".into();
+            }
         }
         if let Ok(out) = run_bounded_cmd(&self.paths.host_bin, &["--gamepad-status"], Duration::from_secs(3)) {
             let authorized = serde_json::from_str::<serde_json::Value>(out.trim())

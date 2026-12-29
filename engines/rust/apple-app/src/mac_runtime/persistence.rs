@@ -875,8 +875,21 @@ fn apply_stream_settings_json(stream: &mut StreamSettingsState, ss: &Map<String,
         }
     }
     if let Some(v) = ss.get("videoCodec").and_then(Value::as_str) {
-        if !v.is_empty() {
-            stream.codec = v.to_owned();
+        let normalized: String = v
+            .chars()
+            .filter(|c| !matches!(c, '.' | '-' | '_' | ' ' | '\t'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let mapped = match normalized.as_str() {
+            "h264" | "avc" => Some("H.264".to_owned()),
+            "hevc" | "h265" => Some("HEVC".to_owned()),
+            "av1" => Some("AV1".to_owned()),
+            "auto" => Some("auto".to_owned()),
+            _ if !v.trim().is_empty() => Some(v.trim().to_owned()),
+            _ => None,
+        };
+        if let Some(codec) = mapped {
+            stream.codec = codec;
         }
     }
     if let Some(v) = ss.get("enableHdr").and_then(Value::as_bool) {

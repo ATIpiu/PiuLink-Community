@@ -13,7 +13,7 @@ use windows::{
     core::{s, w},
     Win32::{
         Foundation::FreeLibrary,
-        Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
+        Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ERROR_NOT_FOUND},
         System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
     },
 };
@@ -90,7 +90,8 @@ fn vendor_encoders_use_the_staged_worker_and_old_installations_use_primary() {
 fn staged_vendor_probes_fall_back_to_software_without_vendor_hardware() {
     let primary = crate::media::encoder_path().unwrap();
     assert_ne!(ffmpeg_for_backend(&primary, Backend::QuickSync), primary);
-    assert!(!adapter_present(0x1002) && !adapter_present(0x8086));
+    assert_eq!(adapter_present(0x1002), AdapterPresence::ConfirmedAbsent);
+    assert_eq!(adapter_present(0x8086), AdapterPresence::ConfirmedAbsent);
     for preferred in [Backend::AmdVce, Backend::QuickSync] {
         let settings = VideoSettings::read(&format!("encoder={}", preferred.name()));
         let selection = select_for_displays(true, &settings, |backend| match backend {
@@ -407,31 +408,83 @@ struct AdapterSignature {
     revision: u32,
 }
 
-fn hardware_adapters(factory: Option<&IDXGIFactory1>) -> Vec<AdapterSignature> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AdapterPresence {
+    Found,
+    ConfirmedAbsent,
+    EnumError,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProbeOutcome {
+    Supported,
+    Unsupported,
+    TransientFailure,
+}
+
+impl ProbeOutcome {
+    fn is_supported(self) -> bool {
+        self == Self::Supported
+    }
+
+    fn is_transient(self) -> bool {
+        self == Self::TransientFailure
+    }
+}
+
+const PROBE_BACKEND_BUDGET: Duration = Duration::from_secs(12);
+const PROBE_TRANSIENT_BACKOFF: Duration = Duration::from_secs(60);
+
+fn hardware_adapters(factory: Option<&IDXGIFactory1>) -> (Vec<AdapterSignature>, bool) {
     const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
     let Some(factory) = factory else {
-        return Vec::new();
+        return (Vec::new(), true);
     };
     let mut result = Vec::new();
+    let mut had_enum_error = false;
     for index in 0.. {
-        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
-            break;
-        };
-        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE != 0 {
-                continue;
+        let adapter = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(adapter) => adapter,
+            Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(_) => {
+                had_enum_error = true;
+                break;
             }
-            result.push(AdapterSignature {
-                luid_low: desc.AdapterLuid.LowPart,
-                luid_high: desc.AdapterLuid.HighPart,
-                vendor_id: desc.VendorId,
-                device_id: desc.DeviceId,
-                subsys_id: desc.SubSysId,
-                revision: desc.Revision,
-            });
+        };
+        match unsafe { adapter.GetDesc1() } {
+            Ok(desc) => {
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE != 0 {
+                    continue;
+                }
+                result.push(AdapterSignature {
+                    luid_low: desc.AdapterLuid.LowPart,
+                    luid_high: desc.AdapterLuid.HighPart,
+                    vendor_id: desc.VendorId,
+                    device_id: desc.DeviceId,
+                    subsys_id: desc.SubSysId,
+                    revision: desc.Revision,
+                });
+            }
+            Err(_) => {
+                had_enum_error = true;
+            }
         }
     }
-    result
+    (result, had_enum_error)
+}
+
+fn adapter_presence_from_snapshot(
+    vendor: u32,
+    adapters: &[AdapterSignature],
+    had_enum_error: bool,
+) -> AdapterPresence {
+    if adapters.iter().any(|a| a.vendor_id == vendor) {
+        AdapterPresence::Found
+    } else if had_enum_error {
+        AdapterPresence::EnumError
+    } else {
+        AdapterPresence::ConfirmedAbsent
+    }
 }
 
 struct ProbedBackend {
@@ -446,6 +499,7 @@ fn cache_entry_reusable(
     cached_options: EncoderOptions,
     requested_options: EncoderOptions,
     avc_supported: bool,
+    has_transient_failure: bool,
     age: Duration,
     factory_is_current: bool,
     cached_adapters: &[AdapterSignature],
@@ -454,10 +508,15 @@ fn cache_entry_reusable(
     if cached_options != requested_options {
         return false;
     }
+    // If any optional codec/mode or DXGI pre-check suffered a transient failure (timeout,
+    // budget exceeded, or enumeration error), allow bounded backoff retry even when AVC succeeded.
+    if has_transient_failure && age >= PROBE_TRANSIENT_BACKOFF {
+        return false;
+    }
     if factory_is_current {
         // Negative probe results only need periodic rechecks while the DXGI factory is unchanged;
         // an 8s TTL caused /serverinfo health probes to block on ffmpeg/vendor re-probes (~800ms+).
-        return avc_supported || age < Duration::from_secs(60);
+        return avc_supported || age < PROBE_TRANSIENT_BACKOFF;
     }
     // Display topology shifts (e.g. activating a virtual display) invalidate IDXGIFactory1
     // without changing the physical GPU adapters that run the hardware encoder.
@@ -468,6 +527,7 @@ fn cache_entry_reusable(
 struct EncoderModes {
     profile: Probe,
     hardware_420: [[bool; 2]; 3],
+    has_transient_failure: bool,
 }
 
 impl EncoderModes {
@@ -508,10 +568,10 @@ fn caps(backend: Backend, options: EncoderOptions) -> EncoderModes {
         .position(|&item| item == backend)
         .unwrap();
     let mut cache = CACHE[index].lock().unwrap();
-    let mut precreated_factory: Option<(Option<IDXGIFactory1>, Vec<AdapterSignature>)> = None;
+    let mut precreated_factory: Option<(Option<IDXGIFactory1>, Vec<AdapterSignature>, bool)> = None;
     if let Some(probed) = cache.as_mut() {
         let factory_is_current = probed.factory.as_ref().map_or_else(
-            || probed.checked.elapsed() < Duration::from_secs(60),
+            || probed.checked.elapsed() < PROBE_TRANSIENT_BACKOFF,
             |factory| unsafe { factory.IsCurrent().as_bool() },
         );
         if factory_is_current {
@@ -519,6 +579,7 @@ fn caps(backend: Backend, options: EncoderOptions) -> EncoderModes {
                 probed.options,
                 options,
                 probed.modes.profile.avc,
+                probed.modes.has_transient_failure,
                 probed.checked.elapsed(),
                 true,
                 &probed.adapters,
@@ -528,11 +589,12 @@ fn caps(backend: Backend, options: EncoderOptions) -> EncoderModes {
             }
         } else {
             let new_factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
-            let new_adapters = hardware_adapters(new_factory.as_ref());
+            let (new_adapters, new_enum_err) = hardware_adapters(new_factory.as_ref());
             if cache_entry_reusable(
                 probed.options,
                 options,
                 probed.modes.profile.avc,
+                probed.modes.has_transient_failure,
                 probed.checked.elapsed(),
                 false,
                 &probed.adapters,
@@ -542,16 +604,26 @@ fn caps(backend: Backend, options: EncoderOptions) -> EncoderModes {
                 probed.checked = Instant::now();
                 return probed.modes;
             }
-            precreated_factory = Some((new_factory, new_adapters));
+            precreated_factory = Some((new_factory, new_adapters, new_enum_err));
         }
     }
-    let (factory, adapters) = precreated_factory.unwrap_or_else(|| {
+    let (factory, adapters, had_enum_error) = precreated_factory.unwrap_or_else(|| {
         let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
-        let adapters = hardware_adapters(factory.as_ref());
-        (factory, adapters)
+        let (adapters, had_enum_error) = hardware_adapters(factory.as_ref());
+        (factory, adapters, had_enum_error)
     });
     let mut modes = EncoderModes::default();
-    modes.profile = probe_backend(backend, options, &mut modes.hardware_420);
+    let budget_deadline = Instant::now() + PROBE_BACKEND_BUDGET;
+    let (profile, transient_failure) = probe_backend(
+        backend,
+        options,
+        &adapters,
+        had_enum_error,
+        budget_deadline,
+        &mut modes.hardware_420,
+    );
+    modes.profile = profile;
+    modes.has_transient_failure = transient_failure;
     *cache = Some(ProbedBackend {
         factory,
         adapters,
@@ -647,40 +719,68 @@ pub(crate) fn configure_nvenc_worker(command: &mut Command, options: crate::engi
 fn probe_backend(
     backend: Backend,
     options: EncoderOptions,
+    adapters: &[AdapterSignature],
+    had_enum_error: bool,
+    budget_deadline: Instant,
     hardware_420: &mut [[bool; 2]; 3],
-) -> Probe {
-    // Skip spawning probe child processes when the corresponding GPU vendor is absent.
-    match backend {
-        Backend::Nvenc if !adapter_present(0x10de) => return Probe::default(),
-        Backend::AmdVce if !adapter_present(0x1002) => return Probe::default(),
-        Backend::QuickSync if !adapter_present(0x8086) => return Probe::default(),
-        _ => {}
-    }
-    let vendor = VendorFrames::for_backend(backend).filter(|input| adapter_present(input.vendor()));
-    let amf_version = if backend == Backend::AmdVce { amf_runtime_version() } else { None };
-    let native = |args: &[&str]| {
-        matches!(backend, Backend::Nvenc | Backend::AmdVce | Backend::QuickSync)
-            && crate::media::encoder_path().is_ok_and(|path| {
-                let mut command = Command::new(path.with_file_name("piulink-dxgi-sdr.exe"));
-                match backend {
-                    Backend::Nvenc => configure_nvenc_worker(&mut command, options.nvenc),
-                    Backend::AmdVce => configure_amf_worker(&mut command, options.amf),
-                    Backend::QuickSync => configure_qsv_worker(&mut command, options),
-                    _ => {}
-                }
-                run_probe(command.args(args).stdout(Stdio::null()))
-            })
+) -> (Probe, bool) {
+    let mut transient_failure = false;
+    // Skip spawning probe child processes ONLY when the corresponding GPU vendor is confirmed absent.
+    // On DXGI enumeration error, allow probing to proceed and mark transient failure so results are
+    // not permanently negative-cached.
+    let vendor_id = match backend {
+        Backend::Nvenc => Some(0x10de),
+        Backend::AmdVce => Some(0x1002),
+        Backend::QuickSync => Some(0x8086),
+        _ => None,
     };
-    let check_profile = |codec: Codec, main10: bool, chroma444: bool| -> (bool, bool) {
+    if let Some(vid) = vendor_id {
+        match adapter_presence_from_snapshot(vid, adapters, had_enum_error) {
+            AdapterPresence::ConfirmedAbsent => return (Probe::default(), false),
+            AdapterPresence::EnumError => {
+                eprintln!(
+                    "Encoder probe ({:?}): DXGI adapter enumeration error; proceeding without skipping vendor 0x{:04x}",
+                    backend, vid
+                );
+                transient_failure = true;
+            }
+            AdapterPresence::Found => {}
+        }
+    }
+    let vendor = VendorFrames::for_backend(backend).filter(|input| {
+        adapter_presence_from_snapshot(input.vendor(), adapters, had_enum_error)
+            != AdapterPresence::ConfirmedAbsent
+    });
+    let amf_version = if backend == Backend::AmdVce { amf_runtime_version() } else { None };
+    let native = |args: &[&str]| -> ProbeOutcome {
+        if !matches!(backend, Backend::Nvenc | Backend::AmdVce | Backend::QuickSync) {
+            return ProbeOutcome::Unsupported;
+        }
+        let Ok(path) = crate::media::encoder_path() else {
+            return ProbeOutcome::TransientFailure;
+        };
+        let mut command = Command::new(path.with_file_name("piulink-dxgi-sdr.exe"));
+        match backend {
+            Backend::Nvenc => configure_nvenc_worker(&mut command, options.nvenc),
+            Backend::AmdVce => configure_amf_worker(&mut command, options.amf),
+            Backend::QuickSync => configure_qsv_worker(&mut command, options),
+            _ => {}
+        }
+        run_probe_with_deadline(command.args(args).stdout(Stdio::null()), budget_deadline)
+    };
+    let check_profile = |codec: Codec, main10: bool, chroma444: bool| -> (ProbeOutcome, bool) {
         // Both the CPU-frame fallback and the hardware upload can use a GPU
         // distinct from the one that owns the monitor.
         if !encoder_policy::windows_hardware_profile_allowed(backend, codec, main10, chroma444, amf_version) {
-            return (false, false);
+            return (ProbeOutcome::Unsupported, false);
+        }
+        if Instant::now() >= budget_deadline {
+            return (ProbeOutcome::TransientFailure, false);
         }
         let id = &codec.index().to_string();
-        let supported = if backend == Backend::AmdVce {
+        let native_outcome = if backend == Backend::AmdVce {
             if chroma444 {
-                false
+                ProbeOutcome::Unsupported
             } else if main10 {
                 native(&["--probe-amf-main10", id])
             } else {
@@ -688,7 +788,7 @@ fn probe_backend(
             }
         } else if backend == Backend::QuickSync {
             if chroma444 {
-                false
+                ProbeOutcome::Unsupported
             } else if main10 {
                 native(&["--probe-qsv-main10", id])
             } else {
@@ -701,65 +801,191 @@ fn probe_backend(
         } else {
             native(&["--probe-encoder", id])
         };
+        let mut saw_transient = native_outcome.is_transient();
         if let Some(input) = vendor.filter(|_| !chroma444) {
-            if probe_ffmpeg(backend, codec, main10, false, options, Some(input)) {
-                return (true, true);
+            let hw_outcome = probe_ffmpeg(
+                backend,
+                codec,
+                main10,
+                false,
+                options,
+                Some(input),
+                budget_deadline,
+            );
+            if hw_outcome.is_supported() {
+                return (ProbeOutcome::Supported, true);
             }
+            saw_transient |= hw_outcome.is_transient();
         }
-        let ok = supported || (!(backend == Backend::Nvenc && (chroma444 || main10))
-            && probe_ffmpeg(backend, codec, main10, chroma444, options, None));
-        (ok, false)
+        if native_outcome.is_supported() {
+            return (ProbeOutcome::Supported, false);
+        }
+        if !(backend == Backend::Nvenc && (chroma444 || main10)) {
+            let ff_outcome = probe_ffmpeg(
+                backend,
+                codec,
+                main10,
+                chroma444,
+                options,
+                None,
+                budget_deadline,
+            );
+            if ff_outcome.is_supported() {
+                return (ProbeOutcome::Supported, false);
+            }
+            saw_transient |= ff_outcome.is_transient();
+        }
+        let outcome = if saw_transient {
+            ProbeOutcome::TransientFailure
+        } else {
+            ProbeOutcome::Unsupported
+        };
+        (outcome, false)
     };
-    probe_modes(
+    let (profile, mode_transient) = probe_modes_with_budget(
         check_profile,
-        || backend == Backend::Nvenc && native(&["--probe-rfi"]),
+        || {
+            if backend != Backend::Nvenc {
+                return ProbeOutcome::Unsupported;
+            }
+            if Instant::now() >= budget_deadline {
+                return ProbeOutcome::TransientFailure;
+            }
+            native(&["--probe-rfi"])
+        },
+        budget_deadline,
         hardware_420,
+    );
+    if mode_transient && Instant::now() >= budget_deadline {
+        eprintln!(
+            "Encoder probe ({:?}): overall budget ({}s) exceeded; deferring remaining optional codec probes",
+            backend,
+            PROBE_BACKEND_BUDGET.as_secs()
+        );
+    }
+    (profile, transient_failure || mode_transient)
+}
+
+fn probe_modes_with_budget(
+    mut check_profile: impl FnMut(Codec, bool, bool) -> (ProbeOutcome, bool),
+    check_rfi: impl FnOnce() -> ProbeOutcome,
+    budget_deadline: Instant,
+    hardware_420: &mut [[bool; 2]; 3],
+) -> (Probe, bool) {
+    let mut any_transient = false;
+    let (avc_outcome, avc_hw) = check_profile(Codec::Avc, false, false);
+    any_transient |= avc_outcome.is_transient();
+    if !avc_outcome.is_supported() {
+        return (Probe::default(), any_transient);
+    }
+    hardware_420[Codec::Avc.index()][0] = avc_hw;
+
+    let mut probe_codec_family = |codec: Codec, any_transient: &mut bool| -> (i32, [bool; 2], bool, bool) {
+        let mut hw = [false; 2];
+        if Instant::now() >= budget_deadline {
+            *any_transient = true;
+            return (1, hw, false, false);
+        }
+        let (ok8, hw8) = check_profile(codec, false, false);
+        *any_transient |= ok8.is_transient();
+        hw[0] = hw8;
+        if !ok8.is_supported() {
+            return (1, hw, false, false);
+        }
+        if Instant::now() >= budget_deadline {
+            *any_transient = true;
+            return (2, hw, false, false);
+        }
+        let (ok10, hw10) = check_profile(codec, true, false);
+        *any_transient |= ok10.is_transient();
+        hw[1] = hw10;
+        let mode = if ok10.is_supported() { 3 } else { 2 };
+        if Instant::now() >= budget_deadline {
+            *any_transient = true;
+            return (mode, hw, false, false);
+        }
+        let (yuv444, _) = check_profile(codec, false, true);
+        *any_transient |= yuv444.is_transient();
+        let yuv444_10 = if mode == 3 && yuv444.is_supported() {
+            if Instant::now() >= budget_deadline {
+                *any_transient = true;
+                false
+            } else {
+                let (o10, _) = check_profile(codec, true, true);
+                *any_transient |= o10.is_transient();
+                o10.is_supported()
+            }
+        } else {
+            false
+        };
+        (mode, hw, yuv444.is_supported(), yuv444_10)
+    };
+
+    // Encoder sessions are a limited GPU resource. Each helper must exit before
+    // the next profile opens a session, since negative results are cached.
+    let invalidate = if Instant::now() >= budget_deadline {
+        any_transient = true;
+        false
+    } else {
+        let rfi = check_rfi();
+        any_transient |= rfi.is_transient();
+        rfi.is_supported()
+    };
+    let hevc_res = probe_codec_family(Codec::Hevc, &mut any_transient);
+    let av1_res = probe_codec_family(Codec::Av1, &mut any_transient);
+    let avc_444 = if Instant::now() >= budget_deadline {
+        any_transient = true;
+        false
+    } else {
+        let (o, _) = check_profile(Codec::Avc, false, true);
+        any_transient |= o.is_transient();
+        o.is_supported()
+    };
+
+    hardware_420[Codec::Hevc.index()] = hevc_res.1;
+    hardware_420[Codec::Av1.index()] = av1_res.1;
+    (
+        Probe {
+            avc: true,
+            hevc: hevc_res.0,
+            av1: av1_res.0,
+            yuv444: [avc_444, hevc_res.2, av1_res.2],
+            yuv444_10: [false, hevc_res.3, av1_res.3],
+            invalidate,
+        },
+        any_transient,
     )
 }
 
+#[cfg(test)]
 fn probe_modes(
     mut check_profile: impl FnMut(Codec, bool, bool) -> (bool, bool),
     check_rfi: impl FnOnce() -> bool,
     hardware_420: &mut [[bool; 2]; 3],
 ) -> Probe {
-    let (avc_ok, avc_hw) = check_profile(Codec::Avc, false, false);
-    if !avc_ok {
-        return Probe::default();
-    }
-    hardware_420[Codec::Avc.index()][0] = avc_hw;
-
-    let mut probe_codec_family = |codec: Codec| -> (i32, [bool; 2], bool, bool) {
-        let mut hw = [false; 2];
-        let (ok8, hw8) = check_profile(codec, false, false);
-        hw[0] = hw8;
-        if !ok8 {
-            return (1, hw, false, false);
-        }
-        let (ok10, hw10) = check_profile(codec, true, false);
-        hw[1] = hw10;
-        let mode = if ok10 { 3 } else { 2 };
-        let (yuv444, _) = check_profile(codec, false, true);
-        let yuv444_10 = mode == 3 && yuv444 && check_profile(codec, true, true).0;
-        (mode, hw, yuv444, yuv444_10)
-    };
-
-    // Encoder sessions are a limited GPU resource. Each helper must exit before
-    // the next profile opens a session, since negative results are cached.
-    let invalidate = check_rfi();
-    let hevc_res = probe_codec_family(Codec::Hevc);
-    let av1_res = probe_codec_family(Codec::Av1);
-    let (avc_444, _) = check_profile(Codec::Avc, false, true);
-
-    hardware_420[Codec::Hevc.index()] = hevc_res.1;
-    hardware_420[Codec::Av1.index()] = av1_res.1;
-    Probe {
-        avc: true,
-        hevc: hevc_res.0,
-        av1: av1_res.0,
-        yuv444: [avc_444, hevc_res.2, av1_res.2],
-        yuv444_10: [false, hevc_res.3, av1_res.3],
-        invalidate,
-    }
+    probe_modes_with_budget(
+        |c, m10, c444| {
+            let (ok, hw) = check_profile(c, m10, c444);
+            (
+                if ok {
+                    ProbeOutcome::Supported
+                } else {
+                    ProbeOutcome::Unsupported
+                },
+                hw,
+            )
+        },
+        || {
+            if check_rfi() {
+                ProbeOutcome::Supported
+            } else {
+                ProbeOutcome::Unsupported
+            }
+        },
+        Instant::now() + PROBE_BACKEND_BUDGET,
+        hardware_420,
+    )
+    .0
 }
 
 #[cfg(test)]
@@ -810,11 +1036,97 @@ mod cache_tests {
             opts,
             opts,
             true,
+            false,
             Duration::from_secs(120),
             false,
             &adapters,
             &adapters,
         ));
+    }
+
+    #[test]
+    fn transient_optional_codec_failure_reprobes_after_backoff_even_when_avc_succeeded() {
+        let opts = EncoderOptions::default();
+        let adapters = [sample_adapter(42)];
+        // Within backoff, reuse AVC-only result to avoid probe storms.
+        assert!(cache_entry_reusable(
+            opts,
+            opts,
+            true,
+            true,
+            Duration::from_secs(30),
+            true,
+            &adapters,
+            &adapters,
+        ));
+        // After backoff, force re-probe so transiently failed HEVC/AV1 can recover.
+        assert!(!cache_entry_reusable(
+            opts,
+            opts,
+            true,
+            true,
+            Duration::from_secs(60),
+            true,
+            &adapters,
+            &adapters,
+        ));
+        assert!(!cache_entry_reusable(
+            opts,
+            opts,
+            true,
+            true,
+            Duration::from_secs(120),
+            false,
+            &adapters,
+            &adapters,
+        ));
+    }
+
+    #[test]
+    fn adapter_presence_distinguishes_found_absent_and_enum_error() {
+        let adapters = [sample_adapter(1)];
+        assert_eq!(
+            adapter_presence_from_snapshot(0x10de, &adapters, false),
+            AdapterPresence::Found
+        );
+        assert_eq!(
+            adapter_presence_from_snapshot(0x1002, &adapters, false),
+            AdapterPresence::ConfirmedAbsent
+        );
+        assert_eq!(
+            adapter_presence_from_snapshot(0x1002, &adapters, true),
+            AdapterPresence::EnumError
+        );
+        assert_eq!(
+            adapter_presence_from_snapshot(0x10de, &[], true),
+            AdapterPresence::EnumError
+        );
+    }
+
+    #[test]
+    fn expired_budget_stops_optional_probes_gracefully_and_marks_transient() {
+        let mut hardware = [[false; 2]; 3];
+        let mut calls = 0usize;
+        let past_deadline = Instant::now() - Duration::from_millis(1);
+        let (probe, transient) = probe_modes_with_budget(
+            |codec, _, _| {
+                calls += 1;
+                if codec == Codec::Avc {
+                    (ProbeOutcome::Supported, true)
+                } else {
+                    (ProbeOutcome::Supported, true)
+                }
+            },
+            || ProbeOutcome::Supported,
+            past_deadline,
+            &mut hardware,
+        );
+        assert!(probe.avc);
+        assert_eq!(probe.hevc, 1);
+        assert_eq!(probe.av1, 1);
+        assert!(transient);
+        // Only AVC was probed before the budget stopped optional probes.
+        assert_eq!(calls, 1);
     }
 
     #[test]
@@ -825,13 +1137,13 @@ mod cache_tests {
         let adapters_a = [sample_adapter(1)];
         let adapters_b = [sample_adapter(2)];
 
-        assert!(!cache_entry_reusable(opts, opts, true, Duration::ZERO, false, &adapters_a, &adapters_b));
-        assert!(!cache_entry_reusable(opts, opts, true, Duration::ZERO, false, &adapters_a, &[]));
-        assert!(!cache_entry_reusable(opts, other, true, Duration::ZERO, false, &adapters_a, &adapters_a));
-        assert!(!cache_entry_reusable(opts, opts, false, Duration::ZERO, false, &adapters_a, &adapters_a));
-        assert!(cache_entry_reusable(opts, opts, false, Duration::from_secs(2), true, &adapters_a, &adapters_a));
-        assert!(cache_entry_reusable(opts, opts, false, Duration::from_secs(10), true, &adapters_a, &adapters_a));
-        assert!(!cache_entry_reusable(opts, opts, false, Duration::from_secs(61), true, &adapters_a, &adapters_a));
+        assert!(!cache_entry_reusable(opts, opts, true, false, Duration::ZERO, false, &adapters_a, &adapters_b));
+        assert!(!cache_entry_reusable(opts, opts, true, false, Duration::ZERO, false, &adapters_a, &[]));
+        assert!(!cache_entry_reusable(opts, other, true, false, Duration::ZERO, false, &adapters_a, &adapters_a));
+        assert!(!cache_entry_reusable(opts, opts, false, false, Duration::ZERO, false, &adapters_a, &adapters_a));
+        assert!(cache_entry_reusable(opts, opts, false, false, Duration::from_secs(2), true, &adapters_a, &adapters_a));
+        assert!(cache_entry_reusable(opts, opts, false, false, Duration::from_secs(10), true, &adapters_a, &adapters_a));
+        assert!(!cache_entry_reusable(opts, opts, false, false, Duration::from_secs(61), true, &adapters_a, &adapters_a));
     }
 
     #[test]
@@ -880,21 +1192,11 @@ mod cache_tests {
     }
 }
 
-fn adapter_present(vendor: u32) -> bool {
-    unsafe {
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-            return false;
-        };
-        for index in 0.. {
-            let Ok(adapter) = factory.EnumAdapters1(index) else {
-                break;
-            };
-            if adapter.GetDesc1().is_ok_and(|desc| desc.VendorId == vendor) {
-                return true;
-            }
-        }
-    }
-    false
+#[allow(dead_code)]
+fn adapter_present(vendor: u32) -> AdapterPresence {
+    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
+    let (adapters, had_enum_error) = hardware_adapters(factory.as_ref());
+    adapter_presence_from_snapshot(vendor, &adapters, had_enum_error)
 }
 
 fn amf_runtime_version() -> Option<u64> {
@@ -924,21 +1226,47 @@ fn probe_ffmpeg(
     chroma444: bool,
     options: EncoderOptions,
     vendor: Option<VendorFrames>,
-) -> bool {
-    if probe_ffmpeg_once(backend, codec, main10, chroma444, options, vendor) {
-        return true;
+    budget_deadline: Instant,
+) -> ProbeOutcome {
+    let first = probe_ffmpeg_once(
+        backend,
+        codec,
+        main10,
+        chroma444,
+        options,
+        vendor,
+        budget_deadline,
+    );
+    if first.is_supported() {
+        return ProbeOutcome::Supported;
     }
     // Workaround for https://github.com/GPUOpen-LibrariesAndSDKs/AMF/issues/410
     // (1:1 with Sunshine src/video.cpp fallback_options for h264_amf).
     if backend == Backend::AmdVce
         && codec == Codec::Avc
         && options.amf.usage.unwrap_or("ultralowlatency") == "ultralowlatency"
+        && Instant::now() < budget_deadline
     {
         let mut fallback = options;
         fallback.amf.usage = Some("lowlatency");
-        return probe_ffmpeg_once(backend, codec, main10, chroma444, fallback, vendor);
+        let second = probe_ffmpeg_once(
+            backend,
+            codec,
+            main10,
+            chroma444,
+            fallback,
+            vendor,
+            budget_deadline,
+        );
+        if second.is_supported() {
+            return ProbeOutcome::Supported;
+        }
+        if first.is_transient() || second.is_transient() {
+            return ProbeOutcome::TransientFailure;
+        }
+        return ProbeOutcome::Unsupported;
     }
-    false
+    first
 }
 
 fn probe_ffmpeg_once(
@@ -948,22 +1276,26 @@ fn probe_ffmpeg_once(
     chroma444: bool,
     options: EncoderOptions,
     vendor: Option<VendorFrames>,
-) -> bool {
+    budget_deadline: Instant,
+) -> ProbeOutcome {
+    if Instant::now() >= budget_deadline {
+        return ProbeOutcome::TransientFailure;
+    }
     let Ok(path) = crate::media::encoder_path() else {
-        return false;
+        return ProbeOutcome::TransientFailure;
     };
     if backend == Backend::MediaFoundation && (main10 || chroma444)
         || backend == Backend::AmdVce && chroma444
         || backend == Backend::Software && codec == Codec::Av1
             && (chroma444 || options.software_av1_preset.is_none())
     {
-        return false;
+        return ProbeOutcome::Unsupported;
     }
     let Ok(output) = tempfile::tempfile() else {
-        return false;
+        return ProbeOutcome::TransientFailure;
     };
     let Ok(writer) = output.try_clone() else {
-        return false;
+        return ProbeOutcome::TransientFailure;
     };
     let format = match (backend, main10, chroma444) {
         (Backend::Software, false, false) => "yuv420p",
@@ -1000,35 +1332,53 @@ fn probe_ffmpeg_once(
         "3000k",
     ]);
     if !backend.configure(&mut command, codec, 320, 240, 3000, 30, 0, options) {
-        return false;
+        return ProbeOutcome::Unsupported;
     }
     let mux = if codec == Codec::Av1 {
         "obu"
     } else {
         codec.format()
     };
-    run_probe(command.args(["-f", mux, "pipe:1"]).stdout(writer))
-        && output.metadata().is_ok_and(|info| info.len() > 0)
+    match run_probe_with_deadline(command.args(["-f", mux, "pipe:1"]).stdout(writer), budget_deadline) {
+        ProbeOutcome::Supported => {
+            if output.metadata().is_ok_and(|info| info.len() > 0) {
+                ProbeOutcome::Supported
+            } else {
+                ProbeOutcome::Unsupported
+            }
+        }
+        other => other,
+    }
 }
 
-fn run_probe(command: &mut Command) -> bool {
+fn run_probe_with_deadline(command: &mut Command, overall_deadline: Instant) -> ProbeOutcome {
+    let now = Instant::now();
+    if now >= overall_deadline {
+        return ProbeOutcome::TransientFailure;
+    }
     let Ok(mut probe) = command
         .creation_flags(0x08000000)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
     else {
-        return false;
+        return ProbeOutcome::TransientFailure;
     };
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = (now + Duration::from_secs(6)).min(overall_deadline);
     loop {
         match probe.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => {
+                return if status.success() {
+                    ProbeOutcome::Supported
+                } else {
+                    ProbeOutcome::Unsupported
+                };
+            }
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = probe.kill();
                 let _ = probe.wait();
-                return false;
+                return ProbeOutcome::TransientFailure;
             }
         }
     }

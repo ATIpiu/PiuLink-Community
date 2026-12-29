@@ -739,7 +739,7 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     min-height: 184px;
     box-shadow: 0 8px 24px rgba(18, 54, 121, .16) !important;
     position: relative;
-    overflow: hidden;
+    overflow: visible;
     display: flex;
     flex-direction: column;
 }
@@ -748,6 +748,8 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     inset: 0;
     z-index: 0;
     pointer-events: none;
+    overflow: hidden;
+    border-radius: inherit;
 }
 .v6-hero-bg svg {
     width: 100%;
@@ -870,6 +872,13 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     align-items: center;
     gap: 10px;
 }
+.v6-hero-code-wrap {
+    position: relative;
+    flex: 1;
+    width: 100%;
+    display: flex;
+    align-items: center;
+}
 .v6-hero-code-input {
     width: 100%;
     height: 46px;
@@ -877,7 +886,7 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     border: 1px solid rgba(255, 255, 255, .28);
     background: rgba(8, 22, 54, .34);
     color: #ffffff;
-    padding: 0 16px;
+    padding: 0 56px 0 16px;
     font-size: 18px;
     font-weight: 640;
     font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
@@ -885,6 +894,147 @@ pub(super) const V66_DESIGN_CSS: &str = r#"
     outline: none;
     backdrop-filter: blur(8px);
     transition: border-color .15s ease, background .15s ease;
+}
+.v6-hero-history-btn {
+    position: absolute;
+    right: 6px;
+    height: 34px;
+    padding: 0 9px;
+    border: 1px solid rgba(255, 255, 255, .18);
+    border-radius: 9px;
+    background: rgba(255, 255, 255, .10);
+    color: rgba(240, 246, 255, .92);
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    cursor: pointer;
+    transition: background .15s ease, border-color .15s ease;
+}
+.v6-hero-history-btn:hover,
+.v6-hero-history-btn.is-open {
+    background: rgba(255, 255, 255, .22);
+    border-color: rgba(255, 255, 255, .42);
+}
+.v6-hero-history-dropdown {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    right: 0;
+    z-index: 40;
+    border-radius: 14px;
+    background: rgba(14, 24, 48, .96);
+    border: 1px solid rgba(255, 255, 255, .20);
+    box-shadow: 0 14px 36px rgba(6, 12, 28, .48);
+    backdrop-filter: blur(18px);
+    padding: 6px;
+    max-height: 290px;
+    overflow-y: auto;
+}
+.v6-hero-history-empty {
+    padding: 16px 12px;
+    text-align: center;
+    font-size: 12.5px;
+    color: rgba(215, 228, 252, .72);
+}
+.v6-hero-history-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    border-radius: 10px;
+    padding: 2px;
+}
+.v6-hero-history-row:hover {
+    background: rgba(255, 255, 255, .09);
+}
+.v6-hero-history-item {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    color: #ffffff;
+    text-align: left;
+    padding: 7px 9px;
+    border-radius: 8px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.v6-hero-history-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+.v6-hero-history-code {
+    font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+    font-size: 14px;
+    font-weight: 650;
+    letter-spacing: 0.6px;
+    color: #ffffff;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.v6-hero-history-badge {
+    flex-shrink: 0;
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(96, 165, 250, .24);
+    color: #dbeafe;
+    border: 1px solid rgba(147, 197, 253, .30);
+}
+.v6-hero-history-sub {
+    font-size: 11.5px;
+    color: rgba(215, 228, 252, .72);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.v6-hero-history-act {
+    width: 28px;
+    height: 28px;
+    flex-shrink: 0;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: rgba(226, 238, 255, .82);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+}
+.v6-hero-history-act:hover {
+    background: rgba(255, 255, 255, .16);
+    color: #ffffff;
+}
+.v6-hero-history-act.is-del:hover {
+    background: rgba(239, 68, 68, .28);
+    color: #fecaca;
+}
+.v6-hero-history-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 4px;
+    padding: 6px 8px 2px;
+    border-top: 1px solid rgba(255, 255, 255, .12);
+}
+.v6-hero-history-foot-btn {
+    border: 0;
+    background: transparent;
+    color: rgba(219, 234, 254, .90);
+    font-size: 12px;
+    cursor: pointer;
+    padding: 3px 6px;
+    border-radius: 6px;
+}
+.v6-hero-history-foot-btn:hover {
+    background: rgba(255, 255, 255, .12);
+}
+.v6-hero-history-foot-btn.is-danger {
+    color: #fca5a5;
 }
 .v6-hero-code-input::placeholder {
     color: rgba(226, 238, 255, .64);

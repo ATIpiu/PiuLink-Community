@@ -485,13 +485,19 @@ pub(crate) fn set_linux_bound_if(fd: libc::c_int, if_index: u32) {
         return;
     }
     unsafe {
-        let _ = libc::setsockopt(
+        let rc = libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
             libc::SO_BINDTODEVICE,
             name_ptr.cast::<libc::c_void>(),
             (name_len + 1) as libc::socklen_t,
         );
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!(
+                "[piulink-tunnel] SO_BINDTODEVICE(if_index={if_index}) failed: {err} (falling back to routing table)"
+            );
+        }
     }
 }
 
@@ -973,7 +979,11 @@ fn parse_linux_default_route_metrics(table: &str) -> std::collections::HashMap<S
     let mut metrics = std::collections::HashMap::new();
     for line in table.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 8 && cols[1] == "00000000" && cols[7] == "00000000" && physical(cols[0]) {
+        if cols.len() >= 8
+            && cols[1] == "00000000"
+            && cols[7] == "00000000"
+            && (physical(cols[0]) || is_ppp_interface(cols[0]))
+        {
             let Ok(flags) = u32::from_str_radix(cols[3], 16) else {
                 continue;
             };
@@ -1317,49 +1327,74 @@ fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
-pub(crate) fn parse_dns_a_response(pkt: &[u8], txid: u16) -> Option<Ipv4Addr> {
-    if pkt.len() < 12 {
-        return None;
-    }
-    if u16::from_be_bytes([pkt[0], pkt[1]]) != txid {
-        return None;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectDnsOutcome<T> {
+    Found(T),
+    NoRecord,
+    Ignore,
+}
+
+pub(crate) fn parse_dns_a_response_outcome(pkt: &[u8], txid: u16) -> DirectDnsOutcome<Ipv4Addr> {
+    if pkt.len() < 12 || u16::from_be_bytes([pkt[0], pkt[1]]) != txid {
+        return DirectDnsOutcome::Ignore;
     }
     let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
-    if (flags & 0x8000) == 0 || (flags & 0x000f) != 0 {
-        return None;
+    if (flags & 0x8000) == 0 {
+        return DirectDnsOutcome::Ignore;
+    }
+    let rcode = flags & 0x000f;
+    if rcode == 3 {
+        return DirectDnsOutcome::NoRecord;
+    }
+    if rcode != 0 {
+        return DirectDnsOutcome::Ignore;
     }
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
     let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
     let mut pos = 12usize;
     for _ in 0..qdcount {
-        pos = skip_dns_name(pkt, pos)?;
-        pos = pos.checked_add(4)?;
-        if pos > pkt.len() {
-            return None;
+        let Some(next) = skip_dns_name(pkt, pos).and_then(|p| p.checked_add(4)) else {
+            return DirectDnsOutcome::Ignore;
+        };
+        if next > pkt.len() {
+            return DirectDnsOutcome::Ignore;
         }
+        pos = next;
     }
     for _ in 0..ancount {
-        pos = skip_dns_name(pkt, pos)?;
+        let Some(name_end) = skip_dns_name(pkt, pos) else {
+            return DirectDnsOutcome::Ignore;
+        };
+        pos = name_end;
         if pos + 10 > pkt.len() {
-            return None;
+            return DirectDnsOutcome::Ignore;
         }
         let rtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
         let rclass = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]);
         let rdlength = u16::from_be_bytes([pkt[pos + 8], pkt[pos + 9]]) as usize;
         pos += 10;
-        let rdata_end = pos.checked_add(rdlength)?;
+        let Some(rdata_end) = pos.checked_add(rdlength) else {
+            return DirectDnsOutcome::Ignore;
+        };
         if rdata_end > pkt.len() {
-            return None;
+            return DirectDnsOutcome::Ignore;
         }
         if rtype == 1 && rclass == 1 && rdlength == 4 {
             let ip = Ipv4Addr::new(pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3]);
             if usable(IpAddr::V4(ip)) {
-                return Some(ip);
+                return DirectDnsOutcome::Found(ip);
             }
         }
         pos = rdata_end;
     }
-    None
+    DirectDnsOutcome::NoRecord
+}
+
+pub(crate) fn parse_dns_a_response(pkt: &[u8], txid: u16) -> Option<Ipv4Addr> {
+    match parse_dns_a_response_outcome(pkt, txid) {
+        DirectDnsOutcome::Found(ip) => Some(ip),
+        DirectDnsOutcome::NoRecord | DirectDnsOutcome::Ignore => None,
+    }
 }
 
 fn matches_dns_request(packet: &[u8], query: &[u8], peer: SocketAddr, servers: &[Ipv4Addr]) -> bool {
@@ -1369,62 +1404,83 @@ fn matches_dns_request(packet: &[u8], query: &[u8], peer: SocketAddr, servers: &
         packet.get(12..query.len()).is_some_and(|question| question.eq_ignore_ascii_case(&query[12..]))
 }
 
-pub(crate) fn parse_dns_aaaa_response(pkt: &[u8], txid: u16) -> Option<Ipv6Addr> {
-    if pkt.len() < 12 {
-        return None;
-    }
-    if u16::from_be_bytes([pkt[0], pkt[1]]) != txid {
-        return None;
+pub(crate) fn parse_dns_aaaa_response_outcome(pkt: &[u8], txid: u16) -> DirectDnsOutcome<Ipv6Addr> {
+    if pkt.len() < 12 || u16::from_be_bytes([pkt[0], pkt[1]]) != txid {
+        return DirectDnsOutcome::Ignore;
     }
     let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
-    if (flags & 0x8000) == 0 || (flags & 0x000f) != 0 {
-        return None;
+    if (flags & 0x8000) == 0 {
+        return DirectDnsOutcome::Ignore;
+    }
+    let rcode = flags & 0x000f;
+    if rcode == 3 {
+        return DirectDnsOutcome::NoRecord;
+    }
+    if rcode != 0 {
+        return DirectDnsOutcome::Ignore;
     }
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
     let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
     let mut pos = 12usize;
     for _ in 0..qdcount {
-        pos = skip_dns_name(pkt, pos)?;
-        pos = pos.checked_add(4)?;
-        if pos > pkt.len() {
-            return None;
+        let Some(next) = skip_dns_name(pkt, pos).and_then(|p| p.checked_add(4)) else {
+            return DirectDnsOutcome::Ignore;
+        };
+        if next > pkt.len() {
+            return DirectDnsOutcome::Ignore;
         }
+        pos = next;
     }
     for _ in 0..ancount {
-        pos = skip_dns_name(pkt, pos)?;
+        let Some(name_end) = skip_dns_name(pkt, pos) else {
+            return DirectDnsOutcome::Ignore;
+        };
+        pos = name_end;
         if pos + 10 > pkt.len() {
-            return None;
+            return DirectDnsOutcome::Ignore;
         }
         let rtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
         let rclass = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]);
         let rdlength = u16::from_be_bytes([pkt[pos + 8], pkt[pos + 9]]) as usize;
         pos += 10;
-        let rdata_end = pos.checked_add(rdlength)?;
+        let Some(rdata_end) = pos.checked_add(rdlength) else {
+            return DirectDnsOutcome::Ignore;
+        };
         if rdata_end > pkt.len() {
-            return None;
+            return DirectDnsOutcome::Ignore;
         }
         if rtype == 28 && rclass == 1 && rdlength == 16 {
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&pkt[pos..pos + 16]);
             let ip = Ipv6Addr::from(octets);
             if is_global_ipv6(ip) {
-                return Some(ip);
+                return DirectDnsOutcome::Found(ip);
             }
         }
         pos = rdata_end;
     }
-    None
+    DirectDnsOutcome::NoRecord
 }
 
-pub(crate) async fn resolve_ipv6_via_direct_dns(
+#[allow(dead_code)]
+pub(crate) fn parse_dns_aaaa_response(pkt: &[u8], txid: u16) -> Option<Ipv6Addr> {
+    match parse_dns_aaaa_response_outcome(pkt, txid) {
+        DirectDnsOutcome::Found(ip) => Some(ip),
+        DirectDnsOutcome::NoRecord | DirectDnsOutcome::Ignore => None,
+    }
+}
+
+pub(crate) async fn resolve_ipv6_via_direct_dns_outcome(
     sock: &tokio::net::UdpSocket,
     host: &str,
     port: u16,
-) -> Option<SocketAddr> {
+) -> DirectDnsOutcome<SocketAddr> {
     let mut txid_bytes = [0u8; 2];
     rand::thread_rng().fill_bytes(&mut txid_bytes);
     let txid = u16::from_be_bytes(txid_bytes);
-    let query = encode_dns_query(host, txid, 28)?;
+    let Some(query) = encode_dns_query(host, txid, 28) else {
+        return DirectDnsOutcome::NoRecord;
+    };
     let mut buf = [0u8; 512];
     for &(servers, wait_ms) in DIRECT_DNS_WAVES {
         let mut sent_any = false;
@@ -1447,8 +1503,12 @@ pub(crate) async fn resolve_ipv6_via_direct_dns(
                     if !matches_dns_request(&buf[..n], &query, peer, servers) {
                         continue;
                     }
-                    if let Some(ip) = parse_dns_aaaa_response(&buf[..n], txid) {
-                        return Some(SocketAddr::new(IpAddr::V6(ip), port));
+                    match parse_dns_aaaa_response_outcome(&buf[..n], txid) {
+                        DirectDnsOutcome::Found(ip) => {
+                            return DirectDnsOutcome::Found(SocketAddr::new(IpAddr::V6(ip), port));
+                        }
+                        DirectDnsOutcome::NoRecord => return DirectDnsOutcome::NoRecord,
+                        DirectDnsOutcome::Ignore => continue,
                     }
                 }
                 Ok(Err(ref err)) => match classify_udp_recv_error(err) {
@@ -1463,18 +1523,32 @@ pub(crate) async fn resolve_ipv6_via_direct_dns(
             }
         }
     }
-    None
+    DirectDnsOutcome::Ignore
 }
 
-pub(crate) async fn resolve_ipv4_via_direct_dns(
+#[allow(dead_code)]
+pub(crate) async fn resolve_ipv6_via_direct_dns(
     sock: &tokio::net::UdpSocket,
     host: &str,
     port: u16,
 ) -> Option<SocketAddr> {
+    match resolve_ipv6_via_direct_dns_outcome(sock, host, port).await {
+        DirectDnsOutcome::Found(addr) => Some(addr),
+        DirectDnsOutcome::NoRecord | DirectDnsOutcome::Ignore => None,
+    }
+}
+
+pub(crate) async fn resolve_ipv4_via_direct_dns_outcome(
+    sock: &tokio::net::UdpSocket,
+    host: &str,
+    port: u16,
+) -> DirectDnsOutcome<SocketAddr> {
     let mut txid_bytes = [0u8; 2];
     rand::thread_rng().fill_bytes(&mut txid_bytes);
     let txid = u16::from_be_bytes(txid_bytes);
-    let query = encode_dns_a_query(host, txid)?;
+    let Some(query) = encode_dns_a_query(host, txid) else {
+        return DirectDnsOutcome::NoRecord;
+    };
     let mut buf = [0u8; 512];
     for &(servers, wait_ms) in DIRECT_DNS_WAVES {
         let mut sent_any = false;
@@ -1494,9 +1568,15 @@ pub(crate) async fn resolve_ipv4_via_direct_dns(
             }
             match tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await {
                 Ok(Ok((n, peer))) => {
-                    if !matches_dns_request(&buf[..n], &query, peer, servers) { continue; }
-                    if let Some(ip) = parse_dns_a_response(&buf[..n], txid) {
-                        return Some(SocketAddr::new(IpAddr::V4(ip), port));
+                    if !matches_dns_request(&buf[..n], &query, peer, servers) {
+                        continue;
+                    }
+                    match parse_dns_a_response_outcome(&buf[..n], txid) {
+                        DirectDnsOutcome::Found(ip) => {
+                            return DirectDnsOutcome::Found(SocketAddr::new(IpAddr::V4(ip), port));
+                        }
+                        DirectDnsOutcome::NoRecord => return DirectDnsOutcome::NoRecord,
+                        DirectDnsOutcome::Ignore => continue,
                     }
                 }
                 Ok(Err(ref err)) => match classify_udp_recv_error(err) {
@@ -1511,7 +1591,18 @@ pub(crate) async fn resolve_ipv4_via_direct_dns(
             }
         }
     }
-    None
+    DirectDnsOutcome::Ignore
+}
+
+pub(crate) async fn resolve_ipv4_via_direct_dns(
+    sock: &tokio::net::UdpSocket,
+    host: &str,
+    port: u16,
+) -> Option<SocketAddr> {
+    match resolve_ipv4_via_direct_dns_outcome(sock, host, port).await {
+        DirectDnsOutcome::Found(addr) => Some(addr),
+        DirectDnsOutcome::NoRecord | DirectDnsOutcome::Ignore => None,
+    }
 }
 
 #[cfg(all(test, windows))]

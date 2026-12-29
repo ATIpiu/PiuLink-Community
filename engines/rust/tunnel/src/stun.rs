@@ -1,5 +1,8 @@
 use crate::{
-    net_iface::{enumerate_physical_interfaces, resolve_ipv4_via_direct_dns, usable},
+    net_iface::{
+        enumerate_physical_interfaces, resolve_ipv4_via_direct_dns_outcome,
+        resolve_ipv6_via_direct_dns_outcome, usable, DirectDnsOutcome,
+    },
     transport::UdpSocketLike,
 };
 use rand::RngCore;
@@ -13,21 +16,23 @@ pub const STUN_ALT_PORT: u16 = 3479;
 pub const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 pub const DEFAULT_STUN_DELAYS_MS: &[u64] = &[120, 220, 320];
 
+const OS_DNS_LOOKUP_TIMEOUT: Duration = Duration::from_millis(400);
+
 const DOMESTIC_STUN_FALLBACKS: &[(&str, u16)] = &[
+    ("stun.hitv.com", 3478),
     ("stun.chat.bilibili.com", 3478),
+    ("stun.cloudflare.com", 3478),
+    ("stun.l.google.com", 19302),
     ("stun.miwifi.com", 3478),
-    ("stun.qq.com", 3478),
+];
+
+/// Verified dual-stack STUN servers with AAAA records, ordered domestic-first.
+const IPV6_STUN_FALLBACKS: &[(&str, u16)] = &[
     ("stun.hitv.com", 3478),
     ("stun.cloudflare.com", 3478),
     ("stun.l.google.com", 19302),
 ];
-
-const IPV6_STUN_FALLBACKS: &[(&str, u16)] = &[
-    ("stun.chat.bilibili.com", 3478),
-    ("stun.miwifi.com", 3478),
-    ("stun.cloudflare.com", 3478),
-    ("stun.l.google.com", 19302),
-];
+const DOMESTIC_IPV6_FALLBACK_COUNT: usize = 1;
 
 pub fn build_binding_request(txid: [u8; 12]) -> [u8; 20] {
     let mut req = [0u8; 20];
@@ -207,6 +212,25 @@ pub async fn probe_stun_batch_ordered(
         let has_same_ip_pair = |res: &[Option<(SocketAddr, u64)>]| -> bool {
             targets.len() >= 2 && res[0].is_some() && res[1..].iter().any(Option::is_some)
         };
+        let has_distinct_mapped_ports = |res: &[Option<(SocketAddr, u64)>]| -> bool {
+            let mut first_port: Option<u16> = None;
+            for (mapped, _) in res.iter().flatten() {
+                match first_port {
+                    None => first_port = Some(mapped.port()),
+                    Some(p) if p != mapped.port() => return true,
+                    _ => {}
+                }
+            }
+            false
+        };
+        let replied_count = |res: &[Option<(SocketAddr, u64)>]| -> usize {
+            res.iter().filter(|r| r.is_some()).count()
+        };
+        let need_more_sym_samples = |res: &[Option<(SocketAddr, u64)>]| -> bool {
+            targets.len() >= 4
+                && has_distinct_mapped_ports(res)
+                && replied_count(res) < targets.len().min(4)
+        };
         let effective_wait_ms = wait_ms;
         let base_deadline = tokio::time::Instant::now() + Duration::from_millis(effective_wait_ms);
         let mut grace_deadline: Option<tokio::time::Instant> = None;
@@ -220,10 +244,17 @@ pub async fn probe_stun_batch_ordered(
             }
             if has_diff_ip_target {
                 if has_primary_and_diff_ip(&results) {
-                    // Got primary target[0] + at least one different-IP STUN reply;
-                    // allow a brief 25ms window for the same-IP alt port (:3479) to arrive.
-                    let g = tokio::time::Instant::now() + Duration::from_millis(25);
-                    grace_deadline = Some(grace_deadline.map_or(g, |prev| prev.min(g)));
+                    if need_more_sym_samples(&results) {
+                        // Symmetric NAT detected (different mapped ports) with >= 4 STUN targets:
+                        // keep a 110ms window so we collect 4+ samples and avoid 2+1 delta=0 or 2+2 ties.
+                        let g = batch_started + Duration::from_millis(120);
+                        let g = g.max(tokio::time::Instant::now() + Duration::from_millis(25));
+                        grace_deadline = Some(grace_deadline.map_or(g, |prev| prev.max(g)));
+                    } else {
+                        // Cone NAT or >= 4 symmetric replies collected: brief 25ms window for stragglers.
+                        let g = tokio::time::Instant::now() + Duration::from_millis(25);
+                        grace_deadline = Some(grace_deadline.map_or(g, |prev| prev.min(g)));
+                    }
                 } else if has_diff_ip_reply(&results) {
                     // Two non-primary STUNs replied fast, but primary target[0] hasn't replied yet.
                     // Keep waiting up to 120ms from batch start so higher-RTT primary :3478/:3479
@@ -246,9 +277,12 @@ pub async fn probe_stun_batch_ordered(
                 break;
             }
             match tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await {
-                Ok(Ok((n, _src))) => {
+                Ok(Ok((n, src))) => {
                     for &(ref txid, idx, seq) in &sent_txids {
-                        if results[idx].is_none() {
+                        if results[idx].is_none()
+                            && src.port() == targets[idx].port()
+                            && src.ip().to_canonical() == targets[idx].ip().to_canonical()
+                        {
                             if let Some(mapped) = parse_binding_response(&buf[..n], txid) {
                                 if mapped.is_ipv6() == targets[idx].is_ipv6()
                                     && mapped.port() != 0
@@ -266,7 +300,9 @@ pub async fn probe_stun_batch_ordered(
             }
         }
         if results.iter().all(Option::is_some)
-            || has_primary_and_diff_ip(&results)
+            || (has_primary_and_diff_ip(&results)
+                && (!need_more_sym_samples(&results)
+                    || batch_started.elapsed() >= Duration::from_millis(120)))
             || (has_diff_ip_reply(&results) && batch_started.elapsed() >= Duration::from_millis(120))
             || (!has_diff_ip_target && has_same_ip_pair(&results))
             || (!has_diff_ip_target && attempt_idx >= 1 && results.iter().any(Option::is_some))
@@ -313,6 +349,11 @@ fn bind_direct_dns_v4_socket() -> Option<(tokio::net::UdpSocket, bool)> {
                 use std::os::fd::AsRawFd;
                 crate::net_iface::set_apple_bound_if_v4(std_sock.as_raw_fd(), iface.if_index);
             }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                crate::net_iface::set_linux_bound_if(std_sock.as_raw_fd(), iface.if_index);
+            }
             #[cfg(windows)]
             {
                 crate::net_iface::set_windows_unicast_if_v4(&std_sock, iface.if_index);
@@ -336,18 +377,26 @@ pub async fn resolve_ipv4_addr(host: &str, port: u16) -> Option<SocketAddr> {
     if let Ok(ip) = bare.parse::<Ipv4Addr>() {
         return usable(IpAddr::V4(ip)).then_some(SocketAddr::new(IpAddr::V4(ip), port));
     }
-    if let Ok(mut list) = tokio::net::lookup_host((bare, port)).await {
+    if let Ok(Ok(mut list)) =
+        tokio::time::timeout(OS_DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host((bare, port))).await
+    {
         if let Some(addr) = list.find(|a| a.is_ipv4() && usable(a.ip())) {
             return Some(addr);
         }
     }
     let (sock, bound_physical) = bind_direct_dns_v4_socket()?;
-    if let Some(addr) = resolve_ipv4_via_direct_dns(&sock, bare, port).await {
-        return Some(addr);
+    match resolve_ipv4_via_direct_dns_outcome(&sock, bare, port).await {
+        DirectDnsOutcome::Found(addr) => return Some(addr),
+        DirectDnsOutcome::NoRecord => return None,
+        DirectDnsOutcome::Ignore => {}
     }
     if bound_physical {
         if let Some(unbound) = bind_unbound_dns_v4_socket() {
-            return resolve_ipv4_via_direct_dns(&unbound, bare, port).await;
+            if let DirectDnsOutcome::Found(addr) =
+                resolve_ipv4_via_direct_dns_outcome(&unbound, bare, port).await
+            {
+                return Some(addr);
+            }
         }
     }
     None
@@ -355,22 +404,35 @@ pub async fn resolve_ipv4_addr(host: &str, port: u16) -> Option<SocketAddr> {
 
 pub async fn resolve_ipv6_addr(host: &str, port: u16) -> Option<SocketAddr> {
     let bare = strip_ipv6_brackets(host);
+    if bare.parse::<Ipv4Addr>().is_ok() {
+        return None;
+    }
     if let Ok(ip) = bare.parse::<Ipv6Addr>() {
         return crate::net_iface::is_global_ipv6(ip)
             .then_some(SocketAddr::new(IpAddr::V6(ip), port));
     }
-    if let Ok(mut list) = tokio::net::lookup_host((bare, port)).await {
-        if let Some(addr) = list.find(|a| matches!(a.ip(), IpAddr::V6(ip) if crate::net_iface::is_global_ipv6(ip))) {
+    if let Ok(Ok(mut list)) =
+        tokio::time::timeout(OS_DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host((bare, port))).await
+    {
+        if let Some(addr) =
+            list.find(|a| matches!(a.ip(), IpAddr::V6(ip) if crate::net_iface::is_global_ipv6(ip)))
+        {
             return Some(addr);
         }
     }
     let (sock, bound_physical) = bind_direct_dns_v4_socket()?;
-    if let Some(addr) = crate::net_iface::resolve_ipv6_via_direct_dns(&sock, bare, port).await {
-        return Some(addr);
+    match resolve_ipv6_via_direct_dns_outcome(&sock, bare, port).await {
+        DirectDnsOutcome::Found(addr) => return Some(addr),
+        DirectDnsOutcome::NoRecord => return None,
+        DirectDnsOutcome::Ignore => {}
     }
     if bound_physical {
         if let Some(unbound) = bind_unbound_dns_v4_socket() {
-            return crate::net_iface::resolve_ipv6_via_direct_dns(&unbound, bare, port).await;
+            if let DirectDnsOutcome::Found(addr) =
+                resolve_ipv6_via_direct_dns_outcome(&unbound, bare, port).await
+            {
+                return Some(addr);
+            }
         }
     }
     None
@@ -428,7 +490,7 @@ pub async fn resolve_secondary_stun_v4_many(
             }
         }
     }
-    let domestic_pri_limit = pri + 4; // extra_stun + first 4 domestic STUN fallbacks
+    let domestic_pri_limit = pri + 2; // extra_stun + hitv + bilibili primary domestic STUNs
     for &(host, port) in DOMESTIC_STUN_FALLBACKS {
         let my_pri = pri;
         pri += 1;
@@ -481,46 +543,114 @@ pub async fn resolve_secondary_stun_v4(extra_stun: &[String], primary_ip: IpAddr
         .next()
 }
 
-async fn resolve_extra_stun_v6(extra_stun: &[String]) -> Option<SocketAddr> {
+/// Concurrently resolves up to `max_count` distinct global IPv6 STUN servers from
+/// `primary_host`, `extra_stun`, and `IPV6_STUN_FALLBACKS`, preserving domestic priority
+/// (giving domestic candidates a 120ms grace window so fast overseas DNS replies cannot
+/// preempt `stun.hitv.com:3478`).
+pub async fn resolve_stun_v6_many(
+    primary_host: Option<&str>,
+    extra_stun: &[String],
+    max_count: usize,
+) -> Vec<SocketAddr> {
+    if max_count == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<SocketAddr> = Vec::with_capacity(max_count);
+    let mut seen_ips: std::collections::HashSet<IpAddr> = std::collections::HashSet::new();
+    let mut set = tokio::task::JoinSet::new();
+    let mut pri = 0usize;
+
+    if let Some(host) = primary_host {
+        let bare = strip_ipv6_brackets(host);
+        if bare.parse::<Ipv4Addr>().is_err() {
+            if let Ok(ip6) = bare.parse::<Ipv6Addr>() {
+                if crate::net_iface::is_global_ipv6(ip6) && seen_ips.insert(IpAddr::V6(ip6)) {
+                    out.push(SocketAddr::new(IpAddr::V6(ip6), STUN_PRIMARY_PORT));
+                    if out.len() >= max_count {
+                        return out;
+                    }
+                }
+            } else {
+                let h = bare.to_owned();
+                let my_pri = pri;
+                pri += 1;
+                set.spawn(async move { (my_pri, resolve_ipv6_addr(&h, STUN_PRIMARY_PORT).await) });
+            }
+        }
+    }
+
     for entry in extra_stun.iter().take(8) {
         if let Ok(addr) = entry.parse::<SocketAddr>() {
-            if addr.port() != 0 && addr.is_ipv6() && usable(addr.ip()) {
-                return Some(addr);
+            if addr.port() != 0 && addr.is_ipv6() && usable(addr.ip()) && seen_ips.insert(addr.ip())
+            {
+                out.push(addr);
+                if out.len() >= max_count {
+                    return out;
+                }
             }
         } else if let Some((h, p_str)) = entry.rsplit_once(':') {
             if let Some(port) = p_str.parse::<u16>().ok().filter(|port| *port != 0) {
-                if let Some(addr) = resolve_ipv6_addr(h.trim_matches(['[', ']']), port).await {
-                    return Some(addr);
+                let bare = h.trim_matches(['[', ']']);
+                if bare.parse::<Ipv4Addr>().is_err() {
+                    let host_owned = bare.to_owned();
+                    let my_pri = pri;
+                    pri += 1;
+                    set.spawn(async move { (my_pri, resolve_ipv6_addr(&host_owned, port).await) });
                 }
             }
         }
     }
-    None
-}
 
-pub async fn resolve_fallback_stun_v6(extra_stun: &[String]) -> Option<SocketAddr> {
-    if let Some(candidate) = resolve_extra_stun_v6(extra_stun).await {
-        return Some(candidate);
-    }
-    let mut set = tokio::task::JoinSet::new();
+    let domestic_pri_limit = pri + DOMESTIC_IPV6_FALLBACK_COUNT;
     for &(host, port) in IPV6_STUN_FALLBACKS {
-        set.spawn(async move { resolve_ipv6_addr(host, port).await });
+        let my_pri = pri;
+        pri += 1;
+        set.spawn(async move { (my_pri, resolve_ipv6_addr(host, port).await) });
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+
+    let mut resolved: Vec<(usize, SocketAddr)> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(850);
+    let mut grace_after_any: Option<tokio::time::Instant> = None;
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let domestic_hits = resolved.iter().filter(|(p, _)| *p < domestic_pri_limit).count();
+        if out.len() + domestic_hits >= max_count {
+            break;
+        }
+        if !resolved.is_empty() && domestic_hits == 0 && grace_after_any.is_none() {
+            // Overseas DNS answered first; allow 150ms grace for domestic `stun.hitv.com` AAAA.
+            grace_after_any = Some(tokio::time::Instant::now() + Duration::from_millis(150));
+        } else if out.len() + resolved.len() >= max_count && grace_after_any.is_none() {
+            grace_after_any = Some(tokio::time::Instant::now() + Duration::from_millis(120));
+        }
+        let active_deadline = grace_after_any.map_or(deadline, |g| g.min(deadline));
+        let remaining = active_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
         match tokio::time::timeout(remaining, set.join_next()).await {
-            Ok(Some(Ok(Some(addr)))) => {
-                set.abort_all();
-                return Some(addr);
+            Ok(Some(Ok((my_pri, Some(addr)))))
+                if addr.is_ipv6() && usable(addr.ip()) && seen_ips.insert(addr.ip()) =>
+            {
+                resolved.push((my_pri, addr));
             }
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => break,
         }
     }
     set.abort_all();
-    None
+    resolved.sort_by_key(|(my_pri, _)| *my_pri);
+    for (_, addr) in resolved {
+        if out.len() >= max_count {
+            break;
+        }
+        out.push(addr);
+    }
+    out
+}
+
+pub async fn resolve_fallback_stun_v6(extra_stun: &[String]) -> Option<SocketAddr> {
+    resolve_stun_v6_many(None, extra_stun, 1)
+        .await
+        .into_iter()
+        .next()
 }

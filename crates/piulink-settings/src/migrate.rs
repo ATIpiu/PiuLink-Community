@@ -403,16 +403,17 @@ pub fn migrate_legacy_linux_stream_prefs_json(
     }
 
     if let Some(codec) = obj.get("codec").and_then(Value::as_str) {
-        client
-            .defaults
-            .video
-            .get_or_insert_with(Default::default)
-            .codec = Some(match codec.trim().to_ascii_lowercase().as_str() {
-            "h264" => VideoCodec::H264,
-            "hevc" | "h265" => VideoCodec::Hevc,
-            "av1" => VideoCodec::Av1,
-            _ => VideoCodec::Auto,
-        });
+        if let Some(parsed) = parse_legacy_video_codec(codec) {
+            client
+                .defaults
+                .video
+                .get_or_insert_with(Default::default)
+                .codec = Some(parsed);
+        } else {
+            report.warnings.push(format!(
+                "legacy stream-prefs.json codec '{codec}' unrecognized; skipped"
+            ));
+        }
     }
 
     if let Some(audio_cfg) = obj.get("audioConfig").and_then(Value::as_str) {
@@ -704,13 +705,10 @@ fn map_legacy_windows_stream_settings(
         has_video = true;
     }
     if let Some(codec) = obj.get("videoCodec").and_then(Value::as_str) {
-        video.codec = Some(match codec.to_ascii_lowercase().as_str() {
-            "h264" => VideoCodec::H264,
-            "hevc" | "h265" => VideoCodec::Hevc,
-            "av1" => VideoCodec::Av1,
-            _ => VideoCodec::Auto,
-        });
-        has_video = true;
+        if let Some(parsed) = parse_legacy_video_codec(codec) {
+            video.codec = Some(parsed);
+            has_video = true;
+        }
     }
     if let Some(dm) = obj.get("displayMode").and_then(Value::as_str) {
         video.window_display_mode = Some(match dm {
@@ -914,6 +912,21 @@ fn map_legacy_windows_stream_settings(
     }
 
     profile
+}
+
+fn parse_legacy_video_codec(raw: &str) -> Option<VideoCodec> {
+    let normalized: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '.' | '-' | '_' | ' ' | '\t'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match normalized.as_str() {
+        "h264" | "avc" => Some(VideoCodec::H264),
+        "hevc" | "h265" => Some(VideoCodec::Hevc),
+        "av1" => Some(VideoCodec::Av1),
+        "auto" | "" => Some(VideoCodec::Auto),
+        _ => None,
+    }
 }
 
 fn parse_legacy_audio_channels(raw: &str) -> AudioChannels {

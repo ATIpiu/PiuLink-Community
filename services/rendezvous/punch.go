@@ -149,7 +149,7 @@ func (s *punchState) wakeHostLocked(room string) {
 func (s *punchState) nextOfferLocked(room string, now time.Time) *call {
 	var next *call
 	for _, c := range s.calls {
-		if c.room != room || c.ice[1] != nil || c.v3Seen[1] || now.Sub(c.lastOffered) < 4*time.Second {
+		if c.room != room || c.ice[1] != nil || c.v3Seen[1] || now.Sub(c.lastOffered) < 1500*time.Millisecond {
 			continue
 		}
 		if next == nil || c.lastOffered.Before(next.lastOffered) {
@@ -184,7 +184,24 @@ func isEssentialSignalEvent(payload json.RawMessage) bool {
 	}
 	for _, field := range []string{meta.Type, meta.Kind, meta.Action} {
 		switch strings.ToLower(strings.TrimSpace(field)) {
-		case "offer", "answer", "ice-info", "iceinfo", "init", "fingerprint", "ready", "hello", "stage_sync":
+		case "offer", "answer", "ice-info", "iceinfo", "init", "fingerprint", "ready", "hello", "stage_sync", "punch_win":
+			return true
+		}
+	}
+	return false
+}
+
+func isCandidatesSignalEvent(payload json.RawMessage) bool {
+	var meta struct {
+		Type   string `json:"type"`
+		Kind   string `json:"kind"`
+		Action string `json:"action"`
+	}
+	if json.Unmarshal(payload, &meta) != nil {
+		return false
+	}
+	for _, field := range []string{meta.Type, meta.Kind, meta.Action} {
+		if strings.ToLower(strings.TrimSpace(field)) == "candidates" {
 			return true
 		}
 	}
@@ -491,8 +508,9 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 				peerCalls++
 			}
 		}
-		if n >= 8 || (peerIP != "" && peerCalls >= maxCallsPerPeerIP) || len(s.calls) >= 512 {
-			w.WriteHeader(429)
+		if n >= 16 || (peerIP != "" && peerCalls >= maxCallsPerPeerIP) || len(s.calls) >= 512 {
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
 		t0, err := newTicket()
@@ -636,11 +654,21 @@ func (s *punchState) serveV3(w http.ResponseWriter, r *http.Request, key string,
 		}
 		if len(c.v3Events[role]) >= maxV3Events {
 			evictIdx := -1
+			candFallbackIdx := -1
 			for i, existing := range c.v3Events[role] {
 				if !isEssentialSignalEvent(existing.Payload) {
-					evictIdx = i
-					break
+					if isCandidatesSignalEvent(existing.Payload) {
+						if candFallbackIdx < 0 {
+							candFallbackIdx = i
+						}
+					} else {
+						evictIdx = i
+						break
+					}
 				}
+			}
+			if evictIdx < 0 {
+				evictIdx = candFallbackIdx
 			}
 			if evictIdx < 0 {
 				w.Header().Set("Retry-After", "1")

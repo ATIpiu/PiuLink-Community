@@ -106,7 +106,11 @@ pub(super) fn render_history_routes_modal(
     profile_filter: Option<Uuid>,
     retry_reason: Option<String>,
 ) -> Element {
-    let entries = state.read().history_entries.clone();
+    let (entries, remote_history) = {
+        let s = state.read();
+        (s.history_entries.clone(), s.remote_code_history.clone())
+    };
+    let show_remote_history = profile_filter.is_none() && !remote_history.is_empty();
     let can_clear_auth = profile_filter.is_some()
         && retry_reason.as_deref().is_some_and(|reason| {
             reason.contains("另一台电脑")
@@ -135,11 +139,81 @@ pub(super) fn render_history_routes_modal(
                     }
                 }
             }
-            if entries.is_empty() {
+            if show_remote_history {
+                div { class: "p-section-head", style: "margin: 0 0 8px 0;",
+                    span { "9 位远控码与快速连接历史" }
+                    button {
+                        r#type: "button",
+                        class: "p-text-button",
+                        onclick: move |_| {
+                            clear_remote_code_history_in_state(&mut state.write());
+                        },
+                        "清空记录"
+                    }
+                }
+                for item in remote_history.iter().cloned() {
+                    {
+                        let display_code = format_history_target(&item);
+                        let connect_target = item.target.clone();
+                        let remove_target = item.target.clone();
+                        let badge = history_kind_badge(&item.kind);
+                        let rel_time = format_history_relative_time(item.last_used_ms);
+                        let sub = if rel_time.is_empty() {
+                            badge.to_string()
+                        } else {
+                            format!("{badge} · {rel_time}")
+                        };
+                        let title = if !item.label.is_empty() && item.label != display_code && !item.label.ends_with(&display_code) {
+                            format!("{} · {}", item.label, display_code)
+                        } else {
+                            display_code.clone()
+                        };
+                        rsx! {
+                            div { style: "display:flex;align-items:center;gap:6px;",
+                                button {
+                                    r#type: "button",
+                                    class: "p-list-item",
+                                    style: "flex:1;",
+                                    onclick: move |_| {
+                                        let pwd = {
+                                            let mut st = state.write();
+                                            st.hero_code_input = display_code.clone();
+                                            st.navigate_back_home();
+                                            st.hero_pwd_input.clone()
+                                        };
+                                        spawn_connect_by_remote_code(state, connect_target.clone(), pwd);
+                                    },
+                                    Icon { kind: IconKind::History, size: 16 }
+                                    span {
+                                        strong { "{title}" }
+                                        small { "{sub}" }
+                                    }
+                                    Icon { kind: IconKind::ArrowRight, size: 16 }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "p-icon-button",
+                                    title: "移除此记录",
+                                    onclick: move |_| {
+                                        remove_remote_code_history_in_state(&mut state.write(), &remove_target);
+                                    },
+                                    Icon { kind: IconKind::X, size: 14 }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !entries.is_empty() {
+                    div { class: "p-section-head", style: "margin: 14px 0 8px 0;",
+                        span { "已保存设备连接线路" }
+                    }
+                }
+            }
+            if entries.is_empty() && !show_remote_history {
                 div { class: "p-empty-state",
                     Icon { kind: IconKind::History, size: 28 }
-                    p { "暂无历史连接线路" }
-                    small { class: "p-note", "保存设备或成功连接后，可用路线会记录在这里。" }
+                    p { "暂无历史连接记录" }
+                    small { class: "p-note", "通过 9 位远控码、邀请链接或直连地址连接后，记录会自动保存在这里。" }
                 }
             } else {
                 for entry in entries {

@@ -59,6 +59,15 @@ import { UI } from '../common/UI';
 import { AnnouncementItem, checkRelease, fetchAnnouncements } from '../service/ReleaseUpdate';
 import { bundleManager } from '@kit.AbilityKit';
 
+interface RemoteCodeHistoryItem {
+  target: string;
+  label: string;
+  lastUsedMs: number;
+}
+
+const REMOTE_CODE_HISTORY_PREF_KEY = 'piulink.remoteCodeHistory.v1';
+const MAX_REMOTE_CODE_HISTORY = 20;
+
 /**
  * 电脑列表页面 (现代化版本)
  *
@@ -93,6 +102,8 @@ struct PcListPageV2 {
   @State private isQuickConnecting: boolean = false;
   @State private quickConnectStatus: string = '';
   @State private quickConnectError: string = '';
+  @State private remoteCodeHistory: RemoteCodeHistoryItem[] = [];
+  @State private showRemoteCodeHistory: boolean = false;
   @StorageProp('topSafeHeight') topSafeHeight: number = 56;  // 动态状态栏安全区高度
 
   // 自定义设备备注缓存
@@ -234,6 +245,82 @@ struct PcListPageV2 {
     this.loadBackgroundImage();
     this.startShakeDetection();
     this.loadNoticesAndUpdates();
+    this.loadRemoteCodeHistory();
+  }
+
+  private formatRemoteCodeSpaced(raw: string): string {
+    const digits = raw.replace(/[^0-9]/g, '');
+    if (digits.length === 9) {
+      return `${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 9)}`;
+    }
+    return raw;
+  }
+
+  private formatHistoryRelTime(ms: number): string {
+    if (!ms || ms <= 0) {
+      return '';
+    }
+    const diff = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (diff < 60) {
+      return '刚刚';
+    }
+    if (diff < 3600) {
+      return `${Math.floor(diff / 60)} 分钟前`;
+    }
+    if (diff < 86400) {
+      return `${Math.floor(diff / 3600)} 小时前`;
+    }
+    return `${Math.floor(diff / 86400)} 天前`;
+  }
+
+  private async loadRemoteCodeHistory(): Promise<void> {
+    try {
+      const raw = await PreferencesUtil.get<string>(REMOTE_CODE_HISTORY_PREF_KEY, '[]');
+      const parsed = JSON.parse(raw || '[]') as RemoteCodeHistoryItem[];
+      if (Array.isArray(parsed)) {
+        this.remoteCodeHistory = parsed
+          .filter((it: RemoteCodeHistoryItem) => it && typeof it.target === 'string' && it.target.trim().length > 0)
+          .slice(0, MAX_REMOTE_CODE_HISTORY);
+      }
+    } catch (_) {
+      this.remoteCodeHistory = [];
+    }
+  }
+
+  private async saveRemoteCodeHistory(list: RemoteCodeHistoryItem[]): Promise<void> {
+    const next = list.slice(0, MAX_REMOTE_CODE_HISTORY);
+    this.remoteCodeHistory = next;
+    try {
+      await PreferencesUtil.put(REMOTE_CODE_HISTORY_PREF_KEY, JSON.stringify(next));
+    } catch (_) {
+    }
+  }
+
+  private async recordRemoteCodeHistory(code: string, label: string): Promise<void> {
+    const trimmed = code.trim();
+    if (!trimmed) {
+      return;
+    }
+    const key = trimmed.toLowerCase();
+    const prev = this.remoteCodeHistory.find((it: RemoteCodeHistoryItem) => it.target.toLowerCase() === key);
+    const nextLabel = label.trim() || (prev ? prev.label : `远程设备 ${this.formatRemoteCodeSpaced(trimmed)}`);
+    const entry: RemoteCodeHistoryItem = {
+      target: trimmed,
+      label: nextLabel,
+      lastUsedMs: Date.now()
+    };
+    const filtered = this.remoteCodeHistory.filter((it: RemoteCodeHistoryItem) => it.target.toLowerCase() !== key);
+    await this.saveRemoteCodeHistory([entry, ...filtered]);
+  }
+
+  private async removeRemoteCodeHistory(target: string): Promise<void> {
+    const key = target.trim().toLowerCase();
+    const next = this.remoteCodeHistory.filter((it: RemoteCodeHistoryItem) => it.target.toLowerCase() !== key);
+    await this.saveRemoteCodeHistory(next);
+  }
+
+  private async clearRemoteCodeHistory(): Promise<void> {
+    await this.saveRemoteCodeHistory([]);
   }
 
   private async loadNoticesAndUpdates(): Promise<void> {
@@ -304,11 +391,116 @@ struct PcListPageV2 {
             .fontWeight(FontWeight.Medium)
             .fontColor(this.cText())
           Blank()
-          Text('输入 9 位代码一键直连')
-            .fontSize(11.5)
-            .fontColor(this.cMute())
+          Button({ type: ButtonType.Normal }) {
+            Text(this.remoteCodeHistory.length > 0
+              ? `连接历史 (${this.remoteCodeHistory.length}) ${this.showRemoteCodeHistory ? '▴' : '▾'}`
+              : `连接历史 ${this.showRemoteCodeHistory ? '▴' : '▾'}`)
+              .fontSize(11.5)
+              .fontColor(this.cBlue())
+          }
+          .height(26)
+          .padding({ left: 8, right: 8 })
+          .borderRadius(8)
+          .backgroundColor(this.cSoft())
+          .onClick(() => {
+            this.showRemoteCodeHistory = !this.showRemoteCodeHistory;
+          })
         }
         .width('100%')
+
+        if (this.showRemoteCodeHistory) {
+          Column({ space: 6 }) {
+            if (this.remoteCodeHistory.length === 0) {
+              Text('暂无 9 位远控码连接历史')
+                .fontSize(12)
+                .fontColor(this.cMute())
+                .padding({ top: 8, bottom: 8 })
+            } else {
+              ForEach(this.remoteCodeHistory.slice(0, 10), (item: RemoteCodeHistoryItem) => {
+                Row({ space: 8 }) {
+                  Column({ space: 2 }) {
+                    Row({ space: 6 }) {
+                      Text(this.formatRemoteCodeSpaced(item.target))
+                        .fontSize(13.5)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(this.cText())
+                      Text('9位远控码')
+                        .fontSize(10)
+                        .fontColor(this.cBlue())
+                        .backgroundColor(this.cSoft())
+                        .borderRadius(6)
+                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                    }
+                    if (this.formatHistoryRelTime(item.lastUsedMs).length > 0) {
+                      Text(this.formatHistoryRelTime(item.lastUsedMs))
+                        .fontSize(11)
+                        .fontColor(this.cMute())
+                    }
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+                  .onClick(() => {
+                    this.quickRemoteCode = this.formatRemoteCodeSpaced(item.target);
+                    this.showRemoteCodeHistory = false;
+                  })
+
+                  Button({ type: ButtonType.Normal }) {
+                    Text('连接')
+                      .fontSize(11.5)
+                      .fontColor('#FFFFFF')
+                  }
+                  .height(28)
+                  .padding({ left: 10, right: 10 })
+                  .borderRadius(7)
+                  .backgroundColor('#3261E7')
+                  .enabled(!this.isQuickConnecting)
+                  .onClick(() => {
+                    this.quickRemoteCode = this.formatRemoteCodeSpaced(item.target);
+                    this.showRemoteCodeHistory = false;
+                    this.connectByQuickRemoteCode();
+                  })
+
+                  Button({ type: ButtonType.Normal }) {
+                    Text('×')
+                      .fontSize(14)
+                      .fontColor(this.cMute())
+                  }
+                  .width(28)
+                  .height(28)
+                  .borderRadius(7)
+                  .backgroundColor(this.cSoft())
+                  .onClick(() => {
+                    this.removeRemoteCodeHistory(item.target);
+                  })
+                }
+                .width('100%')
+                .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+                .borderRadius(8)
+                .backgroundColor(this.cSoft())
+              }, (item: RemoteCodeHistoryItem) => `${item.target}_${item.lastUsedMs}`)
+
+              Row() {
+                Blank()
+                Button({ type: ButtonType.Normal }) {
+                  Text('清空历史')
+                    .fontSize(11.5)
+                    .fontColor('#C7424B')
+                }
+                .height(26)
+                .padding({ left: 8, right: 8 })
+                .backgroundColor(Color.Transparent)
+                .onClick(() => {
+                  this.clearRemoteCodeHistory();
+                })
+              }
+              .width('100%')
+            }
+          }
+          .width('100%')
+          .padding(8)
+          .borderRadius(10)
+          .border({ width: 1, color: this.cLine() })
+        }
 
         Row({ space: 8 }) {
           TextInput({ placeholder: '9 位远程代码（如 123 456 789）', text: this.quickRemoteCode })
@@ -446,6 +638,8 @@ struct PcListPageV2 {
       this.quickConnectError = '请输入有效的 9 位远程代码';
       return;
     }
+    this.showRemoteCodeHistory = false;
+    this.recordRemoteCodeHistory(normalized, '');
     this.isQuickConnecting = true;
     this.quickConnectError = '';
     this.quickConnectStatus = '解析中...';

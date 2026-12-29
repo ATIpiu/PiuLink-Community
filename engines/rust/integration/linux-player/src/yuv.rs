@@ -1511,6 +1511,25 @@ pub fn is_in_floating_bar_hot_zone(
     }
 }
 
+pub fn is_in_visible_floating_bar_overlay(
+    width: usize,
+    height: usize,
+    px: i32,
+    py: i32,
+    fullscreen: bool,
+    show_bar: bool,
+    show_guide: bool,
+) -> bool {
+    if !show_bar && !show_guide {
+        return false;
+    }
+    let Some(layout) = compute_floating_bar_layout(width, height, fullscreen, show_guide) else {
+        return false;
+    };
+    (show_bar && layout.bar.contains(px, py))
+        || (show_guide && layout.guide.is_some_and(|g| g.contains(px, py)))
+}
+
 pub fn hit_test_floating_bar(
     width: usize,
     height: usize,

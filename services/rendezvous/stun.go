@@ -10,7 +10,7 @@ import (
 
 const (
 	maxSTUNPeers         = 8192
-	stunPerIPLimit       = 60
+	stunPerIPLimit       = 180
 	stunEvictScanBudget  = 64
 )
 

@@ -498,43 +498,83 @@ final class GameShortcutRailController {
         return false;
     }
 
+    private final android.util.SparseIntArray menuHatXByDevice = new android.util.SparseIntArray();
+    private final android.util.SparseIntArray menuHatYByDevice = new android.util.SparseIntArray();
+    private final android.util.SparseIntArray railHatXByDevice = new android.util.SparseIntArray();
+    private final android.util.SparseIntArray railHatYByDevice = new android.util.SparseIntArray();
+
+    void resetOverlayHatState() {
+        menuHatXByDevice.clear();
+        menuHatYByDevice.clear();
+        railHatXByDevice.clear();
+        railHatYByDevice.clear();
+    }
+
     boolean handleStreamOverlayMotionNavigation(MotionEvent event) {
         if ((event.getSource() & InputDevice.SOURCE_CLASS_JOYSTICK) == 0 ||
                 event.getActionMasked() != MotionEvent.ACTION_MOVE) {
             return false;
         }
 
+        int deviceId = event.getDeviceId();
         float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X);
         float hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
         int direction = hatX <= -0.5f ? -1 : hatX >= 0.5f ? 1 : 0;
         int verticalDirection = hatY <= -0.5f ? -1 : hatY >= 0.5f ? 1 : 0;
-        if (game.streamMenuOpen || game.shortcutRailOpen) {
-            int previousVerticalDirection = game.overlayHatYDirection;
-            if (verticalDirection != game.overlayHatYDirection) {
-                game.overlayHatYDirection = verticalDirection;
+
+        if (game.streamMenuOpen) {
+            game.neutralizeRemoteGamepad(deviceId, event.getSource());
+            int previousVerticalDirection = menuHatYByDevice.get(deviceId, 0);
+            if (verticalDirection != previousVerticalDirection) {
+                menuHatYByDevice.put(deviceId, verticalDirection);
                 if (verticalDirection != 0) {
                     moveOverlayFocus(verticalDirection);
                     return true;
                 }
             }
             if (hatY != 0 || previousVerticalDirection != 0) return true;
-        }
-        if (game.streamMenuOpen) {
-            int previousDirection = game.overlayHatDirection;
-            game.overlayHatDirection = direction;
+
+            int previousDirection = menuHatXByDevice.get(deviceId, 0);
+            menuHatXByDevice.put(deviceId, direction);
             if (direction != 0 && direction != previousDirection) moveStreamMenuHorizontal(direction);
             return hatX != 0 || previousDirection != 0;
         }
-        if (game.shortcutRailOpen || game.isHidingOverlays) {
-            if (game.overlayHatDirection != 0 && direction == 0) {
-                game.overlayHatDirection = 0;
+
+        if (game.shortcutRailOpen) {
+            game.neutralizeRemoteGamepad(deviceId, event.getSource());
+            int previousVerticalDirection = railHatYByDevice.get(deviceId, 0);
+            if (verticalDirection != previousVerticalDirection) {
+                railHatYByDevice.put(deviceId, verticalDirection);
+                if (verticalDirection != 0) {
+                    moveOverlayFocus(verticalDirection);
+                    return true;
+                }
+            }
+            if (hatY != 0 || previousVerticalDirection != 0) return true;
+
+            int previousDirection = railHatXByDevice.get(deviceId, 0);
+            railHatXByDevice.put(deviceId, direction);
+            if (direction == -1 && previousDirection != -1) {
+                game.releaseActiveShortcutRailChord();
+                setShortcutRailOpen(false, true);
+                if (game.streamView != null) game.streamView.requestFocus();
+                return true;
+            }
+            return hatX != 0 || previousDirection != 0;
+        }
+
+        if (game.isHidingOverlays) {
+            int prevMenuX = menuHatXByDevice.get(deviceId, 0);
+            int prevRailX = railHatXByDevice.get(deviceId, 0);
+            if ((prevMenuX != 0 || prevRailX != 0) && direction == 0) {
+                menuHatXByDevice.delete(deviceId);
+                railHatXByDevice.delete(deviceId);
                 return true;
             }
             return false;
         }
 
-        game.overlayHatDirection = 0;
-        game.overlayHatYDirection = 0;
+        resetOverlayHatState();
         return false;
     }
 
@@ -715,9 +755,11 @@ final class GameShortcutRailController {
         game.shortcutRailOpen = open;
         if (open) {
             game.releaseForwardedKeys();
+            game.neutralizeRemoteGamepads();
             if (game.virtualKeyOverlay != null) game.virtualKeyOverlay.releaseAllInputs();
             game.streamView.invalidateInputSession();
         }
+        game.onOverlayFocusChanged();
         game.syncKeyboardOwner();
         int travel = game.shortcutRail.getWidth() > 0 ? game.shortcutRail.getWidth() : game.dpToPixels(190);
         if (open) {

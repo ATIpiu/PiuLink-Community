@@ -18,7 +18,7 @@ use piulink_linux_player::{
     yuv::{
         docked_top_bar_height, draw_multi_display_bar_overlay, draw_stats_banner_with_top_offset,
         draw_toast_pill, hit_test_multi_display_bar, is_in_multi_display_bar_hot_zone,
-        normalize_pointer_to_zoomed_viewport, scale_bgrx_bilinear_with_top_bar_and_zoom,
+        is_in_visible_floating_bar_overlay, normalize_pointer_to_zoomed_viewport, scale_bgrx_bilinear_with_top_bar_and_zoom,
         stats_banner_top_offset, FloatingBarAction, ViewportZoom,
     },
 };
@@ -420,7 +420,8 @@ impl LocalPointerBarState {
             self.last_pointer_pos = Some((x, y));
         }
         let show_bar = self.show_bar(ctx.pointer_grabbed, ctx.show_guide);
-        let in_docked_strip = !ctx.is_fullscreen
+        let in_docked_strip = !ctx.pointer_grabbed
+            && !ctx.is_fullscreen
             && ctx.remote_displays.len() >= 2
             && y >= 0
             && (y as usize) < ctx.effective_top_bar_height;
@@ -449,7 +450,17 @@ impl LocalPointerBarState {
                     None
                 });
             }
-            if in_docked_strip {
+            let in_visible_overlay = !ctx.pointer_grabbed
+                && is_in_visible_floating_bar_overlay(
+                    ctx.win_w,
+                    ctx.win_h,
+                    x,
+                    y,
+                    ctx.is_fullscreen,
+                    show_bar,
+                    ctx.show_guide,
+                );
+            if in_docked_strip || in_visible_overlay {
                 self.locally_consumed_buttons.insert(button);
                 return MouseButtonOutcome::Local(None);
             }
@@ -1228,6 +1239,9 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
                                 action,
                                 send_position,
                             } => {
+                                if action == BUTTON_ACTION_PRESS {
+                                    win.maybe_recapture_pointer_on_canvas_click();
+                                }
                                 if send_position {
                                     let (mx, my, ref_w, ref_h) =
                                         normalize_pointer_to_zoomed_viewport(

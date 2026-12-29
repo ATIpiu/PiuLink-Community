@@ -580,6 +580,8 @@ fn render_loop_with(
 ) {
     let mut last_frame: Option<PendingFrame> = None;
     let mut retry_pending: Option<(u64, Instant)> = None;
+    let mut consecutive_skips: u32 = 0;
+    const MAX_CONSECUTIVE_SKIP_RETRIES: u32 = 32;
     let mut state = shared.lock_state();
     loop {
         if state.stopped {
@@ -592,9 +594,11 @@ fn render_loop_with(
         let frame_to_draw = if let Some(frame) = next_frame {
             last_frame = Some(frame.clone());
             retry_pending = None;
+            consecutive_skips = 0;
             Some((frame, state.request_seq))
         } else if dirty {
             retry_pending = None;
+            consecutive_skips = 0;
             last_frame
                 .as_ref()
                 .map(|frame| (frame.clone(), state.request_seq))
@@ -623,6 +627,15 @@ fn render_loop_with(
             }
             continue;
         };
+        let painting = shared.painting.load(Ordering::Acquire);
+        if !painting {
+            state.layout_dirty = false;
+            retry_pending = None;
+            consecutive_skips = 0;
+            state.completed_seq = state.completed_seq.max(seq);
+            shared.done.notify_all();
+            continue;
+        }
         state.layout_dirty = false;
         let target_size = state.target_size;
         let draw_viewport = state.draw_viewport;
@@ -631,16 +644,7 @@ fn render_loop_with(
         let monitor_changed = std::mem::take(&mut state.monitor_changed);
         let on_presented = state.on_presented.clone();
         let on_failure = state.on_failure.clone();
-        let painting = shared.painting.load(Ordering::Acquire);
         drop(state);
-
-        if !painting {
-            retry_pending = None;
-            state = shared.lock_state();
-            state.completed_seq = state.completed_seq.max(seq);
-            shared.done.notify_all();
-            continue;
-        }
 
         presenter.set_target_fps(target_fps);
         presenter.set_draw_viewport(draw_viewport);
@@ -669,10 +673,22 @@ fn render_loop_with(
                 state = shared.lock_state();
                 if presented {
                     retry_pending = None;
+                    consecutive_skips = 0;
                     state.completed_seq = state.completed_seq.max(seq);
                     shared.done.notify_all();
                 } else if state.pending.is_none() && !state.layout_dirty {
-                    retry_pending = Some((seq, Instant::now() + retry_interval));
+                    consecutive_skips = consecutive_skips.saturating_add(1);
+                    if consecutive_skips <= MAX_CONSECUTIVE_SKIP_RETRIES {
+                        let shift = consecutive_skips.saturating_sub(1).min(4);
+                        let backoff = retry_interval
+                            .saturating_mul(1u32 << shift)
+                            .min(Duration::from_millis(250));
+                        retry_pending = Some((seq, Instant::now() + backoff));
+                    } else {
+                        retry_pending = None;
+                        state.completed_seq = state.completed_seq.max(seq);
+                        shared.done.notify_all();
+                    }
                 }
             }
             Err(err) => {

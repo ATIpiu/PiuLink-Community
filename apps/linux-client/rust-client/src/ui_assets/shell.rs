@@ -58,6 +58,7 @@ pub(super) fn render_shell_html(
               <p class="pl-muted" data-i18n="devicesSub">管理远程 PiuLink 主机、邀请链接 P2P 直连、屏幕与多窗口串流</p>
             </div>
             <div class="pl-actions">
+              <button id="btn-open-history" class="p-btn" type="button">连接历史</button>
               <button id="btn-open-invite" class="p-btn" type="button" data-i18n="pasteInvite">粘贴邀请链接</button>
               <button id="btn-open-add-host" class="p-btn p-primary" type="button" data-i18n="addHost">+ 添加主机</button>
             </div>
@@ -65,14 +66,18 @@ pub(super) fn render_shell_html(
 
           <div id="pl-notices-stack" class="p-notice-stack" style="display:none;"></div>
 
-          <section id="hero-remote-control" class="pl-card" style="background:linear-gradient(120deg,#102a5c 0%,#1d4696 52%,#295fd1 100%);border:none;color:#ffffff;padding:20px 24px;margin-bottom:18px;border-radius:18px;box-shadow:0 8px 24px rgba(18,54,121,.22);">
+          <section id="hero-remote-control" class="pl-card" style="position:relative;overflow:visible;background:linear-gradient(120deg,#102a5c 0%,#1d4696 52%,#295fd1 100%);border:none;color:#ffffff;padding:20px 24px;margin-bottom:18px;border-radius:18px;box-shadow:0 8px 24px rgba(18,54,121,.22);">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;flex-wrap:wrap;">
               <span style="font-size:13px;font-weight:560;color:rgba(240,246,255,.92);">控制远程设备 · 九位识别码直连</span>
               <span style="font-size:11.5px;color:rgba(235,244,255,.90);background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);border-radius:999px;padding:2px 10px;">支持临时密码 / 固定密码</span>
             </div>
             <h2 style="margin:2px 0 12px;font-size:26px;font-weight:680;color:#ffffff;letter-spacing:-0.4px;">控制远程电脑</h2>
             <div style="display:flex;flex-direction:column;gap:10px;">
-              <input id="hero-remote-code" class="pl-input" type="text" autocomplete="off" placeholder="输入对方 9 位远控码（或邀请链接 / 局域网 IP）" style="height:46px;font-size:18px;font-weight:640;font-family:Consolas,monospace;letter-spacing:1.2px;background:rgba(8,22,54,.36);color:#ffffff;border:1px solid rgba(255,255,255,.28);border-radius:12px;padding:0 16px;" />
+              <div class="v6-hero-code-wrap">
+                <input id="hero-remote-code" class="pl-input" type="text" autocomplete="off" placeholder="输入对方 9 位远控码（或邀请链接 / 局域网 IP）" style="width:100%;height:46px;font-size:18px;font-weight:640;font-family:Consolas,monospace;letter-spacing:1.2px;background:rgba(8,22,54,.36);color:#ffffff;border:1px solid rgba(255,255,255,.28);border-radius:12px;padding:0 56px 0 16px;" />
+                <button id="btn-hero-history-toggle" class="v6-hero-history-btn" type="button" title="历史 9 位远控码与连接记录" aria-label="连接历史">🕒 ▾</button>
+                <div id="hero-history-dropdown" class="v6-hero-history-dropdown" style="display:none;" role="listbox" aria-label="9 位远控码连接历史"></div>
+              </div>
               <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                 <input id="hero-remote-password" class="pl-input" type="password" autocomplete="off" placeholder="临时密码或固定密码（已授权设备可留空）" style="flex:1;min-width:200px;height:40px;background:rgba(8,22,54,.28);color:#ffffff;border:1px solid rgba(255,255,255,.24);border-radius:11px;padding:0 14px;" />
                 <button id="btn-hero-connect-code" class="p-btn p-primary" type="button" style="height:40px;padding:0 20px;background:#ffffff;color:#17305a;border:0;border-radius:11px;font-weight:640;">连接桌面 ↗</button>
@@ -520,12 +525,54 @@ pub(super) fn render_shell_html(
                       </select>
                       <button id="btn-lh-vdd-create" class="p-btn p-primary pl-mini-btn" type="button">创建虚拟屏</button>
                       <button id="btn-lh-vdd-remove" class="p-btn pl-mini-btn" type="button">移除虚拟屏</button>
+                      <button id="btn-lh-vdd-install-guide" class="p-btn pl-mini-btn" type="button" style="display:none;">复制 VKMS 安装命令</button>
                     </div>
                   </div>
                   <div class="pl-srow">
                     <div class="pl-srow-label" style="width:100%;">
                       <span>当前可用显示器</span>
                       <div id="lh-displays-list" class="pl-vdd-list" style="margin-top:8px;"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section id="lh-virtual-audio-card" class="sec-row">
+              <div class="sec-meta">
+                <h2>虚拟音频与外设驱动引导</h2>
+                <p>检测并引导安装 Linux 虚拟麦克风、虚拟扬声器（PipeWire / PulseAudio）及虚拟输入（/dev/uinput）所需依赖。</p>
+              </div>
+              <div class="sec-card">
+                <div class="surface">
+                  <div class="pl-srow">
+                    <div class="pl-srow-label">
+                      <span>虚拟麦克风驱动 (PipeWire / PulseAudio · pactl + pacat)</span>
+                      <small id="lh-vmic-status">正在检测虚拟麦克风音频依赖…</small>
+                    </div>
+                    <div class="pl-srow-widget">
+                      <span id="lh-vmic-badge" class="pl-badge">检测中</span>
+                      <button id="btn-lh-vmic-guide" class="p-btn pl-mini-btn" type="button">复制安装命令</button>
+                    </div>
+                  </div>
+                  <div class="pl-srow">
+                    <div class="pl-srow-label">
+                      <span>虚拟扬声器驱动 (PipeWire / PulseAudio · module-null-sink)</span>
+                      <small id="lh-vspeaker-status">正在检测虚拟扬声器输出依赖…</small>
+                    </div>
+                    <div class="pl-srow-widget">
+                      <span id="lh-vspeaker-badge" class="pl-badge">检测中</span>
+                      <button id="btn-lh-vspeaker-guide" class="p-btn pl-mini-btn" type="button">复制虚拟扬声器命令</button>
+                    </div>
+                  </div>
+                  <div class="pl-srow">
+                    <div class="pl-srow-label">
+                      <span>虚拟键鼠 / 手柄输入驱动 (/dev/uinput)</span>
+                      <small id="lh-uinput-status">正在检测 /dev/uinput 写权限…</small>
+                    </div>
+                    <div class="pl-srow-widget">
+                      <span id="lh-uinput-badge" class="pl-badge">检测中</span>
+                      <button id="btn-lh-uinput-guide" class="p-btn pl-mini-btn" type="button" style="display:none;">复制授权命令</button>
                     </div>
                   </div>
                 </div>
@@ -739,6 +786,20 @@ pub(super) fn render_shell_html(
       <div class="pl-actions" style="margin-top:18px;justify-content:flex-end;">
         <button id="btn-cancel-auth" class="p-btn" type="button" data-i18n="cancel">取消</button>
         <button id="btn-submit-auth-password" class="p-btn p-primary" type="button" data-i18n="authorizeBtn">验证并授权</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CONNECTION HISTORY (9-DIGIT REMOTE CODES & RECENT TARGETS) -->
+  <div id="modal-history" class="pl-modal" style="display:none;">
+    <div class="pl-modal-card" style="max-width:540px;width:92vw;">
+      <div class="pl-row-between" style="margin-bottom:10px;">
+        <h2 style="margin:0;">连接历史 · 9 位远控码记录</h2>
+        <button id="btn-clear-history-modal" class="p-btn pl-mini-btn" type="button">清空历史</button>
+      </div>
+      <div id="history-modal-list" style="display:flex;flex-direction:column;gap:8px;max-height:56vh;overflow-y:auto;"></div>
+      <div class="pl-actions" style="margin-top:16px;justify-content:flex-end;">
+        <button id="btn-close-history-modal" class="p-btn" type="button">关闭</button>
       </div>
     </div>
   </div>

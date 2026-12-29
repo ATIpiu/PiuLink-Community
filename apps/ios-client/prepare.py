@@ -189,7 +189,7 @@ def main():
         # Set the iOS build number in the editable project as well as CI, derived from MARKETING_VERSION.
         project_text = "".join(lines)
         import re
-        marketing_version = "0.8.1"
+        marketing_version = "0.8.2"
         ver_parts = [int(part) for part in marketing_version.split(".")]
         build_version = str(ver_parts[0] * 10000 + ver_parts[1] * 100 + ver_parts[2])
         project_text, count = re.subn(
@@ -535,19 +535,19 @@ def main():
             vc_text = replace_checked(
                 vc_text,
                 "    _streamMenuHandle.hidden = YES;\n",
-                "    _streamMenuHandle.hidden = YES;\n    [_streamHandleDimTimer invalidate];\n    _streamHandleDimTimer = nil;\n    _rightDockView.hidden = YES;\n    _bottomShortcutBar.hidden = YES;\n    _gameLookOverlay.hidden = YES;\n    [_virtualWasdView releaseAllKeys];\n    _virtualWasdView.hidden = YES;\n    [_customButtonsView releaseAllKeys];\n    _customButtonsView.hidden = YES;\n",
+                "    _streamMenuHandle.hidden = YES;\n    [_streamHandleDimTimer invalidate];\n    _streamHandleDimTimer = nil;\n    _rightDockView.hidden = YES;\n    _bottomShortcutBar.hidden = YES;\n    _gameLookOverlay.hidden = YES;\n    [_virtualWasdView releaseAllKeys];\n    _virtualWasdView.hidden = YES;\n    [_customButtonsView releaseAllKeys];\n    _customButtonsView.hidden = YES;\n    [self syncGamepadBottomReservedHeight];\n",
                 "hide _streamMenuHandle",
             )
             vc_text = replace_checked(
                 vc_text,
                 "    _streamMenuHandle.hidden = !_streamMenuReady;",
-                "    _streamMenuHandle.hidden = !_streamMenuReady || [self isLeftHandleHidden];\n    _rightDockView.hidden = !_streamMenuReady || ![self isRightDockVisible];\n    _bottomShortcutBar.hidden = !_streamMenuReady || ![self isStreamBottomBarEnabled];\n    _gameLookOverlay.hidden = !_streamMenuReady || !_gameLookActive;\n    _virtualWasdView.hidden = !_streamMenuReady || (!_virtualWasdView.config.visible && !_virtualWasdView.editing);\n    _customButtonsView.hidden = !_streamMenuReady || (!_customButtonsView.buttonsVisible && !_customButtonsView.editing);\n    if (_streamMenuReady) { [_gamepadLayoutView reapplyLayout]; [self wakeStreamHandleAndScheduleDim]; }",
+                "    _streamMenuHandle.hidden = !_streamMenuReady || [self isLeftHandleHidden];\n    _rightDockView.hidden = !_streamMenuReady || ![self isRightDockVisible];\n    _bottomShortcutBar.hidden = !_streamMenuReady || ![self isStreamBottomBarEnabled];\n    _gameLookOverlay.hidden = !_streamMenuReady || !_gameLookActive;\n    _virtualWasdView.hidden = !_streamMenuReady || (!_virtualWasdView.config.visible && !_virtualWasdView.editing);\n    _customButtonsView.hidden = !_streamMenuReady || (!_customButtonsView.buttonsVisible && !_customButtonsView.editing);\n    [self syncGamepadBottomReservedHeight];\n    if (_streamMenuReady) { [_gamepadLayoutView reapplyLayout]; [self wakeStreamHandleAndScheduleDim]; }",
                 "sync _streamMenuHandle with _streamMenuReady",
             )
             vc_text = replace_checked(
                 vc_text,
                 "        strongSelf->_streamMenuHandle.hidden = NO;",
-                "        strongSelf->_streamMenuHandle.hidden = [strongSelf isLeftHandleHidden];\n        strongSelf->_rightDockView.hidden = ![strongSelf isRightDockVisible];\n        strongSelf->_bottomShortcutBar.hidden = ![strongSelf isStreamBottomBarEnabled];\n        strongSelf->_gameLookOverlay.hidden = !strongSelf->_gameLookActive;\n        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);\n        strongSelf->_customButtonsView.hidden = (!strongSelf->_customButtonsView.buttonsVisible && !strongSelf->_customButtonsView.editing);\n        [strongSelf->_gamepadLayoutView reapplyLayout];\n        [strongSelf wakeStreamHandleAndScheduleDim];",
+                "        strongSelf->_streamMenuHandle.hidden = [strongSelf isLeftHandleHidden];\n        strongSelf->_rightDockView.hidden = ![strongSelf isRightDockVisible];\n        strongSelf->_bottomShortcutBar.hidden = ![strongSelf isStreamBottomBarEnabled];\n        strongSelf->_gameLookOverlay.hidden = !strongSelf->_gameLookActive;\n        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);\n        strongSelf->_customButtonsView.hidden = (!strongSelf->_customButtonsView.buttonsVisible && !strongSelf->_customButtonsView.editing);\n        [strongSelf syncGamepadBottomReservedHeight];\n        [strongSelf->_gamepadLayoutView reapplyLayout];\n        [strongSelf wakeStreamHandleAndScheduleDim];",
                 "show strongSelf->_streamMenuHandle",
             )
             vc_text = replace_checked(
@@ -811,9 +811,26 @@ def main():
     }
 }
 
+- (void)syncGamepadBottomReservedHeight {
+    if (!_gamepadLayoutView) return;
+    CGFloat reserved = 0.0;
+    if (_bottomShortcutBar && !_bottomShortcutBar.hidden && _bottomShortcutBar.alpha > 0.01) {
+        CGRect barFrame = _bottomShortcutBar.frame;
+        if (!CGRectIsEmpty(barFrame)) {
+            CGFloat safeBottom = self.view.safeAreaInsets.bottom;
+            CGFloat fromBottom = CGRectGetHeight(self.view.bounds) - CGRectGetMinY(barFrame) - safeBottom;
+            if (fromBottom > 0.0) {
+                reserved = fromBottom + 8.0;
+            }
+        }
+    }
+    _gamepadLayoutView.bottomReservedHeight = reserved;
+}
+
 - (void)changeStreamBottomBar:(UISwitch *)sender {
     [NSUserDefaults.standardUserDefaults setBool:sender.isOn forKey:@"PiuLink.StreamBottomBar"];
     _bottomShortcutBar.hidden = !_streamMenuReady || _streamMenuOpen || !sender.isOn;
+    [self syncGamepadBottomReservedHeight];
 }
 
 - (void)changeRightDockVisible:(UISwitch *)sender {
@@ -1057,6 +1074,7 @@ def main():
                 "    _streamMenuBackground.frame = _streamMenuPanel.bounds;",
                 "    _streamMenuBackground.frame = _streamMenuPanel.bounds;\n"
                 "    [self clampStreamEdgeOverlayOffsets];\n"
+                "    [self syncGamepadBottomReservedHeight];\n"
                 "    [_gamepadLayoutView reapplyLayout];\n"
                 "    if (@available(iOS 11.0, *)) [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];",
                 "viewDidLayoutSubviews clamp & layout",
@@ -1130,6 +1148,56 @@ def main():
                 vc_text = vc_text.replace(old_c, new_c)
             stream_vc.write_bytes(vc_text.encode("utf-8"))
         apply_patch("matte-settings-wiring")
+        # Align OnScreenControls left/right joystick normalization & reset centers with
+        # PLGamepadLayoutOverlayView's actual laid-out stick background centers & radii.
+        osc_file = checkout / "Limelight/Input/OnScreenControls.m"
+        osc_text = osc_file.read_text(encoding="utf-8")
+        if "effectiveCenterForLayer:_leftStickBackground" not in osc_text:
+            osc_ls_move_old = (
+                "    float lsMaxX = LS_CENTER_X + STICK_OUTER_SIZE / 2;\n"
+                "    float lsMaxY = LS_CENTER_Y + STICK_OUTER_SIZE / 2;\n"
+                "    float lsMinX = LS_CENTER_X - STICK_OUTER_SIZE / 2;\n"
+                "    float lsMinY = LS_CENTER_Y - STICK_OUTER_SIZE / 2;"
+            )
+            osc_ls_move_new = (
+                "    CGPoint lsCenter = [PLGamepadLayoutOverlayView effectiveCenterForLayer:_leftStickBackground fallback:CGPointMake(LS_CENTER_X, LS_CENTER_Y)];\n"
+                "    CGFloat lsRadius = [PLGamepadLayoutOverlayView effectiveRadiusForLayer:_leftStickBackground fallback:STICK_OUTER_SIZE / 2.0];\n"
+                "    float lsMaxX = (float)(lsCenter.x + lsRadius);\n"
+                "    float lsMaxY = (float)(lsCenter.y + lsRadius);\n"
+                "    float lsMinX = (float)(lsCenter.x - lsRadius);\n"
+                "    float lsMinY = (float)(lsCenter.y - lsRadius);"
+            )
+            if osc_ls_move_old in osc_text:
+                osc_text = osc_text.replace(osc_ls_move_old, osc_ls_move_new, 1)
+            osc_text = osc_text.replace(
+                "_leftStick.frame = CGRectMake(xLoc - STICK_INNER_SIZE / 2, yLoc - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);",
+                "[PLGamepadLayoutOverlayView placeStickLayer:_leftStick atCenter:CGPointMake(xLoc, yLoc) innerSize:STICK_INNER_SIZE];",
+            )
+            osc_text = osc_text.replace(
+                "float xStickVal = (xLoc - LS_CENTER_X) / (lsMaxX - LS_CENTER_X);\n            float yStickVal = (yLoc - LS_CENTER_Y) / (lsMaxY - LS_CENTER_Y);",
+                "float xStickVal = (float)((xLoc - lsCenter.x) / lsRadius);\n            float yStickVal = (float)((yLoc - lsCenter.y) / lsRadius);",
+            )
+            osc_text = osc_text.replace(
+                "_leftStick.frame = CGRectMake(LS_CENTER_X - STICK_INNER_SIZE / 2, LS_CENTER_Y - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);",
+                "[PLGamepadLayoutOverlayView placeStickLayer:_leftStick atCenter:[PLGamepadLayoutOverlayView effectiveCenterForLayer:_leftStickBackground fallback:CGPointMake(LS_CENTER_X, LS_CENTER_Y)] innerSize:STICK_INNER_SIZE];",
+            )
+            osc_rs_move_old = (
+                "    float rsMaxX = RS_CENTER_X + STICK_OUTER_SIZE / 2;\n"
+                "    float rsMaxY = RS_CENTER_Y + STICK_OUTER_SIZE / 2;\n"
+                "    float rsMinX = RS_CENTER_X - STICK_OUTER_SIZE / 2;\n"
+                "    float rsMinY = RS_CENTER_Y - STICK_OUTER_SIZE / 2;"
+            )
+            osc_rs_move_new = (
+                "    CGPoint rsCenter = [PLGamepadLayoutOverlayView effectiveCenterForLayer:_rightStickBackground fallback:CGPointMake(RS_CENTER_X, RS_CENTER_Y)];\n"
+                "    CGFloat rsRadius = [PLGamepadLayoutOverlayView effectiveRadiusForLayer:_rightStickBackground fallback:STICK_OUTER_SIZE / 2.0];\n"
+                "    float rsMaxX = (float)(rsCenter.x + rsRadius);\n"
+                "    float rsMaxY = (float)(rsCenter.y + rsRadius);\n"
+                "    float rsMinX = (float)(rsCenter.x - rsRadius);\n"
+                "    float rsMinY = (float)(rsCenter.y - rsRadius);"
+            )
+            if osc_rs_move_old in osc_text:
+                osc_text = osc_text.replace(osc_rs_move_old, osc_rs_move_new, 1)
+            osc_file.write_bytes(osc_text.encode("utf-8"))
         # Fit the stream video viewport above the soft keyboard (landscape & portrait)
         # and hide the bottom shortcut bar while the keyboard accessory bar is active.
         stream_vc = checkout / "Limelight/ViewControllers/StreamFrameViewController.m"
@@ -1177,6 +1245,7 @@ def main():
     BOOL keyboardVisible = _plKeyboardOverlapHeight > 1.0;
     if (_bottomShortcutBar) {
         _bottomShortcutBar.hidden = keyboardVisible || !_streamMenuReady || _streamMenuOpen || ![self isStreamBottomBarEnabled];
+        [self syncGamepadBottomReservedHeight];
     }
     UIViewAnimationOptions opts = ((UIViewAnimationOptions)curve << 16) | UIViewAnimationOptionBeginFromCurrentState;
     if (duration > 0.01) {

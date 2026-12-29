@@ -8,7 +8,7 @@
 import socket from '@ohos.net.socket';
 import { buffer } from '@kit.ArkTS';
 import { deviceInfo } from '@kit.BasicServicesKit';
-import { fileIo, statvfs } from '@kit.CoreFileKit';
+import { fileIo, statfs } from '@kit.CoreFileKit';
 import { HttpClient, HttpClientConfig, HttpResponse } from '../utils/HttpClient';
 import { CryptoUtil } from '../utils/CryptoUtil';
 import { formatAddressForUrl } from '../utils/NetHelper';
@@ -1114,7 +1114,7 @@ export class HostCompanionService {
           // already exists
         }
         try {
-          const freeBytes = await statvfs.getFreeSize(stageBaseDir);
+          const freeBytes = await statfs.getFreeSize(stageBaseDir);
           if (freeBytes >= 0 && totalSize > 0 && freeBytes < totalSize + 1024 * 1024) {
             return { ok: false, error: '设备可用存储空间不足，无法暂存待上传文件' };
           }

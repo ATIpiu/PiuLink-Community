@@ -847,7 +847,9 @@ final class DisplayInventoryClient {
         int port = com.limelight.piulink.access.DeviceAccessFlow.companionPort(context, hostId, host);
         URL url = new URL("https://" + NetHelper.formatAuthorityHost(host) + ":" + port + path);
         javax.net.ssl.HttpsURLConnection connection = (javax.net.ssl.HttpsURLConnection)
-                (network == null ? url.openConnection() : network.openConnection(url));
+                (network == null
+                        ? url.openConnection(java.net.Proxy.NO_PROXY)
+                        : network.openConnection(url, java.net.Proxy.NO_PROXY));
         paired.configurePairedCompanion(connection);
         return connection;
     }

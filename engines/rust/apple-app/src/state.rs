@@ -723,6 +723,12 @@ pub struct HostSettingsState {
     pub virtual_display_status: String,
     pub can_create_virtual_display: bool,
     pub microphone_status: String,
+    #[serde(default)]
+    pub virtual_mic_installed: bool,
+    #[serde(default)]
+    pub virtual_speaker_installed: bool,
+    #[serde(default)]
+    pub virtual_speaker_status: String,
     pub open_ssh_status: String,
     pub auto_start: bool,
     #[serde(default = "default_true")]
@@ -804,7 +810,10 @@ impl Default for HostSettingsState {
             fingerprint: "RUSTAPPLECORE".into(),
             virtual_display_status: "支持虚拟显示器（最高 240Hz）".into(),
             can_create_virtual_display: true,
-            microphone_status: "就绪".into(),
+            microphone_status: "未检测到虚拟音频驱动（推荐安装 BlackHole 2ch 或 VB-Cable）".into(),
+            virtual_mic_installed: false,
+            virtual_speaker_installed: false,
+            virtual_speaker_status: "未检测到虚拟音频输出（推荐安装 BlackHole 2ch 或 VB-Cable）".into(),
             open_ssh_status: "已就绪".into(),
             auto_start: false,
             silent_start: true,

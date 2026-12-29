@@ -147,6 +147,12 @@ pub struct WireState {
     pub mic_has_package: bool,
     pub mic_status: String,
     #[serde(default)]
+    pub speaker_ready: bool,
+    #[serde(default)]
+    pub speaker_has_package: bool,
+    #[serde(default)]
+    pub speaker_status: String,
+    #[serde(default)]
     pub vigembus_installed: bool,
     pub tailscale_ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1228,6 +1228,33 @@ impl AppleAppController {
                 res.external_url = Some(url);
                 res
             }
+            "open-blackhole-download" => {
+                let url = "https://existential.audio/blackhole/";
+                self.state.last_external_url = Some(url.into());
+                let mut res = DispatchResult::ok(
+                    cmd,
+                    "已打开 BlackHole 2ch 虚拟音频驱动下载页（亦可在终端执行 brew install blackhole-2ch）。",
+                );
+                res.external_url = Some(url.into());
+                res
+            }
+            "open-vbcable-download" => {
+                let url = "https://vb-audio.com/Cable/";
+                self.state.last_external_url = Some(url.into());
+                let mut res = DispatchResult::ok(
+                    cmd,
+                    "已打开 VB-Cable 虚拟麦克风/扬声器驱动下载页。",
+                );
+                res.external_url = Some(url.into());
+                res
+            }
+            "open-sound-settings" => {
+                let url = "x-apple.systempreferences:com.apple.Sound-Settings.extension";
+                self.state.last_external_url = Some(url.into());
+                let mut res = DispatchResult::ok(cmd, "已打开 macOS 声音设置。");
+                res.external_url = Some(url.into());
+                res
+            }
             "open-screen-access" => {
                 #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
@@ -1243,7 +1270,7 @@ impl AppleAppController {
                 self.state.last_external_url = Some(url.into());
                 let mut res = DispatchResult::ok(
                     cmd,
-                    "已打开录屏设置与拖拽引导窗，请将 PiuLink 拖入列表并开启开关。",
+                    "已打开「录屏与系统录音」设置与引导窗，请拖入/添加 PiuLink 并开启开关（授权后需重启应用生效）。",
                 );
                 res.external_url = Some(url.into());
                 res.permission_guide = Some("screen".into());
@@ -1264,7 +1291,7 @@ impl AppleAppController {
                 self.state.last_external_url = Some(url.into());
                 let mut res = DispatchResult::ok(
                     cmd,
-                    "已打开辅助功能设置与拖拽引导窗，请将 PiuLink 拖入列表并开启开关。",
+                    "已打开辅助功能 / 系统与 App 保护覆盖设置：添加 PiuLink 后开启开关（新版 macOS 请点 PiuLink 右侧 (i) 放行控制权限并点完成）。",
                 );
                 res.external_url = Some(url.into());
                 res.permission_guide = Some("accessibility".into());

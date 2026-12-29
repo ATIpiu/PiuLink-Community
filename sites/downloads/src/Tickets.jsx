@@ -96,14 +96,22 @@ async function fetchFeed(url, signal) {
   }
   const rawItems = data.items.slice(0, 10);
   const items = [];
+  const seenIds = new Set();
   let malformedCount = 0;
   for (const entry of rawItems) {
     const normalized = normalizeTicketItem(entry);
-    if (normalized) {
-      items.push(normalized);
-    } else {
+    if (!normalized) {
       malformedCount += 1;
+      continue;
     }
+    if (seenIds.has(normalized.id)) {
+      continue;
+    }
+    seenIds.add(normalized.id);
+    items.push(normalized);
+  }
+  if (rawItems.length > 0 && items.length === 0) {
+    throw new Error("All ticket items malformed");
   }
   return {
     limit:

@@ -42,17 +42,18 @@ diff --git a/Limelight/Input/OnScreenControls.m b/Limelight/Input/OnScreenContro
 index a720e82..93001f3 100644
 --- a/Limelight/Input/OnScreenControls.m
 +++ b/Limelight/Input/OnScreenControls.m
-@@ -10,6 +10,9 @@
+@@ -10,6 +10,10 @@
  #import "StreamView.h"
  #import "ControllerSupport.h"
  #import "Controller.h"
 +#if !TARGET_OS_TV
 +#import "../PLStreamEngine.h"
++#import "../PLGamepadLayout.h"
 +#endif
  #include "Limelight.h"
  
  #define UPDATE_BUTTON(x, y) (buttonFlags = \
-@@ -58,6 +61,11 @@
+@@ -58,6 +62,11 @@
      
      BOOL l3Set;
      BOOL r3Set;
@@ -64,11 +65,16 @@ index a720e82..93001f3 100644
      
      BOOL _iPad;
      CGRect _controlArea;
-@@ -603,6 +611,24 @@ static float L3_Y;
+@@ -603,6 +612,29 @@ static float L3_Y;
              
-             _rightStick.frame = CGRectMake(xLoc - STICK_INNER_SIZE / 2, yLoc - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
-             
+-            _rightStick.frame = CGRectMake(xLoc - STICK_INNER_SIZE / 2, yLoc - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
+-            
+-            float xStickVal = (xLoc - RS_CENTER_X) / (rsMaxX - RS_CENTER_X);
+-            float yStickVal = (yLoc - RS_CENTER_Y) / (rsMaxY - RS_CENTER_Y);
 +#if !TARGET_OS_TV
++            CGPoint plRsCenter = [PLGamepadLayoutOverlayView effectiveCenterForLayer:_rightStickBackground fallback:CGPointMake(RS_CENTER_X, RS_CENTER_Y)];
++            CGFloat plRsRadius = [PLGamepadLayoutOverlayView effectiveRadiusForLayer:_rightStickBackground fallback:STICK_OUTER_SIZE / 2.0];
++            [PLGamepadLayoutOverlayView placeStickLayer:_rightStick atCenter:CGPointMake(xLoc, yLoc) innerSize:STICK_INNER_SIZE];
 +            if ([NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.OscRightStickMouseLook"]) {
 +                CGFloat dx = (touchLocation.x - _rsLastTouchLocation.x) * 2.2;
 +                CGFloat dy = (touchLocation.y - _rsLastTouchLocation.y) * 2.2;
@@ -85,11 +91,15 @@ index a720e82..93001f3 100644
 +                updated = true;
 +                continue;
 +            }
++            float xStickVal = (float)((xLoc - plRsCenter.x) / plRsRadius);
++            float yStickVal = (float)((yLoc - plRsCenter.y) / plRsRadius);
++#else
++            _rightStick.frame = CGRectMake(xLoc - STICK_INNER_SIZE / 2, yLoc - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
++            float xStickVal = (xLoc - RS_CENTER_X) / (rsMaxX - RS_CENTER_X);
++            float yStickVal = (yLoc - RS_CENTER_Y) / (rsMaxY - RS_CENTER_Y);
 +#endif
-             float xStickVal = (xLoc - RS_CENTER_X) / (rsMaxX - RS_CENTER_X);
-             float yStickVal = (yLoc - RS_CENTER_Y) / (rsMaxY - RS_CENTER_Y);
              
-@@ -774,6 +800,11 @@ static float L3_Y;
+@@ -774,6 +806,11 @@ static float L3_Y;
                  }
              }
              _rsTouch = touch;
@@ -101,13 +111,18 @@ index a720e82..93001f3 100644
              stickTouch = true;
          }
          if (!updated && !stickTouch && [self isInDeadZone:touch]) {
-@@ -845,6 +876,10 @@ static float L3_Y;
+@@ -845,6 +882,14 @@ static float L3_Y;
              updated = true;
          } else if (touch == _rsTouch) {
-             _rightStick.frame = CGRectMake(RS_CENTER_X - STICK_INNER_SIZE / 2, RS_CENTER_Y - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
+-            _rightStick.frame = CGRectMake(RS_CENTER_X - STICK_INNER_SIZE / 2, RS_CENTER_Y - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
 +#if !TARGET_OS_TV
++            [PLGamepadLayoutOverlayView placeStickLayer:_rightStick
++                                               atCenter:[PLGamepadLayoutOverlayView effectiveCenterForLayer:_rightStickBackground fallback:CGPointMake(RS_CENTER_X, RS_CENTER_Y)]
++                                              innerSize:STICK_INNER_SIZE];
 +            _rsMouseAccumX = 0;
 +            _rsMouseAccumY = 0;
++#else
++            _rightStick.frame = CGRectMake(RS_CENTER_X - STICK_INNER_SIZE / 2, RS_CENTER_Y - STICK_INNER_SIZE / 2, STICK_INNER_SIZE, STICK_INNER_SIZE);
 +#endif
              [_controllerSupport updateRightStick:_controller x:0 y:0];
              [_controllerSupport clearButtonFlag:_controller flags:RS_CLK_FLAG];
@@ -875,7 +890,7 @@ index 79f59a3..f2988e9 100644
  }
  
  - (BOOL)isRightDockVisible {
-@@ -1792,7 +1910,12 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
+@@ -1792,8 +1910,13 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {
  }
  
  - (void)changeStreamBottomBar:(UISwitch *)sender {
@@ -887,6 +902,7 @@ index 79f59a3..f2988e9 100644
 +                 forKey:@"PiuLink.BottomShortcutMode"];
 +    [self plApplyBottomShortcutModePosition];
      _bottomShortcutBar.hidden = !_streamMenuReady || _streamMenuOpen || !sender.isOn;
+     [self syncGamepadBottomReservedHeight];
  }
  
 @@ -1963,6 +2086,8 @@ static NSString *PLFormatResolutionOption(NSInteger width, NSInteger height) {

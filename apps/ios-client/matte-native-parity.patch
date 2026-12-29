@@ -258,9 +258,9 @@
 +#if !TARGET_OS_TV
 +- (void)plShowNewConnectionGuide {
 +    NSArray<NSString *> *steps = @[
-+        PLClientText(@"1. Open PiuLink Host on the computer and enable connections.", @"1. 在电脑端打开 PiuLink Host 并允许连接。"),
-+        PLClientText(@"2. Scan its invitation or enter its LAN address.", @"2. 扫描主机邀请二维码或输入局域网地址。"),
-+        PLClientText(@"3. Complete the connection password or access approval on the host.", @"3. 在电脑端完成连接密码或访问授权。")
++        PLClientText(@"1. Open PiuLink on your PC/Mac. On macOS 26+, enable Screen Recording and allow PiuLink via (i) in System & App Protection Overrides.", @"1. 在电脑打开 PiuLink；macOS 26/27+ 请在「录屏与系统录音」及「系统与 App 保护覆盖」点 PiuLink 右侧 (i) 放行控制权限。"),
++        PLClientText(@"2. Enter the 9-digit remote code, scan the QR code, or type the LAN IP. Allow Local Network in iOS Settings -> Apps -> PiuLink.", @"2. 输入 9 位远控码、扫码或填局域网 IP；iOS 18/26+ 请在「设置 → App → PiuLink」开启本地网络权限。"),
++        PLClientText(@"3. Enter the temporary/fixed password (or tap Allow on the host) to start streaming.", @"3. 输入临时密码或固定密码（或在电脑端点击允许）即可连接桌面。")
 +    ];
 +    NSMutableArray<UIView *> *rows = [NSMutableArray array];
 +    for (NSString *step in steps) {

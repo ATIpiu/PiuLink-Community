@@ -28,6 +28,10 @@ pub struct VirtualDeviceStatus {
     pub mic_status: String,
     pub mic_devices: Vec<String>,
     pub speaker_ready: bool,
+    #[serde(default)]
+    pub speaker_has_package: bool,
+    #[serde(default)]
+    pub speaker_status: String,
     pub speaker_devices: Vec<String>,
     #[serde(default)]
     pub vigembus_installed: bool,
@@ -45,6 +49,8 @@ impl Default for VirtualDeviceStatus {
             mic_status: "Not installed".to_string(),
             mic_devices: Vec::new(),
             speaker_ready: false,
+            speaker_has_package: false,
+            speaker_status: "Not installed".to_string(),
             speaker_devices: Vec::new(),
             vigembus_installed: false,
         }
@@ -214,6 +220,16 @@ impl VirtualDeviceManager {
         self.driver_search_dirs.iter().any(|dir| {
             dir.join("PiuLinkMic.inf").is_file()
                 || dir.join("PiuLinkMic").join("PiuLinkMic.inf").is_file()
+                || dir.join("microphone").join("PiuLinkMic.inf").is_file()
+                || dir.join("vbaudio_cable.inf").is_file()
+        })
+    }
+
+    pub fn has_speaker_package(&self) -> bool {
+        self.driver_search_dirs.iter().any(|dir| {
+            dir.join("speaker").join("PiuLinkSpeaker.inf").is_file()
+                || dir.join("speaker").join("SteamStreamingSpeakers.inf").is_file()
+                || dir.join("PiuLinkSpeaker.inf").is_file()
                 || dir.join("vbaudio_cable.inf").is_file()
         })
     }
@@ -232,6 +248,7 @@ impl VirtualDeviceManager {
         let probed = probe_virtual_devices_registry();
         let vdd_info = inspect_vdd(None);
         let mic_has_package = self.has_mic_package();
+        let speaker_has_package = self.has_speaker_package();
         let vdd_installed = vdd_info.installed || !probed.vdd_devices.is_empty();
         let vdd_enabled = vdd_info.installed && vdd_info.enabled;
         let wasapi_mic_ready = crate::microphone::has_wasapi_virtual_microphone();
@@ -265,6 +282,14 @@ impl VirtualDeviceManager {
             "Not installed".to_string()
         };
 
+        let speaker_status = if !probed.speaker_devices.is_empty() {
+            format!("Ready ({})", probed.speaker_devices.join(", "))
+        } else if speaker_has_package {
+            "Package ready (not installed)".to_string()
+        } else {
+            "Not installed".to_string()
+        };
+
         VirtualDeviceStatus {
             vdd_installed,
             vdd_enabled,
@@ -275,6 +300,8 @@ impl VirtualDeviceManager {
             mic_status,
             mic_devices: probed.mic_devices,
             speaker_ready,
+            speaker_has_package,
+            speaker_status,
             speaker_devices: probed.speaker_devices,
             vigembus_installed: super::probe::vigembus_installed(),
         }

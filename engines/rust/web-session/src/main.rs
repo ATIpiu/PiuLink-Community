@@ -75,6 +75,7 @@ impl DirectoryClient {
             .timeout_global(Some(timeout))
             .max_redirects(0)
             .http_status_as_error(false)
+            .proxy(None)
             .build();
         Self {
             base,

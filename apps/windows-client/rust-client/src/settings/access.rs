@@ -287,6 +287,9 @@ pub(super) struct State {
     pub mic_ready: bool,
     pub mic_has_package: bool,
     pub mic_status: String,
+    pub speaker_ready: bool,
+    pub speaker_has_package: bool,
+    pub speaker_status: String,
     pub tailscale_ready: bool,
     pub tailscale_ip: Option<String>,
     pub ssh_running: bool,
@@ -398,6 +401,12 @@ struct WireState {
     mic_has_package: bool,
     #[serde(default, rename = "micStatus")]
     mic_status: String,
+    #[serde(default, rename = "speakerReady")]
+    speaker_ready: bool,
+    #[serde(default, rename = "speakerHasPackage")]
+    speaker_has_package: bool,
+    #[serde(default, rename = "speakerStatus")]
+    speaker_status: String,
     #[serde(default, rename = "tailscaleReady")]
     tailscale_ready: bool,
     #[serde(default, rename = "tailscaleIp")]
@@ -544,6 +553,9 @@ fn decode(response: &[u8]) -> Result<State, String> {
         mic_ready: state.mic_ready,
         mic_has_package: state.mic_has_package,
         mic_status: state.mic_status,
+        speaker_ready: state.speaker_ready,
+        speaker_has_package: state.speaker_has_package,
+        speaker_status: state.speaker_status,
         tailscale_ready: state.tailscale_ready,
         tailscale_ip: state.tailscale_ip,
         ssh_running: state.ssh_running,
@@ -1173,6 +1185,10 @@ mod tests {
             "repairDesktop",
             "disconnectStream",
             "installMic",
+            "installSpeaker",
+            "openMicDriverPage",
+            "openSpeakerDriverPage",
+            "openVigemReleases",
             "openSoundSettings",
             "enableSsh",
             "disableSsh",

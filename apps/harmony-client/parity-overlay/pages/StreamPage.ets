@@ -491,6 +491,7 @@ struct StreamPage {
   private lockOnDisconnectPollGen: number = 0;   // 防止并发切换竞态
   private superScreenActive: boolean = false;    // 超级屏状态
   private cachedDisplays: StreamDisplayItem[] = [];
+  private displayRefreshSeq: number = 0;
   private companionPort: number = DEFAULT_COMPANION_PORT;
   private preparedRequestId: string = '';
   private hasAutoUnlockCredential: boolean = false;
@@ -1122,7 +1123,7 @@ struct StreamPage {
     }
   }
 
-  private onPageShow(): void {
+  onPageShow(): void {
     if (!this.pageDisposed && !this.streamExiting && this.viewModel.isConnected &&
       AppStorage.get<string>('piulink_hud_mode') === 'detailed' && this.hudLogTimer === -1) {
       this.startDetailedHudLogging();
@@ -1613,6 +1614,7 @@ struct StreamPage {
     if (!target) {
       return this.cachedDisplays;
     }
+    const seq = ++this.displayRefreshSeq;
     const sessionId = this.getActiveSessionId();
     const sessionResp = sessionId.length > 0
       ? await HostCompanionService.displaySessionAction(
@@ -1631,8 +1633,10 @@ struct StreamPage {
       sessionResp?.outputs ?? [],
       displaysResp?.displays ?? []
     );
-    this.cachedDisplays = items;
-    return items;
+    if (seq === this.displayRefreshSeq) {
+      this.cachedDisplays = items;
+    }
+    return seq === this.displayRefreshSeq ? items : this.cachedDisplays;
   }
 
   /**

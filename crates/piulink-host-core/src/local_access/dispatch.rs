@@ -10,7 +10,9 @@ use super::wire::{
 use crate::access_authority::DeviceOutcome;
 use crate::diagnostics::HostDiagnosticsService;
 use crate::file_transfer::{send_file_to_paired_peers, send_text_to_paired_peers};
-use crate::official_links::VIRTUAL_DISPLAY_DRIVER_RELEASES;
+use crate::official_links::{
+    VB_CABLE_DOWNLOAD, VIGEMBUS_RELEASES, VIRTUAL_DISPLAY_DRIVER_RELEASES,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -184,6 +186,7 @@ impl HostRuntimeState {
                         | "disableVdd"
                         | "wingetVdd"
                         | "installMic"
+                        | "installSpeaker"
                         | "enableSsh"
                         | "disableSsh"
                 );
@@ -221,6 +224,7 @@ impl HostRuntimeState {
                 | "wingetVdd"
                 | "createVdd"
                 | "installMic"
+                | "installSpeaker"
                 | "endStream"
                 | "disconnectStream"
                 | "repairDesktop"
@@ -659,6 +663,53 @@ impl HostRuntimeState {
                     WireReply::err(format!(
                         "Virtual microphone setup requires elevated driver installation (live status: {}).",
                         guard.cached_vdev.mic_status
+                    ))
+                }
+            }
+            "installSpeaker" => {
+                if allow_shell {
+                    let direct = vdev_mgr.dispatch_flag_with_os("--msi-install-speaker", true);
+                    let mut install_err = None;
+                    if let Err(first_err) = direct {
+                        let elevated = std::env::current_exe().ok().and_then(|exe| {
+                            crate::virtual_devices::run_elevated_executable(
+                                &exe,
+                                "--msi-install-speaker",
+                                exe.parent(),
+                                true,
+                            )
+                            .ok()
+                        });
+                        if elevated != Some(0) {
+                            install_err = Some(format!(
+                                "Virtual speaker installation failed: {first_err}"
+                            ));
+                        }
+                    }
+                    let probed = vdev_mgr.probe();
+                    let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.cached_vdev = probed;
+                    if let Some(err) = install_err {
+                        return WireReply::err(err);
+                    }
+                    let msg = format!(
+                        "Virtual speaker setup completed (live status: {}).",
+                        guard.cached_vdev.speaker_status
+                    );
+                    WireReply::ok_with_message(guard.snapshot_state(false, false, None, false), msg)
+                } else {
+                    let probed = vdev_mgr.probe();
+                    let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                        Ok(g) => g,
+                        Err(reply) => return reply,
+                    };
+                    guard.cached_vdev = probed;
+                    WireReply::err(format!(
+                        "Virtual speaker setup requires elevated driver installation (live status: {}).",
+                        guard.cached_vdev.speaker_status
                     ))
                 }
             }
@@ -1299,6 +1350,7 @@ impl HostRuntimeState {
                         | "openHostConsole"
                         | "createVdd"
                         | "installMic"
+                        | "installSpeaker"
                         | "endStream"
                         | "disconnectStream"
                         | "repairDesktop"
@@ -1613,6 +1665,70 @@ impl HostRuntimeState {
                             self.snapshot_state(false, false, None, false),
                             VIRTUAL_DISPLAY_DRIVER_RELEASES,
                         )
+                    }
+                    "openMicDriverPage" | "openSpeakerDriverPage" => {
+                        if self.allow_shell_launch {
+                            if let Err(err) = launch_shell_target(VB_CABLE_DOWNLOAD) {
+                                return WireReply::err(format!(
+                                    "Failed to open virtual audio driver download URL: {err}"
+                                ));
+                            }
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            VB_CABLE_DOWNLOAD,
+                        )
+                    }
+                    "openVigemReleases" => {
+                        if self.allow_shell_launch {
+                            if let Err(err) = launch_shell_target(VIGEMBUS_RELEASES) {
+                                return WireReply::err(format!(
+                                    "Failed to open ViGEmBus releases URL: {err}"
+                                ));
+                            }
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            VIGEMBUS_RELEASES,
+                        )
+                    }
+                    "installSpeaker" => {
+                        if self.allow_shell_launch {
+                            let direct = self
+                                .virtual_devices
+                                .dispatch_flag_with_os("--msi-install-speaker", true);
+                            if let Err(first_err) = direct {
+                                let elevated = std::env::current_exe().ok().and_then(|exe| {
+                                    crate::virtual_devices::run_elevated_executable(
+                                        &exe,
+                                        "--msi-install-speaker",
+                                        exe.parent(),
+                                        true,
+                                    )
+                                    .ok()
+                                });
+                                if elevated != Some(0) {
+                                    self.cached_vdev = self.virtual_devices.probe();
+                                    return WireReply::err(format!(
+                                        "Virtual speaker installation failed: {first_err}"
+                                    ));
+                                }
+                            }
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                format!(
+                                    "Virtual speaker setup completed (live status: {}).",
+                                    self.cached_vdev.speaker_status
+                                ),
+                            )
+                        } else {
+                            self.cached_vdev = self.virtual_devices.probe();
+                            WireReply::err(format!(
+                                "Virtual speaker setup requires elevated driver installation (live status: {}).",
+                                self.cached_vdev.speaker_status
+                            ))
+                        }
                     }
                     "installMic" => {
                         if self.allow_shell_launch {

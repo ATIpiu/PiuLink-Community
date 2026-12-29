@@ -404,6 +404,8 @@ export struct GameMenuDialog {
   @State private hostDisplays: StreamDisplayItem[] = [];
   @State private monitorListExpanded: boolean = false;
   @State private isLoadingDisplays: boolean = false;
+  private pendingDisplayRefresh: boolean = false;
+  private displayRefreshSeq: number = 0;
   @State private isSwitchingDisplay: boolean = false;
   @State private videoCodecLocal: string = '自动';
   @State private isPanZoomActiveLocal: boolean = false;
@@ -467,6 +469,7 @@ export struct GameMenuDialog {
   private isSyncingAbrToggle: boolean = false;
   private bitrateDebounceTimer: number = -1;
   private pendingBitrateCommit: number | null = null;
+  private bitrateOpSeq: number = 0;
   @State private audioVibrationEnabled: boolean = false;
   @State private audioVibrationStrength: number = 60;
   @State private audioVibrationSceneMode: string = '游戏/电影';
@@ -648,13 +651,25 @@ export struct GameMenuDialog {
   }
 
   private async refreshHostDisplays(): Promise<void> {
-    if (!this.callbacks.onRefreshDisplays || this.isLoadingDisplays) return;
+    if (!this.callbacks.onRefreshDisplays) return;
+    if (this.isLoadingDisplays) {
+      this.pendingDisplayRefresh = true;
+      return;
+    }
     this.isLoadingDisplays = true;
     try {
-      const items = await this.callbacks.onRefreshDisplays();
-      this.hostDisplays = items;
-    } catch (err) {
-      Logger.warn('GameMenuDialog', `刷新主机屏幕失败: ${(err as Error).message}`);
+      do {
+        this.pendingDisplayRefresh = false;
+        const seq = ++this.displayRefreshSeq;
+        try {
+          const items = await this.callbacks.onRefreshDisplays();
+          if (seq === this.displayRefreshSeq && !this.pendingDisplayRefresh) {
+            this.hostDisplays = items;
+          }
+        } catch (err) {
+          Logger.warn('GameMenuDialog', `刷新主机屏幕失败: ${(err as Error).message}`);
+        }
+      } while (this.pendingDisplayRefresh);
     } finally {
       this.isLoadingDisplays = false;
     }
@@ -975,18 +990,25 @@ export struct GameMenuDialog {
       this.bitrateDebounceTimer = -1;
     }
     this.pendingBitrateCommit = null;
+    const opSeq = ++this.bitrateOpSeq;
     if (preset === '自动') {
-      await this.handleToggleAbr(true);
+      await this.handleToggleAbr(true, opSeq);
       return;
     }
     const targetKbps = preset === '15M' ? 15000 : (preset === '35M' ? 35000 : 80000);
-    if (this.abrEnabled) {
-      await this.handleToggleAbr(false);
+    if (this.abrEnabled || this.viewModel.isAbrEnabled()) {
+      const disabled = await this.handleToggleAbr(false, opSeq);
+      if (opSeq !== this.bitrateOpSeq) return;
+      if (!disabled || this.viewModel.isAbrEnabled()) {
+        return;
+      }
     }
+    if (opSeq !== this.bitrateOpSeq) return;
     this.bitrateSliderValue = this.bitrateToSliderValue(targetKbps);
     this.isAdjustingBitrate = true;
     try {
       const success = await this.viewModel.setBitrate(targetKbps);
+      if (opSeq !== this.bitrateOpSeq) return;
       if (success) {
         this.currentBitrate = targetKbps;
         PreferencesUtil.put(SettingsKeys.BITRATE, targetKbps).catch(() => {});
@@ -997,10 +1019,13 @@ export struct GameMenuDialog {
         ToastQueue.show({ message: '码率调整失败', duration: 1800 });
       }
     } catch (err) {
+      if (opSeq !== this.bitrateOpSeq) return;
       this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
       ToastQueue.show({ message: `码率调整失败: ${(err as Error).message}`, duration: 1800 });
     } finally {
-      this.isAdjustingBitrate = false;
+      if (opSeq === this.bitrateOpSeq) {
+        this.isAdjustingBitrate = false;
+      }
     }
   }
 
@@ -1037,34 +1062,55 @@ export struct GameMenuDialog {
     this.isSyncingAbrToggle = false;
   }
 
-  private async handleToggleAbr(isOn: boolean): Promise<void> {
+  private async handleToggleAbr(isOn: boolean, callerOpSeq?: number): Promise<boolean> {
     if (this.isSyncingAbrToggle || this.isTogglingAbr) {
-      return;
+      return false;
     }
+    if (callerOpSeq === undefined) {
+      if (this.bitrateDebounceTimer !== -1) {
+        clearTimeout(this.bitrateDebounceTimer);
+        this.bitrateDebounceTimer = -1;
+      }
+      this.pendingBitrateCommit = null;
+    }
+    const opSeq = callerOpSeq !== undefined ? callerOpSeq : ++this.bitrateOpSeq;
     if (isOn === this.viewModel.isAbrEnabled()) {
       this.syncAbrToggleState(isOn);
-      return;
+      return true;
     }
     this.isTogglingAbr = true;
     try {
       if (isOn) {
         if (!this.viewModel.getSession()) {
-          this.syncAbrToggleState(this.viewModel.isAbrEnabled());
-          ToastQueue.show({ message: '串流会话未就绪，无法启用智能码率', duration: 2000 });
-          return;
+          if (opSeq === this.bitrateOpSeq) {
+            this.syncAbrToggleState(this.viewModel.isAbrEnabled());
+            ToastQueue.show({ message: '串流会话未就绪，无法启用智能码率', duration: 2000 });
+          }
+          return false;
         }
         const effectiveMode = await this.resolveEffectiveAbrMode();
+        if (opSeq !== this.bitrateOpSeq) {
+          return false;
+        }
         await this.viewModel.startAbr(effectiveMode);
         const actualEnabled = this.viewModel.isAbrEnabled();
+        if (opSeq !== this.bitrateOpSeq) {
+          return false;
+        }
         this.syncAbrToggleState(actualEnabled);
         if (actualEnabled) {
+          PreferencesUtil.put(SettingsKeys.ADAPTIVE_BITRATE, true).catch(() => {});
           ToastQueue.show({ message: '智能码率已启用', duration: 2000 });
         } else {
           ToastQueue.show({ message: '智能码率启用失败，请检查串流状态', duration: 2000 });
         }
+        return actualEnabled;
       } else {
         await this.viewModel.stopAbr();
         const actualEnabled = this.viewModel.isAbrEnabled();
+        if (opSeq !== this.bitrateOpSeq) {
+          return false;
+        }
         this.syncAbrToggleState(actualEnabled);
         this.currentBitrate = this.viewModel.getCurrentBitrate();
         this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
@@ -1073,23 +1119,33 @@ export struct GameMenuDialog {
         } else {
           ToastQueue.show({ message: '智能码率关闭失败', duration: 2000 });
         }
+        return !actualEnabled;
       }
     } catch (err) {
-      this.syncAbrToggleState(this.viewModel.isAbrEnabled());
-      Logger.warn('GameMenuDialog', `切换智能码率失败: ${(err as Error).message}`);
-      ToastQueue.show({
-        message: isOn ? '智能码率启用失败' : '智能码率关闭失败',
-        duration: 2000
-      });
+      if (opSeq === this.bitrateOpSeq) {
+        this.syncAbrToggleState(this.viewModel.isAbrEnabled());
+        Logger.warn('GameMenuDialog', `切换智能码率失败: ${(err as Error).message}`);
+        ToastQueue.show({
+          message: isOn ? '智能码率启用失败' : '智能码率关闭失败',
+          duration: 2000
+        });
+      }
+      return false;
     } finally {
       this.isTogglingAbr = false;
     }
   }
 
-  private async commitBitrateChange(newBitrate: number): Promise<void> {
+  private async commitBitrateChange(newBitrate: number, opSeq: number): Promise<void> {
+    if (opSeq !== this.bitrateOpSeq) {
+      return;
+    }
     this.isAdjustingBitrate = true;
     try {
       const success = await this.viewModel.setBitrate(newBitrate);
+      if (opSeq !== this.bitrateOpSeq) {
+        return;
+      }
       if (success) {
         this.currentBitrate = newBitrate;
         PreferencesUtil.put(SettingsKeys.BITRATE, newBitrate).catch(() => {});
@@ -1100,10 +1156,15 @@ export struct GameMenuDialog {
         ToastQueue.show({ message: '码率调整失败', duration: 2000 });
       }
     } catch (err) {
+      if (opSeq !== this.bitrateOpSeq) {
+        return;
+      }
       this.bitrateSliderValue = this.bitrateToSliderValue(this.currentBitrate);
       ToastQueue.show({ message: `码率调整失败: ${(err as Error).message}`, duration: 2000 });
     } finally {
-      this.isAdjustingBitrate = false;
+      if (opSeq === this.bitrateOpSeq) {
+        this.isAdjustingBitrate = false;
+      }
     }
   }
 
@@ -1112,10 +1173,13 @@ export struct GameMenuDialog {
       clearTimeout(this.bitrateDebounceTimer);
       this.bitrateDebounceTimer = -1;
     }
-    if (this.pendingBitrateCommit !== null) {
+    if (this.pendingBitrateCommit !== null && !this.abrEnabled) {
       const targetBitrate = this.pendingBitrateCommit;
       this.pendingBitrateCommit = null;
-      this.commitBitrateChange(targetBitrate).catch(() => {});
+      const opSeq = ++this.bitrateOpSeq;
+      this.commitBitrateChange(targetBitrate, opSeq).catch(() => {});
+    } else {
+      this.pendingBitrateCommit = null;
     }
   }
 
@@ -1125,12 +1189,13 @@ export struct GameMenuDialog {
     }
     const targetBitrate = this.sliderValueToBitrate(this.bitrateSliderValue);
     this.pendingBitrateCommit = targetBitrate;
+    const opSeq = ++this.bitrateOpSeq;
     this.bitrateDebounceTimer = setTimeout(() => {
       this.bitrateDebounceTimer = -1;
       const pending = this.pendingBitrateCommit;
       this.pendingBitrateCommit = null;
-      if (pending !== null) {
-        this.commitBitrateChange(pending).catch(() => {});
+      if (pending !== null && opSeq === this.bitrateOpSeq && !this.abrEnabled) {
+        this.commitBitrateChange(pending, opSeq).catch(() => {});
       }
     }, BITRATE_DEBOUNCE_MS);
   }

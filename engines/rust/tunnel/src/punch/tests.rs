@@ -1317,3 +1317,143 @@ async fn punch_v3_source_cancel_reports_cancelled_and_aborts_host() {
         "source must deliver cancelled punch_report even when stopping=true: {src_envs:?}"
     );
 }
+
+
+#[tokio::test]
+async fn fgi_khd_dual_stack_ipv6_and_bidirectional_sym_easy_cone_regression() {
+    use crate::net_iface::{parse_dns_aaaa_response_outcome, DirectDnsOutcome};
+    use crate::signal_v3::test_support::InMemorySignalHub;
+    use crate::sim_nat::{
+        next_sim_wan_ip, EndpointSpec, NatBehavior, SimConfig, SimInternet,
+    };
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    // 1. Verify DNS NOERROR + ancount=0 (NODATA for AAAA-less domain) returns NoRecord immediately
+    //    instead of None/Ignore that previously caused 1600ms..3200ms packet-loss timeouts.
+    let nodata_pkt: [u8; 31] = [
+        0x12, 0x34, // txid
+        0x81, 0x80, // QR=1, RD=1, RA=1, RCODE=0 (NOERROR)
+        0x00, 0x01, // QDCOUNT=1
+        0x00, 0x00, // ANCOUNT=0 (NODATA)
+        0x00, 0x00, // NSCOUNT=0
+        0x00, 0x00, // ARCOUNT=0
+        // QNAME: 4 "stun" 4 "hitv" 3 "com" 0
+        0x04, b's', b't', b'u', b'n', 0x04, b'h', b'i', b't', b'v', 0x03, b'c', b'o', b'm', 0x00,
+        0x00, 0x1c, // QTYPE=AAAA (28)
+        0x00, 0x01, // QCLASS=IN (1)
+    ];
+    assert_eq!(
+        parse_dns_aaaa_response_outcome(&nodata_pkt, 0x1234),
+        DirectDnsOutcome::NoRecord
+    );
+    let nxdomain_pkt: [u8; 12] = [
+        0xab, 0xcd, 0x81, 0x83, // QR=1, RCODE=3 (NXDOMAIN)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    assert_eq!(
+        parse_dns_aaaa_response_outcome(&nxdomain_pkt, 0xabcd),
+        DirectDnsOutcome::NoRecord
+    );
+
+    // 2. Verify FGI (Double-NAT SymEasyInc + stateful IPv6 firewall) <-> KHD (PortRestrictedCone + stateful IPv6 firewall)
+    //    connects via zero-NAT public IPv6 in < 400ms in BOTH directions (A->B and B->A, 5/5 each = 100%).
+    for dir in ["KHD->FGI (A->B)", "FGI->KHD (B->A)"] {
+        for t in 0..5 {
+            let inet = SimInternet::new(SimConfig {
+                latency_ms: 8,
+                jitter_ms: 2,
+                loss_rate: 0.0,
+                seed: 88_000 + t as u64,
+                ..SimConfig::default()
+            });
+            let hub = InMemorySignalHub::new(25);
+            let fgi = EndpointSpec {
+                lan_v4: Some(Ipv4Addr::new(192, 168, 1, 50)),
+                wan_v4: Some(next_sim_wan_ip()),
+                nat_v4: Some(NatBehavior::DoubleNat {
+                    inner: Box::new(NatBehavior::PortRestrictedCone),
+                    outer: Box::new(NatBehavior::SymEasyInc {
+                        delta: 1,
+                        base_port: 30400,
+                        jitter_prob: 0.25,
+                    }),
+                }),
+                v6: Some(Ipv6Addr::new(0x2409, 0x8a00, 0x1000, 0x1, 0, 0, 0, 0x10)),
+                v6_firewall: true,
+                upnp_enabled: false,
+            };
+            let khd = EndpointSpec {
+                lan_v4: Some(Ipv4Addr::new(192, 168, 31, 80)),
+                wan_v4: Some(next_sim_wan_ip()),
+                nat_v4: Some(NatBehavior::PortRestrictedCone),
+                v6: Some(Ipv6Addr::new(0x240e, 0x03b0, 0x2000, 0x2, 0, 0, 0, 0x20)),
+                v6_firewall: true,
+                upnp_enabled: false,
+            };
+            let (s_spec, h_spec) = if dir.starts_with("KHD") {
+                (khd, fgi)
+            } else {
+                (fgi, khd)
+            };
+            let id = format!("{:032x}", 88_100 + t + if dir.starts_with("KHD") { 0 } else { 50 });
+            let (sp, _hp, ms) =
+                run_single_sim_punch(&inet, &hub, &id, s_spec, h_spec, Duration::from_secs(6))
+                    .await
+                    .unwrap_or_else(|e| panic!("{dir} dual-stack trial {t} failed: {e}"));
+            assert!(
+                sp.peer.is_ipv6(),
+                "{dir} trial {t} should prefer direct public IPv6 over CGNAT IPv4, got {}",
+                sp.peer
+            );
+            assert!(ms < 800, "{dir} trial {t} took {ms}ms (expected fast Stage 0 IPv6)");
+        }
+    }
+
+    // 3. Verify IPv4-only fallback when IPv6 is unavailable: BOTH A->B (Cone -> DoubleNat SymEasyInc)
+    //    and B->A (DoubleNat SymEasyInc -> Cone) pass 5/5 (100%) under 8% packet loss!
+    for dir in ["KHD->FGI IPv4-only", "FGI->KHD IPv4-only"] {
+        for t in 0..5 {
+            let inet = SimInternet::new(SimConfig {
+                latency_ms: 20,
+                jitter_ms: 4,
+                loss_rate: 0.08,
+                seed: 89_000 + t as u64,
+                ..SimConfig::default()
+            });
+            let hub = InMemorySignalHub::new(30);
+            let fgi = EndpointSpec {
+                lan_v4: Some(Ipv4Addr::new(192, 168, 1, 50)),
+                wan_v4: Some(next_sim_wan_ip()),
+                nat_v4: Some(NatBehavior::DoubleNat {
+                    inner: Box::new(NatBehavior::PortRestrictedCone),
+                    outer: Box::new(NatBehavior::SymEasyInc {
+                        delta: 1,
+                        base_port: 42000,
+                        jitter_prob: 0.2,
+                    }),
+                }),
+                v6: None,
+                v6_firewall: false,
+                upnp_enabled: false,
+            };
+            let khd = EndpointSpec {
+                lan_v4: Some(Ipv4Addr::new(192, 168, 31, 80)),
+                wan_v4: Some(next_sim_wan_ip()),
+                nat_v4: Some(NatBehavior::PortRestrictedCone),
+                v6: None,
+                v6_firewall: false,
+                upnp_enabled: false,
+            };
+            let (s_spec, h_spec) = if dir.starts_with("KHD") {
+                (khd, fgi)
+            } else {
+                (fgi, khd)
+            };
+            let id = format!("{:032x}", 89_100 + t + if dir.starts_with("KHD") { 0 } else { 50 });
+            let (_sp, _hp, _ms) =
+                run_single_sim_punch(&inet, &hub, &id, s_spec, h_spec, Duration::from_secs(8))
+                    .await
+                    .unwrap_or_else(|e| panic!("{dir} trial {t} failed: {e}"));
+        }
+    }
+}

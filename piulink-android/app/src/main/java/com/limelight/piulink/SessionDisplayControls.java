@@ -55,15 +55,23 @@ public final class SessionDisplayControls {
     private boolean modeVirtualAvailable;
     private Runnable modeVirtualSelect;
     private AlertDialog picker;
+    private String pickerDisplayKey;
+    private int pickerStateGeneration;
+    private int stateGeneration;
+    private String activeDisplayKey;
     private boolean closed;
     private final ExecutorService requests = Executors.newSingleThreadExecutor(r ->
             new Thread(r, "PiuLink session displays"));
     private final Runnable poll = this::pollWhileVisible;
     private final Runnable resume = this::resumePolling;
+    private final Runnable retryInventory = this::retryTargetsIfNeeded;
+    private static final int MAX_INVENTORY_AUTO_RETRIES = 3;
     private boolean requesting;
     private int requestNumber;
     private String renderedState;
     private int inventoryGeneration;
+    private boolean inventoryLoadFailed;
+    private int inventoryRetryCount;
     private DisplayInventoryClient.Inventory inventory;
     private JSONArray liveOutputs;
     private JSONObject virtualExtension;
@@ -229,6 +237,7 @@ public final class SessionDisplayControls {
         closed = true;
         panel.removeCallbacks(poll);
         panel.removeCallbacks(resume);
+        panel.removeCallbacks(retryInventory);
         if (picker != null) picker.dismiss();
         requests.shutdown();
     }
@@ -238,6 +247,7 @@ public final class SessionDisplayControls {
         if (panel == null || closed) return;
         panel.removeCallbacks(poll);
         panel.removeCallbacks(resume);
+        panel.removeCallbacks(retryInventory);
         if (shown) {
             panel.post(resume);
         } else if (picker != null) {
@@ -317,12 +327,21 @@ public final class SessionDisplayControls {
 
     void refresh() {
         if (!visible() || requesting) return;
+        inventoryLoadFailed = false;
+        inventoryRetryCount = 0;
+        panel.removeCallbacks(retryInventory);
         request("list", null, -1, activity.getString(R.string.monitor_loading));
+        loadTargets();
+    }
+
+    private void retryTargetsIfNeeded() {
+        if (!visible() || requesting || !inventoryLoadFailed) return;
         loadTargets();
     }
 
     private void loadTargets() {
         if (host == null || !visible()) return;
+        panel.removeCallbacks(retryInventory);
         int generation = ++inventoryGeneration;
         requests.execute(() -> {
             DisplayInventoryClient.Inventory inventory = null;
@@ -339,19 +358,36 @@ public final class SessionDisplayControls {
             final String loadError = errorMessage;
             activity.runOnUiThread(() -> {
                 if (isOpen() && generation == inventoryGeneration) {
-                    if (result == null && loadError != null && !activity.isFinishing() && !activity.isDestroyed()) {
-                        android.widget.Toast.makeText(activity,
-                                activity.getString(R.string.display_targets_load_failed, loadError),
-                                android.widget.Toast.LENGTH_SHORT).show();
+                    if (result != null) {
+                        inventoryLoadFailed = false;
+                        inventoryRetryCount = 0;
+                        renderTargets(result, false);
+                    } else {
+                        inventoryLoadFailed = true;
+                        if (loadError != null && !activity.isFinishing() && !activity.isDestroyed()) {
+                            android.widget.Toast.makeText(activity,
+                                    activity.getString(R.string.display_targets_load_failed, loadError),
+                                    android.widget.Toast.LENGTH_SHORT).show();
+                        }
+                        renderTargets(this.inventory, true);
+                        if (visible() && inventoryRetryCount < MAX_INVENTORY_AUTO_RETRIES) {
+                            inventoryRetryCount++;
+                            panel.postDelayed(retryInventory, REFRESH_INTERVAL_MS * inventoryRetryCount);
+                        }
                     }
-                    renderTargets(result);
                 }
             });
         });
     }
 
     private void renderTargets(DisplayInventoryClient.Inventory inventory) {
-        this.inventory = inventory;
+        renderTargets(inventory, inventoryLoadFailed);
+    }
+
+    private void renderTargets(DisplayInventoryClient.Inventory inventory, boolean stale) {
+        if (!stale || inventory != null) {
+            this.inventory = inventory;
+        }
         shownKeys.clear();
         monitorEntries.clear();
         monitorExpandList = null;
@@ -367,8 +403,8 @@ public final class SessionDisplayControls {
         modeVirtualActive = false;
         modeVirtualAvailable = false;
         modeVirtualSelect = null;
-        if (inventory != null && !inventory.displays.isEmpty()) {
-            captureOptions.render(this, inventory);
+        if (this.inventory != null && !this.inventory.displays.isEmpty()) {
+            captureOptions.render(this, this.inventory);
             if (liveOutputs != null) {
                 for (int i = 0; i < liveOutputs.length(); i++) {
                     JSONObject output = liveOutputs.optJSONObject(i);
@@ -382,11 +418,20 @@ public final class SessionDisplayControls {
                                 output.optBoolean("capture"),
                                 R.string.screen_switch,
                                 null,
-                                !inventory.exclusive));
+                                !this.inventory.exclusive));
                     }
                 }
             }
             buildCollapsibleMonitorCard();
+            if (stale) {
+                disablePictureActions(targets);
+                TextView staleNote = new TextView(activity);
+                staleNote.setText(R.string.screen_targets_retry);
+                staleNote.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_secondary));
+                staleNote.setTextSize(12.5f);
+                staleNote.setPaddingRelative(dp(4), dp(4), dp(4), dp(6));
+                targets.addView(staleNote);
+            }
         } else {
             TextView failure = new TextView(activity);
             failure.setText(R.string.screen_targets_retry);
@@ -397,6 +442,10 @@ public final class SessionDisplayControls {
         }
         rebuildDisplayModeSegment();
         rebuildSecondaryOptionsCard();
+        if (stale) {
+            disablePictureActions(modeSegmentHost);
+            disablePictureActions(secondaryCard);
+        }
     }
 
     private void buildCollapsibleMonitorCard() {
@@ -1194,10 +1243,27 @@ public final class SessionDisplayControls {
         if (outputs == null) { showError("", false); return; }
         schedulePoll();
         String current = state.toString();
-        if (!requesting && current.equals(renderedState)) return;
+        if (!requesting && current.equals(renderedState)) {
+            if (inventoryLoadFailed && inventoryRetryCount < MAX_INVENTORY_AUTO_RETRIES) {
+                inventoryRetryCount++;
+                loadTargets();
+            }
+            return;
+        }
         boolean topologyChanged = renderedState != null && !renderedState.equals(current);
         renderedState = current;
-        if (topologyChanged) {
+        stateGeneration++;
+        String nextActiveKey = null;
+        for (int i = 0; i < outputs.length(); i++) {
+            JSONObject output = outputs.optJSONObject(i);
+            if (output != null && output.optBoolean("capture") && output.optBoolean("active")) {
+                nextActiveKey = output.optString("key");
+                break;
+            }
+        }
+        activeDisplayKey = nextActiveKey;
+        dismissStalePicker();
+        if (topologyChanged || inventoryLoadFailed) {
             DisplayInventoryClient.invalidate(host);
             loadTargets();
         }
@@ -1334,7 +1400,7 @@ public final class SessionDisplayControls {
                 : (videoW > 0 && videoH > 0 ? (videoW + " × " + videoH) : "—");
         final int targetFps = videoFps;
         final int[] visibleChoices = choices;
-        return buildBentoModeTile(R.string.stream_session_resolution, readout, R.string.stream_session_resolution_explained,
+        return buildBentoModeTile(key, R.string.stream_session_resolution, readout, R.string.stream_session_resolution_explained,
                 R.drawable.ic_computer, labels, checked < 0 ? -1 : labels.size() - 1 - checked, which -> {
                     int offset = visibleChoices.length - 2 - 2 * which;
                     int nextW = visibleChoices[offset], nextH = visibleChoices[offset + 1];
@@ -1379,13 +1445,22 @@ public final class SessionDisplayControls {
             labels.add(activity.getString(R.string.stream_mode_fps, fps));
         }
         if (rates.isEmpty()) return null;
-        return buildBentoModeTile(R.string.session_fps, current + " FPS",
+        return buildBentoModeTile(key, R.string.session_fps, current + " FPS",
                 R.string.stream_device_frame_rate_explained, R.drawable.ic_stream_clock, labels, rates.indexOf(current),
                 which -> request("stream-mode", key, -1, activity.getString(R.string.stream_device_frame_rate_changing),
                         new DisplayInventoryClient.Mode(width, height, rates.get(which))));
     }
 
-    private View buildBentoModeTile(int title, String readout, int description, int icon, List<String> labels,
+    private void dismissStalePicker() {
+        if (picker != null && picker.isShowing()) {
+            boolean keyChanged = pickerDisplayKey != null && !pickerDisplayKey.equals(activeDisplayKey);
+            if (pickerStateGeneration != stateGeneration || keyChanged) {
+                picker.dismiss();
+            }
+        }
+    }
+
+    private View buildBentoModeTile(String displayKey, int title, String readout, int description, int icon, List<String> labels,
                                     int selected, IntConsumer apply) {
         LinearLayout cell = new LinearLayout(activity);
         cell.setOrientation(LinearLayout.VERTICAL);
@@ -1397,7 +1472,7 @@ public final class SessionDisplayControls {
         cell.setFocusable(true);
         cell.setContentDescription(activity.getString(title) + " · " + readout);
         com.limelight.utils.FluidMotion.installPressSpring(cell, 0.98f);
-        cell.setOnClickListener(v -> runTarget(() -> showModePicker(title, description, labels, selected, apply)));
+        cell.setOnClickListener(v -> runTarget(() -> showModePicker(displayKey, title, description, labels, selected, apply)));
 
         LinearLayout topRow = new LinearLayout(activity);
         topRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1431,7 +1506,12 @@ public final class SessionDisplayControls {
         return cell;
     }
 
-    private void showModePicker(int title, int description, List<String> labels, int selected, IntConsumer apply) {
+    private void showModePicker(String displayKey, int title, int description, List<String> labels, int selected, IntConsumer apply) {
+        if (picker != null && picker.isShowing()) {
+            picker.dismiss();
+        }
+        final int capturedGeneration = stateGeneration;
+        final String capturedDisplayKey = displayKey;
         LinearLayout body = new LinearLayout(activity);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPaddingRelative(dp(16), 0, dp(16), dp(14));
@@ -1479,14 +1559,23 @@ public final class SessionDisplayControls {
             }
             option.setOnClickListener(view -> {
                 dialog.dismiss();
+                if (capturedGeneration != stateGeneration
+                        || (capturedDisplayKey != null && !capturedDisplayKey.equals(activeDisplayKey))) {
+                    return;
+                }
                 if (!current) apply.accept(index);
             });
             options.addView(option, new LinearLayout.LayoutParams(-1, -2));
         }
         dialog.setOnDismissListener(dismissed -> {
-            if (picker == dialog) picker = null;
+            if (picker == dialog) {
+                picker = null;
+                pickerDisplayKey = null;
+            }
         });
         picker = dialog;
+        pickerDisplayKey = capturedDisplayKey;
+        pickerStateGeneration = capturedGeneration;
         dialog.show();
         dialog.getWindow().setBackgroundDrawableResource(R.drawable.bg_detail_sheet);
         TouchDialog.positionOnStreamLeft(dialog, activity);
@@ -1522,9 +1611,16 @@ public final class SessionDisplayControls {
         button.setBackgroundResource(selected ? R.drawable.bg_home_desktop : R.drawable.bg_home_add);
     }
 
+    private static boolean isRecoverableDisplayError(String reason) {
+        return !"unsupported".equals(reason) && !"session_required".equals(reason);
+    }
+
     private void showError(String reason, boolean automatic) {
         requesting = false;
         renderedState = null;
+        stateGeneration++;
+        activeDisplayKey = null;
+        dismissStalePicker();
         content.removeAllViews();
         liveOutputs = null;
         virtualExtension = null;
@@ -1547,7 +1643,7 @@ public final class SessionDisplayControls {
             if (visible() && status.isShown()) status.requestRectangleOnScreen(
                     new android.graphics.Rect(0, 0, status.getWidth(), status.getHeight()), false);
         });
-        if (automatic && !"unsupported".equals(reason) && !"session_required".equals(reason)) schedulePoll();
+        if (isRecoverableDisplayError(reason)) schedulePoll();
     }
 
     private void setNavigationEnabled(boolean enabled) {

@@ -368,8 +368,9 @@ pub(super) async fn exchange_and_connect(
         }
     }
 
+    let gather_deadline = tokio::time::Instant::now() + Duration::from_millis(2200);
     for slot in &mut slots {
-        let _ = tokio::time::timeout(Duration::from_millis(2200), &mut slot.gathered).await;
+        let _ = tokio::time::timeout_at(gather_deadline, &mut slot.gathered).await;
     }
 
     let mut gathered_cands = Vec::new();
@@ -815,45 +816,7 @@ pub(super) fn eligible(candidate: &dyn Candidate, allow_loopback: bool) -> bool 
 }
 
 pub(super) fn physical(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    if name == "lo" || name == "lo0" || name.starts_with("loopback") {
-        return false;
-    }
-    name.starts_with("vethernet (wsl")
-        || ![
-            "tailscale",
-            "tun",
-            "tap",
-            "utun",
-            "meta",
-            "clash",
-            "mihomo",
-            "sing-box",
-            "singbox",
-            "wintun",
-            "wireguard",
-            "zerotier",
-            "vethernet",
-            "veth",
-            "virbr",
-            "br-",
-            "vmware",
-            "virtualbox",
-            "vbox",
-            "docker",
-            "awdl",
-            "llw",
-            "anpi",
-            "bridge",
-            "gif",
-            "stf",
-            "ppp",
-            "wg",
-            "dummy",
-            "ipsec",
-        ]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    crate::net_iface::physical(name)
 }
 
 #[cfg(test)]

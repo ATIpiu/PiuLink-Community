@@ -9,6 +9,25 @@ pub struct CodecSupport {
     pub invalidate: bool,
 }
 
+/// Diagnostic encoder availability state, keeping GameStream `AVC_ONLY` discovery compatibility
+/// while distinguishing "no usable encoder available" from "AVC-only encoder available".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderAvailability {
+    Unavailable,
+    AvcOnly,
+    Extended,
+}
+
+impl EncoderAvailability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::AvcOnly => "avc_only",
+            Self::Extended => "extended",
+        }
+    }
+}
+
 impl CodecSupport {
     pub const AVC_ONLY: Self = Self {
         hevc: 1,
@@ -17,6 +36,16 @@ impl CodecSupport {
         yuv444_10: [false; 3],
         invalidate: false,
     };
+
+    pub fn availability(selection_present: bool, support: Self) -> EncoderAvailability {
+        if !selection_present {
+            EncoderAvailability::Unavailable
+        } else if support.hevc >= 2 || support.av1 >= 2 {
+            EncoderAvailability::Extended
+        } else {
+            EncoderAvailability::AvcOnly
+        }
+    }
 
     pub fn flags(&self) -> u32 {
         let mut mask = 1;

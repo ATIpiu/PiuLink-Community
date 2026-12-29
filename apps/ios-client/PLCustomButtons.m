@@ -317,6 +317,7 @@ static const char PLCBModMeta  = 0x08;
 @implementation PLCustomButtonsOverlayView {
     NSMutableArray<PLCustomScreenButton *> *_models;
     NSMutableArray<PLCustomButtonPadView *> *_pads;
+    NSMutableDictionary<NSString *, NSMutableSet<NSValue *> *> *_activeHoldersByKey;
     UIView *_editToolbar;
     UISlider *_sizeSlider;
     UISlider *_opacitySlider;
@@ -333,6 +334,7 @@ static const char PLCBModMeta  = 0x08;
         self.multipleTouchEnabled = YES;
         self.exclusiveTouch = NO;
         _pads = [NSMutableArray array];
+        _activeHoldersByKey = [NSMutableDictionary dictionary];
         _models = [self loadModels];
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
         _buttonsVisible = [defaults objectForKey:PLCustomButtonsVisibleKey] == nil ? YES : [defaults boolForKey:PLCustomButtonsVisibleKey];
@@ -489,6 +491,7 @@ static const char PLCBModMeta  = 0x08;
         [pad removeFromSuperview];
     }
     [_pads removeAllObjects];
+    [_activeHoldersByKey removeAllObjects];
     _selectedPad = nil;
 
     __weak typeof(self) weakSelf = self;
@@ -502,14 +505,34 @@ static const char PLCBModMeta  = 0x08;
                                ((p.model.modifiers & 2) ? PLCBModCtrl  : 0) |
                                ((p.model.modifiers & 4) ? PLCBModAlt   : 0) |
                                ((p.model.modifiers & 8) ? PLCBModMeta  : 0));
-            if (mods != 0) {
-                if (strongSelf.onKeyEvent) {
-                    strongSelf.onKeyEvent((short)p.model.keyCode, mods, pressed);
-                } else if (pressed && strongSelf.onChordTap) {
-                    strongSelf.onChordTap((short)p.model.keyCode, mods);
+            short vk = (short)p.model.keyCode;
+            if (mods != 0 && !strongSelf.onKeyEvent) {
+                if (pressed && strongSelf.onChordTap) {
+                    strongSelf.onChordTap(vk, mods);
                 }
-            } else if (strongSelf.onKeyEvent) {
-                strongSelf.onKeyEvent((short)p.model.keyCode, 0, pressed);
+                return;
+            }
+            if (!strongSelf.onKeyEvent) return;
+            NSString *keyId = [NSString stringWithFormat:@"%d:%d", (int)vk, (int)mods];
+            NSValue *holder = [NSValue valueWithNonretainedObject:p];
+            NSMutableSet<NSValue *> *holders = strongSelf->_activeHoldersByKey[keyId];
+            if (pressed) {
+                if (!holders) {
+                    holders = [NSMutableSet set];
+                    strongSelf->_activeHoldersByKey[keyId] = holders;
+                }
+                BOOL shouldSendDown = (holders.count == 0);
+                [holders addObject:holder];
+                if (shouldSendDown) {
+                    strongSelf.onKeyEvent(vk, mods, YES);
+                }
+            } else {
+                if (!holders || ![holders containsObject:holder]) return;
+                [holders removeObject:holder];
+                if (holders.count == 0) {
+                    [strongSelf->_activeHoldersByKey removeObjectForKey:keyId];
+                    strongSelf.onKeyEvent(vk, mods, NO);
+                }
             }
         };
         pad.onSelectedForEdit = ^(PLCustomButtonPadView *p) {

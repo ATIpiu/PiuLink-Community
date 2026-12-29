@@ -1179,9 +1179,8 @@ public class StreamSettings extends ThemedActivity {
                     }
 
                     // Write the new bitrate value
-                    if (prefs.getBoolean(PreferenceConfiguration.AUTO_BITRATE_PREF_STRING, true)) {
-                        resetBitrateToDefault(prefs, valueStr, null);
-                    }
+                    // Preserve user's saved manual fixed bitrate when auto-bitrate is enabled
+                    // (AutoBitrateManager computes live bitrate from resolution/FPS at stream start).
                     if (!valueStr.equals(((ListPreference) preference).getValue()))
                         PreferenceConfiguration.noteDisplaySettingsChanged(getActivity());
 
@@ -1203,9 +1202,8 @@ public class StreamSettings extends ThemedActivity {
                     }
 
                     // Write the new bitrate value
-                    if (prefs.getBoolean(PreferenceConfiguration.AUTO_BITRATE_PREF_STRING, true)) {
-                        resetBitrateToDefault(prefs, null, valueStr);
-                    }
+                    // Preserve user's saved manual fixed bitrate when auto-bitrate is enabled
+                    // (AutoBitrateManager computes live bitrate from resolution/FPS at stream start).
                     if (!valueStr.equals(((ListPreference) preference).getValue())) {
                         PreferenceConfiguration.noteDisplaySettingsChanged(getActivity());
                     }

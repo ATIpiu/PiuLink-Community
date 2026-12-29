@@ -196,6 +196,23 @@ pub async fn rendezvous_v3_with_deps(
                         }
                     }
                 }
+                // Refresh anchor after cooldown sleep so busy NAT port drift during
+                // the 2–30s guard window does not make the Hello anchor stale.
+                if probe.profile.v4_kind.is_symmetric() {
+                    if let Some(refreshed) =
+                        crate::punch::strategies::refresh_for_kind(factory.as_ref(), &probe).await
+                    {
+                        let (new_anchor, new_delta, new_secs) =
+                            crate::punch::loop_runner::apply_refreshed_anchor(&probe, Some(refreshed));
+                        probe.profile.v4_anchor = new_anchor;
+                        probe.profile.v4_delta = new_delta;
+                        probe.profile.v4_secondary_pools = new_secs;
+                        if !probe.v4_srflx.contains(&refreshed) {
+                            probe.v4_srflx.insert(0, refreshed);
+                        }
+                        local_cands = build_initial_candidates(&probe);
+                    }
+                }
             }
         }
     }
@@ -713,9 +730,10 @@ fn build_initial_candidates(probe: &ProbeResult) -> Vec<SignalCandidate> {
                 return;
             }
             if check_far
-                && emitted_addrs
-                    .iter()
-                    .any(|e| e.ip() == addr.ip() && (e.port() as i32 - addr.port() as i32).abs() <= 128)
+                && emitted_addrs.iter().any(|e| {
+                    e.ip() == addr.ip()
+                        && crate::nat_probe::signed_port_diff(e.port(), addr.port()).abs() <= 128
+                })
             {
                 return;
             }
@@ -1333,6 +1351,8 @@ mod tests {
             lan_v4: if with_v4 { vec![lan4] } else { Vec::new() },
             extra_v4_socks: Vec::new(),
             primary_stun_v4: None,
+            secondary_stun_v4: None,
+            v4_observed_ordered: Vec::new(),
             v4_samples: if with_v4 { 2 } else { 0 },
             v4_s2_mapped: None,
             v4_egress_stun_ips: HashMap::new(),
@@ -1397,6 +1417,8 @@ mod tests {
             lan_v4: vec![lan4],
             extra_v4_socks: Vec::new(),
             primary_stun_v4: None,
+            secondary_stun_v4: None,
+            v4_observed_ordered: Vec::new(),
             v4_samples: 4,
             v4_s2_mapped: None,
             v4_egress_stun_ips: HashMap::new(),
