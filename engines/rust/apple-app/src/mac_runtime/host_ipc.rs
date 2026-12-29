@@ -34,6 +34,10 @@ pub(super) struct HostAccessSettingsJson {
     #[serde(default)]
     pub(super) temp_password: String,
     #[serde(default)]
+    pub(super) temp_password_rotation_mode: String,
+    #[serde(default)]
+    pub(super) temp_password_rotation_minutes: u32,
+    #[serde(default)]
     pub(super) trusted_devices: Vec<HostTrustedDeviceJson>,
 }
 
