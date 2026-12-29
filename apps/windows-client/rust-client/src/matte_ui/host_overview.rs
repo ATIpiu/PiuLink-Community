@@ -957,6 +957,8 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                             span {
                                 if host.vdd_installed && host.mic_ready && host.speaker_ready {
                                     "驱动全部就绪"
+                                } else if host.vdd_installed && !host.mic_ready {
+                                    "安装虚拟麦克风 →"
                                 } else {
                                     "安装驱动引导 →"
                                 }

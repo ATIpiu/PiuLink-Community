@@ -621,22 +621,31 @@ impl HostRuntimeState {
             }
             "installMic" => {
                 if allow_shell {
-                    let direct = vdev_mgr.dispatch_flag_with_os("--msi-install-microphone", true);
+                    let mut guided_msg = None;
                     let mut install_err = None;
-                    if let Err(first_err) = direct {
-                        let elevated = std::env::current_exe().ok().and_then(|exe| {
-                            crate::virtual_devices::run_elevated_executable(
-                                &exe,
-                                "--msi-install-microphone",
-                                exe.parent(),
-                                true,
-                            )
-                            .ok()
-                        });
-                        if elevated != Some(0) {
-                            install_err = Some(format!(
-                                "Virtual microphone installation failed: {first_err}"
-                            ));
+                    if vdev_mgr.has_mic_package() {
+                        let direct =
+                            vdev_mgr.dispatch_flag_with_os("--msi-install-microphone", true);
+                        if let Err(first_err) = direct {
+                            let elevated = std::env::current_exe().ok().and_then(|exe| {
+                                crate::virtual_devices::run_elevated_executable(
+                                    &exe,
+                                    "--msi-install-microphone",
+                                    exe.parent(),
+                                    true,
+                                )
+                                .ok()
+                            });
+                            if elevated != Some(0) {
+                                install_err = Some(format!(
+                                    "Virtual microphone installation failed: {first_err}"
+                                ));
+                            }
+                        }
+                    } else {
+                        match crate::virtual_devices::install_virtual_microphone_guided() {
+                            Ok(msg) => guided_msg = Some(msg),
+                            Err(err) => install_err = Some(format!("{err}")),
                         }
                     }
                     let probed = vdev_mgr.probe();
@@ -648,10 +657,12 @@ impl HostRuntimeState {
                     if let Some(err) = install_err {
                         return WireReply::err(err);
                     }
-                    let msg = format!(
-                        "Virtual microphone setup completed (live status: {}).",
-                        guard.cached_vdev.mic_status
-                    );
+                    let msg = guided_msg.unwrap_or_else(|| {
+                        format!(
+                            "虚拟麦克风安装完成（当前状态：{}）。",
+                            guard.cached_vdev.mic_status
+                        )
+                    });
                     WireReply::ok_with_message(guard.snapshot_state(false, false, None, false), msg)
                 } else {
                     let probed = vdev_mgr.probe();
@@ -668,22 +679,31 @@ impl HostRuntimeState {
             }
             "installSpeaker" => {
                 if allow_shell {
-                    let direct = vdev_mgr.dispatch_flag_with_os("--msi-install-speaker", true);
+                    let mut guided_msg = None;
                     let mut install_err = None;
-                    if let Err(first_err) = direct {
-                        let elevated = std::env::current_exe().ok().and_then(|exe| {
-                            crate::virtual_devices::run_elevated_executable(
-                                &exe,
-                                "--msi-install-speaker",
-                                exe.parent(),
-                                true,
-                            )
-                            .ok()
-                        });
-                        if elevated != Some(0) {
-                            install_err = Some(format!(
-                                "Virtual speaker installation failed: {first_err}"
-                            ));
+                    if vdev_mgr.has_speaker_package() {
+                        let direct =
+                            vdev_mgr.dispatch_flag_with_os("--msi-install-speaker", true);
+                        if let Err(first_err) = direct {
+                            let elevated = std::env::current_exe().ok().and_then(|exe| {
+                                crate::virtual_devices::run_elevated_executable(
+                                    &exe,
+                                    "--msi-install-speaker",
+                                    exe.parent(),
+                                    true,
+                                )
+                                .ok()
+                            });
+                            if elevated != Some(0) {
+                                install_err = Some(format!(
+                                    "Virtual speaker installation failed: {first_err}"
+                                ));
+                            }
+                        }
+                    } else {
+                        match crate::virtual_devices::install_virtual_microphone_guided() {
+                            Ok(msg) => guided_msg = Some(msg),
+                            Err(err) => install_err = Some(format!("{err}")),
                         }
                     }
                     let probed = vdev_mgr.probe();
@@ -695,10 +715,12 @@ impl HostRuntimeState {
                     if let Some(err) = install_err {
                         return WireReply::err(err);
                     }
-                    let msg = format!(
-                        "Virtual speaker setup completed (live status: {}).",
-                        guard.cached_vdev.speaker_status
-                    );
+                    let msg = guided_msg.unwrap_or_else(|| {
+                        format!(
+                            "虚拟扬声器安装完成（当前状态：{}）。",
+                            guard.cached_vdev.speaker_status
+                        )
+                    });
                     WireReply::ok_with_message(guard.snapshot_state(false, false, None, false), msg)
                 } else {
                     let probed = vdev_mgr.probe();
@@ -1710,33 +1732,46 @@ impl HostRuntimeState {
                     }
                     "installSpeaker" => {
                         if self.allow_shell_launch {
-                            let direct = self
-                                .virtual_devices
-                                .dispatch_flag_with_os("--msi-install-speaker", true);
-                            if let Err(first_err) = direct {
-                                let elevated = std::env::current_exe().ok().and_then(|exe| {
-                                    crate::virtual_devices::run_elevated_executable(
-                                        &exe,
-                                        "--msi-install-speaker",
-                                        exe.parent(),
-                                        true,
-                                    )
-                                    .ok()
-                                });
-                                if elevated != Some(0) {
-                                    self.cached_vdev = self.virtual_devices.probe();
-                                    return WireReply::err(format!(
-                                        "Virtual speaker installation failed: {first_err}"
-                                    ));
+                            let mut guided_msg = None;
+                            if self.virtual_devices.has_speaker_package() {
+                                let direct = self
+                                    .virtual_devices
+                                    .dispatch_flag_with_os("--msi-install-speaker", true);
+                                if let Err(first_err) = direct {
+                                    let elevated = std::env::current_exe().ok().and_then(|exe| {
+                                        crate::virtual_devices::run_elevated_executable(
+                                            &exe,
+                                            "--msi-install-speaker",
+                                            exe.parent(),
+                                            true,
+                                        )
+                                        .ok()
+                                    });
+                                    if elevated != Some(0) {
+                                        self.cached_vdev = self.virtual_devices.probe();
+                                        return WireReply::err(format!(
+                                            "Virtual speaker installation failed: {first_err}"
+                                        ));
+                                    }
+                                }
+                            } else {
+                                match crate::virtual_devices::install_virtual_microphone_guided() {
+                                    Ok(msg) => guided_msg = Some(msg),
+                                    Err(err) => {
+                                        self.cached_vdev = self.virtual_devices.probe();
+                                        return WireReply::err(format!("{err}"));
+                                    }
                                 }
                             }
                             self.cached_vdev = self.virtual_devices.probe();
                             WireReply::ok_with_message(
                                 self.snapshot_state(false, false, None, false),
-                                format!(
-                                    "Virtual speaker setup completed (live status: {}).",
-                                    self.cached_vdev.speaker_status
-                                ),
+                                guided_msg.unwrap_or_else(|| {
+                                    format!(
+                                        "虚拟扬声器安装完成（当前状态：{}）。",
+                                        self.cached_vdev.speaker_status
+                                    )
+                                }),
                             )
                         } else {
                             self.cached_vdev = self.virtual_devices.probe();
@@ -1748,33 +1783,46 @@ impl HostRuntimeState {
                     }
                     "installMic" => {
                         if self.allow_shell_launch {
-                            let direct = self
-                                .virtual_devices
-                                .dispatch_flag_with_os("--msi-install-microphone", true);
-                            if let Err(first_err) = direct {
-                                let elevated = std::env::current_exe().ok().and_then(|exe| {
-                                    crate::virtual_devices::run_elevated_executable(
-                                        &exe,
-                                        "--msi-install-microphone",
-                                        exe.parent(),
-                                        true,
-                                    )
-                                    .ok()
-                                });
-                                if elevated != Some(0) {
-                                    self.cached_vdev = self.virtual_devices.probe();
-                                    return WireReply::err(format!(
-                                        "Virtual microphone installation failed: {first_err}"
-                                    ));
+                            let mut guided_msg = None;
+                            if self.virtual_devices.has_mic_package() {
+                                let direct = self
+                                    .virtual_devices
+                                    .dispatch_flag_with_os("--msi-install-microphone", true);
+                                if let Err(first_err) = direct {
+                                    let elevated = std::env::current_exe().ok().and_then(|exe| {
+                                        crate::virtual_devices::run_elevated_executable(
+                                            &exe,
+                                            "--msi-install-microphone",
+                                            exe.parent(),
+                                            true,
+                                        )
+                                        .ok()
+                                    });
+                                    if elevated != Some(0) {
+                                        self.cached_vdev = self.virtual_devices.probe();
+                                        return WireReply::err(format!(
+                                            "Virtual microphone installation failed: {first_err}"
+                                        ));
+                                    }
+                                }
+                            } else {
+                                match crate::virtual_devices::install_virtual_microphone_guided() {
+                                    Ok(msg) => guided_msg = Some(msg),
+                                    Err(err) => {
+                                        self.cached_vdev = self.virtual_devices.probe();
+                                        return WireReply::err(format!("{err}"));
+                                    }
                                 }
                             }
                             self.cached_vdev = self.virtual_devices.probe();
                             WireReply::ok_with_message(
                                 self.snapshot_state(false, false, None, false),
-                                format!(
-                                    "Virtual microphone setup completed (live status: {}).",
-                                    self.cached_vdev.mic_status
-                                ),
+                                guided_msg.unwrap_or_else(|| {
+                                    format!(
+                                        "虚拟麦克风安装完成（当前状态：{}）。",
+                                        self.cached_vdev.mic_status
+                                    )
+                                }),
                             )
                         } else {
                             self.cached_vdev = self.virtual_devices.probe();

@@ -778,3 +778,43 @@ fn prune_evicts_dynamic_then_curated_and_preserves_unmarked_user_entries() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn finds_vbcable_setup_assets_and_classifies_vbcable_driver_desc() {
+    assert_eq!(classify_device_name("VB-Audio Virtual Cable"), Some("mic"));
+    assert!(super::mic_install::is_allowed_vbcable_download_url(
+        "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip"
+    ));
+    assert!(!super::mic_install::is_allowed_vbcable_download_url(
+        "http://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip"
+    ));
+    assert!(!super::mic_install::is_allowed_vbcable_download_url(
+        "https://evil.example.com/vbcable.zip"
+    ));
+
+    let dir = temp_dir("vbcable-assets");
+    fs::write(dir.join("VBCABLE_Setup.exe"), b"x86").unwrap();
+    fs::write(dir.join("VBCABLE_Setup_x64.exe"), b"x64").unwrap();
+    fs::write(dir.join("vbaudio_cable64_win10.sys"), b"sys-x64").unwrap();
+    fs::write(dir.join("vbaudio_cable64arm_win10.sys"), b"sys-arm64").unwrap();
+    fs::write(dir.join("vbaudio_cable64_win10.cat"), b"cat").unwrap();
+
+    let x64 = super::mic_install::find_vbcable_setup_assets(&dir, false).unwrap();
+    assert_eq!(x64.setup_exe.file_name().unwrap(), "VBCABLE_Setup_x64.exe");
+    assert_eq!(
+        x64.driver_sys.unwrap().file_name().unwrap(),
+        "vbaudio_cable64_win10.sys"
+    );
+    assert_eq!(
+        x64.driver_cat.unwrap().file_name().unwrap(),
+        "vbaudio_cable64_win10.cat"
+    );
+
+    let arm64 = super::mic_install::find_vbcable_setup_assets(&dir, true).unwrap();
+    assert_eq!(
+        arm64.driver_sys.unwrap().file_name().unwrap(),
+        "vbaudio_cable64arm_win10.sys"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

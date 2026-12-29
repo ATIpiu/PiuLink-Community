@@ -644,6 +644,7 @@ pub fn classify_device_name(name: &str) -> Option<&'static str> {
     if lower.contains("piulinkmic")
         || lower.contains("piulink virtual mic")
         || lower.contains("cable output")
+        || lower.contains("vb-audio virtual cable")
         || (lower.contains("virtual") && lower.contains("mic"))
     {
         return Some("mic");

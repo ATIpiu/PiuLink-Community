@@ -254,7 +254,7 @@ pub(super) fn resolve_pnputil_path() -> PathBuf {
 }
 
 #[cfg(windows)]
-fn resolve_powershell_path() -> PathBuf {
+pub(super) fn resolve_powershell_path() -> PathBuf {
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buf = [0u16; 512];
     let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
@@ -353,7 +353,7 @@ pub(super) fn build_1167_recovery_ps_script(
 }
 
 #[cfg(windows)]
-fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+pub(super) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = std::process::Command::new(program);
@@ -826,7 +826,7 @@ pub(super) fn verify_vdd_package_hashes(inf_path: &Path, want_arm64: bool) -> Re
 }
 
 #[cfg(windows)]
-fn has_non_reparse_ancestors(path: &Path) -> bool {
+pub(super) fn has_non_reparse_ancestors(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,

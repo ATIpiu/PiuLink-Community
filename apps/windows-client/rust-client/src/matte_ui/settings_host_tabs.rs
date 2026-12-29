@@ -313,31 +313,45 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                     div { class: "p-setting-row",
                         span {
                             "虚拟麦克风 (PiuLinkMic / VB-Cable · WASAPI)"
-                            small { "状态：{host.mic_status}。安装后可在远端通话中直接回传控制端语音；支持内置 PiuLinkMic、VB-Cable 或 Steam Streaming Microphone。" }
+                            small { "状态：{host.mic_status}。安装后可在远端通话/游戏开麦中直接回传控制端语音；支持内置 PiuLinkMic、VB-Cable 或 Steam Streaming Microphone。" }
                         }
                         div { class: "p-inline-actions", style: "margin-top: 0; flex-wrap: wrap;",
                             span {
                                 class: if host.mic_ready { "p-badge" } else { "p-badge p-badge-warn" },
                                 if host.mic_ready { "已就绪" } else { "未安装" }
                             }
-                            if host.mic_has_package && !host.mic_ready {
+                            if !host.mic_ready {
                                 button {
                                     r#type: "button",
                                     class: "p-btn p-primary",
                                     "data-act": "host-install-mic",
-                                    disabled: busy || !host.ready,
-                                    onclick: move |_| { spawn_host_action(state, "installMic", "已完成虚拟麦克风安装"); },
-                                    "一键安装 PiuLinkMic"
+                                    disabled: busy,
+                                    onclick: move |_| {
+                                        spawn_host_action(
+                                            state,
+                                            "installMic",
+                                            "已完成虚拟麦克风驱动引导",
+                                        );
+                                    },
+                                    if host.mic_has_package {
+                                        "一键安装 PiuLinkMic"
+                                    } else {
+                                        "一键安装虚拟麦克风"
+                                    }
                                 }
-                            }
-                            if !host.mic_ready {
                                 button {
                                     r#type: "button",
-                                    class: if host.mic_has_package { "p-btn p-secondary" } else { "p-btn p-primary" },
+                                    class: "p-btn p-secondary",
                                     "data-act": "host-open-mic-driver",
                                     disabled: busy,
-                                    onclick: move |_| { spawn_host_action(state, "openMicDriverPage", "已打开 VB-Cable 虚拟麦克风/音频驱动下载页"); },
-                                    "下载 VB-Cable 驱动"
+                                    onclick: move |_| {
+                                        spawn_host_action(
+                                            state,
+                                            "openMicDriverPage",
+                                            "已打开 VB-Cable 虚拟麦克风/音频驱动下载页",
+                                        );
+                                    },
+                                    "官方驱动页"
                                 }
                             }
                             button {
@@ -347,6 +361,11 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                                 onclick: move |_| { spawn_host_action(state, "openSoundSettings", "已打开 Windows 声音设置"); },
                                 "Windows 声音设置"
                             }
+                        }
+                    }
+                    if !host.mic_ready && !host.mic_has_package {
+                        p { class: "p-note", style: "margin: -4px 0 6px;",
+                            "引导说明：点击「一键安装虚拟麦克风」将自动从 VB-Audio 官网（vb-cable.com，免费捐赠软件）下载并校验原版签名驱动，随后弹出官方安装器，点击 Install Driver 即可完成（同时提供虚拟扬声器 CABLE Input）。安装结束后 PiuLink 会自动恢复原系统默认扬声器，不影响本机出声；如未立即识别，重启电脑即可生效。"
                         }
                     }
                     div { class: "p-setting-row",
@@ -359,24 +378,38 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                                 class: if host.speaker_ready { "p-badge" } else { "p-badge p-badge-warn" },
                                 if host.speaker_ready { "已就绪" } else { "未安装" }
                             }
-                            if host.speaker_has_package && !host.speaker_ready {
+                            if !host.speaker_ready {
                                 button {
                                     r#type: "button",
                                     class: "p-btn p-primary",
                                     "data-act": "host-install-speaker",
-                                    disabled: busy || !host.ready,
-                                    onclick: move |_| { spawn_host_action(state, "installSpeaker", "已完成虚拟扬声器安装"); },
-                                    "一键安装虚拟扬声器"
+                                    disabled: busy,
+                                    onclick: move |_| {
+                                        spawn_host_action(
+                                            state,
+                                            "installSpeaker",
+                                            "已完成虚拟扬声器驱动引导",
+                                        );
+                                    },
+                                    if host.speaker_has_package {
+                                        "一键安装虚拟扬声器"
+                                    } else {
+                                        "一键安装虚拟音频"
+                                    }
                                 }
-                            }
-                            if !host.speaker_ready {
                                 button {
                                     r#type: "button",
-                                    class: if host.speaker_has_package { "p-btn p-secondary" } else { "p-btn p-primary" },
+                                    class: "p-btn p-secondary",
                                     "data-act": "host-open-speaker-driver",
                                     disabled: busy,
-                                    onclick: move |_| { spawn_host_action(state, "openSpeakerDriverPage", "已打开虚拟扬声器驱动下载页 (VB-Cable)"); },
-                                    "下载虚拟扬声器驱动"
+                                    onclick: move |_| {
+                                        spawn_host_action(
+                                            state,
+                                            "openSpeakerDriverPage",
+                                            "已打开虚拟扬声器驱动下载页 (VB-Cable)",
+                                        );
+                                    },
+                                    "官方驱动页"
                                 }
                             }
                             button {

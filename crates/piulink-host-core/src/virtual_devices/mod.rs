@@ -3,6 +3,7 @@
 //! and MSI / setup-audio custom action state handlers.
 
 mod manager;
+mod mic_install;
 #[cfg(windows)]
 mod mic_setup;
 mod probe;
@@ -15,6 +16,7 @@ pub use manager::{
     classify_device_name, MsiDeviceAction, SavedAudioSnapshot, SetupAudioAction,
     VirtualDeviceInstallState, VirtualDeviceManager, VirtualDeviceStatus,
 };
+pub use mic_install::install_virtual_microphone_guided;
 pub use probe::vigembus_installed;
 pub use vdd::{
     inspect_vdd, install_vdd_from_winget, is_allowed_vdd_instance_id, is_vdd_enabled,

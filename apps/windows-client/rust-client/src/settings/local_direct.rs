@@ -214,6 +214,10 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                     piulink_host_core::virtual_devices::install_vdd_from_winget()
                         .map_err(|e| format!("{e}"))?;
                 }
+                "installMic" | "installSpeaker" => {
+                    piulink_host_core::virtual_devices::install_virtual_microphone_guided()
+                        .map_err(|e| format!("{e}"))?;
+                }
                 "createVdd" => {
                     piulink_host_core::virtual_devices::set_vdd_enabled_elevated(true)
                         .map_err(|e| format!("启用虚拟屏失败：{e}"))?;
@@ -303,7 +307,7 @@ pub(super) fn handle(command: &Command) -> Result<State, String> {
                         .spawn()
                         .map_err(|e| format!("打开收件目录失败：{e}"))?;
                 }
-                "recoverWindows" | "repairDesktop" | "installMic" | "installSpeaker"
+                "recoverWindows" | "repairDesktop"
                 | "enableSsh" | "disableSsh" | "disconnectStream" | "openWebAccess"
                 | "openSendFiles" | "openHostConsole" => {
                     return Err("请先启动 PiuLink Host 后再执行此操作。".to_string());
