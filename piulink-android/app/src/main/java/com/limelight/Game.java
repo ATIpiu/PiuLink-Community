@@ -1366,10 +1366,12 @@ PerformanceOverlayView performanceOverlayView;
     private PictureInPictureParams getPictureInPictureParams(boolean autoEnter) {
         PictureInPictureParams.Builder builder =
                 new PictureInPictureParams.Builder()
-                        .setAspectRatio(pictureInPictureAspectRatio())
-                        .setSourceRectHint(new Rect(
-                                streamView.getLeft(), streamView.getTop(),
-                                streamView.getRight(), streamView.getBottom()));
+                        .setAspectRatio(pictureInPictureAspectRatio());
+        if (streamView != null) {
+            builder.setSourceRectHint(new Rect(
+                    streamView.getLeft(), streamView.getTop(),
+                    streamView.getRight(), streamView.getBottom()));
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setAutoEnterEnabled(autoEnter);
@@ -1399,17 +1401,27 @@ PerformanceOverlayView performanceOverlayView;
     }
 
     private void updatePipAutoEnter() {
-        if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+        if (isDestroyed() || isFinishing()) {
+            autoEnterPip = false;
+            return;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                !getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
             autoEnterPip = false;
             return;
         }
 
         // Keep the established transport alive while the user briefly switches apps. Explicit
         // Back navigation still ends the Sunshine session in onBackPressed().
-        boolean autoEnter = prefConfig.enablePip && connected && !leavingStream && !micPermissionPending && suppressPipRefCount == 0;
+        boolean autoEnter = prefConfig != null && prefConfig.enablePip && connected && !leavingStream && !micPermissionPending && suppressPipRefCount == 0;
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            setPictureInPictureParams(getPictureInPictureParams(autoEnter));
+            try {
+                setPictureInPictureParams(getPictureInPictureParams(autoEnter));
+            } catch (IllegalStateException | IllegalArgumentException e) {
+                LimeLog.warning("updatePipAutoEnter skipped: " + e.getMessage());
+                autoEnterPip = false;
+            }
         }
         else {
             autoEnterPip = autoEnter;
@@ -8966,7 +8978,11 @@ private String hudModeKey(int mode) {
                 updateInputHints();
             });
             autoBitrateHandler.removeCallbacks(contentAdaptiveControlRetry);
-            updatePipAutoEnter();
+            if (!isDestroyed() && !isFinishing()) {
+                updatePipAutoEnter();
+            } else {
+                autoEnterPip = false;
+            }
 
             controllerHandler.stop();
 

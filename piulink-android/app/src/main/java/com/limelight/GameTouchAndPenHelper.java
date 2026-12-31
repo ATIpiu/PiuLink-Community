@@ -52,6 +52,10 @@ final class GameTouchAndPenHelper {
     }
 
     static float[] getStreamViewRelativeNormalizedXY(StreamView streamView, View view, MotionEvent event, int pointerIndex) {
+        if (streamView == null || event == null || pointerIndex < 0 || pointerIndex >= event.getPointerCount()) {
+            return new float[] { 0.0f, 0.0f };
+        }
+
         int width = streamView.getWidth();
         int height = streamView.getHeight();
         if (width <= 0 || height <= 0) {
@@ -61,7 +65,7 @@ final class GameTouchAndPenHelper {
         float normalizedX = event.getX(pointerIndex);
         float normalizedY = event.getY(pointerIndex);
 
-        if (view != streamView) {
+        if (view != null && view != streamView) {
             float scaleX = streamView.getScaleX();
             float scaleY = streamView.getScaleY();
             if (scaleX <= 0.0f || scaleY <= 0.0f) {
@@ -133,6 +137,10 @@ final class GameTouchAndPenHelper {
     }
 
     private static float[] getStreamViewNormalizedContactArea(StreamView streamView, MotionEvent event, int pointerIndex) {
+        if (streamView == null || event == null || pointerIndex < 0 || pointerIndex >= event.getPointerCount()) {
+            return new float[] { 0.0f, 0.0f };
+        }
+
         float orientation;
 
         if (event.getDevice() == null || event.getDevice().getMotionRange(MotionEvent.AXIS_ORIENTATION, event.getSource()) == null) {
@@ -215,6 +223,9 @@ final class GameTouchAndPenHelper {
     }
 
     static boolean trySendPenEvent(StreamView streamView, NvConnection conn, View view, MotionEvent event) {
+        if (conn == null || event == null) {
+            return false;
+        }
         byte eventType = getLiTouchTypeFromEvent(event);
         if (eventType < 0) {
             return false;
@@ -260,6 +271,9 @@ final class GameTouchAndPenHelper {
     }
 
     static boolean trySendTouchEvent(StreamView streamView, NvConnection conn, View view, MotionEvent event) {
+        if (conn == null || event == null) {
+            return false;
+        }
         byte eventType = getLiTouchTypeFromEvent(event);
         if (eventType < 0) {
             return false;
