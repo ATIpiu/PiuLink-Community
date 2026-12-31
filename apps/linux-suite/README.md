@@ -10,6 +10,7 @@ Linux 平台仅发布**单一纯 Rust 整合端**（应用名称 `PiuLink`，安
 | `piulink-linux-player` | 纯 Rust 串流接收与解码播放器（运行时 `dlopen` FFmpeg / PulseAudio / X11） |
 | `piulink-linux-host` | 纯 Rust 被控端守护进程与 Companion/邀请/配对管理 |
 | `piulink-stream-host` | 纯 Rust 串流发送引擎 |
+| `piulink-direct` | 纯 Rust P2P 跨网直连与打洞隧道工具 |
 | `piulink-suite` | 整合端生命周期管理与 `.deb` 打包工具（替代旧版 `piulink-suite-setup` 脚本） |
 
 ## 安装

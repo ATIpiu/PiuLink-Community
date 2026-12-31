@@ -6,6 +6,7 @@ Going forward, Linux ships ONLY ONE integrated suite package
   - piulink-linux-player
   - piulink-linux-host
   - piulink-stream-host
+  - piulink-direct
   - piulink-suite
   - (optional) piulink-linux
 
@@ -29,6 +30,7 @@ REQUIRED_BINARIES = (
     "piulink-linux-player",
     "piulink-linux-host",
     "piulink-stream-host",
+    "piulink-direct",
     "piulink-suite",
 )
 OPTIONAL_BINARIES = ("piulink-linux",)

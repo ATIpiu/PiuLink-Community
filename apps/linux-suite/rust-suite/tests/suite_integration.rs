@@ -92,11 +92,12 @@ fn install_setup_doctor_and_uninstall_lifecycle() {
     })
     .expect("install_user should succeed");
 
-    assert_eq!(install_res.installed_binaries.len(), 6);
+    assert_eq!(install_res.installed_binaries.len(), 7);
     assert!(home_dir.join(".local/bin/piulink-linux-client").is_file());
     assert!(home_dir.join(".local/bin/piulink-linux-player").is_file());
     assert!(home_dir.join(".local/bin/piulink-linux-host").is_file());
     assert!(home_dir.join(".local/bin/piulink-stream-host").is_file());
+    assert!(home_dir.join(".local/bin/piulink-direct").is_file());
     assert!(home_dir.join(".local/bin/piulink-suite").is_file());
     assert!(home_dir.join(".local/bin/piulink-linux").is_file());
 
@@ -109,7 +110,7 @@ fn install_setup_doctor_and_uninstall_lifecycle() {
         .expect("systemd unit");
     assert!(unit.contains("ExecStart=%h/.local/bin/piulink-linux-host run"));
 
-    // 2. Doctor reports all 4 core components installed
+    // 2. Doctor reports all 5 core components installed
     let report = collect_doctor_report(
         &DoctorOptions {
             bin_dir: Some(home_dir.join(".local/bin")),
@@ -121,12 +122,13 @@ fn install_setup_doctor_and_uninstall_lifecycle() {
     );
     assert!(report.pure_rust);
     assert!(report.installed);
-    assert_eq!(report.components.len(), 4);
+    assert_eq!(report.components.len(), 5);
     assert!(report.components.iter().all(|c| c.found && c.executable));
     let human = format_doctor_human(&report);
     assert!(human.contains("Installation  : OK"));
     assert!(human.contains("piulink-linux-client"));
     assert!(human.contains("piulink-stream-host"));
+    assert!(human.contains("piulink-direct"));
 
     // 3. Setup writes suite.json for headless mode without invoking external host binary
     let setup_res = setup_suite(
@@ -158,6 +160,7 @@ fn install_setup_doctor_and_uninstall_lifecycle() {
     .expect("uninstall_user should succeed");
     assert!(uninst.config_preserved);
     assert!(!home_dir.join(".local/bin/piulink-linux-client").exists());
+    assert!(!home_dir.join(".local/bin/piulink-direct").exists());
     assert!(!home_dir
         .join(".config/systemd/user/piulink-host.service")
         .exists());
@@ -203,12 +206,14 @@ fn deb_staging_layout_and_pure_rust_archive() {
 
     let staged = stage_deb_tree(&opts, &stage_dir).expect("stage_deb_tree should succeed");
     assert_eq!(staged.version, "0.2.0");
-    assert_eq!(staged.binaries.len(), 6);
+    assert_eq!(staged.binaries.len(), 7);
+    assert!(staged.binaries.iter().any(|b| b == "piulink-direct"));
 
     // Verify all pure-Rust binaries and single desktop/systemd layout
     for bin in REQUIRED_SUITE_BINARIES {
         assert!(stage_dir.join("usr/bin").join(bin).is_file());
     }
+    assert!(stage_dir.join("usr/bin/piulink-direct").is_file());
     assert!(stage_dir.join("usr/share/applications/piulink.desktop").is_file());
     assert!(!stage_dir
         .join("usr/share/applications/piulink-suite-setup.desktop")
@@ -248,6 +253,7 @@ fn deb_staging_layout_and_pure_rust_archive() {
     let md5sums = fs::read_to_string(stage_dir.join("DEBIAN/md5sums")).expect("read md5sums");
     assert!(md5sums.contains("usr/bin/piulink-linux-client"));
     assert!(md5sums.contains("usr/bin/piulink-stream-host"));
+    assert!(md5sums.contains("usr/bin/piulink-direct"));
     assert!(md5sums.contains("usr/share/applications/piulink.desktop"));
     assert!(!md5sums.contains("DEBIAN/"));
 
@@ -264,7 +270,40 @@ fn deb_staging_layout_and_pure_rust_archive() {
     assert!(raw_str.contains("control.tar"));
     assert!(raw_str.contains("data.tar"));
     assert!(raw_str.contains("./usr/bin/piulink-linux-client"));
+    assert!(raw_str.contains("./usr/bin/piulink-direct"));
     assert!(raw_str.contains("./usr/share/applications/piulink.desktop"));
+    let direct_hdr = raw
+        .windows(b"./usr/bin/piulink-direct\0".len())
+        .position(|w| w == b"./usr/bin/piulink-direct\0")
+        .expect("piulink-direct ustar header in data.tar");
+    assert_eq!(&raw[direct_hdr + 100..direct_hdr + 107], b"0000755");
+}
+
+#[test]
+fn rejects_missing_piulink_direct_binary() {
+    let tmp = TempDir::new("missing-direct");
+    let bin_dir = tmp.path().join("bins");
+    let out_dir = tmp.path().join("out");
+    populate_fake_binaries(&bin_dir, DebArch::Amd64, false);
+    fs::remove_file(bin_dir.join("piulink-direct")).expect("remove piulink-direct");
+
+    let err = package_deb(&PackageDebOptions {
+        bin_dir,
+        out_dir,
+        version: Some("0.2.9".to_string()),
+        arch: DebArch::Amd64,
+        licenses_dir: None,
+        icon_path: None,
+        readme_path: None,
+        skip_elf_check: false,
+        pure_rust_ar: true,
+        min_glibc: None,
+        max_glibc: None,
+        json: false,
+    })
+    .err()
+    .expect("package_deb must fail when piulink-direct is missing");
+    assert!(err.contains("piulink-direct"), "unexpected error: {err}");
 }
 
 #[test]

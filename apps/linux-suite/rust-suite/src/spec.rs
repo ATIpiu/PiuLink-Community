@@ -7,20 +7,22 @@ pub const DESKTOP_ENTRY_NAME: &str = "piulink.desktop";
 pub const ICON_NAME: &str = "piulink";
 pub const ICON_FILENAME: &str = "piulink.png";
 
-/// Core 4 pure-Rust runtime components checked by `status` and `doctor`.
+/// Core 5 pure-Rust runtime components checked by `status` and `doctor`.
 pub const CORE_COMPONENTS: &[&str] = &[
     "piulink-linux-client",
     "piulink-linux-player",
     "piulink-linux-host",
     "piulink-stream-host",
+    "piulink-direct",
 ];
 
-/// All 5 required binaries in the integrated pure-Rust Linux suite package.
+/// All 6 required binaries in the integrated pure-Rust Linux suite package.
 pub const REQUIRED_SUITE_BINARIES: &[&str] = &[
     "piulink-linux-client",
     "piulink-linux-player",
     "piulink-linux-host",
     "piulink-stream-host",
+    "piulink-direct",
     "piulink-suite",
 ];
 
