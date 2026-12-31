@@ -2204,7 +2204,7 @@ mod lease_marker_tests {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
-        let payload = b"fake-vdd-archive-payload-for-sha256-test";
+        let payload = b"PK\x03\x04fake-vdd-archive-payload-for-sha256-test";
         let expected_hex: String = Sha256::digest(payload)
             .iter()
             .map(|b| format!("{b:02X}"))

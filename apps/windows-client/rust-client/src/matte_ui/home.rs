@@ -97,17 +97,13 @@ fn is_lan_address(addr: &str) -> bool {
         .unwrap_or(addr)
         .trim()
         .to_ascii_lowercase();
-    host.starts_with("192.168.")
-        || host.starts_with("10.")
-        || host.starts_with("127.")
-        || host.ends_with(".local")
-        || host.starts_with("172.16.")
-        || host.starts_with("172.17.")
-        || host.starts_with("172.18.")
-        || host.starts_with("172.19.")
-        || host.starts_with("172.2")
-        || host.starts_with("172.30.")
-        || host.starts_with("172.31.")
+    if host.ends_with(".local") {
+        return true;
+    }
+    matches!(
+        crate::devices::routes::classify_endpoint_network(addr),
+        "lan_ipv4" | "loopback"
+    )
 }
 
 #[component]
@@ -1414,6 +1410,8 @@ pub(super) fn DeviceRow(
         "本机"
     } else if address.trim().is_empty() {
         "已配对设备"
+    } else if crate::devices::routes::is_p2p_loopback_address(&address) {
+        "P2P 邀请"
     } else if is_lan_address(&address) {
         "局域网"
     } else {

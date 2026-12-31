@@ -1474,7 +1474,7 @@ mod tests {
         // clear_pending clears all pending state.
         refresh.clear_pending();
         assert!(refresh.pending.is_none());
-        assert!(refresh.pending_started.is_some());
+        assert!(refresh.pending_started.is_none());
         assert!(refresh.spawning.is_none());
     }
 
