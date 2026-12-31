@@ -89,6 +89,7 @@ struct AppState {
     machine: String,
     is_admin: bool,
     conn_state: ConnectionState,
+    p2p_active: bool,
     user_consented: bool,
     status_detail: String,
     agent: AgentController,
@@ -97,6 +98,75 @@ struct AppState {
     hovered: Option<ButtonId>,
     pressed: Option<ButtonId>,
     tracking_mouse: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StatusChipSpec {
+    label: &'static str,
+    elevated_accent: bool,
+}
+
+fn resolve_status_chips(
+    is_admin: bool,
+    conn_state: ConnectionState,
+    p2p_active: bool,
+) -> (StatusChipSpec, StatusChipSpec) {
+    match conn_state {
+        ConnectionState::Connected if p2p_active => (
+            StatusChipSpec {
+                label: if is_admin { "UAC 管理员终端" } else { "标准用户终端" },
+                elevated_accent: is_admin,
+            },
+            StatusChipSpec {
+                label: "Native P2P 通道",
+                elevated_accent: true,
+            },
+        ),
+        ConnectionState::Connected => (
+            StatusChipSpec {
+                label: if is_admin { "回退通道 · 非提权" } else { "标准用户" },
+                elevated_accent: false,
+            },
+            StatusChipSpec {
+                label: "MeshCentral 桌面终端",
+                elevated_accent: false,
+            },
+        ),
+        ConnectionState::Connecting => (
+            StatusChipSpec {
+                label: if is_admin { "本机 UAC 已提权" } else { "标准用户" },
+                elevated_accent: is_admin,
+            },
+            StatusChipSpec {
+                label: "通道协商中...",
+                elevated_accent: false,
+            },
+        ),
+        ConnectionState::Idle | ConnectionState::Disconnected | ConnectionState::Error => (
+            StatusChipSpec {
+                label: if is_admin { "本机 UAC 已提权" } else { "标准用户" },
+                elevated_accent: is_admin,
+            },
+            StatusChipSpec {
+                label: "待建立通道",
+                elevated_accent: false,
+            },
+        ),
+    }
+}
+
+fn connected_status_detail(is_admin: bool, p2p_active: bool) -> String {
+    if p2p_active {
+        if is_admin {
+            "Native P2P 通道已就绪，远程终端继承当前管理员权限。随时可点击下方断开。".to_string()
+        } else {
+            "Native P2P 通道已就绪（标准用户权限）。随时可点击下方断开。".to_string()
+        }
+    } else if is_admin {
+        "已接入 MeshCentral 回退通道（默认非提权桌面终端）。等待 Native P2P 就绪或随时点击下方断开。".to_string()
+    } else {
+        "已接入 MeshCentral 回退通道（标准用户桌面终端）。随时可点击下方断开。".to_string()
+    }
 }
 
 fn assist_server_display() -> String {
@@ -116,6 +186,7 @@ impl AppState {
             machine: machine_name(),
             is_admin: is_administrator(),
             conn_state: ConnectionState::Idle,
+            p2p_active: false,
             user_consented: false,
             status_detail: format!("服务器：{server}（TLS 1.3 加密通道）"),
             agent: AgentController::new(),
@@ -218,6 +289,7 @@ impl AppState {
         }
         let server = assist_server_display();
         self.conn_state = ConnectionState::Connecting;
+        self.p2p_active = false;
         self.user_consented = true;
         self.status_detail = format!("正在初始化临时客户端并连接 {server}...");
         self.invalidate();
@@ -433,15 +505,20 @@ impl AppState {
             s,
         );
         cx += w1 + 8.0 * s;
-        let priv_label = if self.is_admin { "UAC 已提权" } else { "标准用户" };
+        let (priv_chip, channel_chip) =
+            resolve_status_chips(self.is_admin, self.conn_state, self.p2p_active);
         let w2 = g.draw_chip(
             cx,
             chip_y,
             chip_h,
-            priv_label,
+            priv_chip.label,
             FONT_FAMILY,
             11.5 * s,
-            if self.is_admin { COLOR_ACCENT_GLACIER } else { COLOR_WARN },
+            if priv_chip.elevated_accent {
+                COLOR_ACCENT_GLACIER
+            } else {
+                COLOR_WARN
+            },
             COLOR_CHIP_BG,
             COLOR_BORDER_HAIRLINE,
             s,
@@ -451,10 +528,14 @@ impl AppState {
             cx,
             chip_y,
             chip_h,
-            "桌面用户终端",
+            channel_chip.label,
             FONT_FAMILY,
             11.5 * s,
-            COLOR_TEXT_SECONDARY,
+            if channel_chip.elevated_accent {
+                COLOR_ACCENT_GLACIER
+            } else {
+                COLOR_TEXT_SECONDARY
+            },
             COLOR_CHIP_BG,
             COLOR_BORDER_HAIRLINE,
             s,
@@ -508,7 +589,13 @@ impl AppState {
             false,
             true,
         );
-        let guard_tag = if self.is_admin { "管理员免二次确认" } else { "点击开始即授权" };
+        let guard_tag = if self.conn_state == ConnectionState::Connected && !self.p2p_active {
+            "MeshCentral 回退"
+        } else if self.is_admin {
+            "管理员免二次确认"
+        } else {
+            "点击开始即授权"
+        };
         let guard_w = g.measure_text_width(guard_tag, FONT_FAMILY, 11.0 * s, false) + 4.0 * s;
         g.draw_text(
             guard_tag,
@@ -930,8 +1017,8 @@ unsafe extern "system" fn wnd_proc(
                 && state.conn_state == ConnectionState::Connecting
             {
                 state.conn_state = ConnectionState::Connected;
-                state.status_detail =
-                    "通道已就绪并已授权。协助方可直接接入终端进行排查，随时可点击下方断开。".to_string();
+                state.p2p_active = state.agent.is_p2p_active();
+                state.status_detail = connected_status_detail(state.is_admin, state.p2p_active);
                 state.invalidate();
             }
             LRESULT(0)
@@ -942,6 +1029,7 @@ unsafe extern "system" fn wnd_proc(
                 let exit_code = lparam.0 as i32;
                 state.agent.cleanup();
                 state.conn_state = ConnectionState::Disconnected;
+                state.p2p_active = false;
                 state.user_consented = false;
                 state.status_detail = if exit_code == 0 {
                     "协助通道已关闭，未保留任何后台驻留。".to_string()
@@ -954,6 +1042,15 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_CONSENT_POLL {
+                let current_p2p = state.agent.is_p2p_active();
+                if current_p2p != state.p2p_active {
+                    state.p2p_active = current_p2p;
+                    if state.conn_state == ConnectionState::Connected {
+                        state.status_detail =
+                            connected_status_detail(state.is_admin, state.p2p_active);
+                    }
+                    state.invalidate();
+                }
                 let auto_allow = state.user_consented
                     && matches!(
                         state.conn_state,
@@ -1115,3 +1212,38 @@ fn main() {
 }
 
 use windows::Win32::UI::WindowsAndMessaging::GetMessageW;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meshcentral_fallback_never_claims_uac_elevated_terminal() {
+        let (priv_chip, channel_chip) =
+            resolve_status_chips(true, ConnectionState::Connected, false);
+        assert_eq!(priv_chip.label, "回退通道 · 非提权");
+        assert!(!priv_chip.elevated_accent);
+        assert_eq!(channel_chip.label, "MeshCentral 桌面终端");
+        assert!(!channel_chip.elevated_accent);
+        let detail = connected_status_detail(true, false);
+        assert!(detail.contains("MeshCentral"));
+        assert!(detail.contains("非提权"));
+    }
+
+    #[test]
+    fn native_p2p_reflects_actual_admin_or_standard_privilege() {
+        let (admin_priv, admin_chan) =
+            resolve_status_chips(true, ConnectionState::Connected, true);
+        assert_eq!(admin_priv.label, "UAC 管理员终端");
+        assert!(admin_priv.elevated_accent);
+        assert_eq!(admin_chan.label, "Native P2P 通道");
+        assert!(admin_chan.elevated_accent);
+
+        let (std_priv, std_chan) =
+            resolve_status_chips(false, ConnectionState::Connected, true);
+        assert_eq!(std_priv.label, "标准用户终端");
+        assert!(!std_priv.elevated_accent);
+        assert_eq!(std_chan.label, "Native P2P 通道");
+        assert!(std_chan.elevated_accent);
+    }
+}

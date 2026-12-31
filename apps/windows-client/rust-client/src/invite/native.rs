@@ -1,8 +1,6 @@
 use crate::native_files::FileRoute;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use piulink_tunnel::{
-    Config, InputConfig, Lease, Role, TunnelSession, DESKTOP_FILE_RECEIVE_PORT,
-};
+use piulink_tunnel::{Config, InputConfig, TunnelSession, DESKTOP_FILE_RECEIVE_PORT};
 use std::{net::Ipv4Addr, sync::atomic::AtomicBool};
 
 pub(super) enum Failure {
@@ -32,6 +30,71 @@ pub(super) struct Tunnel {
     session: TunnelSession,
 }
 
+fn normalized_transport_mode(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some("auto"),
+        "udp" => Some("udp"),
+        "tcp-relay" | "tcp_relay" | "tcp" => Some("tcp-relay"),
+        _ => None,
+    }
+}
+
+fn build_tunnel_input_config(
+    service_base: &str,
+    lease_id: &str,
+    ticket: &str,
+    secret: &[u8; 32],
+    address: Ipv4Addr,
+    transport_mode: Option<&str>,
+    tcp_relay_addr: Option<&str>,
+) -> Result<InputConfig, String> {
+    let base = serde_json::json!({
+        "lease": {
+            "serviceBase": service_base,
+            "leaseId": lease_id,
+            "ticket": ticket,
+            "transportKey": URL_SAFE_NO_PAD.encode(secret),
+            "sourceClientId": "source",
+            "hostClientId": "host",
+        },
+        "clientId": "source",
+        "role": "source",
+        "listenHost": address.to_string(),
+        "forwardHost": "127.0.0.1",
+        "privateCompanion": false,
+        "privateFileTransferPort": 0,
+        "allowEphemeralPortFallback": false,
+        "ephemeralFilePort": false,
+        "reverseFileTargetPort": 0,
+        "tcpPorts": [],
+        "udpPorts": [],
+        "reverseFileTransfer": true,
+    });
+
+    let mode = normalized_transport_mode(transport_mode);
+    let relay = tcp_relay_addr.map(str::trim).filter(|s| !s.is_empty());
+    if mode.is_some() || relay.is_some() {
+        let mut with_transport = base.clone();
+        if let Some(obj) = with_transport.as_object_mut() {
+            if let Some(m) = mode {
+                obj.insert("transportMode".into(), serde_json::Value::String(m.into()));
+            }
+            if let Some(addr) = relay {
+                obj.insert(
+                    "tcpRelayAddr".into(),
+                    serde_json::Value::String(addr.into()),
+                );
+            }
+        }
+        if let Ok(parsed) = serde_json::from_value::<InputConfig>(with_transport) {
+            return Ok(parsed);
+        }
+    }
+
+    serde_json::from_value::<InputConfig>(base)
+        .map_err(|e| format!("failed to build tunnel input config: {e}"))
+}
+
 impl Tunnel {
     pub(super) fn start(
         service_base: &str,
@@ -41,34 +104,19 @@ impl Tunnel {
         address: Ipv4Addr,
         cancelled: &AtomicBool,
     ) -> Result<Self, Failure> {
-        let cfg = Config::from_input(
-            InputConfig {
-                lease: Lease {
-                    service_base: service_base.into(),
-                    lease_id: lease_id.into(),
-                    ticket: ticket.into(),
-                    transport_key: URL_SAFE_NO_PAD.encode(secret),
-                    source_client_id: "source".into(),
-                    host_client_id: "host".into(),
-                    expires_at: None,
-                },
-                client_id: "source".into(),
-                role: Role::Source,
-                listen_host: address.to_string(),
-                forward_host: "127.0.0.1".into(),
-                private_companion: false,
-                private_file_transfer_port: 0,
-                allow_ephemeral_port_fallback: false,
-                ephemeral_file_port: false,
-                reverse_file_target_port: 0,
-                tcp_ports: Vec::new(),
-                udp_ports: Vec::new(),
-                reverse_file_transfer: true,
-                default_gateway_v4: None,
-            },
-            true,
-            DESKTOP_FILE_RECEIVE_PORT,
-        );
+        let env_mode = std::env::var("PIULINK_TRANSPORT_MODE").ok();
+        let env_relay = std::env::var("PIULINK_TCP_RELAY_ADDR").ok();
+        let input = build_tunnel_input_config(
+            service_base,
+            lease_id,
+            ticket,
+            secret,
+            address,
+            env_mode.as_deref(),
+            env_relay.as_deref(),
+        )
+        .map_err(Failure::Negotiation)?;
+        let cfg = Config::from_input(input, true, DESKTOP_FILE_RECEIVE_PORT);
         let session = TunnelSession::start(cfg, Some(cancelled)).map_err(|e| {
             if e == "cancelled" || cancelled.load(std::sync::atomic::Ordering::Acquire) {
                 Failure::Cancelled
@@ -112,7 +160,10 @@ impl Tunnel {
 
 #[cfg(test)]
 mod tests {
-    use super::is_local_port_conflict_error;
+    use super::{
+        build_tunnel_input_config, is_local_port_conflict_error, normalized_transport_mode,
+    };
+    use std::net::Ipv4Addr;
 
     #[test]
     fn classifies_start_forwarders_port_conflicts_only() {
@@ -131,5 +182,46 @@ mod tests {
         assert!(!is_local_port_conflict_error(
             "ICE handshake failed on port 48989 (os error 10013)"
         ));
+    }
+
+    #[test]
+    fn builds_tunnel_input_config_with_optional_transport_overrides() {
+        assert_eq!(normalized_transport_mode(Some("AUTO")), Some("auto"));
+        assert_eq!(normalized_transport_mode(Some("udp")), Some("udp"));
+        assert_eq!(
+            normalized_transport_mode(Some("tcp-relay")),
+            Some("tcp-relay")
+        );
+        assert_eq!(
+            normalized_transport_mode(Some("tcp_relay")),
+            Some("tcp-relay")
+        );
+        assert_eq!(normalized_transport_mode(Some("invalid")), None);
+
+        let secret = [7u8; 32];
+        let base_cfg = build_tunnel_input_config(
+            "https://example.test/piulink/",
+            "lease-1",
+            "ticket-1",
+            &secret,
+            Ipv4Addr::new(127, 152, 151, 51),
+            None,
+            None,
+        )
+        .expect("default config should deserialize");
+        assert_eq!(base_cfg.listen_host, "127.152.151.51");
+        assert_eq!(base_cfg.forward_host, "127.0.0.1");
+
+        let relay_cfg = build_tunnel_input_config(
+            "https://example.test/piulink/",
+            "lease-2",
+            "ticket-2",
+            &secret,
+            Ipv4Addr::new(127, 152, 151, 52),
+            Some("tcp-relay"),
+            Some("relay.example.test:7443"),
+        )
+        .expect("transport override config should deserialize");
+        assert_eq!(relay_cfg.listen_host, "127.152.151.52");
     }
 }

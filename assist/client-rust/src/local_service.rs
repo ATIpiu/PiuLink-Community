@@ -128,10 +128,71 @@ fn default_timeout_ms() -> u64 {
     15_000
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PipeStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug)]
+enum ShellEvent {
+    Line(String),
+    Eof(PipeStream),
+    PipeError(PipeStream, String),
+}
+
+enum ExecFailure {
+    StdinWrite(String),
+    PipeBroken {
+        partial_output: String,
+        detail: String,
+    },
+    Interrupted,
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: R,
+    kind: PipeStream,
+    tx: mpsc::Sender<ShellEvent>,
+    healthy: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(pipe);
+        let mut buf = Vec::with_capacity(256);
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => {
+                    healthy.store(false, Ordering::Release);
+                    let _ = tx.send(ShellEvent::Eof(kind));
+                    break;
+                }
+                Ok(_) => {
+                    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                        buf.pop();
+                    }
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    if tx.send(ShellEvent::Line(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    healthy.store(false, Ordering::Release);
+                    let _ = tx.send(ShellEvent::PipeError(kind, e.to_string()));
+                    break;
+                }
+            }
+        }
+    })
+}
+
 struct ShellWorker {
     child: Child,
     stdin: ChildStdin,
-    line_rx: mpsc::Receiver<String>,
+    event_rx: mpsc::Receiver<ShellEvent>,
+    stdout_healthy: Arc<AtomicBool>,
+    stderr_healthy: Arc<AtomicBool>,
 }
 
 impl ShellWorker {
@@ -154,34 +215,30 @@ impl ShellWorker {
         let stdout = child.stdout.take().ok_or("missing powershell stdout")?;
         let stderr = child.stderr.take().ok_or("missing powershell stderr")?;
 
-        let (tx, rx) = mpsc::channel::<String>();
-        let tx_out = tx.clone();
-        thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if tx_out.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
+        let (tx, rx) = mpsc::channel::<ShellEvent>();
+        let stdout_healthy = Arc::new(AtomicBool::new(true));
+        let stderr_healthy = Arc::new(AtomicBool::new(true));
+        let _ = spawn_pipe_reader(stdout, PipeStream::Stdout, tx.clone(), stdout_healthy.clone());
+        let _ = spawn_pipe_reader(stderr, PipeStream::Stderr, tx, stderr_healthy.clone());
 
         Ok(Self {
             child,
             stdin,
-            line_rx: rx,
+            event_rx: rx,
+            stdout_healthy,
+            stderr_healthy,
         })
     }
 
     fn id(&self) -> u32 {
         self.child.id()
+    }
+
+    fn is_healthy(&mut self) -> bool {
+        if !self.stdout_healthy.load(Ordering::Acquire) {
+            return false;
+        }
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     fn exec(
@@ -190,8 +247,27 @@ impl ShellWorker {
         timeout_ms: u64,
         interrupt_gen: &AtomicU64,
         expected_gen: u64,
-    ) -> Result<(bool, String), String> {
-        while self.line_rx.try_recv().is_ok() {}
+    ) -> Result<(bool, String), ExecFailure> {
+        // Drain leftover events from prior commands and detect a previously closed stdout pipe.
+        while let Ok(ev) = self.event_rx.try_recv() {
+            match ev {
+                ShellEvent::Eof(PipeStream::Stdout) => {
+                    return Err(ExecFailure::StdinWrite("shell stdout pipe already closed".into()));
+                }
+                ShellEvent::PipeError(PipeStream::Stdout, err) => {
+                    return Err(ExecFailure::StdinWrite(format!(
+                        "shell stdout pipe broken: {err}"
+                    )));
+                }
+                ShellEvent::Line(_)
+                | ShellEvent::Eof(PipeStream::Stderr)
+                | ShellEvent::PipeError(PipeStream::Stderr, _) => {}
+            }
+        }
+        if !self.is_healthy() {
+            return Err(ExecFailure::StdinWrite("shell worker is not healthy".into()));
+        }
+
         let mut token_bytes = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut token_bytes);
         let marker = format!("__PL_P2P_DONE_{}__", hex_lower(&token_bytes));
@@ -199,7 +275,7 @@ impl ShellWorker {
         self.stdin
             .write_all(payload.as_bytes())
             .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("write shell stdin: {e}"))?;
+            .map_err(|e| ExecFailure::StdinWrite(format!("write shell stdin: {e}")))?;
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(500));
         let mut lines = Vec::new();
@@ -207,11 +283,11 @@ impl ShellWorker {
         let mut truncated = false;
         while Instant::now() < deadline {
             if interrupt_gen.load(Ordering::Acquire) != expected_gen {
-                return Err("shell interrupted".into());
+                return Err(ExecFailure::Interrupted);
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            match self.line_rx.recv_timeout(left.min(Duration::from_millis(150))) {
-                Ok(line) => {
+            match self.event_rx.recv_timeout(left.min(Duration::from_millis(150))) {
+                Ok(ShellEvent::Line(line)) => {
                     if line.trim_end_matches('\r') == marker {
                         let mut out = lines.join("\n");
                         if truncated {
@@ -229,9 +305,53 @@ impl ShellWorker {
                         }
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(ShellEvent::Eof(PipeStream::Stdout)) => {
+                    let mut out = lines.join("\n");
+                    if truncated {
+                        out.push_str("\n...[output truncated at 2 MiB limit]");
+                    }
+                    return Err(ExecFailure::PipeBroken {
+                        partial_output: out,
+                        detail: "shell stdout pipe closed; session shell will be recreated".into(),
+                    });
+                }
+                Ok(ShellEvent::PipeError(PipeStream::Stdout, err)) => {
+                    let mut out = lines.join("\n");
+                    if truncated {
+                        out.push_str("\n...[output truncated at 2 MiB limit]");
+                    }
+                    return Err(ExecFailure::PipeBroken {
+                        partial_output: out,
+                        detail: format!(
+                            "shell stdout pipe error ({err}); session shell will be recreated"
+                        ),
+                    });
+                }
+                Ok(ShellEvent::Eof(PipeStream::Stderr) | ShellEvent::PipeError(PipeStream::Stderr, _)) => {
+                    // Stderr closing alone must not silence stdout if stdout is still healthy.
+                    let _ = self.stderr_healthy.load(Ordering::Relaxed);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !self.is_healthy() {
+                        let mut out = lines.join("\n");
+                        if truncated {
+                            out.push_str("\n...[output truncated at 2 MiB limit]");
+                        }
+                        return Err(ExecFailure::PipeBroken {
+                            partial_output: out,
+                            detail: "shell process exited unexpectedly; session shell will be recreated".into(),
+                        });
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("shell process exited".into());
+                    let mut out = lines.join("\n");
+                    if truncated {
+                        out.push_str("\n...[output truncated at 2 MiB limit]");
+                    }
+                    return Err(ExecFailure::PipeBroken {
+                        partial_output: out,
+                        detail: "shell process exited".into(),
+                    });
                 }
             }
         }
@@ -363,6 +483,10 @@ impl LocalAssistService {
             worker: Some(worker),
             descriptor_path,
         })
+    }
+
+    pub fn is_p2p_active(&self) -> bool {
+        self.shared.p2p_active.load(Ordering::Acquire)
     }
 
     pub fn stop(&mut self) {
@@ -527,48 +651,95 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
                     return;
                 }
             };
-            if state.shell_needs_reset.swap(false, Ordering::AcqRel) {
-                state.active_shell_pid.store(0, Ordering::Release);
+            let reset_worker = |guard: &mut Option<ShellWorker>| {
+                let prev_pid = state.active_shell_pid.swap(0, Ordering::AcqRel);
+                if prev_pid != 0 {
+                    terminate_process_tree(prev_pid);
+                }
                 if let Some(stale) = guard.take() {
                     stale.kill();
                 }
+            };
+            if state.shell_needs_reset.swap(false, Ordering::AcqRel)
+                || guard.as_mut().is_some_and(|w| !w.is_healthy())
+            {
+                reset_worker(&mut guard);
             }
             let expected_gen = state.interrupt_gen.load(Ordering::Acquire);
-            if guard.is_none() {
-                match ShellWorker::spawn() {
-                    Ok(w) => {
-                        state.active_shell_pid.store(w.id(), Ordering::Release);
-                        *guard = Some(w);
+            let mut attempt = 0u8;
+            loop {
+                if guard.is_none() {
+                    match ShellWorker::spawn() {
+                        Ok(w) => {
+                            state.active_shell_pid.store(w.id(), Ordering::Release);
+                            *guard = Some(w);
+                        }
+                        Err(e) => {
+                            let resp = serde_json::json!({ "ok": false, "error": e });
+                            write_json(&mut stream, 500, &resp.to_string());
+                            return;
+                        }
                     }
-                    Err(e) => {
-                        let resp = serde_json::json!({ "ok": false, "error": e });
+                }
+                let res = guard.as_mut().unwrap().exec(
+                    &req.command,
+                    req.timeout_ms,
+                    &state.interrupt_gen,
+                    expected_gen,
+                );
+                match res {
+                    Ok((completed, output)) => {
+                        if !completed && guard.as_mut().is_some_and(|w| !w.is_healthy()) {
+                            reset_worker(&mut guard);
+                        }
+                        let resp = serde_json::json!({
+                            "ok": true,
+                            "timeout": !completed,
+                            "output": output,
+                        });
+                        write_json(&mut stream, 200, &resp.to_string());
+                        return;
+                    }
+                    Err(ExecFailure::StdinWrite(_)) if attempt == 0 => {
+                        // Cached worker died before executing this command; transparently respawn once.
+                        attempt += 1;
+                        reset_worker(&mut guard);
+                        continue;
+                    }
+                    Err(ExecFailure::StdinWrite(e)) => {
+                        reset_worker(&mut guard);
+                        let resp = serde_json::json!({
+                            "ok": false,
+                            "shellReset": true,
+                            "error": e,
+                        });
                         write_json(&mut stream, 500, &resp.to_string());
                         return;
                     }
-                }
-            }
-            let res = guard.as_mut().unwrap().exec(
-                &req.command,
-                req.timeout_ms,
-                &state.interrupt_gen,
-                expected_gen,
-            );
-            match res {
-                Ok((completed, output)) => {
-                    let resp = serde_json::json!({
-                        "ok": true,
-                        "timeout": !completed,
-                        "output": output,
-                    });
-                    write_json(&mut stream, 200, &resp.to_string());
-                }
-                Err(e) => {
-                    state.active_shell_pid.store(0, Ordering::Release);
-                    if let Some(dead) = guard.take() {
-                        dead.kill();
+                    Err(ExecFailure::PipeBroken {
+                        partial_output,
+                        detail,
+                    }) => {
+                        reset_worker(&mut guard);
+                        let resp = serde_json::json!({
+                            "ok": false,
+                            "shellReset": true,
+                            "output": partial_output,
+                            "error": detail,
+                        });
+                        write_json(&mut stream, 500, &resp.to_string());
+                        return;
                     }
-                    let resp = serde_json::json!({ "ok": false, "error": e });
-                    write_json(&mut stream, 500, &resp.to_string());
+                    Err(ExecFailure::Interrupted) => {
+                        reset_worker(&mut guard);
+                        let resp = serde_json::json!({
+                            "ok": false,
+                            "shellReset": true,
+                            "error": "shell interrupted",
+                        });
+                        write_json(&mut stream, 500, &resp.to_string());
+                        return;
+                    }
                 }
             }
         }
@@ -1123,5 +1294,67 @@ mod tests {
         );
         drop(f);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pipe_reader_survives_non_utf8_gbk_bytes_without_silencing_subsequent_lines() {
+        // GBK bytes for "管道正在被关闭。" followed by a normal ASCII line.
+        let payload: Vec<u8> = [
+            b"\xb9\xdc\xb5\xc0\xd5\xfd\xd4\xda\xb1\xbb\xb9\xd8\xb1\xd5\r\n".as_slice(),
+            b"after-gbk-ok\r\n".as_slice(),
+        ]
+        .concat();
+        let (tx, rx) = mpsc::channel();
+        let healthy = Arc::new(AtomicBool::new(true));
+        let handle = spawn_pipe_reader(
+            std::io::Cursor::new(payload),
+            PipeStream::Stdout,
+            tx,
+            healthy.clone(),
+        );
+        handle.join().unwrap();
+
+        let mut lines = Vec::new();
+        let mut saw_eof = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                ShellEvent::Line(line) => lines.push(line),
+                ShellEvent::Eof(PipeStream::Stdout) => saw_eof = true,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(lines.len(), 2, "must not abort on non-UTF-8 line");
+        assert_eq!(lines[1], "after-gbk-ok");
+        assert!(saw_eof);
+        assert!(!healthy.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn shell_worker_detects_pipe_exit_and_recovers_on_respawn() {
+        let gen = AtomicU64::new(0);
+        let mut worker = ShellWorker::spawn().expect("spawn powershell");
+        let (ok, out) = worker
+            .exec("Write-Output 'first-ok'", 10_000, &gen, 0)
+            .unwrap_or_else(|_| panic!("first exec failed"));
+        assert!(ok);
+        assert!(out.contains("first-ok"), "unexpected output: {out:?}");
+
+        // Simulate a single command killing the shell / closing stdout pipe.
+        let broken = worker.exec("exit 1", 5_000, &gen, 0);
+        assert!(
+            matches!(broken, Err(ExecFailure::PipeBroken { .. })),
+            "expected PipeBroken after shell exit"
+        );
+        assert!(!worker.is_healthy());
+        worker.kill();
+
+        // Respawning a fresh worker restores stdout cleanly.
+        let mut recovered = ShellWorker::spawn().expect("respawn powershell");
+        let (ok2, out2) = recovered
+            .exec("Write-Output 'recovered-ok'", 10_000, &gen, 0)
+            .unwrap_or_else(|_| panic!("recovered exec failed"));
+        assert!(ok2);
+        assert!(out2.contains("recovered-ok"), "unexpected output: {out2:?}");
+        recovered.kill();
     }
 }

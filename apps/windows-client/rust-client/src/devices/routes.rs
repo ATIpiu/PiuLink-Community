@@ -426,7 +426,13 @@ pub(crate) fn classify_endpoint_network(address: &str) -> &'static str {
             let [a, b, _, _] = v4.octets();
             if a == 100 && (64..=127).contains(&b) {
                 "tailscale"
-            } else if v4.is_private() || v4.is_loopback() || v4.is_link_local() {
+            } else if v4.is_loopback() {
+                if v4 == std::net::Ipv4Addr::LOCALHOST {
+                    "loopback"
+                } else {
+                    "p2p_loopback"
+                }
+            } else if v4.is_private() || v4.is_link_local() {
                 "lan_ipv4"
             } else {
                 "wan_ipv4"
@@ -435,6 +441,11 @@ pub(crate) fn classify_endpoint_network(address: &str) -> &'static str {
         Ok(std::net::IpAddr::V6(_)) => "ipv6",
         Err(_) => "hostname",
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_p2p_loopback_address(address: &str) -> bool {
+    classify_endpoint_network(address) == "p2p_loopback"
 }
 
 pub(crate) fn inspect_host_routes(target: Option<&str>) -> Result<Vec<HostRoutesSnapshot>, String> {
@@ -1618,5 +1629,52 @@ mod tests {
         assert!(net_types.contains(&"lan_ipv4"));
         assert!(net_types.contains(&"tailscale"));
         assert!(net_types.contains(&"ipv6"));
+    }
+
+    #[test]
+    fn classify_endpoint_network_separates_p2p_loopback_from_lan_ipv4() {
+        assert_eq!(classify_endpoint_network("127.152.151.51"), "p2p_loopback");
+        assert_eq!(
+            classify_endpoint_network("127.152.151.51:47989"),
+            "p2p_loopback"
+        );
+        assert_eq!(classify_endpoint_network("127.0.0.4:48989"), "p2p_loopback");
+        assert!(is_p2p_loopback_address("127.152.151.51:47989"));
+
+        assert_eq!(classify_endpoint_network("127.0.0.1:47989"), "loopback");
+        assert!(!is_p2p_loopback_address("127.0.0.1:47989"));
+
+        assert_eq!(classify_endpoint_network("192.168.1.42"), "lan_ipv4");
+        assert_eq!(classify_endpoint_network("10.0.0.8:47989"), "lan_ipv4");
+        assert_eq!(classify_endpoint_network("169.254.10.2"), "lan_ipv4");
+        assert_eq!(classify_endpoint_network("100.105.12.9"), "tailscale");
+        assert_eq!(classify_endpoint_network("47.93.41.226"), "wan_ipv4");
+        assert_eq!(classify_endpoint_network("fd00::8"), "ipv6");
+        assert_eq!(classify_endpoint_network("desk.local"), "hostname");
+    }
+
+    #[test]
+    fn inspect_profiles_routes_never_labels_p2p_loopback_cached_address_as_lan() {
+        let room = "a".repeat(64);
+        let key = "B".repeat(64);
+        let secret = "C".repeat(64);
+        let host_id = "2ada6f80-d8de-4aa3-9dda-6d586923f155";
+        let link = format!("https://example.org:8443/piulink/join#{room}.{host_id}.{key}.{secret}.");
+        let profile = Profile::new("RemotePC", "127.152.151.51:47989", Some(&link), None).unwrap();
+
+        let snapshots = inspect_profiles_routes(&[profile], Some("RemotePC")).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        let snap = &snapshots[0];
+        let cached = snap
+            .candidates
+            .iter()
+            .find(|c| c.kind == "invite_cached")
+            .expect("invite_cached candidate should exist");
+        assert_eq!(cached.network_type, "p2p_loopback");
+        assert!(
+            !snap.candidates.iter().any(|c| c.network_type == "lan_ipv4"),
+            "127.152.151.51 must never be classified as lan_ipv4"
+        );
+        assert!(snap.candidates.iter().any(|c| c.kind == "invite"));
     }
 }

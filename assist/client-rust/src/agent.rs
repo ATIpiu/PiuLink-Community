@@ -32,7 +32,10 @@ use crate::local_service::LocalAssistService;
 pub const WM_APP_CONNECTED: u32 = WM_APP + 1;
 pub const WM_APP_EXITED: u32 = WM_APP + 2;
 
+#[cfg(not(test))]
 static MESHAGENT_BYTES: &[u8] = include_bytes!("../assets/meshagent64.exe");
+#[cfg(test)]
+static MESHAGENT_BYTES: &[u8] = b"";
 
 pub fn is_administrator() -> bool {
     unsafe {
@@ -339,6 +342,12 @@ impl AgentController {
 
     pub fn current_generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn is_p2p_active(&self) -> bool {
+        self.local_service
+            .as_ref()
+            .is_some_and(LocalAssistService::is_p2p_active)
     }
 
     pub fn start(&mut self, hwnd: HWND) -> Result<u64, String> {

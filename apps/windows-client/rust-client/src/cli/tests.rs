@@ -383,6 +383,24 @@ fn route_recommendation_prefers_lowest_latency_direct_and_falls_back_to_invite()
         select_recommended_route_index(&all_down, true),
         Some((1, "direct_unreachable_fallback_to_invite"))
     );
+
+    let p2p_loopback_with_invite = vec![
+        mk(
+            "invite_cached",
+            "p2p_loopback",
+            Some("127.152.151.51:47989"),
+            false,
+            None,
+            None,
+        ),
+        mk("invite", "invite", None, true, None, None),
+    ];
+    assert_eq!(
+        select_recommended_route_index(&p2p_loopback_with_invite, true),
+        Some((1, "direct_unreachable_fallback_to_invite"))
+    );
+    assert!(route_network_priority("lan_ipv4") < route_network_priority("invite"));
+    assert!(route_network_priority("invite") < route_network_priority("p2p_loopback"));
 }
 
 #[test]

@@ -20,7 +20,9 @@ pub(super) fn route_network_priority(network_type: &str) -> u8 {
         "hostname" => 3,
         "wan_ipv4" => 4,
         "invite" => 5,
-        _ => 6,
+        "loopback" => 6,
+        "p2p_loopback" => 7,
+        _ => 8,
     }
 }
 
@@ -100,9 +102,10 @@ pub(crate) fn routes_report_json(
                     .candidates
                     .iter()
                     .map(|cand| {
-                        let addr = cand
-                            .address
-                            .as_deref()
+                        let skip_ephemeral_loopback = cand.network_type == "p2p_loopback";
+                        let addr = (!skip_ephemeral_loopback)
+                            .then_some(cand.address.as_deref())
+                            .flatten()
                             .filter(|a| !a.is_empty() && !a.contains("://"));
                         scope.spawn(move || {
                             if cancel.load(Ordering::Acquire) {
