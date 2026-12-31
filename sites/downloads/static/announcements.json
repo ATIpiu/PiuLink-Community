@@ -2,17 +2,17 @@
   "version": 1,
   "items": [
     {
-      "id": "release-0.8.4",
-      "title": "PiuLink v0.8.4 已发布（macOS/Linux 手柄震动、局域网防误降码率优化、Windows 虚拟麦克风引导与 P2P 审计全量修复）",
-      "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.4：新增 macOS CoreHaptics（双马达 + 扳机）与 Linux evdev FF_RUMBLE 手柄震动支持，与 Windows/Android 全端对齐；修复高速局域网设 20 Mbps 被误判为 WAN 触发 IDR 降码率导致画面模糊的问题及同类冷却阈值 Bug；同步 Windows Host 虚拟麦克风一键下载验签引导、默认扬声器自动恢复与 VB-Cable 4.5 2ch/16ch 精准识别；合入纯 P2P 双池打洞 8 项与 B456/B457/B458 全部审计修复。HarmonyOS 与 macOS x64 源码已同步至 0.8.4，本次暂未重打二进制。",
+      "id": "release-0.8.5",
+      "title": "PiuLink v0.8.5 已发布（全端稳定性加固、Android 输入法与崩溃修复、Linux 内置直连工具、VDD 国内镜像与 P2P 容错升级）",
+      "body": "Windows（x64 整合版 + 远程诊断助手）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.5：Windows Host 修复登录交接 401、旧版配置迁移与 Public 防火墙规则，新增 Job Object 子进程托管、WAN IDR 平滑与 VDD 国内镜像/刷新率降帧兜底；Android 完成 R8 合规加固，修复 PiP 与触控/手写笔 NPE 崩溃，完善豆包等输入法 replaceText/Ctrl+CV 与 403 重配引导；Linux DEB 补齐内置 piulink-direct 并增强剪贴板超时回退与编解码兜底；优化 macOS TCC 权限引导、iOS 弹窗竞争与 403 提示；P2P 新增 MultiWan 熔断、SSTAP 过滤与 QUIC 时钟容忍，Windows 远程诊断助手同步升级至 0.8.5。HarmonyOS 与 macOS x64 源码已同步至 0.8.5，本次暂未重打二进制。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.8.4: macOS/Linux Gamepad Rumble, LAN Bitrate Fix, Guided Virtual Mic & P2P Audit Fixes",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.4: adds gamepad rumble for macOS (CoreHaptics handles & triggers) and Linux (evdev FF_RUMBLE); fixes LAN bitrate drops when private LAN peers below 30 Mbps were misclassified as WAN during IDR recovery; adds guided one-click Windows virtual mic setup with default speaker restore and VB-Cable 4.5 pairing; and ships pure P2P dual-pool & B456–B458 audit fixes. HarmonyOS and macOS x64 source synced to 0.8.4."
+          "title": "PiuLink v0.8.5: Cross-Platform Stability, Android IME/Crash Fixes, Linux piulink-direct, VDD Mirrors & P2P Hardening",
+          "body": "Windows (x64 Suite & Remote Assist), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.5: fixes Windows Host sign-in 401, legacy uniqueid migration, and Public firewall rules, adds Job Object process supervision, WAN IDR pacing, and VDD mirrors with refresh-rate fallback; adds Android R8 compliance, PiP/touch NPE guards, third-party IME replaceText/Ctrl+CV, and 403 re-pair flow; bundles piulink-direct in Linux DEB with clipboard/codec fallbacks; refines macOS TCC prompts and iOS alert races; adds P2P MultiWan circuit breaker, SSTAP filtering, QUIC clock skew tolerance, and Remote Assist 0.8.5 fixes. HarmonyOS and macOS x64 source synced to 0.8.5."
         },
         "zh-TW": {
-          "title": "PiuLink v0.8.4 已發布（macOS/Linux 手把震動、區域網路防誤降碼率最佳化、Windows 虛擬麥克風引導與 P2P 審計全量修復）",
-          "body": "Windows（x64）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.8.4：新增 macOS CoreHaptics（雙馬達 + 扳機）與 Linux evdev FF_RUMBLE 手把震動支援，與 Windows/Android 全端對齊；修復高速區域網路設 20 Mbps 被誤判為 WAN 觸發 IDR 降碼率導致畫面模糊的問題及同類冷卻閾值 Bug；同步 Windows Host 虛擬麥克風一鍵下載驗簽引導、預設揚聲器自動恢復與 VB-Cable 4.5 2ch/16ch 精準識別；合入純 P2P 雙池打洞 8 項與 B456/B457/B458 全部審計修復。HarmonyOS 與 macOS x64 原始碼已同步至 0.8.4，本次暫未重打二進位檔。"
+          "title": "PiuLink v0.8.5 已發布（全端穩定性加固、Android 輸入法與崩潰修復、Linux 內建直連工具、VDD 鏡像與 P2P 容錯升級）",
+          "body": "Windows（x64 整合版 + 遠端診斷助手）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.8.5：Windows Host 修復登入交接 401、舊版設定遷移與 Public 防火牆規則，新增 Job Object 子程序託管、WAN IDR 平滑與 VDD 鏡像/更新率降幀兜底；Android 完成 R8 合規加固，修復 PiP 與觸控/手寫筆 NPE 崩潰，完善豆包等輸入法 replaceText/Ctrl+CV 與 403 重新配對引導；Linux DEB 補齊內建 piulink-direct 並強化剪貼簿逾時回退與編解碼兜底；最佳化 macOS TCC 權限引導、iOS 彈窗競爭與 403 提示；P2P 新增 MultiWan 熔斷、SSTAP 過濾與 QUIC 時鐘容忍，Windows 遠端診斷助手同步升級至 0.8.5。HarmonyOS 與 macOS x64 原始碼已同步至 0.8.5，本次暫未重打二進位檔。"
         }
       }
     }
