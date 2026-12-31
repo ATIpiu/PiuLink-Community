@@ -4,7 +4,9 @@
 
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine as _};
-use piulink_tunnel::{Config, InputConfig, Lease, Role, TunnelSession, DESKTOP_FILE_RECEIVE_PORT};
+use piulink_tunnel::{
+    Config, InputConfig, Lease, Role, TransportPreference, TunnelSession, DESKTOP_FILE_RECEIVE_PORT,
+};
 use rand::{rngs::OsRng, RngCore};
 use rsa::{
     pkcs1::DecodeRsaPrivateKey,
@@ -639,6 +641,8 @@ pub fn connect_p2p_invite_with_servers(
             udp_ports: Vec::new(),
             reverse_file_transfer: true,
             default_gateway_v4: None,
+            transport_mode: TransportPreference::Auto,
+            tcp_relay_addr: None,
         },
         true,
         DESKTOP_FILE_RECEIVE_PORT,
