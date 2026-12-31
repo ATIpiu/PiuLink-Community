@@ -654,3 +654,95 @@ func TestIsEssentialSignalEventIncludesV3Events(t *testing.T) {
 		}
 	}
 }
+
+func TestV2OpenStructured400Errors(t *testing.T) {
+	now := time.Now()
+	room := strings.Repeat("a", 64)
+	until := now.Add(time.Minute)
+	state := punchState{calls: map[string]*call{}, hosts: map[string]hostPoll{room: {until: until}}}
+	d := directory{now: func() time.Time { return now }, rooms: map[string]entry{room: {until: until}}}
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	validCertB64 := base64.StdEncoding.EncodeToString(server.Certificate().Raw)
+
+	base := offer{
+		ID:        strings.Repeat("d", 32),
+		Time:      now.Unix(),
+		Cert:      validCertB64,
+		Signature: "signed",
+		Wrapped:   "wrapped",
+	}
+
+	cases := []struct {
+		name      string
+		mutate    func(*offer)
+		wantErr   string
+		wantDir   string
+		checkTime bool
+	}{
+		{
+			name:    "invalid_session_id",
+			mutate:  func(o *offer) { o.ID = "bad-id" },
+			wantErr: "invalid_session_id",
+		},
+		{
+			name:      "clock_skew_behind",
+			mutate:    func(o *offer) { o.Time = now.Unix() - 120 },
+			wantErr:   "clock_skew",
+			wantDir:   "behind",
+			checkTime: true,
+		},
+		{
+			name:      "clock_skew_ahead",
+			mutate:    func(o *offer) { o.Time = now.Unix() + 120 },
+			wantErr:   "clock_skew",
+			wantDir:   "ahead",
+			checkTime: true,
+		},
+		{
+			name:    "wrapped_too_large",
+			mutate:  func(o *offer) { o.Wrapped = strings.Repeat("w", 769) },
+			wantErr: "wrapped_too_large",
+		},
+		{
+			name:    "signature_too_large",
+			mutate:  func(o *offer) { o.Signature = strings.Repeat("s", 769) },
+			wantErr: "signature_too_large",
+		},
+		{
+			name:    "invalid_cert",
+			mutate:  func(o *offer) { o.Cert = "not-a-valid-cert" },
+			wantErr: "invalid_cert",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o := base
+			tc.mutate(&o)
+			body, _ := json.Marshal(o)
+			req := httptest.NewRequest("POST", prefix+"v2/open", bytes.NewReader(body))
+			w := httptest.NewRecorder()
+			state.serve(w, req, room, &d)
+			if w.Code != 400 {
+				t.Fatalf("status=%d, want 400 (body=%s)", w.Code, w.Body.String())
+			}
+			var got map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatalf("expected JSON body, got %q: %v", w.Body.String(), err)
+			}
+			if got["error"] != tc.wantErr {
+				t.Fatalf("error=%v, want %q", got["error"], tc.wantErr)
+			}
+			if tc.wantDir != "" && got["direction"] != tc.wantDir {
+				t.Fatalf("direction=%v, want %q", got["direction"], tc.wantDir)
+			}
+			if tc.checkTime {
+				st, ok := got["serverTime"].(float64)
+				if !ok || int64(st) != now.Unix() {
+					t.Fatalf("serverTime=%v, want %d", got["serverTime"], now.Unix())
+				}
+			}
+		})
+	}
+}

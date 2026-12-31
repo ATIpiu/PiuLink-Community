@@ -49,10 +49,11 @@ impl Grants {
 #[derive(Default)]
 pub struct Gate(Mutex<Grants>);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PrepareOutcome {
     Ready,
     Conflict(&'static str),
+    DisplayNotReady(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +123,15 @@ impl Gate {
         }
     }
     fn prepare(&self, obj: &Value, busy: impl FnOnce() -> bool) -> Result<PrepareOutcome> {
+        self.prepare_with_output_resolver(obj, busy, resolve_output_index_with_retry)
+    }
+
+    fn prepare_with_output_resolver(
+        &self,
+        obj: &Value,
+        busy: impl FnOnce() -> bool,
+        resolve_output: impl FnOnce(&str) -> Result<u32>,
+    ) -> Result<PrepareOutcome> {
         let id = obj["requestId"]
             .as_str()
             .context("missing display request ID")?;
@@ -145,7 +155,11 @@ impl Gate {
                     uuid::Uuid::parse_str(output_id).is_ok(),
                     "invalid capture selection: output is not a valid display UUID"
                 );
-                resolve_output_index_with_retry(output_id)?;
+                if let Err(err) = resolve_output(output_id) {
+                    return Ok(PrepareOutcome::DisplayNotReady(
+                        sanitize_admin_error_detail(&err),
+                    ));
+                }
             }
         }
         let key = id.to_ascii_lowercase();
@@ -1005,8 +1019,22 @@ fn handle<R: BufRead>(
                 obj["ready"] == true && id.len() == 36 && !output.is_empty() && output.len() <= 64,
                 "invalid capture request"
             );
+            if let Err(err) = resolve_output_index_with_retry(output) {
+                let detail = sanitize_admin_error_detail(&err);
+                eprintln!(
+                    "Host admin /api/piulink/prepared capture returned 503 (display_not_ready): {detail}"
+                );
+                return Ok((
+                    503,
+                    json!({
+                        "status": false,
+                        "error": "display_not_ready",
+                        "detail": detail,
+                    }),
+                )
+                    .into());
+            }
             let (enc_width, enc_height, enc_fps) = host.sessions.with_live_capture(id, &owner, |live| {
-                crate::display::output_index(output)?;
                 live.select_with_mode(output, width, height, fps)
             })?;
             host.sessions.update_active_output(id, output);
@@ -1030,33 +1058,50 @@ fn handle<R: BufRead>(
                 host.sessions.share_desktop_block_reason()
             };
             let joined_shared = share_block_reason.is_none();
-            if let PrepareOutcome::Conflict(reason) = gate.prepare(&obj, || {
+            match gate.prepare(&obj, || {
                 if joined_shared {
                     false
                 } else {
                     host.sessions.display_busy(&owner)
                 }
             })? {
-                let conflict_kind = if reason == "another display session owns the desktop" {
-                    "display_lease_busy"
-                } else {
-                    "stream_active"
-                };
-                eprintln!(
-                    "Host admin /api/piulink/prepared returned 409 ({conflict_kind}, share_block={}): {reason}",
-                    share_block_reason.unwrap_or("none")
-                );
-                return Ok((
-                    409,
-                    json!({
-                        "status": false,
-                        "error": "stream_active",
-                        "conflictKind": conflict_kind,
-                        "shareBlockReason": share_block_reason,
-                        "detail": reason,
-                    }),
-                )
-                    .into());
+                PrepareOutcome::Ready => {}
+                PrepareOutcome::DisplayNotReady(detail) => {
+                    eprintln!(
+                        "Host admin /api/piulink/prepared returned 503 (display_not_ready): {detail}"
+                    );
+                    return Ok((
+                        503,
+                        json!({
+                            "status": false,
+                            "error": "display_not_ready",
+                            "detail": detail,
+                        }),
+                    )
+                        .into());
+                }
+                PrepareOutcome::Conflict(reason) => {
+                    let conflict_kind = if reason == "another display session owns the desktop" {
+                        "display_lease_busy"
+                    } else {
+                        "stream_active"
+                    };
+                    eprintln!(
+                        "Host admin /api/piulink/prepared returned 409 ({conflict_kind}, share_block={}): {reason}",
+                        share_block_reason.unwrap_or("none")
+                    );
+                    return Ok((
+                        409,
+                        json!({
+                            "status": false,
+                            "error": "stream_active",
+                            "conflictKind": conflict_kind,
+                            "shareBlockReason": share_block_reason,
+                            "detail": reason,
+                        }),
+                    )
+                        .into());
+                }
             }
             let response_output = if joined_shared {
                 host.sessions.active_output().unwrap_or_default()
@@ -1108,13 +1153,13 @@ fn handle<R: BufRead>(
 
 fn resolve_output_index_with_retry(id: &str) -> Result<u32> {
     let mut last_err = None;
-    for attempt in 0..4 {
+    for attempt in 0..6 {
         match crate::display::output_index(id) {
             Ok(idx) => return Ok(idx),
             Err(err) => {
                 last_err = Some(err);
-                if attempt < 3 {
-                    thread::sleep(Duration::from_millis(150));
+                if attempt < 5 {
+                    thread::sleep(Duration::from_millis(200));
                 }
             }
         }
@@ -1229,6 +1274,37 @@ mod managed_wire;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prepare_returns_display_not_ready_when_dxgi_output_lookup_fails() {
+        let gate = Gate::default();
+        let id = uuid::Uuid::new_v4().to_string();
+        let owner = hex::encode(Sha256::digest(b"client"));
+        let output = uuid::Uuid::new_v4().to_string();
+        let payload = json!({
+            "requestId": id,
+            "owner": owner,
+            "output": output,
+            "mode": "1920x1080x60",
+            "ready": true
+        });
+        let outcome = gate
+            .prepare_with_output_resolver(
+                &payload,
+                || false,
+                |_| Err(anyhow::anyhow!("DXGI output not enumerated yet")),
+            )
+            .expect("transient DXGI miss must not become 400 Err");
+        assert_eq!(
+            outcome,
+            PrepareOutcome::DisplayNotReady("DXGI output not enumerated yet".to_string())
+        );
+
+        let ready = gate
+            .prepare_with_output_resolver(&payload, || false, |_| Ok(1))
+            .expect("resolved DXGI output should succeed");
+        assert_eq!(ready, PrepareOutcome::Ready);
+    }
+
     #[test]
     fn launch_requires_exact_certificate_ready_display_and_single_use_id() {
         let gate = Gate::default();

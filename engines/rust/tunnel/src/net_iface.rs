@@ -63,6 +63,7 @@ pub(crate) fn physical(name: &str) -> bool {
         return false;
     }
     if name.contains("vpn")
+        || name.contains("sstap")
         || name.contains("bluetooth")
         || name.contains("蓝牙")
         || name.starts_with("local area connection*")
@@ -80,6 +81,11 @@ pub(crate) fn physical(name: &str) -> bool {
             "oray",
             "pgy",
             "sangfor",
+            "sstap",
+            "netch",
+            "nekoray",
+            "tun2socks",
+            "v2ray",
             "tun",
             "tap",
             "utun",
@@ -215,6 +221,10 @@ fn windows_description_is_vpn_or_local_virtual(desc: &str) -> bool {
         "fortinet",
         "tunnel",
         "sstap",
+        "netch",
+        "nekoray",
+        "tun2socks",
+        "v2ray",
     ]
     .iter()
     .any(|kw| desc.contains(kw))
@@ -1921,5 +1931,26 @@ enp4s0\t0002A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             parse_dns_a_response_outcome(&nodata_pkt, txid),
             DirectDnsOutcome::NoRecord
         );
+    }
+
+    #[test]
+    fn physical_and_windows_desc_filter_sstap_and_proxy_tun_adapters() {
+        for virt in [
+            "SSTAP 1",
+            "sstap0",
+            "Netch",
+            "nekoray-tun",
+            "tun2socks",
+            "v2rayN-TUN",
+        ] {
+            assert!(!physical(virt), "expected {virt} to be filtered as virtual");
+        }
+        for phys in ["Ethernet", "WLAN", "en0", "eth0", "以太网"] {
+            assert!(physical(phys), "expected {phys} to remain physical");
+        }
+        assert!(windows_description_is_vpn_or_local_virtual("TAP-Windows Adapter V9"));
+        assert!(windows_description_is_vpn_or_local_virtual("SSTAP Virtual Adapter"));
+        assert!(windows_description_is_vpn_or_local_virtual("Netch Tun Adapter"));
+        assert!(!windows_description_is_vpn_or_local_virtual("Realtek PCIe 2.5GbE Family Controller"));
     }
 }

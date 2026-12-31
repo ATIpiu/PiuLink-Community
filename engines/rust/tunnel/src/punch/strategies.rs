@@ -1026,18 +1026,17 @@ pub(super) fn launch_birthday_side_with_opts(
                     }
                 }
             }
-            // Persistent socket pool keepalive: re-ping every 220ms (2 pkts/sock) covering the entire scan window
-            let re_ping_targets: &[SocketAddr] = if target_addrs.len() > 32 {
-                &target_addrs[..32]
-            } else {
-                &target_addrs
-            };
-            let ka_pkts_per_dst: usize = if re_ping_targets.len() <= 4 { 2 } else { 1 };
-            for _ in 0..keepalive_rounds {
+            // Persistent socket pool keepalive: re-ping every 220ms covering the entire scan window.
+            // When remote is SymEasy (e.g. SymHard -> SymEasyInc), slide the 32-target window
+            // forward through `target_addrs` each round so keepalives track forward delta drift
+            // instead of hammering stale initial ports.
+            for round in 0..keepalive_rounds {
+                let re_ping_targets = select_keepalive_target_window(&target_addrs, remote_easy, round, 32);
+                let ka_pkts_per_dst: usize = if re_ping_targets.len() <= 4 { 2 } else { 1 };
                 let round_start = tokio::time::Instant::now();
                 let mut round_pkts = 0u64;
                 for (_, sock) in &hard_entries {
-                    for &dst in re_ping_targets {
+                    for &dst in &re_ping_targets {
                         for _ in 0..ka_pkts_per_dst {
                             let frame = PunchFrame {
                                 kind: FrameKind::Ping,
@@ -1720,6 +1719,32 @@ pub(super) fn build_hard_target_addrs(
     build_hard_target_addrs_with_offset(target, peer_srflx_list, remote_nat, 0)
 }
 
+/// Selects the keepalive target slice for `round`.
+/// For non-easy remotes, pins to the leading `window_size` targets.
+/// For `SymEasy*` remotes (`remote_easy == true`), slides a `window_size` window
+/// forward by `window_size / 2` per round across `target_addrs` so keepalives track
+/// forward NAT port increments during long `SymHard -> SymEasyInc` scans.
+pub(super) fn select_keepalive_target_window(
+    target_addrs: &[SocketAddr],
+    remote_easy: bool,
+    round: usize,
+    window_size: usize,
+) -> Vec<SocketAddr> {
+    if target_addrs.is_empty() || window_size == 0 {
+        return Vec::new();
+    }
+    if target_addrs.len() <= window_size || !remote_easy {
+        return target_addrs[..target_addrs.len().min(window_size)].to_vec();
+    }
+    let step = (window_size / 2).max(1);
+    let start = (round.saturating_mul(step)) % target_addrs.len();
+    let mut out = Vec::with_capacity(window_size);
+    for i in 0..window_size {
+        out.push(target_addrs[(start + i) % target_addrs.len()]);
+    }
+    out
+}
+
 pub(super) fn build_hard_target_addrs_with_offset(
     target: SocketAddr,
     peer_srflx_list: Vec<SocketAddr>,
@@ -1760,15 +1785,42 @@ pub(super) fn build_hard_target_addrs_with_offset(
             _ => anchor,
         };
         let count = 256i32;
-        let mut primary_addrs = Vec::with_capacity((count + consumed) as usize);
-        for k in 0..count {
+        let mut primary_addrs = Vec::with_capacity((count + consumed + 24) as usize);
+        let mut primary_seen = HashSet::new();
+        let mut push_primary = |p: i32| {
+            if (1024..=65535).contains(&p) {
+                let addr = SocketAddr::new(target.ip(), p as u16);
+                if primary_seen.insert(addr) {
+                    primary_addrs.push(addr);
+                }
+            }
+        };
+        // First 32 exact delta-predicted forward slots go out immediately in Wave 1.
+        for k in 0..32.min(count) {
             let p = match remote_nat.v4_kind {
                 NatKind::SymEasyDec => shifted - k * delta,
                 _ => shifted + k * delta,
             };
-            if (1024..=65535).contains(&p) {
-                primary_addrs.push(SocketAddr::new(target.ip(), p as u16));
+            push_primary(p);
+        }
+        // When delta > 1, interleave a compact forward dense neighborhood (+1..=24 or -1..-24)
+        // right after the first 32 exact-delta slots so a +1 parity shift caused by background
+        // NAT traffic on the SymEasy peer still collides instead of missing every delta step.
+        if delta > 1 {
+            for off in 1..=24i32 {
+                let p = match remote_nat.v4_kind {
+                    NatKind::SymEasyDec => shifted - off,
+                    _ => shifted + off,
+                };
+                push_primary(p);
             }
+        }
+        for k in 32..count {
+            let p = match remote_nat.v4_kind {
+                NatKind::SymEasyDec => shifted - k * delta,
+                _ => shifted + k * delta,
+            };
+            push_primary(p);
         }
         // Backfill [anchor .. shifted) for ADM-style SymEasy peers that reuse their Stage 0
         // s1 port mapping during Stage 2.
@@ -1778,12 +1830,7 @@ pub(super) fn build_hard_target_addrs_with_offset(
                     NatKind::SymEasyDec => anchor - k * delta,
                     _ => anchor + k * delta,
                 };
-                if (1024..=65535).contains(&p) {
-                    let addr = SocketAddr::new(target.ip(), p as u16);
-                    if !primary_addrs.contains(&addr) {
-                        primary_addrs.push(addr);
-                    }
-                }
+                push_primary(p);
             }
         }
 
@@ -2450,5 +2497,41 @@ mod tests {
             build_cone_predict_targets(primary, -1, &[unknown_sec, known_sec, known_sec2], 128);
         assert!(targets_prio.contains(&SocketAddr::new(ip, 38002)));
         assert!(targets_prio.contains(&SocketAddr::new(ip, 52003)));
+    }
+
+    #[test]
+    fn sym_hard_to_sym_easy_inc_predicts_delta_plus_parity_drift_and_slides_keepalive() {
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42));
+        let anchor = SocketAddr::new(ip, 30000);
+        let mut nat = sample_nat(NatKind::SymEasyInc, 4);
+        nat.v4_anchor = Some(anchor);
+
+        let targets = build_hard_target_addrs_with_offset(anchor, vec![anchor], &nat, 0);
+        // Wave 1 (first 32) are exact delta=4 forward predictions: 30000, 30004, ..., 30124.
+        assert_eq!(targets[0].port(), 30000);
+        assert_eq!(targets[1].port(), 30004);
+        assert_eq!(targets[31].port(), 30000 + 31 * 4);
+        // Dense forward parity-drift fill (+1..=+24) is present right after Wave 1.
+        assert!(
+            targets[32..60].iter().any(|a| a.port() == 30001),
+            "expected off-parity +1 port 30001 right after Wave 1"
+        );
+        assert!(
+            targets[32..60].iter().any(|a| a.port() == 30002),
+            "expected off-parity +2 port 30002 right after Wave 1"
+        );
+
+        // Sliding keepalive window advances across forward-predicted targets on remote_easy.
+        let r0 = select_keepalive_target_window(&targets, true, 0, 32);
+        let r1 = select_keepalive_target_window(&targets, true, 1, 32);
+        let r2 = select_keepalive_target_window(&targets, true, 2, 32);
+        assert_eq!(r0.len(), 32);
+        assert_eq!(r0[0], targets[0]);
+        assert_eq!(r1[0], targets[16]);
+        assert_eq!(r2[0], targets[32]);
+
+        // Non-easy remotes remain pinned to the leading window.
+        let static_r2 = select_keepalive_target_window(&targets, false, 2, 32);
+        assert_eq!(static_r2[0], targets[0]);
     }
 }

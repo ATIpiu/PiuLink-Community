@@ -451,8 +451,27 @@ pub(super) async fn run_punch_loop(
             } else {
                 format!("confirm_sent={confirm_sent}, confirm_timeouts={confirm_timeouts}")
             };
+            let remote_egress_len = remote_hello
+                .as_ref()
+                .map(|h| h.nat.v4_egress.len())
+                .unwrap_or(0);
+            let multiwan_hint = if rx_packets == 0
+                && is_multiwan_zero_rx_blocked(
+                    probe.profile.v4_kind,
+                    probe.profile.v4_egress.len(),
+                    remote_hello
+                        .as_ref()
+                        .map(|h| h.nat.v4_kind)
+                        .unwrap_or(NatKind::Unknown),
+                    remote_egress_len,
+                    rx_packets,
+                ) {
+                "; hint=multiwan_udp_blocked (上游多出口/CGNAT 拦截 UDP 直连，建议切换 TCP 中继或检查虚拟网卡)"
+            } else {
+                ""
+            };
             return Err(format!(
-                "direct punch v3 timed out (local={:?}, remote={:?}, stage={}, remote_delta={:?}, remote_cands={}, rx_packets={}, rx_ping={}, rx_pong={}, rx_confirm={}, rx_ack={}, {}, spray_sockets={}, remote_egress={})",
+                "direct punch v3 timed out (local={:?}, remote={:?}, stage={}, remote_delta={:?}, remote_cands={}, rx_packets={}, rx_ping={}, rx_pong={}, rx_confirm={}, rx_ack={}, {}, spray_sockets={}, remote_egress={}){}",
                 probe.profile.v4_kind,
                 remote_hello.as_ref().map(|h| h.nat.v4_kind),
                 stage,
@@ -465,7 +484,8 @@ pub(super) async fn run_punch_loop(
                 rx_ack,
                 confirm_diag,
                 last_spray_sockets,
-                remote_hello.as_ref().map(|h| h.nat.v4_egress.len()).unwrap_or(0)
+                remote_egress_len,
+                multiwan_hint
             ));
         }
 
@@ -828,6 +848,7 @@ tokio::task::yield_now().await;
                         && !opts.disable_sym_birthday
                         && !stun_blackhole_tripped
                         && !stage2_done
+                        && !should_skip_public_spray_no_hairpin(same_public_ip, rx_packets)
                     {
                         stage = 2;
                         stage2_done = true;
@@ -873,19 +894,33 @@ tokio::task::yield_now().await;
                         let remaining_ms = deadline
                             .saturating_duration_since(now_after_s2)
                             .as_millis() as u64;
+                        let s2_cap = multiwan_zero_rx_stage2_cap_ms(
+                            probe.profile.v4_kind,
+                            probe.profile.v4_egress.len(),
+                            r_hello.nat.v4_kind,
+                            r_hello.nat.v4_egress.len(),
+                            rx_packets,
+                            factory.is_simulated(),
+                        );
                         stage_timer = match compute_stage2_window_ms(
                             probe.profile.v4_kind,
                             r_hello.nat.v4_kind,
                             r_hello.stage3_swap,
                             remaining_ms,
                         ) {
-                            Some(s2_window) => now_after_s2 + Duration::from_millis(s2_window),
-                            None => now_after_s2 + opts.total_timeout,
+                            Some(s2_window) => {
+                                let eff = s2_cap.map(|c| s2_window.min(c)).unwrap_or(s2_window);
+                                now_after_s2 + Duration::from_millis(eff)
+                            }
+                            None => match s2_cap {
+                                Some(cap) => now_after_s2 + Duration::from_millis(cap.min(remaining_ms)),
+                                None => now_after_s2 + opts.total_timeout,
+                            },
                         };
                     } else if !opts.disable_sym_birthday
                         && !stun_blackhole_tripped
                         && !stage2_done
-                        && !(same_public_ip && rx_packets == 0)
+                        && !should_skip_public_spray_no_hairpin(same_public_ip, rx_packets)
                         && !all_v4_srflx(&remote_cands).is_empty()
                     {
                         // Both sides looked Cone/Open, yet Stage 0 failed for 4.5s (e.g., hidden
@@ -936,14 +971,28 @@ tokio::task::yield_now().await;
                         let remaining_ms = deadline
                             .saturating_duration_since(now_after_s2)
                             .as_millis() as u64;
+                        let s2_cap = multiwan_zero_rx_stage2_cap_ms(
+                            probe.profile.v4_kind,
+                            probe.profile.v4_egress.len(),
+                            r_hello.nat.v4_kind,
+                            r_hello.nat.v4_egress.len(),
+                            rx_packets,
+                            factory.is_simulated(),
+                        );
                         stage_timer = match compute_stage2_window_ms(
                             probe.profile.v4_kind,
                             r_hello.nat.v4_kind,
                             r_hello.stage3_swap,
                             remaining_ms,
                         ) {
-                            Some(s2_window) => now_after_s2 + Duration::from_millis(s2_window),
-                            None => now_after_s2 + opts.total_timeout,
+                            Some(s2_window) => {
+                                let eff = s2_cap.map(|c| s2_window.min(c)).unwrap_or(s2_window);
+                                now_after_s2 + Duration::from_millis(eff)
+                            }
+                            None => match s2_cap {
+                                Some(cap) => now_after_s2 + Duration::from_millis(cap.min(remaining_ms)),
+                                None => now_after_s2 + opts.total_timeout,
+                            },
                         };
                     }
                 } else if stage == 1
@@ -951,6 +1000,7 @@ tokio::task::yield_now().await;
                     && !opts.disable_sym_birthday
                     && !stun_blackhole_tripped
                     && !stage2_done
+                    && !should_skip_public_spray_no_hairpin(same_public_ip, rx_packets)
                 {
                     stage = 2;
                     stage2_done = true;
@@ -1075,10 +1125,37 @@ tokio::task::yield_now().await;
                     }
                 } else if stage == 2
                     && now >= stage_timer
+                    && !factory.is_simulated()
+                    && is_multiwan_zero_rx_blocked(
+                        probe.profile.v4_kind,
+                        probe.profile.v4_egress.len(),
+                        r_hello.nat.v4_kind,
+                        r_hello.nat.v4_egress.len(),
+                        rx_packets,
+                    )
+                {
+                    // Fast circuit breaker: MultiWan (egress >= 2) with zero inbound UDP
+                    // packets across Stage 0 + Stage 2 indicates upstream UDP blocking;
+                    // abort spray immediately instead of burning 20k+ packets in Stage 3.
+                    telemetry.same_public_ip = same_public_ip;
+                    telemetry.rx_packets = rx_packets;
+                    abort_all(&mut stage0_tasks).await;
+                    abort_all(&mut spray_tasks).await;
+                    abort_all(&mut sig_tasks).await;
+                    return Err(format!(
+                        "direct punch v3 aborted by multiwan_zero_rx_breaker (local={:?}, local_egress={}, remote={:?}, remote_egress={}, stage={}, rx_packets=0; hint=multiwan_udp_blocked 上游多出口/CGNAT 拦截 UDP 直连，建议切换 TCP 中继或检查虚拟网卡)",
+                        probe.profile.v4_kind,
+                        probe.profile.v4_egress.len(),
+                        r_hello.nat.v4_kind,
+                        r_hello.nat.v4_egress.len(),
+                        stage,
+                    ));
+                } else if stage == 2
+                    && now >= stage_timer
                     && !opts.disable_sym_birthday
                     && !stun_blackhole_tripped
                     && !stage3_done
-                    && !(same_public_ip && rx_packets == 0)
+                    && !should_skip_public_spray_no_hairpin(same_public_ip, rx_packets)
                 {
                     stage = 3;
                     stage3_done = true;
@@ -2265,6 +2342,51 @@ pub(super) fn compute_birthday_start_delays(
     }
 }
 
+/// Returns `true` when both peers share the exact same public IPv4 and zero UDP
+/// packets have arrived across Stage 0/1, indicating the shared gateway lacks NAT
+/// hairpinning so public-IP `BirthdaySpray` would only waste time and NAT slots.
+pub(super) fn should_skip_public_spray_no_hairpin(same_public_ip: bool, rx_packets: u64) -> bool {
+    same_public_ip && rx_packets == 0
+}
+
+/// Returns `true` when either side is `MultiWan` with at least 2 distinct public
+/// egress IPs and zero UDP packets have been received (`rx_packets == 0`).
+pub(super) fn is_multiwan_zero_rx_blocked(
+    local_kind: NatKind,
+    local_egress: usize,
+    remote_kind: NatKind,
+    remote_egress: usize,
+    rx_packets: u64,
+) -> bool {
+    if rx_packets > 0 {
+        return false;
+    }
+    (local_kind == NatKind::MultiWan && local_egress >= 2)
+        || (remote_kind == NatKind::MultiWan && remote_egress >= 2)
+}
+
+/// Caps Stage 2 `BirthdaySpray` duration to 3500ms on real networks when
+/// `MultiWan (egress >= 2)` has received zero UDP packets, enabling fast
+/// circuit-breaking to relay/TCP fallback instead of 20k+ blind UDP spray.
+pub(super) fn multiwan_zero_rx_stage2_cap_ms(
+    local_kind: NatKind,
+    local_egress: usize,
+    remote_kind: NatKind,
+    remote_egress: usize,
+    rx_packets: u64,
+    is_sim: bool,
+) -> Option<u64> {
+    if is_sim {
+        return None;
+    }
+    if is_multiwan_zero_rx_blocked(local_kind, local_egress, remote_kind, remote_egress, rx_packets)
+    {
+        Some(3500)
+    } else {
+        None
+    }
+}
+
 /// Computes the Stage 2 `BirthdaySpray` duration before escalating to Stage 3
 /// role-swap. Returns `Some(window_ms)` when Stage 3 role-swap is eligible and
 /// at least 5500ms remain before the punch deadline, splitting the remaining
@@ -2317,6 +2439,41 @@ async fn abort_all(tasks: &mut Vec<JoinHandle<()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_hairpin_guard_skips_public_spray_only_when_same_ip_and_zero_rx() {
+        assert!(should_skip_public_spray_no_hairpin(true, 0));
+        assert!(!should_skip_public_spray_no_hairpin(true, 1));
+        assert!(!should_skip_public_spray_no_hairpin(false, 0));
+        assert!(!should_skip_public_spray_no_hairpin(false, 5));
+    }
+
+    #[test]
+    fn multiwan_zero_rx_breaker_caps_stage2_and_skips_when_rx_positive_or_sim() {
+        assert_eq!(
+            multiwan_zero_rx_stage2_cap_ms(NatKind::Cone, 1, NatKind::MultiWan, 2, 0, false),
+            Some(3500)
+        );
+        assert_eq!(
+            multiwan_zero_rx_stage2_cap_ms(NatKind::MultiWan, 3, NatKind::SymHard, 1, 0, false),
+            Some(3500)
+        );
+        // Once any UDP packet arrives, do not cap or trip breaker.
+        assert_eq!(
+            multiwan_zero_rx_stage2_cap_ms(NatKind::Cone, 1, NatKind::MultiWan, 2, 1, false),
+            None
+        );
+        // Single-egress MultiWan or non-MultiWan is unaffected.
+        assert_eq!(
+            multiwan_zero_rx_stage2_cap_ms(NatKind::Cone, 1, NatKind::MultiWan, 1, 0, false),
+            None
+        );
+        // Simulated test harness is unaffected.
+        assert_eq!(
+            multiwan_zero_rx_stage2_cap_ms(NatKind::Cone, 1, NatKind::MultiWan, 2, 0, true),
+            None
+        );
+    }
 
     #[test]
     fn stage1_wait_ms_widens_predict_delta_and_preserves_stage2_budget() {

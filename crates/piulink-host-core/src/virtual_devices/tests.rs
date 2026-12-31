@@ -433,19 +433,93 @@ fn vdd_instance_id_allowlist_accepts_display_and_mttvdd_roots() {
 #[test]
 fn vdd_release_download_urls_pin_official_release_and_reject_mirrors() {
     let x64_urls = vdd::vdd_release_download_urls(false);
-    assert_eq!(x64_urls.len(), 2);
-    assert!(x64_urls[0].contains("releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip"));
-    assert!(x64_urls[1].starts_with("https://piulink.atipiu.org/releases/drivers/vdd/25.7.23/"));
+    assert_eq!(x64_urls.len(), 3);
+    assert_eq!(
+        x64_urls[0],
+        "https://piulink.atipiu.org:8443/releases/drivers/vdd/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip"
+    );
+    assert!(x64_urls[1].contains("releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip"));
+    assert!(x64_urls[2].starts_with("https://piulink.atipiu.org/releases/drivers/vdd/25.7.23/"));
     assert!(x64_urls.iter().all(|u| vdd::is_allowed_vdd_download_url(u)));
     assert!(!x64_urls.iter().any(|u| u.contains("gh-proxy.com") || u.contains("ghfast.top")));
     assert!(!vdd::is_allowed_vdd_download_url("https://gh-proxy.com/https://github.com/a/b.zip"));
     assert!(!vdd::is_allowed_vdd_download_url("http://github.com/VirtualDrivers/a.zip"));
 
     let arm64_urls = vdd::vdd_release_download_urls(true);
-    assert_eq!(arm64_urls.len(), 2);
-    assert!(arm64_urls[0].contains("releases/download/25.7.23/VirtualDisplayDriver-ARM64.Driver.Only.zip"));
-    assert!(arm64_urls[1].starts_with("https://piulink.atipiu.org/releases/drivers/vdd/25.7.23/"));
+    assert_eq!(arm64_urls.len(), 3);
+    assert_eq!(
+        arm64_urls[0],
+        "https://piulink.atipiu.org:8443/releases/drivers/vdd/25.7.23/VirtualDisplayDriver-ARM64.Driver.Only.zip"
+    );
+    assert!(arm64_urls[1].contains("releases/download/25.7.23/VirtualDisplayDriver-ARM64.Driver.Only.zip"));
+    assert!(arm64_urls[2].starts_with("https://piulink.atipiu.org/releases/drivers/vdd/25.7.23/"));
     assert!(arm64_urls.iter().all(|u| vdd::is_allowed_vdd_download_url(u)));
+
+    assert!(vdd::is_rejected_archive_content_type("text/html; charset=utf-8"));
+    assert!(vdd::is_rejected_archive_content_type("application/json"));
+    assert!(!vdd::is_rejected_archive_content_type("application/zip"));
+    assert!(!vdd::is_rejected_archive_content_type("application/octet-stream"));
+}
+
+#[test]
+fn download_vdd_archive_rejects_html_spa_content_type_and_non_zip_magic() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let dir = temp_dir("vdd-dl-spa-reject");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            if first_line.contains("/spa") {
+                let body = "<!doctype html><html><body>SPA</body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            } else {
+                let body = "not-a-zip-binary";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+            let _ = sock.flush();
+        }
+    });
+
+    let dest = dir.join("vdd.zip");
+    let allow_local = |u: &str| u.starts_with(&format!("http://{addr}/"));
+
+    let spa_err = vdd::download_vdd_archive_to_file_checked(
+        &format!("http://{addr}/spa"),
+        &dest,
+        allow_local,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(spa_err.contains("Content-Type"), "got: {spa_err}");
+
+    let magic_err = vdd::download_vdd_archive_to_file_checked(
+        &format!("http://{addr}/badmagic"),
+        &dest,
+        allow_local,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(magic_err.contains("ZIP"), "got: {magic_err}");
+    assert!(!dest.exists(), "invalid download must be removed");
+
+    srv.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

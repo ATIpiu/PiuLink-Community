@@ -770,6 +770,10 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
 }
 
 const VDD_PINNED_VERSION: &str = "25.7.23";
+const VDD_25_7_23_X86_ZIP_SHA256: &str =
+    "E24210692B442B39AF763536330CE78B423F19342B7A7792C26DE3944E418B3A";
+const VDD_25_7_23_ARM64_ZIP_SHA256: &str =
+    "DCD487161469C726BAB60F174A7E7F70EE02AFD437CAD0D5C0E6755953DE5A25";
 const VDD_25_7_23_X64_DLL_SHA256: &str =
     "C9CA837F57A98FBD43BC416A7F535A95843626E7759EAF85CF0CD7CE334DBB05";
 const VDD_25_7_23_X64_INF_SHA256: &str =
@@ -1032,12 +1036,33 @@ pub(super) fn vdd_release_download_urls(want_arm64: bool) -> Vec<String> {
     };
     vec![
         format!(
+            "https://piulink.atipiu.org:8443/releases/drivers/vdd/{VDD_PINNED_VERSION}/{arch_asset}"
+        ),
+        format!(
             "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/{VDD_PINNED_VERSION}/{arch_asset}"
         ),
         format!(
             "https://piulink.atipiu.org/releases/drivers/vdd/{VDD_PINNED_VERSION}/{arch_asset}"
         ),
     ]
+}
+
+pub(super) fn is_rejected_archive_content_type(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "text/plain"
+            | "application/json"
+            | "text/xml"
+            | "application/xml"
+    )
 }
 
 const MAX_VDD_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
@@ -1157,6 +1182,15 @@ pub(super) fn download_vdd_archive_to_file_verified(
         }
         bail!("HTTP {status}: {snippet}");
     }
+    if let Some(ct) = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+    {
+        if is_rejected_archive_content_type(ct) {
+            bail!("下载响应 Content-Type 为 {ct}，疑似命中网页兜底响应而非驱动压缩包");
+        }
+    }
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1172,12 +1206,7 @@ pub(super) fn download_vdd_archive_to_file_verified(
         let _ = fs::remove_file(dest_path);
         bail!("驱动压缩包超过大小限制 ({} MiB)", MAX_VDD_ARCHIVE_BYTES / (1024 * 1024));
     }
-    if let Some(expected) = expected_sha256 {
-        if let Err(err) = verify_vdd_archive_sha256(dest_path, expected) {
-            let _ = fs::remove_file(dest_path);
-            return Err(err);
-        }
-    } else if dest_path
+    if dest_path
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
@@ -1190,6 +1219,12 @@ pub(super) fn download_vdd_archive_to_file_verified(
         if !is_zip {
             let _ = fs::remove_file(dest_path);
             bail!("下载响应不是有效的 ZIP 驱动压缩包（可能命中了网页兜底响应）");
+        }
+    }
+    if let Some(expected) = expected_sha256 {
+        if let Err(err) = verify_vdd_archive_sha256(dest_path, expected) {
+            let _ = fs::remove_file(dest_path);
+            return Err(err);
         }
     }
     Ok(written)
@@ -1281,6 +1316,11 @@ fn download_latest_vdd_release() -> Result<(PathBuf, Option<PathBuf>)> {
     let zip_lit = zip_path.to_string_lossy().replace('\'', "''");
     let ext_lit = ext_dir.to_string_lossy().replace('\'', "''");
 
+    let expected_zip_sha256 = if want_arm64 {
+        VDD_25_7_23_ARM64_ZIP_SHA256
+    } else {
+        VDD_25_7_23_X86_ZIP_SHA256
+    };
     let mut errors = Vec::new();
     for url in vdd_release_download_urls(want_arm64) {
         if !is_allowed_vdd_download_url(&url) {
@@ -1289,7 +1329,12 @@ fn download_latest_vdd_release() -> Result<(PathBuf, Option<PathBuf>)> {
         }
         let _ = fs::remove_file(&zip_path);
         let _ = fs::remove_dir_all(&ext_dir);
-        if let Err(err) = download_vdd_archive_to_file(&url, &zip_path) {
+        if let Err(err) = download_vdd_archive_to_file_verified(
+            &url,
+            &zip_path,
+            is_allowed_vdd_download_url,
+            Some(expected_zip_sha256),
+        ) {
             let _ = fs::remove_file(&zip_path);
             errors.push(format!("{url}: {err}"));
             continue;
@@ -1435,41 +1480,84 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
                 .spawn()
                 .and_then(|mut child| {
                     use std::io::Read;
+                    use std::sync::{
+                        atomic::{AtomicU64, Ordering},
+                        Arc,
+                    };
+                    let started = std::time::Instant::now();
+                    let last_activity_ms = Arc::new(AtomicU64::new(0));
                     // Drain stdout/stderr concurrently so winget progress output cannot
                     // fill the OS pipe buffer and deadlock try_wait until timeout.
                     let stdout_handle = child.stdout.take().map(|mut pipe| {
+                        let activity = Arc::clone(&last_activity_ms);
                         std::thread::spawn(move || {
                             let mut buf = Vec::new();
-                            let _ = pipe.read_to_end(&mut buf);
+                            let mut chunk = [0u8; 1024];
+                            loop {
+                                match pipe.read(&mut chunk) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        activity.store(
+                                            started.elapsed().as_millis() as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                        buf.extend_from_slice(&chunk[..n]);
+                                    }
+                                }
+                            }
                             buf
                         })
                     });
                     let stderr_handle = child.stderr.take().map(|mut pipe| {
+                        let activity = Arc::clone(&last_activity_ms);
                         std::thread::spawn(move || {
                             let mut buf = Vec::new();
-                            let _ = pipe.read_to_end(&mut buf);
+                            let mut chunk = [0u8; 1024];
+                            loop {
+                                match pipe.read(&mut chunk) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        activity.store(
+                                            started.elapsed().as_millis() as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                        buf.extend_from_slice(&chunk[..n]);
+                                    }
+                                }
+                            }
                             buf
                         })
                     });
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+                    let deadline = started + std::time::Duration::from_secs(90);
+                    let stall_limit_ms = 30_000u64;
                     let status = loop {
                         match child.try_wait()? {
                             Some(status) => break status,
-                            None if std::time::Instant::now() >= deadline => {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                if let Some(h) = stdout_handle {
-                                    let _ = h.join();
+                            None => {
+                                let now = std::time::Instant::now();
+                                let elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
+                                let idle_ms = elapsed_ms.saturating_sub(last_activity_ms.load(Ordering::Relaxed));
+                                if now >= deadline || idle_ms >= stall_limit_ms {
+                                    let reason = if now >= deadline {
+                                        "winget install timed out after 90s"
+                                    } else {
+                                        "winget install stalled without output for 30s"
+                                    };
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    if let Some(h) = stdout_handle {
+                                        let _ = h.join();
+                                    }
+                                    if let Some(h) = stderr_handle {
+                                        let _ = h.join();
+                                    }
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        reason,
+                                    ));
                                 }
-                                if let Some(h) = stderr_handle {
-                                    let _ = h.join();
-                                }
-                                return Err(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    "winget install timed out after 90s",
-                                ));
+                                std::thread::sleep(std::time::Duration::from_millis(100));
                             }
-                            None => std::thread::sleep(std::time::Duration::from_millis(100)),
                         }
                     };
                     let stdout = stdout_handle

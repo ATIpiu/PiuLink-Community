@@ -53,7 +53,7 @@ pub fn generate_ephemeral_cert() -> Result<EphemeralCert, String> {
     dn.push(DnType::CommonName, "PiuLink ephemeral tunnel");
     params.distinguished_name = dn;
     let now = OffsetDateTime::now_utc();
-    params.not_before = now - time::Duration::minutes(1);
+    params.not_before = now - time::Duration::hours(24);
     params.not_after = now + time::Duration::minutes(10);
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -472,12 +472,14 @@ impl std::fmt::Display for ClockSkewError {
 
 impl std::error::Error for ClockSkewError {}
 
+const DEFAULT_PINNED_CERT_CLOCK_SKEW_SECS: i64 = 86_400;
+
 fn cert_clock_skew_secs() -> i64 {
     std::env::var("PIULINK_CERT_CLOCK_SKEW_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<i64>().ok())
-        .map(|v| v.clamp(60, 86_400))
-        .unwrap_or(120)
+        .map(|v| v.clamp(60, 7 * 86_400))
+        .unwrap_or(DEFAULT_PINNED_CERT_CLOCK_SKEW_SECS)
 }
 
 #[derive(Debug)]
@@ -714,6 +716,36 @@ mod tests {
         fn noop(_: *const ()) {}
         static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
         unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    #[test]
+    fn fingerprint_verifier_tolerates_timezone_clock_skew_for_pinned_cert() {
+        let ephemeral = generate_ephemeral_cert().expect("generate ephemeral cert");
+        let verifier = Fingerprint {
+            pin: ephemeral.fingerprint.clone(),
+            algorithms: default_provider().signature_verification_algorithms,
+        };
+        let server_name = ServerName::try_from("piulink.local").unwrap();
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // Simulate dual-boot 8h behind and 8h ahead clocks: both must pass for pinned cert.
+        let behind_8h = UnixTime::since_unix_epoch(Duration::from_secs(now_secs.saturating_sub(8 * 3600)));
+        assert!(verifier
+            .verify_server_cert(&ephemeral.cert, &[], &server_name, &[], behind_8h)
+            .is_ok());
+        let ahead_8h = UnixTime::since_unix_epoch(Duration::from_secs(now_secs + 8 * 3600));
+        assert!(verifier
+            .verify_server_cert(&ephemeral.cert, &[], &server_name, &[], ahead_8h)
+            .is_ok());
+
+        // Extreme clock skew (> 48h ahead) is still rejected with ClockSkewError.
+        let ahead_48h = UnixTime::since_unix_epoch(Duration::from_secs(now_secs + 48 * 3600));
+        assert!(verifier
+            .verify_server_cert(&ephemeral.cert, &[], &server_name, &[], ahead_48h)
+            .is_err());
     }
 
     #[tokio::test]

@@ -113,6 +113,8 @@ pub struct DisplayRepairReport {
     pub virtual_display_cleared: bool,
     #[serde(default = "default_true")]
     pub succeeded: bool,
+    #[serde(default)]
+    pub deferred: bool,
     pub message: String,
 }
 
@@ -465,6 +467,7 @@ impl DisplayRecoveryJournal {
                 restored_windows: 0,
                 virtual_display_cleared: false,
                 succeeded: true,
+                deferred: false,
                 message: "No pending display recovery journal; desktop topology is clean."
                     .to_string(),
             });
@@ -563,10 +566,21 @@ impl DisplayRecoveryJournal {
                 }
             }
         }
+        let deferred = !outcome.succeeded && awaiting_physical_restore && archived_path.is_none();
+        if deferred {
+            self.append_diag_line(&format!(
+                "REPAIR_DEFERRED session={} reason=physical_monitor_absent virtual_cleared={} restored_windows={} attempts={} journal_kept=true",
+                entry.session_id,
+                virtual_display_cleared,
+                restored_windows,
+                entry.fault_attempts,
+            ));
+        }
         self.append_diag_line(&format!(
-            "REPAIR_DONE session={} succeeded={} physical_restored={} virtual_cleared={} restored_windows={} attempts={} journal_kept={} archived={}",
+            "REPAIR_DONE session={} succeeded={} deferred={} physical_restored={} virtual_cleared={} restored_windows={} attempts={} journal_kept={} archived={}",
             entry.session_id,
             outcome.succeeded,
+            deferred,
             outcome.physical_restored,
             virtual_display_cleared,
             restored_windows,
@@ -583,6 +597,8 @@ impl DisplayRecoveryJournal {
             }
         } else if archived_path.is_some() {
             "Desktop recovery failed after maximum retries; journal archived for diagnostics."
+        } else if deferred {
+            "Desktop recovery deferred (physical monitor powered off or absent); recovery journal retained."
         } else if outcome.physical_restored || virtual_display_cleared {
             "Desktop recovery partially succeeded; recovery journal retained for retry."
         } else {
@@ -594,6 +610,7 @@ impl DisplayRecoveryJournal {
             restored_windows,
             virtual_display_cleared,
             succeeded: outcome.succeeded,
+            deferred,
             message: msg.to_string(),
         })
     }
@@ -1268,6 +1285,51 @@ mod tests {
         assert!(journal.load_pending().unwrap().super_screen_active);
         assert!(journal.set_super_screen_active(false).unwrap());
         assert!(!journal.load_pending().unwrap().super_screen_active);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_desktop_marks_deferred_and_logs_repair_deferred_when_physical_monitor_absent() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-deferred-recovery-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("display-recovery.json");
+        let journal = DisplayRecoveryJournal::new(path);
+
+        journal
+            .begin_session_with_details(
+                vec![r"\\.\DISPLAY1".to_string()],
+                true,
+                vec![],
+                Some(false),
+                vec![],
+                false,
+            )
+            .unwrap();
+
+        let report = journal
+            .repair_desktop_with(|_| crate::display_topology::JournalRestoreOutcome {
+                restored_windows: 0,
+                physical_restored: false,
+                virtual_display_cleared: false,
+                succeeded: false,
+            })
+            .unwrap();
+
+        assert!(report.had_pending_journal);
+        assert!(!report.succeeded);
+        assert!(report.deferred);
+        assert!(report.message.contains("deferred"));
+        assert!(
+            journal.load_pending().is_some(),
+            "journal must be retained while physical monitor is absent"
+        );
+        let log = fs::read_to_string(dir.join("display-recovery.log")).unwrap();
+        assert!(log.contains("REPAIR_DEFERRED"));
+        assert!(log.contains("reason=physical_monitor_absent"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -230,6 +230,13 @@ func sendJSON(w http.ResponseWriter, v any) {
 		log.Printf("sendJSON encode failed: %v", err)
 	}
 }
+func sendStatusJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("sendStatusJSON encode failed: %v", err)
+	}
+}
 func (d *directory) online(room string) bool {
 	d.Lock()
 	defer d.Unlock()
@@ -465,8 +472,38 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		if !decodeSmall(w, r, &o) {
 			return
 		}
-		if !sidPattern.MatchString(o.ID) || o.Time < now.Unix()-45 || o.Time > now.Unix()+45 || len(o.Wrapped) > 768 || len(o.Signature) > 768 || !validCert(o.Cert) {
-			w.WriteHeader(400)
+		if !sidPattern.MatchString(o.ID) {
+			sendStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_session_id"})
+			return
+		}
+		if o.Time < now.Unix()-45 {
+			sendStatusJSON(w, http.StatusBadRequest, map[string]any{
+				"error":      "clock_skew",
+				"direction":  "behind",
+				"serverTime": now.Unix(),
+				"skewSecs":   o.Time - now.Unix(),
+			})
+			return
+		}
+		if o.Time > now.Unix()+45 {
+			sendStatusJSON(w, http.StatusBadRequest, map[string]any{
+				"error":      "clock_skew",
+				"direction":  "ahead",
+				"serverTime": now.Unix(),
+				"skewSecs":   o.Time - now.Unix(),
+			})
+			return
+		}
+		if len(o.Wrapped) > 768 {
+			sendStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "wrapped_too_large"})
+			return
+		}
+		if len(o.Signature) > 768 {
+			sendStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "signature_too_large"})
+			return
+		}
+		if !validCert(o.Cert) {
+			sendStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_cert"})
 			return
 		}
 		var flushed []punchAuditRecord

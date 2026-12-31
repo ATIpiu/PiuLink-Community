@@ -807,10 +807,11 @@ fn run() -> Result<()> {
     if real_host_mode {
         let state_probe = state.clone();
         let host_fp_probe = host_fp_for_bg.clone();
+        let stop_probe = stop.clone();
         bg_threads.push(std::thread::spawn(move || {
             let vdev = vdev_mgr_for_probe.probe();
             let ssh = ssh_for_probe.probe_status();
-            let (ts_ready, ts_ip) = HostRuntimeState::probe_tailscale_status();
+            let (mut last_ts_ready, mut last_ts_ip) = HostRuntimeState::probe_tailscale_status();
             let active_streams = piulink_host_core::stream_admin::get_stream_state_on_port(
                 admin_port_for_bg,
                 host_fp_probe.as_deref(),
@@ -820,9 +821,39 @@ fn run() -> Result<()> {
             if let Ok(mut rt) = state_probe.lock() {
                 rt.cached_vdev = vdev;
                 rt.cached_ssh = ssh;
-                rt.cached_tailscale_ready = ts_ready;
-                rt.cached_tailscale_ip = ts_ip;
+                rt.cached_tailscale_ready = last_ts_ready;
+                rt.cached_tailscale_ip = last_ts_ip.clone();
                 rt.active_stream_count = active_streams;
+            }
+
+            // Continue re-probing Tailscale with boot-time backoff (5s/15s/30s/60s)
+            // and 60s steady-state refresh so co-boot race with tailscaled or later
+            // network/VPN changes automatically update cached status.
+            let mut attempt = 0usize;
+            while !stop_probe.load(std::sync::atomic::Ordering::Relaxed) {
+                let wait = next_tailscale_probe_delay(attempt, last_ts_ready);
+                let mut waited = std::time::Duration::ZERO;
+                while waited < wait {
+                    if stop_probe.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let slice = (wait - waited).min(std::time::Duration::from_millis(500));
+                    std::thread::sleep(slice);
+                    waited += slice;
+                }
+                if stop_probe.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let (ts_ready, ts_ip) = HostRuntimeState::probe_tailscale_status();
+                if ts_ready != last_ts_ready || ts_ip != last_ts_ip {
+                    last_ts_ready = ts_ready;
+                    last_ts_ip = ts_ip.clone();
+                    if let Ok(mut rt) = state_probe.lock() {
+                        rt.cached_tailscale_ready = ts_ready;
+                        rt.cached_tailscale_ip = ts_ip;
+                    }
+                }
+                attempt = attempt.saturating_add(1);
             }
         }));
     }
@@ -948,6 +979,15 @@ fn run() -> Result<()> {
                                     Ok(report) if report.succeeded => {
                                         companion_ctx_watch.clear_stale_display_mode_flags();
                                         watcher.record_repair_success();
+                                    }
+                                    Ok(report) if report.deferred => {
+                                        let delay = watcher
+                                            .record_repair_failure(std::time::Instant::now());
+                                        recovery_watch.append_diag_line(&format!(
+                                            "REPAIR_DEFERRED reason=physical_monitor_absent backoff_secs={} message={}",
+                                            delay.as_secs(),
+                                            report.message
+                                        ));
                                     }
                                     Ok(report) => {
                                         let delay = watcher
@@ -1547,9 +1587,49 @@ fn main() -> ExitCode {
     }
 }
 
+fn next_tailscale_probe_delay(attempt: usize, ready: bool) -> std::time::Duration {
+    if ready {
+        return std::time::Duration::from_secs(60);
+    }
+    const BOOT_BACKOFF_SECS: [u64; 4] = [5, 15, 30, 60];
+    let secs = BOOT_BACKOFF_SECS
+        .get(attempt)
+        .copied()
+        .unwrap_or(60);
+    std::time::Duration::from_secs(secs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tailscale_probe_delay_ramps_on_boot_then_refreshes_every_minute() {
+        assert_eq!(
+            next_tailscale_probe_delay(0, false),
+            std::time::Duration::from_secs(5)
+        );
+        assert_eq!(
+            next_tailscale_probe_delay(1, false),
+            std::time::Duration::from_secs(15)
+        );
+        assert_eq!(
+            next_tailscale_probe_delay(2, false),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            next_tailscale_probe_delay(3, false),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            next_tailscale_probe_delay(10, false),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            next_tailscale_probe_delay(0, true),
+            std::time::Duration::from_secs(60)
+        );
+    }
 
     #[test]
     fn parses_headless_and_msi_flags() {
