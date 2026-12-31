@@ -16,12 +16,12 @@
     "mapSha256": "11a927cdc1736d9bc96bf2264ce5037d059695f369f8cf45b1202aaf92ae0088"
   },
   "ios-client": {
-    "version": "0.8.4",
-    "tag": "v0.8.4",
-    "name": "PiuLink-v0.8.4-ios-arm64-unsigned.ipa",
-    "bytes": 7099286,
-    "sha256": "f6d632c3031fa2a25b2fbfb04e4c06240a50401294ab47df8e1f1cd4c448f835",
-    "mapSha256": "97161015c5a6591d5becd6a0e6e298da2ef1292c8f1cb773891935c4e05346af",
+    "version": "0.8.5",
+    "tag": "v0.8.5",
+    "name": "PiuLink-v0.8.5-ios-arm64-unsigned.ipa",
+    "bytes": 7132206,
+    "sha256": "1ad7639b3c70f193533875c3efcd2dbd329de6f4d9a266523ccc60a402e08711",
+    "mapSha256": "1353f0ae6ec966dc5f94b2598b2e17acb579d35ec6dc8f1b3060804c69817cfd",
     "minCompatibleProtocolVersion": "0.7.0"
   },
   "linux-x64": {
@@ -89,12 +89,13 @@
     "mapSha256": "90117e54067a5102c2fd358ff2c853270f0d1f0ba092e8ae952e4026a8b50027"
   },
   "win-assist": {
-    "version": "0.7.2",
-    "tag": "v0.7.2",
-    "name": "PiuLink-v0.7.2-assist-win-x64.exe",
-    "bytes": 3290624,
-    "sha256": "f15918d7682d60ffbe4aa0f1b90a818a1a915308eb2a4187be7207005c8adc34",
-    "mapSha256": "41880dc3957db5163da402b100b8beb567cb4f8811d8e712807901aa087e441c"
+    "version": "0.8.5",
+    "tag": "v0.8.5",
+    "name": "PiuLink-v0.8.5-assist-win-x64.exe",
+    "bytes": 6601728,
+    "sha256": "20e61fe5da0d721d66c3fc94fe53934181412457019b03ed8f64be020a4037a9",
+    "mapSha256": "c08e128e1db0c04c5574a99e41f3f96680e990c58fcff16c1544d634e1bbffdf",
+    "minCompatibleProtocolVersion": "0.7.0"
   },
   "mac-assist": {
     "version": "0.1.0",
@@ -113,66 +114,66 @@
     "mapSha256": "7dbaaea5b8c1e7345c377d35c37b878daa055a5655d9cb6c0f5ccb140f783184"
   },
   "android-arm64": {
-    "version": "0.8.4",
-    "tag": "v0.8.4",
-    "name": "PiuLink-v0.8.4-android-arm64-v8a.apk",
-    "bytes": 6562876,
-    "sha256": "cc60b67572fb320a4fe7bbedfd1fad1d877b4895c3f69e76d3d4c2999ce170dd",
-    "mapSha256": "cb55f1046a356d71168ebed7c9a03b0d80b1bf7a79f9c87533ca3e5f8903ee89",
+    "version": "0.8.5",
+    "tag": "v0.8.5",
+    "name": "PiuLink-v0.8.5-android-arm64-v8a.apk",
+    "bytes": 6274084,
+    "sha256": "020998e2c302131c625c3f227cae7ec6f1ceece118a548a1a62fdfa3039d09d1",
+    "mapSha256": "ff1586f499938e7739d02e6607bd4a4137701fd12309525efb4e63db56bf17c6",
     "minCompatibleProtocolVersion": "0.7.0"
   },
   "android-client": {
-    "version": "0.8.4",
-    "tag": "v0.8.4",
-    "name": "PiuLink-v0.8.4-android-universal.apk",
-    "bytes": 17345561,
-    "sha256": "3812801925f6da615b0763cefd037d523d2bfe62911bd3dc1e60b976d367312b",
-    "mapSha256": "b9dd1db2f24899056315a0202f3585cc4014ee0bbaae0d9cd5422faa1bd8ac18",
+    "version": "0.8.5",
+    "tag": "v0.8.5",
+    "name": "PiuLink-v0.8.5-android-universal.apk",
+    "bytes": 17088913,
+    "sha256": "bb52a1e98dc08f237002245add5794ebffdf53cdc17ad79667bb0f753c4957cb",
+    "mapSha256": "615224e1dff17926000c2bf9b9ed153794bb8300b668f68a5b0c6c0528e5647e",
     "minCompatibleProtocolVersion": "0.7.0"
   },
   "linux-suite": {
-    "version": "0.8.4",
-    "tag": "v0.8.4",
-    "name": "PiuLink-v0.8.4-linux-amd64.deb",
-    "bytes": 3683336,
-    "sha256": "a781274b699c3185d0d7cf17f8a7c27d67b1f8a6d347c7ac942deff90fb99875",
-    "mapSha256": "c4cc8669bce572e9aead1f1082e51ff34b98ef75d55901a7aa63054f12ceca67",
+    "version": "0.8.5",
+    "tag": "v0.8.5",
+    "name": "PiuLink-v0.8.5-linux-amd64.deb",
+    "bytes": 4204088,
+    "sha256": "06fee7e142474b6c48ceda08620a13a7bae041ad9cf563f680eeccd0f4b5cff5",
+    "mapSha256": "6eeedbbab9427cedbc7d31fefbf0ceb07f2dea7e7c36474ec5819f5745811b32",
     "minCompatibleProtocolVersion": "0.7.0"
   },
   "mac-arm64": {
-    "version": "0.8.4",
-    "tag": "v0.8.4",
-    "name": "PiuLink-v0.8.4-macos-arm64-unsigned.zip",
-    "bytes": 9405989,
-    "sha256": "704938673ba9b78014d4c22afd2e69bdfaec77518068e7f5a265503983b402fa",
-    "mapSha256": "d9edef5b4396cbb4beada5b87c6faf273db0a53bb034321998de8a924d3fd9bd",
+    "version": "0.8.5",
+    "tag": "v0.8.5",
+    "name": "PiuLink-v0.8.5-macos-arm64-unsigned.zip",
+    "bytes": 9449601,
+    "sha256": "871e575e8f5ceabb736dde68a5e103b0bd7e4686ccf694633b13730b9e7cd673",
+    "mapSha256": "6bb3843ed0732157075c6666815e336edc8b36a334e631b2aad0becc4b865402",
     "minCompatibleProtocolVersion": "0.7.0"
   },
   "win-suite": {
-    "version": "0.8.4",
-    "tag": "v0.8.4",
-    "name": "PiuLink-v0.8.4-win-x64.exe",
-    "bytes": 20686585,
-    "sha256": "426de585417e1d06bcd8a781586f72a2c21770e6fe6de68cc2d6b731fda09f68",
-    "mapSha256": "862e1ec34db607e8e62e1322ac725429caac30eec76f978b31945bf3669fe3eb",
+    "version": "0.8.5",
+    "tag": "v0.8.5",
+    "name": "PiuLink-v0.8.5-win-x64.exe",
+    "bytes": 20762285,
+    "sha256": "5c262eb579363b8fb5cc6c4a93af9783d93d9401c3a4b027658abf6033614911",
+    "mapSha256": "f97cb855aee94856e930e575344a46b90b9677ebb54cabfb4650190cd487cb8d",
     "minCompatibleProtocolVersion": "0.7.0"
   },
   "win-host": {
-    "version": "0.8.4",
-    "tag": "v0.8.4",
-    "name": "PiuLink-v0.8.4-win-x64.exe",
-    "bytes": 20686585,
-    "sha256": "426de585417e1d06bcd8a781586f72a2c21770e6fe6de68cc2d6b731fda09f68",
-    "mapSha256": "862e1ec34db607e8e62e1322ac725429caac30eec76f978b31945bf3669fe3eb",
+    "version": "0.8.5",
+    "tag": "v0.8.5",
+    "name": "PiuLink-v0.8.5-win-x64.exe",
+    "bytes": 20762285,
+    "sha256": "5c262eb579363b8fb5cc6c4a93af9783d93d9401c3a4b027658abf6033614911",
+    "mapSha256": "f97cb855aee94856e930e575344a46b90b9677ebb54cabfb4650190cd487cb8d",
     "minCompatibleProtocolVersion": "0.7.0"
   },
   "win-client": {
-    "version": "0.8.4",
-    "tag": "v0.8.4",
-    "name": "PiuLink-v0.8.4-win-x64.exe",
-    "bytes": 20686585,
-    "sha256": "426de585417e1d06bcd8a781586f72a2c21770e6fe6de68cc2d6b731fda09f68",
-    "mapSha256": "862e1ec34db607e8e62e1322ac725429caac30eec76f978b31945bf3669fe3eb",
+    "version": "0.8.5",
+    "tag": "v0.8.5",
+    "name": "PiuLink-v0.8.5-win-x64.exe",
+    "bytes": 20762285,
+    "sha256": "5c262eb579363b8fb5cc6c4a93af9783d93d9401c3a4b027658abf6033614911",
+    "mapSha256": "f97cb855aee94856e930e575344a46b90b9677ebb54cabfb4650190cd487cb8d",
     "minCompatibleProtocolVersion": "0.7.0"
   }
 }
