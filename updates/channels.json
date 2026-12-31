@@ -89,12 +89,11 @@
     "mapSha256": "90117e54067a5102c2fd358ff2c853270f0d1f0ba092e8ae952e4026a8b50027"
   },
   "win-assist": {
-    "version": "0.8.5",
-    "tag": "v0.8.5",
-    "name": "PiuLink-v0.8.5-assist-win-x64.exe",
-    "bytes": 6601728,
-    "sha256": "20e61fe5da0d721d66c3fc94fe53934181412457019b03ed8f64be020a4037a9",
-    "mapSha256": "c08e128e1db0c04c5574a99e41f3f96680e990c58fcff16c1544d634e1bbffdf",
+    "version": "0.2.1",
+    "tag": "assist-0.2.1",
+    "name": "PiuLink-RemoteAssist-0.2.1-win-x64.exe",
+    "bytes": 3404800,
+    "sha256": "04f0d15610abfca2643c1152a75cc296df1823292f31ef0953d159a172841eb7",
     "minCompatibleProtocolVersion": "0.7.0"
   },
   "mac-assist": {
