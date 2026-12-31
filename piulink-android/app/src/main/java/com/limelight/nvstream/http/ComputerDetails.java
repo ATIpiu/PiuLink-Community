@@ -124,7 +124,7 @@ public class ComputerDetails {
         this.state = details.state;
         this.name = details.name;
         this.uuid = details.uuid;
-        if (details.activeAddress != null && !isLoopbackAddress(details.activeAddress.address)) {
+        if (details.activeAddress != null) {
             this.activeAddress = details.activeAddress;
         }
         // We can get IPv4 loopback addresses with GS IPv6 Forwarder
