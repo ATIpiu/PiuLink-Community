@@ -457,7 +457,7 @@ mkdir -p target/suite-bin target/suite-dist
 cp -f "apps/linux-suite/rust-suite/`$RELEASE_DIR/piulink-suite" "`$RELEASE_DIR/piulink-linux-host" "`$RELEASE_DIR/piulink-linux-client" "`$RELEASE_DIR/piulink-stream-host" "`$RELEASE_DIR/piulink-linux-player" "`$RELEASE_DIR/piulink-direct" target/suite-bin/
 ./target/suite-bin/piulink-suite package-deb --bin-dir target/suite-bin --out target/suite-dist --version $qLinuxVer$maxGlibcArg
 if command -v dpkg-deb >/dev/null 2>&1; then
-  dpkg-deb -c $qDebPath | grep -qE '(^|[[:space:]])\./usr/bin/piulink-direct$' || { echo "ERROR: piulink-direct missing from $debName" >&2; exit 1; }
+  dpkg-deb -c $qDebPath | grep -E '(^|[[:space:]])\./usr/bin/piulink-direct$' >/dev/null || { echo "ERROR: piulink-direct missing from $debName" >&2; exit 1; }
 fi
 ls -lh $qDebPath
 "@
