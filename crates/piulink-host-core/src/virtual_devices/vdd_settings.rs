@@ -132,6 +132,66 @@ pub fn create_vdd_output() -> Result<u32> {
     Ok(next)
 }
 
+/// If `<resolutions>` already contains a `<resolution>` block for `(width, height)`:
+/// - Upgrades its `<refresh_rate>` in-place when it is lower than `target_fps`, returning `Some(true)`.
+/// - Leaves it unchanged when it already has `>= target_fps`, returning `Some(false)`.
+/// Returns `None` when no `<resolution>` block exists for `(width, height)`.
+fn upgrade_existing_resolution_refresh_rate_in_str(
+    xml: &mut String,
+    width: u32,
+    height: u32,
+    target_fps: u32,
+) -> Option<bool> {
+    let res_end = xml.find("</resolutions>")?;
+    let res_start = xml[..res_end].rfind("<resolutions>").unwrap_or(0);
+    let w_tag = format!("<width>{width}</width>");
+    let h_tag = format!("<height>{height}</height>");
+
+    let mut cursor = res_start;
+    let mut found_existing = false;
+    let mut best_upgrade: Option<(usize, usize)> = None;
+    let mut highest_existing_fps = 0u32;
+
+    while let Some(rel_open) = xml[cursor..res_end].find("<resolution>") {
+        let open_idx = cursor + rel_open;
+        let Some(rel_close) = xml[open_idx..res_end].find("</resolution>") else {
+            break;
+        };
+        let close_idx = open_idx + rel_close + "</resolution>".len();
+        let block = &xml[open_idx..close_idx];
+        if block.contains(&w_tag) && block.contains(&h_tag) {
+            found_existing = true;
+            if let Some(rr_rel_open) = block.find("<refresh_rate>") {
+                let val_start = open_idx + rr_rel_open + "<refresh_rate>".len();
+                if let Some(rr_rel_close) = xml[val_start..close_idx].find("</refresh_rate>") {
+                    let val_end = val_start + rr_rel_close;
+                    if let Ok(existing_fps) = xml[val_start..val_end].trim().parse::<u32>() {
+                        if existing_fps > highest_existing_fps {
+                            highest_existing_fps = existing_fps;
+                        }
+                        if existing_fps < target_fps && best_upgrade.is_none() {
+                            best_upgrade = Some((val_start, val_end));
+                        }
+                    }
+                }
+            }
+        }
+        cursor = close_idx;
+    }
+
+    if !found_existing {
+        return None;
+    }
+    if highest_existing_fps >= target_fps {
+        return Some(false);
+    }
+    if let Some((val_start, val_end)) = best_upgrade {
+        xml.replace_range(val_start..val_end, &target_fps.to_string());
+        return Some(true);
+    }
+    Some(false)
+}
+
 /// Ensures `(width, height, fps)` is present in a `vdd_settings.xml` file.
 /// Respects `<CustomEdid>true</CustomEdid>` and avoids exceeding MttVDD's safe mode table limit.
 /// Returns `Ok(true)` if the file was modified.
@@ -168,15 +228,14 @@ pub fn ensure_vdd_resolution_in_xml(
 
     // Ensure resolution entry exists in `<resolutions>`.
     if let Some(res_end) = xml.find("</resolutions>") {
-        let res_start = xml[..res_end].rfind("<resolutions>").unwrap_or(0);
-        let res_slice = &xml[res_start..res_end];
-        let w_tag = format!("<width>{width}</width>");
-        let h_tag = format!("<height>{height}</height>");
-        let fps_tag = format!("<refresh_rate>{target_fps}</refresh_rate>");
-        let already_present = res_slice
-            .split("</resolution>")
-            .any(|block| block.contains(&w_tag) && block.contains(&h_tag) && block.contains(&fps_tag));
-        if !already_present {
+        if let Some(upgraded) =
+            upgrade_existing_resolution_refresh_rate_in_str(&mut xml, width, height, target_fps)
+        {
+            if upgraded {
+                changed = true;
+            }
+        } else {
+            let _ = res_end;
             let (pruned, remaining) =
                 prune_excess_vdd_resolutions_in_str(&mut xml, MAX_SAFE_VDD_RESOLUTIONS.saturating_sub(1));
             if pruned {
@@ -266,21 +325,21 @@ pub fn inject_vdd_dynamic_custom_mode_in_xml(
         }
         return Ok(changed);
     };
-    let res_start = xml[..res_end].rfind("<resolutions>").unwrap_or(0);
-    let res_slice = &xml[res_start..res_end];
-
-    let w_tag = format!("<width>{aligned_w}</width>");
-    let h_tag = format!("<height>{aligned_h}</height>");
-    let fps_tag = format!("<refresh_rate>{target_fps}</refresh_rate>");
-    let already_present = res_slice
-        .split("</resolution>")
-        .any(|block| block.contains(&w_tag) && block.contains(&h_tag) && block.contains(&fps_tag));
-    if already_present {
+    if let Some(upgraded) = upgrade_existing_resolution_refresh_rate_in_str(
+        &mut xml,
+        aligned_w,
+        aligned_h,
+        target_fps,
+    ) {
+        if upgraded {
+            changed = true;
+        }
         if changed {
             atomic_write(xml_path, xml.as_bytes())?;
         }
         return Ok(changed);
     }
+    let res_start = xml[..res_end].rfind("<resolutions>").unwrap_or(0);
 
     // Collect byte spans (relative to `xml`) of all dynamic custom `<resolution>...</resolution>` blocks.
     let mut dynamic_spans: Vec<(usize, usize)> = Vec::new();
@@ -417,6 +476,49 @@ pub fn verify_vdd_mode_in_xml(
             && block.contains(&h_tag)
             && fps_tag.as_ref().is_none_or(|tag| block.contains(tag))
     }))
+}
+
+/// Returns the sorted (descending, deduplicated) refresh rates currently exposed
+/// by Windows for `(width, height)` on `device_name`.
+#[cfg(windows)]
+pub fn supported_refresh_rates_for_resolution(
+    device_name: &str,
+    width: u32,
+    height: u32,
+) -> Vec<u32> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW};
+
+    let dev_wide: Vec<u16> = OsStr::new(device_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut rates = Vec::new();
+    let mut idx = 0u32;
+    loop {
+        let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if unsafe { EnumDisplaySettingsW(dev_wide.as_ptr(), idx, &mut dm) } == 0 {
+            break;
+        }
+        if dm.dmPelsWidth == width && dm.dmPelsHeight == height && dm.dmDisplayFrequency > 1 {
+            rates.push(dm.dmDisplayFrequency);
+        }
+        idx = idx.saturating_add(1);
+    }
+    rates.sort_unstable_by(|a, b| b.cmp(a));
+    rates.dedup();
+    rates
+}
+
+#[cfg(not(windows))]
+pub fn supported_refresh_rates_for_resolution(
+    _device_name: &str,
+    _width: u32,
+    _height: u32,
+) -> Vec<u32> {
+    Vec::new()
 }
 
 #[cfg(windows)]
@@ -787,6 +889,38 @@ mod tests {
             !after.contains("<width>2560</width>"),
             "new mode should not be inserted when unmarked entries are at cap"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inject_vdd_dynamic_custom_mode_upgrades_existing_resolution_refresh_rate_in_place() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-vdd-upgrade-hz-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let xml_path = dir.join("vdd_settings.xml");
+
+        let initial = "<vdd_settings>\n  <global>\n    <g_refresh_rate>60</g_refresh_rate>\n  </global>\n  <resolutions>\n    <resolution>\n      <width>2560</width>\n      <height>1600</height>\n      <refresh_rate>60</refresh_rate>\n    </resolution>\n  </resolutions>\n</vdd_settings>\n";
+        fs::write(&xml_path, initial).unwrap();
+
+        let changed =
+            inject_vdd_dynamic_custom_mode_in_xml(&xml_path, 2560, 1600, Some(144), 8).unwrap();
+        assert!(changed);
+        let after = fs::read_to_string(&xml_path).unwrap();
+        assert_eq!(
+            after.matches("<resolution>").count(),
+            1,
+            "should upgrade existing 2560x1600 node in-place instead of duplicating it"
+        );
+        assert!(after.contains("<refresh_rate>144</refresh_rate>"));
+        assert!(after.contains("<g_refresh_rate>144</g_refresh_rate>"));
+        assert!(after.contains("<g_refresh_rate>60</g_refresh_rate>"));
+
+        // Requesting a lower refresh rate afterwards must not duplicate or downgrade.
+        let changed_again =
+            inject_vdd_dynamic_custom_mode_in_xml(&xml_path, 2560, 1600, Some(60), 8).unwrap();
+        assert!(!changed_again);
         let _ = fs::remove_dir_all(&dir);
     }
 }

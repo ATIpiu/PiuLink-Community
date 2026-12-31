@@ -419,27 +419,53 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 };
                 let mut hold_guard = (cmd.action != "resize")
                     .then(|| acquire_topology_hold(host_fp, &cmd.session_id, peer_fp, 7000));
-                let resize_attempt = resize_display_mode(&target.windows_name, w, h, display_hz)
-                    .or_else(|initial_err| {
-                        if !target.is_virtual {
-                            return Err(initial_err);
-                        }
-                        let inject_hz = display_hz.unwrap_or(before.2.max(60));
-                        match crate::virtual_devices::inject_vdd_dynamic_custom_mode(
+                let resize_attempt = resize_display_with_refresh_fallback(
+                    &target.windows_name,
+                    target.is_virtual,
+                    w,
+                    h,
+                    display_hz,
+                    before.2,
+                    |hz| resize_display_mode(&target.windows_name, w, h, hz),
+                    |inject_hz| {
+                        let changed = crate::virtual_devices::inject_vdd_dynamic_custom_mode(
                             w,
                             h,
                             Some(inject_hz),
-                        ) {
-                            Ok(true) => {
-                                let _ = crate::virtual_devices::refresh_vdd_display_modes();
-                                resize_display_mode(&target.windows_name, w, h, display_hz)
-                            }
-                            Ok(false) => Err(initial_err),
-                            Err(_) => Err(initial_err),
+                        )?;
+                        if changed {
+                            let _ = crate::virtual_devices::refresh_vdd_display_modes();
                         }
-                    });
+                        Ok(changed)
+                    },
+                    || {
+                        crate::virtual_devices::supported_refresh_rates_for_resolution(
+                            &target.windows_name,
+                            w,
+                            h,
+                        )
+                    },
+                );
                 match resize_attempt {
-                    Ok(applied) => active_override = Some(applied),
+                    Ok(applied) => {
+                        if let Some(req_hz) = display_hz {
+                            if applied.2 != req_hz {
+                                diag(&format!(
+                                    "RESIZE_HZ_FALLBACK session={} target={} ({}) requested={}x{}@{} applied={}x{}@{}",
+                                    cmd.session_id,
+                                    target.device_id,
+                                    target.windows_name,
+                                    w,
+                                    h,
+                                    req_hz,
+                                    applied.0,
+                                    applied.1,
+                                    applied.2
+                                ));
+                            }
+                        }
+                        active_override = Some(applied);
+                    }
                     Err(resize_err) => {
                         if let Some(g) = hold_guard.as_mut() {
                             g.release_now();
@@ -456,9 +482,14 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 }
                 if cmd.action != "resize" {
                     if let Some(fp) = peer_fp {
-                        let target_fps = cmd
-                            .fps
-                            .unwrap_or(active_override.map(|a| a.2).unwrap_or(before.2));
+                        let applied_hz = active_override.map(|a| a.2).unwrap_or(before.2);
+                        let target_fps = match (cmd.fps, display_hz) {
+                            (Some(req_hz), Some(_)) if applied_hz > 0 && applied_hz < req_hz => {
+                                applied_hz
+                            }
+                            (Some(req_hz), _) => req_hz,
+                            (None, _) => applied_hz,
+                        };
                         match crate::stream_admin::live_video_mode(
                             host_fp,
                             &cmd.session_id,
@@ -1836,6 +1867,76 @@ pub(crate) fn resolve_physical_switch_encode_mode(
 /// (aligned to even dimensions, preserving session fps via `0`) so switching from a
 /// higher-resolution super-screen (e.g. 4K) to a 2K physical display does not keep
 /// upscaling to the old resolution.
+/// Attempts to resize `windows_name` to `(w, h)` at `display_hz`.
+/// If the initial attempt fails:
+/// 1. For virtual displays, injects `(w, h, inject_hz)` into `vdd_settings.xml` and refreshes modes.
+/// 2. If `display_hz` was specified and still fails (e.g. `DISP_CHANGE_BADMODE (-2)` because the
+///    resolution only supports lower refresh rates like 60Hz instead of 144Hz), automatically
+///    retries with supported refresh rates for `(w, h)` (highest `<= requested` first, then any
+///    supported rate, then `None` to let Windows pick the default refresh rate).
+#[allow(clippy::too_many_arguments)]
+fn resize_display_with_refresh_fallback<FResize, FInject, FSupportedHz>(
+    _windows_name: &str,
+    is_virtual: bool,
+    _w: u32,
+    _h: u32,
+    display_hz: Option<u32>,
+    before_hz: u32,
+    mut try_resize: FResize,
+    mut inject_vdd: FInject,
+    mut supported_hz_for_res: FSupportedHz,
+) -> anyhow::Result<(u32, u32, u32)>
+where
+    FResize: FnMut(Option<u32>) -> anyhow::Result<(u32, u32, u32)>,
+    FInject: FnMut(u32) -> anyhow::Result<bool>,
+    FSupportedHz: FnMut() -> Vec<u32>,
+{
+    let initial_err = match try_resize(display_hz) {
+        Ok(applied) => return Ok(applied),
+        Err(err) => err,
+    };
+
+    let mut last_err = initial_err;
+    if is_virtual {
+        let inject_hz = display_hz.unwrap_or(before_hz.max(60));
+        if matches!(inject_vdd(inject_hz), Ok(true)) {
+            match try_resize(display_hz) {
+                Ok(applied) => return Ok(applied),
+                Err(err) => last_err = err,
+            }
+        }
+    }
+
+    if let Some(requested_hz) = display_hz {
+        let mut supported = supported_hz_for_res();
+        supported.sort_unstable_by(|a, b| b.cmp(a));
+        supported.dedup();
+
+        // Prefer the highest supported refresh rate <= requested_hz, then any other supported rate.
+        let mut fallback_order: Vec<u32> = supported
+            .iter()
+            .copied()
+            .filter(|&hz| hz != requested_hz && hz < requested_hz)
+            .collect();
+        for hz in supported {
+            if hz != requested_hz && !fallback_order.contains(&hz) {
+                fallback_order.push(hz);
+            }
+        }
+
+        for hz in fallback_order {
+            if let Ok(applied) = try_resize(Some(hz)) {
+                return Ok(applied);
+            }
+        }
+        if let Ok(applied) = try_resize(None) {
+            return Ok(applied);
+        }
+    }
+
+    Err(last_err)
+}
+
 pub(crate) fn resolve_capture_switch_encode_mode(
     width: u32,
     height: u32,
@@ -1847,8 +1948,8 @@ pub(crate) fn resolve_capture_switch_encode_mode(
 #[cfg(test)]
 mod virtual_extension_state_tests {
     use super::{
-        compute_virtual_extension_flags, resolve_capture_switch_encode_mode,
-        resolve_physical_switch_encode_mode, TopologyHoldGuard,
+        compute_virtual_extension_flags, resize_display_with_refresh_fallback,
+        resolve_capture_switch_encode_mode, resolve_physical_switch_encode_mode, TopologyHoldGuard,
     };
 
     #[test]
@@ -1934,5 +2035,60 @@ mod virtual_extension_state_tests {
             Some((2560, 1440, 0))
         );
         assert_eq!(resolve_capture_switch_encode_mode(0, 0), None);
+    }
+
+    #[test]
+    fn resize_display_with_refresh_fallback_downgrades_from_unsupported_144hz_to_60hz() {
+        let mut attempted: Vec<Option<u32>> = Vec::new();
+        let applied = resize_display_with_refresh_fallback(
+            r"\\.\DISPLAY2",
+            true,
+            2560,
+            1600,
+            Some(144),
+            60,
+            |hz| {
+                attempted.push(hz);
+                if hz == Some(60) {
+                    Ok((2560, 1600, 60))
+                } else {
+                    anyhow::bail!("DISP_CHANGE_BADMODE (-2)")
+                }
+            },
+            |_inject_hz| Ok(false),
+            || vec![60],
+        )
+        .expect("should succeed by falling back to supported 60Hz");
+        assert_eq!(applied, (2560, 1600, 60));
+        assert_eq!(attempted, vec![Some(144), Some(60)]);
+    }
+
+    #[test]
+    fn resize_display_with_refresh_fallback_tries_highest_below_requested_then_none() {
+        let mut attempted: Vec<Option<u32>> = Vec::new();
+        let applied = resize_display_with_refresh_fallback(
+            r"\\.\DISPLAY1",
+            false,
+            2560,
+            1600,
+            Some(144),
+            60,
+            |hz| {
+                attempted.push(hz);
+                if hz.is_none() {
+                    Ok((2560, 1600, 60))
+                } else {
+                    anyhow::bail!("DISP_CHANGE_BADMODE (-2)")
+                }
+            },
+            |_| panic!("must not inject VDD mode on physical display"),
+            || vec![60, 120, 165],
+        )
+        .expect("should fall back to None when explicit Hz probes fail");
+        assert_eq!(applied, (2560, 1600, 60));
+        assert_eq!(
+            attempted,
+            vec![Some(144), Some(120), Some(60), Some(165), None]
+        );
     }
 }

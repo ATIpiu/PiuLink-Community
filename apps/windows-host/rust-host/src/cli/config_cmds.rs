@@ -153,7 +153,7 @@ pub(super) fn cmd_prefs(args: &mut Vec<String>, as_json: bool, pipe_name: &str, 
                 None => ("config", prefs_json_from_config(&config.load_preferences())),
             };
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "via": via,
@@ -161,10 +161,10 @@ pub(super) fn cmd_prefs(args: &mut Vec<String>, as_json: bool, pipe_name: &str, 
                     }))?
                 );
             } else {
-                println!("Host preferences ({via}):");
+                cli_println!("Host preferences ({via}):");
                 if let Some(obj) = prefs_val.as_object() {
                     for (k, v) in obj {
-                        println!("  {k:<18} = {}", if v.as_bool() == Some(true) { "on" } else { "off" });
+                        cli_println!("  {k:<18} = {}", if v.as_bool() == Some(true) { "on" } else { "off" });
                     }
                 }
             }
@@ -214,7 +214,7 @@ pub(super) fn cmd_prefs(args: &mut Vec<String>, as_json: bool, pipe_name: &str, 
                     };
                     let prefs_val = prefs_json_from_wire_state(&st);
                     if as_json {
-                        println!(
+                        cli_println!(
                             "{}",
                             serde_json::to_string_pretty(&serde_json::json!({
                                 "ok": true,
@@ -225,7 +225,7 @@ pub(super) fn cmd_prefs(args: &mut Vec<String>, as_json: bool, pipe_name: &str, 
                             }))?
                         );
                     } else {
-                        println!("Updated {key} = {} (via localAccess).", if val { "on" } else { "off" });
+                        cli_println!("Updated {key} = {} (via localAccess).", if val { "on" } else { "off" });
                     }
                     return Ok(0);
                 }
@@ -254,7 +254,7 @@ pub(super) fn cmd_prefs(args: &mut Vec<String>, as_json: bool, pipe_name: &str, 
             config.save_preferences(&prefs)?;
             let prefs_val = prefs_json_from_config(&prefs);
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "ok": true,
@@ -265,7 +265,7 @@ pub(super) fn cmd_prefs(args: &mut Vec<String>, as_json: bool, pipe_name: &str, 
                     }))?
                 );
             } else {
-                println!("Updated {key} = {} (saved to config).", if val { "on" } else { "off" });
+                cli_println!("Updated {key} = {} (saved to config).", if val { "on" } else { "off" });
             }
             Ok(0)
         }
@@ -309,7 +309,7 @@ pub(super) fn cmd_invite(args: &mut Vec<String>, as_json: bool, pipe_name: &str,
                     }
                 });
                 if as_json {
-                    println!(
+                    cli_println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "via": "localAccess",
@@ -321,13 +321,13 @@ pub(super) fn cmd_invite(args: &mut Vec<String>, as_json: bool, pipe_name: &str,
                         }))?
                     );
                 } else if st.enabled {
-                    println!(
+                    cli_println!(
                         "Invite enabled: true (presentations: {}, link: {})",
                         st.invitation_presentations,
                         shown_link.as_deref().unwrap_or("<none>")
                     );
                 } else {
-                    println!("Invite enabled: false");
+                    cli_println!("Invite enabled: false");
                 }
                 return Ok(0);
             }
@@ -343,7 +343,7 @@ pub(super) fn cmd_invite(args: &mut Vec<String>, as_json: bool, pipe_name: &str,
                 }
             });
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "via": "offline",
@@ -354,12 +354,12 @@ pub(super) fn cmd_invite(args: &mut Vec<String>, as_json: bool, pipe_name: &str,
                     }))?
                 );
             } else if auth.invite_enabled() {
-                println!(
+                cli_println!(
                     "Invite enabled: true (offline, link: {})",
                     shown_link.as_deref().unwrap_or("<none>")
                 );
             } else {
-                println!("Invite enabled: false (offline)");
+                cli_println!("Invite enabled: false (offline)");
             }
             Ok(0)
         }
@@ -384,7 +384,7 @@ pub(super) fn cmd_invite(args: &mut Vec<String>, as_json: bool, pipe_name: &str,
                     bail!("Host returned empty state.");
                 };
                 if as_json {
-                    println!(
+                    cli_println!(
                         "{}",
                         serde_json::to_string_pretty(&build_invite_mutation_json(
                             &sub,
@@ -395,7 +395,7 @@ pub(super) fn cmd_invite(args: &mut Vec<String>, as_json: bool, pipe_name: &str,
                         ))?
                     );
                 } else {
-                    println!(
+                    cli_println!(
                         "{}",
                         format_invite_mutation_text(&sub, st.enabled, st.link.as_deref(), reveal)
                     );
@@ -449,7 +449,7 @@ pub(super) fn cmd_devices(args: &[String], as_json: bool, pipe_name: &str, confi
             };
 
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "via": via,
@@ -458,10 +458,10 @@ pub(super) fn cmd_devices(args: &[String], as_json: bool, pipe_name: &str, confi
                     }))?
                 );
             } else if devices.is_empty() {
-                println!("No paired devices ({via}).");
+                cli_println!("No paired devices ({via}).");
             } else {
                 for d in &devices {
-                    println!("{}  trusted={}  fp={}", d.name, d.trusted, d.fingerprint);
+                    cli_println!("{}  trusted={}  fp={}", d.name, d.trusted, d.fingerprint);
                 }
             }
             Ok(0)
@@ -491,7 +491,7 @@ pub(super) fn cmd_devices(args: &[String], as_json: bool, pipe_name: &str, confi
                     bail!("Host returned empty state.");
                 };
                 if as_json {
-                    println!(
+                    cli_println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "ok": true,
@@ -502,7 +502,7 @@ pub(super) fn cmd_devices(args: &[String], as_json: bool, pipe_name: &str, confi
                         }))?
                     );
                 } else {
-                    println!("Device {fp} action '{sub}' completed ({:?}).", st.device_outcome);
+                    cli_println!("Device {fp} action '{sub}' completed ({:?}).", st.device_outcome);
                 }
                 Ok(0)
             }
@@ -551,7 +551,7 @@ pub(super) fn cmd_approvals(args: &[String], as_json: bool, pipe_name: &str, con
             };
 
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "via": via,
@@ -560,12 +560,12 @@ pub(super) fn cmd_approvals(args: &[String], as_json: bool, pipe_name: &str, con
                     }))?
                 );
             } else if let Some(p) = &pending {
-                println!(
+                cli_println!(
                     "Pending approval ({via}): id={} label=\"{}\"",
                     p.id, p.label
                 );
             } else {
-                println!("No pending approval requests ({via}).");
+                cli_println!("No pending approval requests ({via}).");
             }
             Ok(0)
         }
@@ -592,7 +592,7 @@ pub(super) fn cmd_approvals(args: &[String], as_json: bool, pipe_name: &str, con
                 };
                 let action_label = if is_approve { "approve" } else { "reject" };
                 if as_json {
-                    println!(
+                    cli_println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "ok": true,
@@ -602,7 +602,7 @@ pub(super) fn cmd_approvals(args: &[String], as_json: bool, pipe_name: &str, con
                         }))?
                     );
                 } else {
-                    println!("Approval {id}: {action_label} succeeded.");
+                    cli_println!("Approval {id}: {action_label} succeeded.");
                 }
                 Ok(0)
             }

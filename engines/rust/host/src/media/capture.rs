@@ -23,6 +23,42 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CaptureTargetContext {
+    pub(super) output_index: u32,
+    pub(super) display_name: String,
+    pub(super) adapter_name: String,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) hz: u32,
+}
+
+impl CaptureTargetContext {
+    pub(super) fn format_log(&self) -> String {
+        let display = if self.display_name.is_empty() {
+            "<unknown>"
+        } else {
+            self.display_name.as_str()
+        };
+        let adapter = if self.adapter_name.is_empty() {
+            "<unknown>"
+        } else {
+            self.adapter_name.as_str()
+        };
+        if self.hz > 0 {
+            format!(
+                "output={} display={} adapter=\"{}\" mode={}x{}@{}Hz",
+                self.output_index, display, adapter, self.width, self.height, self.hz
+            )
+        } else {
+            format!(
+                "output={} display={} adapter=\"{}\" mode={}x{}",
+                self.output_index, display, adapter, self.width, self.height
+            )
+        }
+    }
+}
+
 pub(super) struct Capture {
     pub(super) child: CaptureChild,
     pub(super) last_sent: Option<crate::video_control::SentPictures>,
@@ -206,10 +242,22 @@ impl Capture {
         }
         let (index, selected) = target.context("no active output matches the capture selection")?;
         let desc = selected.desc;
+        let display_name = crate::capture_topology::utf16_text(&desc.DeviceName);
+        let display_mode = crate::display::current_mode(&desc.DeviceName);
+        let target_ctx = CaptureTargetContext {
+            output_index: index,
+            display_name: display_name.clone(),
+            adapter_name: selected.adapter_name.clone(),
+            width: display_mode.map(|d| d.dmPelsWidth).unwrap_or_else(|| {
+                (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).unsigned_abs()
+            }),
+            height: display_mode.map(|d| d.dmPelsHeight).unwrap_or_else(|| {
+                (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).unsigned_abs()
+            }),
+            hz: display_mode.map(|d| d.dmDisplayFrequency).unwrap_or(0),
+        };
         let output_id = output.map(str::to_owned).or_else(|| {
-            let id = crate::display::unique_id_for_name(
-                &crate::capture_topology::utf16_text(&desc.DeviceName),
-            )?;
+            let id = crate::display::unique_id_for_name(&display_name)?;
             crate::capture_topology::ensure_current(&selected.factory).ok()?;
             Some(id)
         });
@@ -287,10 +335,17 @@ impl Capture {
             // receiver can set its display mode before the first picture.
             notify_hdr(metadata)?;
         }
-        let mut capture = Self::try_sources(
-            m, &encoder_path()?, &ordered, deadline, wake_idle_desktop, secure_desktop, feeds,
+        let mut capture = Self::try_sources_with_context(
+            m,
+            &encoder_path()?,
+            &ordered,
+            deadline,
+            wake_idle_desktop,
+            secure_desktop,
+            feeds,
+            Some(&target_ctx),
         )?;
-        eprintln!("Video capture output: {index}");
+        eprintln!("Video capture output: {index} ({})", target_ctx.format_log());
         let effective_hdr = if matches!(capture.source, DesktopSource::Gdi { .. }) {
             if m.control_v13 && metadata.is_some() {
                 let _ = notify_hdr(None);
@@ -319,6 +374,29 @@ impl Capture {
         wake_idle_desktop: bool,
         secure_desktop: bool,
         feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
+    ) -> Result<Self> {
+        Self::try_sources_with_context(
+            m,
+            executable,
+            sources,
+            deadline,
+            wake_idle_desktop,
+            secure_desktop,
+            feeds,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_sources_with_context(
+        m: Mode,
+        executable: &std::path::Path,
+        sources: &[&DesktopSource],
+        deadline: Option<Instant>,
+        wake_idle_desktop: bool,
+        secure_desktop: bool,
+        feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
+        target_ctx: Option<&CaptureTargetContext>,
     ) -> Result<Self> {
         let vendor = crate::codec::hardware_frames(
             m.encoder, m.codec, m.main10, m.chroma444, m.encoder_options,
@@ -384,7 +462,11 @@ impl Capture {
                 for input in preferred.clone().into_iter().chain([EncoderInput::Standard]) {
                     ensure!(
                         deadline.is_none_or(|end| Instant::now() < end),
-                        "capture request expired"
+                        "{}",
+                        match target_ctx {
+                            Some(ctx) => format!("capture request expired ({})", ctx.format_log()),
+                            None => "capture request expired".to_string(),
+                        }
                     );
                     let mut mode_variants = vec![spawn_mode];
                     // Mirror probe_ffmpeg's AMF #410 fallback: if h264_amf fails with
@@ -402,7 +484,11 @@ impl Capture {
                     for variant_mode in mode_variants {
                         ensure!(
                             deadline.is_none_or(|end| Instant::now() < end),
-                            "capture request expired"
+                            "{}",
+                            match target_ctx {
+                                Some(ctx) => format!("capture request expired ({})", ctx.format_log()),
+                                None => "capture request expired".to_string(),
+                            }
                         );
                         let mut capture = match Self::spawn(
                             variant_mode,
@@ -474,12 +560,21 @@ impl Capture {
                             }
                             return Ok(capture);
                         }
-                        eprintln!(
-                            "Desktop capture timed out waiting for first frame: route={} encoder={} timeout_ms={}",
-                            capture_source.route(),
-                            m.encoder.name(),
-                            timeout.as_millis()
-                        );
+                        match target_ctx {
+                            Some(ctx) => eprintln!(
+                                "Desktop capture timed out waiting for first frame: route={} encoder={} timeout_ms={} {}",
+                                capture_source.route(),
+                                m.encoder.name(),
+                                timeout.as_millis(),
+                                ctx.format_log()
+                            ),
+                            None => eprintln!(
+                                "Desktop capture timed out waiting for first frame: route={} encoder={} timeout_ms={}",
+                                capture_source.route(),
+                                m.encoder.name(),
+                                timeout.as_millis()
+                            ),
+                        }
                     }
                 }
             }
@@ -732,11 +827,11 @@ impl Capture {
 }
 
 const NATIVE_IDR_COOLDOWN: Duration = Duration::from_millis(450);
-const NATIVE_IDR_STORM_COOLDOWN: Duration = Duration::from_millis(850);
+const NATIVE_IDR_STORM_COOLDOWN: Duration = Duration::from_millis(1500);
 const IDR_STORM_WINDOW: Duration = Duration::from_secs(4);
 const IDR_RELIEF_RESTORE_IDLE: Duration = Duration::from_secs(12);
 const IDR_RELIEF_FLOOR_KBPS: u32 = 800;
-const IDR_QOS_CEILING_HOLD: Duration = Duration::from_secs(30);
+const IDR_QOS_CEILING_HOLD: Duration = Duration::from_secs(90);
 const RFI_COOLDOWN: Duration = Duration::from_millis(100);
 const MAX_PROCESS_RESTART_ATTEMPTS: u32 = 5;
 
@@ -847,6 +942,20 @@ impl Refresh {
             }
         }
     }
+    pub(super) fn is_wan_idr_storm_active(&self) -> bool {
+        if self.qos_ceiling_kbps.is_some()
+            && self
+                .qos_ceiling_until
+                .is_none_or(|until| Instant::now() < until)
+        {
+            return true;
+        }
+        self.idr_storm_count >= 2
+            && self
+                .last_native_idr
+                .is_some_and(|t| t.elapsed() <= IDR_STORM_WINDOW)
+    }
+
     pub(super) fn observe_sent_frame(&mut self, bytes: usize) {
         let now = Instant::now();
         self.tx_window_bytes = self.tx_window_bytes.saturating_add(bytes as u64);
@@ -1435,5 +1544,35 @@ mod tests {
             }
         }
         assert_eq!(rate, IDR_RELIEF_FLOOR_KBPS);
+        assert!(refresh.is_wan_idr_storm_active());
+    }
+
+    #[test]
+    fn capture_target_context_formats_display_adapter_and_resolution() {
+        let ctx = CaptureTargetContext {
+            output_index: 1,
+            display_name: r"\\.\DISPLAY2".to_string(),
+            adapter_name: "NVIDIA GeForce RTX 4060".to_string(),
+            width: 2560,
+            height: 1600,
+            hz: 60,
+        };
+        assert_eq!(
+            ctx.format_log(),
+            r#"output=1 display=\\.\DISPLAY2 adapter="NVIDIA GeForce RTX 4060" mode=2560x1600@60Hz"#
+        );
+
+        let ctx_no_hz = CaptureTargetContext {
+            output_index: 0,
+            display_name: String::new(),
+            adapter_name: String::new(),
+            width: 1920,
+            height: 1080,
+            hz: 0,
+        };
+        assert_eq!(
+            ctx_no_hz.format_log(),
+            r#"output=0 display=<unknown> adapter="<unknown>" mode=1920x1080"#
+        );
     }
 }

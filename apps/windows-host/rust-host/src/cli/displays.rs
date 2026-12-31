@@ -106,10 +106,10 @@ pub(super) fn load_driver_install_warnings(config: &HostConfig, explicit_data_di
 
 pub(super) fn print_displays(displays: &[DisplaySummary]) {
     if displays.is_empty() {
-        println!("Active displays: (none)");
+        cli_println!("Active displays: (none)");
         return;
     }
-    println!("Active displays ({}):", displays.len());
+    cli_println!("Active displays ({}):", displays.len());
     for d in displays {
         let dev = if !d.windows_name.is_empty() {
             d.windows_name.as_str()
@@ -125,7 +125,7 @@ pub(super) fn print_displays(displays: &[DisplaySummary]) {
             tags.push("primary");
         }
         tags.push(d.kind);
-        println!(
+        cli_println!(
             "  [{}] {} ({}) {}x{}@{}Hz{} [{}]",
             d.capture_index,
             dev,
@@ -184,22 +184,22 @@ pub(super) fn cmd_displays(args: &mut Vec<String>, as_json: bool, config: &HostC
             "recoveryLogPath": recovery_log_path.display().to_string(),
             "recoveryLog": recovery_log,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        cli_println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         print_displays(&displays);
         if recovery_log.is_empty() {
-            println!(
+            cli_println!(
                 "Display recovery log ({}): (no entries)",
                 recovery_log_path.display()
             );
         } else {
-            println!(
+            cli_println!(
                 "Display recovery log ({}, last {} lines):",
                 recovery_log_path.display(),
                 recovery_log.len()
             );
             for line in &recovery_log {
-                println!("  {line}");
+                cli_println!("  {line}");
             }
         }
     }
@@ -232,7 +232,7 @@ pub(super) fn cmd_vdev(args: &mut Vec<String>, as_json: bool, pipe_name: &str, c
                 });
             let warnings = load_driver_install_warnings(config, explicit_data_dir);
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "localAccessRunning": local_access_running,
@@ -241,20 +241,20 @@ pub(super) fn cmd_vdev(args: &mut Vec<String>, as_json: bool, pipe_name: &str, c
                     }))?
                 );
             } else {
-                println!(
+                cli_println!(
                     "Virtual Display (MttVDD): installed={} enabled={} ({})",
                     status.vdd_installed, status.vdd_enabled, status.vdd_status
                 );
-                println!(
+                cli_println!(
                     "Virtual Microphone: ready={} package={} ({})",
                     status.mic_ready, status.mic_has_package, status.mic_status
                 );
-                println!(
+                cli_println!(
                     "Virtual Speaker: ready={} | ViGEmBus: installed={}",
                     status.speaker_ready, status.vigembus_installed
                 );
                 for w in &warnings {
-                    println!("  [WARN] {w}");
+                    cli_println!("  [WARN] {w}");
                 }
             }
             Ok(0)
@@ -280,7 +280,7 @@ pub(super) fn cmd_vdev(args: &mut Vec<String>, as_json: bool, pipe_name: &str, c
                     .action_message
                     .unwrap_or_else(|| format!("Completed {action}."));
                 if as_json {
-                    println!(
+                    cli_println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "ok": true,
@@ -289,7 +289,7 @@ pub(super) fn cmd_vdev(args: &mut Vec<String>, as_json: bool, pipe_name: &str, c
                         }))?
                     );
                 } else {
-                    println!("{msg}");
+                    cli_println!("{msg}");
                 }
                 Ok(0)
             }
@@ -300,7 +300,7 @@ pub(super) fn cmd_vdev(args: &mut Vec<String>, as_json: bool, pipe_name: &str, c
         }
         _ => {
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "error": format!("Invalid vdev action '{action}'. Expected status|create-vdd|disable-vdd|install-vdd|install-mic.")

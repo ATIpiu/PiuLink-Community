@@ -89,34 +89,34 @@ pub(super) fn locate_stream_log_path(config: &HostConfig, explicit_data_dir: boo
 
 pub(super) fn print_stream_log_summary(path: Option<&PathBuf>, line_count: usize, summary: &StreamLogSummary) {
     match path {
-        Some(p) => println!("Stream log: {} (parsed {} lines)", p.display(), line_count),
+        Some(p) => cli_println!("Stream log: {} (parsed {} lines)", p.display(), line_count),
         None => {
-            println!("Stream log: not found");
+            cli_println!("Stream log: not found");
             return;
         }
     }
     if let Some(v) = &summary.last_encoder {
-        println!("  Last encoder: {v}");
+        cli_println!("  Last encoder: {v}");
     }
     if let Some(v) = &summary.last_capture_route {
-        println!("  Last capture route: {v}");
+        cli_println!("  Last capture route: {v}");
     }
     if let Some(v) = &summary.last_mode_update {
-        println!("  Last mode update: {v}");
+        cli_println!("  Last mode update: {v}");
     }
     if let Some(v) = &summary.last_bitrate_ack {
-        println!("  Last bitrate ACK: {v}");
+        cli_println!("  Last bitrate ACK: {v}");
     }
-    println!(
+    cli_println!(
         "  Errors: {} | Warnings: {}",
         summary.errors.len(),
         summary.warnings.len()
     );
     for err in summary.errors.iter().rev().take(5).rev() {
-        println!("    [ERR] {err}");
+        cli_println!("    [ERR] {err}");
     }
     for warn in summary.warnings.iter().rev().take(5).rev() {
-        println!("    [WARN] {warn}");
+        cli_println!("    [WARN] {warn}");
     }
 }
 
@@ -516,13 +516,13 @@ pub(super) fn cmd_stream_log(args: &mut Vec<String>, as_json: bool, config: &Hos
             "summary": summary,
             "lines": lines,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        cli_println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         print_stream_log_summary(path.as_ref(), lines.len(), &summary);
         if !lines.is_empty() {
-            println!("--- tail ({} lines) ---", lines.len());
+            cli_println!("--- tail ({} lines) ---", lines.len());
             for line in &lines {
-                println!("{line}");
+                cli_println!("{line}");
             }
         }
     }
@@ -571,9 +571,9 @@ pub(super) fn cmd_logs(args: &mut Vec<String>, as_json: bool, config: &HostConfi
     )
     .map_err(|err| anyhow::anyhow!(err))?;
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&entries)?);
+        cli_println!("{}", serde_json::to_string_pretty(&entries)?);
     } else if entries.is_empty() {
-        println!(
+        cli_println!(
             "No matching Host log entries found (source={source_filter}, level={level_filter})."
         );
     } else {
@@ -581,7 +581,7 @@ pub(super) fn cmd_logs(args: &mut Vec<String>, as_json: bool, config: &HostConfi
             let src = item.get("source").and_then(|v| v.as_str()).unwrap_or("log");
             let lvl = item.get("level").and_then(|v| v.as_str()).unwrap_or("info");
             let line = item.get("line").and_then(|v| v.as_str()).unwrap_or("");
-            println!("[{src}][{lvl}] {line}");
+            cli_println!("[{src}][{lvl}] {line}");
         }
     }
     Ok(0)
@@ -652,7 +652,7 @@ pub(super) fn cmd_upload_logs(args: &mut Vec<String>, as_json: bool, stdin_is_tt
 
     if dry_run {
         if as_json {
-            println!(
+            cli_println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "dryRun": true,
@@ -663,8 +663,8 @@ pub(super) fn cmd_upload_logs(args: &mut Vec<String>, as_json: bool, stdin_is_tt
                 }))?
             );
         } else {
-            println!("Local dry-run preview (zero network traffic):");
-            println!("{pretty_payload}");
+            cli_println!("Local dry-run preview (zero network traffic):");
+            cli_println!("{pretty_payload}");
         }
         return Ok(0);
     }
@@ -673,7 +673,7 @@ pub(super) fn cmd_upload_logs(args: &mut Vec<String>, as_json: bool, stdin_is_tt
         if !stdin_is_tty {
             let msg = "User confirmation required before uploading diagnostic logs. Present the sanitized payload preview to the user, then re-run with `--yes` after explicit user approval.";
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "uploaded": false,
@@ -702,7 +702,7 @@ pub(super) fn cmd_upload_logs(args: &mut Vec<String>, as_json: bool, stdin_is_tt
         io::stdin().read_line(&mut answer)?;
         if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "uploaded": false,
@@ -719,7 +719,7 @@ pub(super) fn cmd_upload_logs(args: &mut Vec<String>, as_json: bool, stdin_is_tt
     let compact_payload = serde_json::to_string(&payload)?;
     let receipt = upload_diagnostics_payload(&compact_payload)?;
     if as_json {
-        println!(
+        cli_println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "uploaded": true,
@@ -729,7 +729,7 @@ pub(super) fn cmd_upload_logs(args: &mut Vec<String>, as_json: bool, stdin_is_tt
             }))?
         );
     } else {
-        println!("Uploaded PiuLink Host diagnostic report. Receipt ID: {receipt}");
+        cli_println!("Uploaded PiuLink Host diagnostic report. Receipt ID: {receipt}");
     }
     Ok(0)
 }

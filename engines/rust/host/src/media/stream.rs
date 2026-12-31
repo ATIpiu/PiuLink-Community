@@ -829,11 +829,15 @@ pub fn stream(
                     let target_update = frame.target_update;
                     let is_key = frame.key;
                     let native_index = frame.native_index;
+                    let mut send_mode = mode;
+                    send_mode.idr_storm_pacing =
+                        is_wan_link(addr.ip(), mode.packet, mode.link_kbps)
+                            && refresh.is_wan_idr_storm_active();
                     let enqueued = if !first_sent {
-                        video_tx.enqueue(addr, frame, captured, mode, true)?;
+                        video_tx.enqueue(addr, frame, captured, send_mode, true)?;
                         true
                     } else if let Some(deferred) =
-                        video_tx.try_enqueue(addr, frame, captured, mode)?
+                        video_tx.try_enqueue(addr, frame, captured, send_mode)?
                     {
                         // VideoTx queue is momentarily full (e.g. mid-IDR); defer
                         // this frame so control/input polling never stalls.

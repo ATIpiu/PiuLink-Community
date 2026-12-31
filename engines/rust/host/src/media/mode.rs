@@ -86,6 +86,7 @@ pub struct Mode {
     pub(super) audio_layout: crate::stream_budget::AudioLayout,
     pub(super) video_qos: bool,
     pub(super) audio_qos: bool,
+    pub(super) idr_storm_pacing: bool,
 }
 impl Mode {
     pub fn with_encoder_options(mut self, options: crate::engine_config::EncoderOptions) -> Self {
@@ -216,6 +217,7 @@ impl Mode {
             audio_layout: budget.layout,
             video_qos: offer.video_qos != 0,
             audio_qos: offer.audio_qos != 0,
+            idr_storm_pacing: false,
             csc: offer.colorspace.try_into()?,
             main10: offer.hdr == 1,
             chroma444: offer.chroma == 1,

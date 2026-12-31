@@ -45,6 +45,40 @@ impl LinkPacing {
             interval: Duration::from_nanos(interval_ns),
         }
     }
+
+    /// Frame-aware pacing: for low-bitrate WAN keyframes or during an active
+    /// WAN IDR storm, avoids 2x burst amplification and caps micro-batch size
+    /// so a single large IDR does not trip residential ISP UDP token-bucket policers.
+    pub fn for_frame(
+        wire_bytes: usize,
+        shards: u32,
+        kbps: u32,
+        fps: u32,
+        is_keyframe: bool,
+        storm_active: bool,
+    ) -> Self {
+        if !is_keyframe || kbps >= 30_000 || (!storm_active && kbps > 12_000) {
+            return Self::new(wire_bytes, shards, kbps, fps);
+        }
+        let frame_period_ns = 1_000_000_000 / u64::from(fps.max(1));
+        let paced_kbps = if storm_active {
+            u64::from(kbps.max(1))
+        } else {
+            ((u64::from(kbps.max(1)) * 5) / 4).max(1)
+        };
+        let wire_ns = wire_bytes as u64 * 8_000_000 / paced_kbps;
+        let max_spread_ns = if storm_active {
+            80_000_000
+        } else {
+            (frame_period_ns * 4).clamp(45_000_000, 75_000_000)
+        };
+        let interval_ns = wire_ns.min(max_spread_ns / u64::from(shards.max(1))).max(1);
+        let max_batch = if storm_active && kbps <= 6_000 { 1 } else { 2 };
+        Self {
+            batch_size: (500_000 / interval_ns).clamp(1, max_batch) as usize,
+            interval: Duration::from_nanos(interval_ns),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -79,6 +113,19 @@ mod pacing_tests {
         assert!(wan_huge_idr.interval * 500 <= Duration::from_millis(35));
         assert!(wan_huge_idr.batch_size <= 4);
         assert_eq!(LinkPacing::new(1400, 1, 1000, 30).batch_size, 1);
+
+        // Low-rate WAN 3000 kbps 63-shard IDR stays smoothly paced with micro-batches <= 2
+        // and does not compress into a 45ms burst that trips ISP UDP policers.
+        let low_wan_idr = LinkPacing::for_frame(1072, 63, 3_000, 60, true, false);
+        assert!(low_wan_idr.batch_size <= 2);
+        assert!(low_wan_idr.interval * 63 >= Duration::from_millis(60));
+        assert!(low_wan_idr.interval * 63 <= Duration::from_millis(75));
+
+        // Active WAN IDR storm forces single-packet pacing and spreads up to 80 ms.
+        let storm_idr = LinkPacing::for_frame(1072, 63, 3_000, 60, true, true);
+        assert_eq!(storm_idr.batch_size, 1);
+        assert!(storm_idr.interval * 63 >= Duration::from_millis(75));
+        assert!(storm_idr.interval * 63 <= Duration::from_millis(80));
     }
 
     #[test]

@@ -18,7 +18,7 @@ pub(super) fn cmd_end_stream(as_json: bool, pipe_name: &str) -> Result<u8> {
             .action_message
             .unwrap_or_else(|| "Streaming application closed.".to_string());
         if as_json {
-            println!(
+            cli_println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "ok": true,
@@ -26,9 +26,9 @@ pub(super) fn cmd_end_stream(as_json: bool, pipe_name: &str) -> Result<u8> {
                 }))?
             );
         } else if msg.to_ascii_lowercase().contains("closed") {
-            println!("{msg}");
+            cli_println!("{msg}");
         } else {
-            println!("Streaming application closed ({msg})");
+            cli_println!("Streaming application closed ({msg})");
         }
         Ok(0)
     }
@@ -46,7 +46,7 @@ pub(super) fn cmd_repair_desktop(as_json: bool, pipe_name: &str, config: &HostCo
         if let Ok(reply) = LocalAccessClient::send(&pipe_name, &req, 1500) {
             if let Some(err) = reply.error {
                 if as_json {
-                    println!(
+                    cli_println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "ok": false,
@@ -62,7 +62,7 @@ pub(super) fn cmd_repair_desktop(as_json: bool, pipe_name: &str, config: &HostCo
                 "Desktop recovery complete (via running Host).".to_string()
             });
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "ok": true,
@@ -71,7 +71,7 @@ pub(super) fn cmd_repair_desktop(as_json: bool, pipe_name: &str, config: &HostCo
                     }))?
                 );
             } else {
-                println!("{msg}");
+                cli_println!("{msg}");
             }
             return Ok(0);
         }
@@ -79,7 +79,7 @@ pub(super) fn cmd_repair_desktop(as_json: bool, pipe_name: &str, config: &HostCo
         let report = DisplayRecoveryJournal::new(config.root_dir.join("display-recovery.json"))
         .repair_desktop()?;
     if as_json {
-        println!(
+        cli_println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "ok": report.succeeded,
@@ -88,7 +88,7 @@ pub(super) fn cmd_repair_desktop(as_json: bool, pipe_name: &str, config: &HostCo
             }))?
         );
     } else {
-        println!("{}", report.message);
+        cli_println!("{}", report.message);
     }
     if !report.succeeded {
         return Ok(1);
@@ -104,7 +104,7 @@ pub(super) fn cmd_recover_windows(as_json: bool, pipe_name: &str, config: &HostC
         if let Ok(reply) = LocalAccessClient::send(&pipe_name, &req, 2500) {
             if let Some(err) = reply.error {
                 if as_json {
-                    println!(
+                    cli_println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "ok": false,
@@ -120,7 +120,7 @@ pub(super) fn cmd_recover_windows(as_json: bool, pipe_name: &str, config: &HostC
                 "Window recovery complete (via running Host).".to_string()
             });
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "ok": true,
@@ -129,7 +129,7 @@ pub(super) fn cmd_recover_windows(as_json: bool, pipe_name: &str, config: &HostC
                     }))?
                 );
             } else {
-                println!("{msg}");
+                cli_println!("{msg}");
             }
             return Ok(0);
         }
@@ -138,7 +138,7 @@ pub(super) fn cmd_recover_windows(as_json: bool, pipe_name: &str, config: &HostC
         .repair_desktop()?;
     if !report.succeeded {
         if as_json {
-            println!(
+            cli_println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "ok": false,
@@ -157,7 +157,7 @@ pub(super) fn cmd_recover_windows(as_json: bool, pipe_name: &str, config: &HostC
         report.message
     );
     if as_json {
-        println!(
+        cli_println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "ok": true,
@@ -167,7 +167,7 @@ pub(super) fn cmd_recover_windows(as_json: bool, pipe_name: &str, config: &HostC
             }))?
         );
     } else {
-        println!("{msg}");
+        cli_println!("{msg}");
     }
     Ok(0)
 }
@@ -193,7 +193,7 @@ pub(super) fn cmd_service(args: &[String], as_json: bool, pipe_name: &str, confi
             let pipe_state: Option<piulink_host_core::local_access::WireState> = None;
 
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "service": scm,
@@ -203,7 +203,7 @@ pub(super) fn cmd_service(args: &[String], as_json: bool, pipe_name: &str, confi
                     }))?
                 );
             } else {
-                println!(
+                cli_println!(
                     "Service {}: installed={} state={:?} pid={:?} | LocalAccess={}",
                     scm.service_name,
                     scm.installed,
@@ -236,7 +236,7 @@ pub(super) fn cmd_service(args: &[String], as_json: bool, pipe_name: &str, confi
                     let scm =
                         piulink_host_core::service_control::query_service_status(svc_name);
                     if as_json {
-                        println!(
+                        cli_println!(
                             "{}",
                             serde_json::to_string_pretty(&serde_json::json!({
                                 "ok": true,
@@ -247,7 +247,7 @@ pub(super) fn cmd_service(args: &[String], as_json: bool, pipe_name: &str, confi
                             }))?
                         );
                     } else {
-                        println!("{msg}");
+                        cli_println!("{msg}");
                     }
                     return Ok(0);
                 }
@@ -275,7 +275,7 @@ pub(super) fn cmd_service(args: &[String], as_json: bool, pipe_name: &str, confi
                 };
                 let msg = format!("Service {svc_name} action '{action}' finished ({:?}).", scm.state);
                 if as_json {
-                    println!(
+                    cli_println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "ok": true,
@@ -286,7 +286,7 @@ pub(super) fn cmd_service(args: &[String], as_json: bool, pipe_name: &str, confi
                         }))?
                     );
                 } else {
-                    println!("{msg}");
+                    cli_println!("{msg}");
                 }
                 Ok(0)
             }
@@ -297,7 +297,7 @@ pub(super) fn cmd_service(args: &[String], as_json: bool, pipe_name: &str, confi
         }
         _ => {
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "error": format!("Invalid service action '{action}'. Expected status|start|stop|restart|refresh.")
@@ -336,7 +336,7 @@ pub(super) fn cmd_lease(args: &[String], as_json: bool, pipe_name: &str, config:
                     .ok();
             let (recovery_log_path, recovery_log) = read_recovery_log_tail(config, 15);
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "pendingRecovery": pending.is_some(),
@@ -353,18 +353,18 @@ pub(super) fn cmd_lease(args: &[String], as_json: bool, pipe_name: &str, config:
                     }))?
                 );
             } else {
-                println!(
+                cli_println!(
                     "Pending display recovery journal: {} ({})",
                     pending.is_some(),
                     journal_path.display()
                 );
-                println!(
+                cli_println!(
                     "Persisted display device lease state: {} ({})",
                     persistence_exists,
                     persistence_path.display()
                 );
                 if let Some(st) = &stream_state {
-                    println!(
+                    cli_println!(
                         "Stream engine state: activeStreams={} launchPending={} displayPrepared={}",
                         st.active_streams, st.launch_pending, st.display_prepared
                     );
@@ -410,7 +410,7 @@ pub(super) fn cmd_lease(args: &[String], as_json: bool, pipe_name: &str, config:
             }
 
             if as_json {
-                println!(
+                cli_println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "ok": repair_ok,
@@ -421,7 +421,7 @@ pub(super) fn cmd_lease(args: &[String], as_json: bool, pipe_name: &str, config:
                     }))?
                 );
             } else if repair_ok {
-                println!(
+                cli_println!(
                     "{repair_msg} (adminPersistenceReset={admin_reset_ok}, offlinePersistenceCleared={offline_persistence_cleared})"
                 );
             } else {

@@ -17,20 +17,20 @@ use std::time::Duration;
 
 pub(super) fn print_port_table(config: &HostConfig) {
     let ports = config.derived_ports();
-    println!(
+    cli_println!(
         "Base HTTP port: {} (config: {})",
         ports.http,
         config.host_conf_path().display()
     );
-    println!("  TCP {:<5}  HTTPS pairing & control", ports.https);
-    println!("  TCP {:<5}  HTTP discovery (/serverinfo)", ports.http);
-    println!("  TCP {:<5}  Local admin API (127.0.0.1)", ports.admin);
-    println!("  UDP {:<5}  Video stream", ports.video);
-    println!("  UDP {:<5}  Input / ENet control", ports.control);
-    println!("  UDP {:<5}  Audio stream", ports.audio);
-    println!("  TCP/UDP {:<5} RTSP handshake", ports.rtsp);
-    println!("  TCP {:<5}  DeviceAccess & Display companion", ports.companion);
-    println!("  TCP {:<5}  File transfer", ports.file_transfer);
+    cli_println!("  TCP {:<5}  HTTPS pairing & control", ports.https);
+    cli_println!("  TCP {:<5}  HTTP discovery (/serverinfo)", ports.http);
+    cli_println!("  TCP {:<5}  Local admin API (127.0.0.1)", ports.admin);
+    cli_println!("  UDP {:<5}  Video stream", ports.video);
+    cli_println!("  UDP {:<5}  Input / ENet control", ports.control);
+    cli_println!("  UDP {:<5}  Audio stream", ports.audio);
+    cli_println!("  TCP/UDP {:<5} RTSP handshake", ports.rtsp);
+    cli_println!("  TCP {:<5}  DeviceAccess & Display companion", ports.companion);
+    cli_println!("  TCP {:<5}  File transfer", ports.file_transfer);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,11 +262,11 @@ pub(crate) fn strict_health_exit_code(overall_status: &str, strict_exit: bool) -
 }
 
 pub(super) fn print_health_verdict(overall_status: &str, findings: &[HealthFinding]) {
-    println!("Overall status: {overall_status}");
+    cli_println!("Overall status: {overall_status}");
     if !findings.is_empty() {
-        println!("Findings ({}):", findings.len());
+        cli_println!("Findings ({}):", findings.len());
         for f in findings {
-            println!(
+            cli_println!(
                 "  [{}] {}: {} (try: `{}`)",
                 f.severity.to_ascii_uppercase(),
                 f.code,
@@ -480,7 +480,7 @@ pub(super) fn cmd_doctor(args: &mut Vec<String>, as_json: bool, config: &HostCon
     }
         let report = build_doctor_report(config, explicit_data_dir)?;
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&report.payload)?);
+        cli_println!("{}", serde_json::to_string_pretty(&report.payload)?);
     } else {
         print!("{}", HostDiagnosticsService::format_report(&report.snapshot));
         print_health_verdict(report.overall_status, &report.findings);
@@ -498,11 +498,11 @@ pub(super) fn cmd_check(args: &mut Vec<String>, as_json: bool, pipe_name: &str, 
     }
         let report = build_check_report(config, pipe_name, explicit_data_dir);
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&report.payload)?);
+        cli_println!("{}", serde_json::to_string_pretty(&report.payload)?);
     } else {
         print!("{}", HostDiagnosticsService::format_report(&report.snapshot));
         print_port_table(config);
-        println!(
+        cli_println!(
             "LocalAccess pipe ({pipe_name}): {}",
             if report.local_access_running {
                 "Running"
@@ -531,15 +531,15 @@ pub(super) fn cmd_status(as_json: bool, pipe_name: &str, config: &HostConfig) ->
         };
         sanitize_wire_state_for_diagnostics(&mut state);
         if as_json {
-            println!("{}", serde_json::to_string_pretty(&state)?);
+            cli_println!("{}", serde_json::to_string_pretty(&state)?);
         } else {
-            println!("Host ready: {}", state.ready);
-            println!("Invite enabled: {}", state.enabled);
-            println!("Host port: {}", state.host_port);
-            println!("Active streams: {}", state.active_stream_count);
-            println!("Companion listening: {}", state.companion_listening);
+            cli_println!("Host ready: {}", state.ready);
+            cli_println!("Invite enabled: {}", state.enabled);
+            cli_println!("Host port: {}", state.host_port);
+            cli_println!("Active streams: {}", state.active_stream_count);
+            cli_println!("Companion listening: {}", state.companion_listening);
             if let Some(fp) = &state.host_fingerprint {
-                println!("Host fingerprint: {fp}");
+                cli_println!("Host fingerprint: {fp}");
             }
         }
         Ok(0)
@@ -560,17 +560,17 @@ pub(super) fn cmd_summary(args: &mut Vec<String>, as_json: bool, pipe_name: &str
     }
         let report = build_summary_report(config, pipe_name, explicit_data_dir);
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&report.payload)?);
+        cli_println!("{}", serde_json::to_string_pretty(&report.payload)?);
     } else {
         print!("{}", HostDiagnosticsService::format_report(&report.snapshot));
         if !report.driver_warnings.is_empty() {
-            println!("Driver setup warnings ({}):", report.driver_warnings.len());
+            cli_println!("Driver setup warnings ({}):", report.driver_warnings.len());
             for warn in &report.driver_warnings {
-                println!("  [WARN] {warn}");
+                cli_println!("  [WARN] {warn}");
             }
         }
         print_port_table(config);
-        println!(
+        cli_println!(
             "LocalAccess pipe ({pipe_name}): {}",
             if report.local_access_running {
                 "Running"
@@ -579,19 +579,19 @@ pub(super) fn cmd_summary(args: &mut Vec<String>, as_json: bool, pipe_name: &str
             }
         );
         if let Some(st) = &report.state {
-            println!(
+            cli_println!(
                 "  Host ready: {} | Invite enabled: {} | Active streams: {} | Companion: {}",
                 st.ready, st.enabled, st.active_stream_count, st.companion_listening
             );
         }
         print_displays(&report.displays);
         if !report.recovery_log.is_empty() {
-            println!(
+            cli_println!(
                 "Display recovery log (last {} lines):",
                 report.recovery_log.len()
             );
             for line in &report.recovery_log {
-                println!("  {line}");
+                cli_println!("  {line}");
             }
         }
         print_stream_log_summary(
@@ -606,7 +606,7 @@ pub(super) fn cmd_summary(args: &mut Vec<String>, as_json: bool, pipe_name: &str
 
 pub(super) fn cmd_port(as_json: bool, config: &HostConfig) -> Result<u8> {
         if as_json {
-        println!("{}", serde_json::to_string_pretty(&config.derived_ports())?);
+        cli_println!("{}", serde_json::to_string_pretty(&config.derived_ports())?);
     } else {
         print_port_table(config);
     }
@@ -627,7 +627,7 @@ pub(super) fn cmd_set_port(args: &[String], as_json: bool, config: &HostConfig) 
         Some(value)
     };
     config.set_configured_http_port(port)?;
-    println!(
+    cli_println!(
         "Saved base port {}.",
         port.unwrap_or(DEFAULT_HTTP_PORT)
     );
@@ -640,7 +640,7 @@ pub(super) fn cmd_probe(args: &[String], as_json: bool, config: &HostConfig) -> 
     };
     if let Err(err) = parse_probe_target(target, DEFAULT_HTTP_PORT) {
         if as_json {
-            println!(
+            cli_println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({ "error": err }))?
             );
@@ -651,16 +651,16 @@ pub(super) fn cmd_probe(args: &[String], as_json: bool, config: &HostConfig) -> 
     }
     let report = HostDiagnosticsService::probe_remote(target, Duration::from_secs(3));
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        cli_println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!("Target: {}", report.target);
-        println!("TCP reachable: {}", report.tcp_reachable);
-        println!("/serverinfo OK: {}", report.server_info_ok);
+        cli_println!("Target: {}", report.target);
+        cli_println!("TCP reachable: {}", report.tcp_reachable);
+        cli_println!("/serverinfo OK: {}", report.server_info_ok);
         if let Some(ms) = report.latency_ms {
-            println!("Latency: {ms} ms");
+            cli_println!("Latency: {ms} ms");
         }
         if let Some(err) = &report.error {
-            println!("Error: {err}");
+            cli_println!("Error: {err}");
         }
     }
     Ok(if report.tcp_reachable { 0 } else { 1 })

@@ -500,7 +500,16 @@ pub(super) fn publish_capture(method: &str, index: u32, monitor: usize) -> Resul
         .join(" ");
     writeln!(stdout, "{line}")?;
     stdout.flush()?;
-    eprintln!("Shared capture opened: {method} output {index}, pid {}", std::process::id());
+    let display_name = crate::capture_topology::utf16_text(&output.desc.DeviceName);
+    let res_w = (output.desc.DesktopCoordinates.right - output.desc.DesktopCoordinates.left)
+        .unsigned_abs();
+    let res_h = (output.desc.DesktopCoordinates.bottom - output.desc.DesktopCoordinates.top)
+        .unsigned_abs();
+    eprintln!(
+        "Shared capture opened: {method} output {index} display={display_name} adapter=\"{}\" mode={res_w}x{res_h}, pid {}",
+        output.adapter_name,
+        std::process::id()
+    );
     while active.load(Ordering::Acquire) {
         let (is_local_dup, expected_size) = if local.is_duplication() {
             (true, local.expected_size)

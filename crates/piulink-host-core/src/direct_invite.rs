@@ -1231,6 +1231,72 @@ fn verify_trusted_sidecar_exe(direct_exe: &Path) -> Result<PathBuf> {
     Ok(canon)
 }
 
+#[cfg(windows)]
+mod sidecar_job {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    pub(super) struct KillOnCloseJob(HANDLE);
+    // Win32 Job Object handles are safe to share across threads for AssignProcessToJobObject.
+    unsafe impl Send for KillOnCloseJob {}
+    unsafe impl Sync for KillOnCloseJob {}
+
+    impl KillOnCloseJob {
+        pub(super) fn create() -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const _,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+
+        pub(super) fn assign(&self, child: &Child) -> bool {
+            unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) != 0 }
+        }
+    }
+
+    impl Drop for KillOnCloseJob {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    static HOST_SIDECAR_JOB: OnceLock<Option<KillOnCloseJob>> = OnceLock::new();
+
+    /// Binds a spawned `piulink-direct.exe` child process to a host-wide Windows
+    /// Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so the OS
+    /// automatically reaps orphan tunnel sidecars on crash, force-kill, or restart.
+    pub(super) fn assign_child(child: &Child) -> bool {
+        let Some(job) = HOST_SIDECAR_JOB.get_or_init(KillOnCloseJob::create).as_ref() else {
+            return false;
+        };
+        job.assign(child)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_offer(
     pending: PendingOffer,
@@ -1301,6 +1367,14 @@ fn serve_offer(
             return;
         }
     };
+
+    #[cfg(windows)]
+    if !sidecar_job::assign_child(&child) {
+        eprintln!(
+            "P2P warning: failed to bind sidecar pid={} to kill-on-close Windows Job Object",
+            child.id()
+        );
+    }
 
     let mut stdin = match child.stdin.take() {
         Some(s) => s,
@@ -1683,5 +1757,35 @@ mod tests {
         assert_eq!(slots.len(), 2);
         assert_eq!(slots[0].fingerprint.as_deref(), Some("2222"));
         assert_eq!(slots[1].fingerprint.as_deref(), Some("3333"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn kill_on_close_job_terminates_assigned_child_on_drop() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let job = sidecar_job::KillOnCloseJob::create().expect("create kill-on-close job object");
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn child process");
+        assert!(job.assign(&child), "assign child to kill-on-close job");
+
+        // Closing the Job Object handle must immediately terminate the assigned child.
+        drop(job);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child process was not terminated when kill-on-close Job Object closed");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 }

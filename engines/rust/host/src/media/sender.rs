@@ -80,10 +80,15 @@ impl Sender {
         );
         let frame_len = header.len() + au.len();
         let packets = frame_len.div_ceil(capacity);
+        let effective_fec = if idr && m.idr_storm_pacing {
+            m.fec_percentage.min(10)
+        } else {
+            m.fec_percentage
+        };
         let layout = crate::video_fec::FrameLayout::new(
             frame_len + 32 * packets,
             capacity + 32,
-            m.fec_percentage,
+            effective_fec,
         )
         .ok_or_else(|| {
             anyhow::Error::new(OversizedEncodedFrame(format!(
@@ -109,12 +114,15 @@ impl Sender {
             .map(|count| count + layout.repair(count, m.min_fec).0)
             .sum();
         // The legacy pacing limits the sender to a fast LAN. Subdivide each
-        // batch so a slower negotiated link doesn't receive a 64 KiB burst.
-        let link = crate::network_send::LinkPacing::new(
+        // batch so a slower negotiated link doesn't receive a 64 KiB burst, and
+        // smooth WAN keyframes to avoid tripping ISP UDP token-bucket policers.
+        let link = crate::network_send::LinkPacing::for_frame(
             capacity + 64 + 28,
             total_shards,
             m.link_kbps,
             m.fps,
+            idr,
+            m.idr_storm_pacing,
         );
         let mut link_due = start;
         let mut pacing = crate::video_sender::Pacing::default();
@@ -457,6 +465,7 @@ mod tests {
             audio_layout: crate::stream_budget::AudioLayout::standard(2, false).unwrap().0,
             video_qos: false,
             audio_qos: false,
+            idr_storm_pacing: false,
         };
         let make_frame = |index: u64| EncodedFrame {
             data: vec![0, 0, 0, 1, 0x41],
