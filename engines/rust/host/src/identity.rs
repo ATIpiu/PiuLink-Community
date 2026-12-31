@@ -416,6 +416,13 @@ impl Identity {
     }
 
     #[cfg(windows)]
+    pub fn admin_state_fresh(&self, vault: Option<&WindowsVault>) -> Result<Value> {
+        let mut guard = self.writer.lock().unwrap();
+        *guard = None;
+        self.read_admin_state(&mut guard, vault)
+    }
+
+    #[cfg(windows)]
     fn read_admin_state(
         &self,
         guard: &mut Option<CachedProfile>,
@@ -634,13 +641,43 @@ fn build_cached_profile(
     })
 }
 
+fn ensure_host_uniqueid(state: &mut Value) -> Result<bool> {
+    let top = state.as_object_mut().context("invalid Host identity")?;
+    let root_entry = top.entry("root").or_insert_with(|| json!({}));
+    if root_entry.is_null() {
+        *root_entry = json!({});
+    }
+    let root = root_entry
+        .as_object_mut()
+        .context("invalid Host identity")?;
+    let needs_uniqueid = match root.get("uniqueid") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(existing)) => {
+            let trimmed = existing.trim();
+            trimmed.is_empty()
+                || Uuid::parse_str(trimmed).map_or(true, |uuid| uuid.is_nil())
+        }
+        Some(_) => bail!("invalid Host identity"),
+    };
+    if !needs_uniqueid {
+        return Ok(false);
+    }
+    // Legacy Sunshine state files (e.g. v0.2.x upgrades) can contain only
+    // username/salt/password without a valid root.uniqueid. Backfill a valid host UUID
+    // in place instead of failing startup forever.
+    eprintln!(
+        "WARN: Host state.json missing or invalid root.uniqueid; backfilling a new host UUID."
+    );
+    root.insert("uniqueid".to_owned(), Value::String(Uuid::new_v4().to_string()));
+    root.entry("named_devices").or_insert_with(|| json!([]));
+    Ok(true)
+}
+
 fn read_profile(path: &Path) -> Result<Value> {
     let mut state: Value = serde_json::from_slice(&fs::read(path)?)?;
-    ensure!(
-        state["root"]["uniqueid"].is_string(),
-        "invalid Host identity"
-    );
-    if migrate_legacy(&mut state)? {
+    let backfilled = ensure_host_uniqueid(&mut state)?;
+    let migrated = migrate_legacy(&mut state)?;
+    if backfilled || migrated {
         save(path, &state)?;
     }
     Ok(state)
@@ -711,6 +748,61 @@ mod portable_tests {
         fs::write(dir.path().join("host.pem"), b"partial").unwrap();
         assert!(Identity::open_or_create(dir.path()).is_err());
     }
+
+    #[test]
+    fn open_backfills_missing_root_uniqueid_from_legacy_sunshine_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = Identity::open_or_create(dir.path()).unwrap();
+        drop(initial);
+        // Simulate a legacy v0.2.x sunshine_state.json that only stores admin credentials.
+        fs::write(
+            dir.path().join("state.json"),
+            br#"{"username":"legacy-admin","salt":"deadbeef","password":"hashed-password"}"#,
+        )
+        .unwrap();
+
+        let mut reopened = Identity::open(dir.path()).unwrap();
+        let parsed_uuid = Uuid::parse_str(&reopened.id).expect("backfilled valid UUID");
+        assert!(!parsed_uuid.is_nil());
+
+        let persisted: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+        assert_eq!(
+            persisted.pointer("/root/uniqueid").and_then(Value::as_str),
+            Some(reopened.id.as_str())
+        );
+        assert_eq!(
+            persisted.get("username").and_then(Value::as_str),
+            Some("legacy-admin")
+        );
+        assert!(persisted
+            .pointer("/root/named_devices")
+            .and_then(Value::as_array)
+            .is_some());
+
+        // Empty, nil, or malformed UUID strings are also repaired in place.
+        for bad_state in [
+            r#"{"root":{}}"#,
+            r#"{"root":{"uniqueid":""}}"#,
+            r#"{"root":{"uniqueid":"00000000-0000-0000-0000-000000000000"}}"#,
+            r#"{"root":{"uniqueid":"not-a-valid-uuid"}}"#,
+        ] {
+            drop(reopened);
+            fs::write(dir.path().join("state.json"), bad_state.as_bytes()).unwrap();
+            reopened = Identity::open(dir.path()).unwrap();
+            let repaired = Uuid::parse_str(&reopened.id).expect("repaired valid UUID");
+            assert!(!repaired.is_nil(), "case: {bad_state}");
+        }
+
+        // Non-string uniqueid must still be rejected as corrupt.
+        drop(reopened);
+        fs::write(
+            dir.path().join("state.json"),
+            br#"{"root":{"uniqueid":12345}}"#,
+        )
+        .unwrap();
+        assert!(Identity::open(dir.path()).is_err());
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -750,5 +842,36 @@ mod tests {
 
         assert!(host.authorized(der_a.as_ref()).unwrap());
         assert!(host.authorized(der_b.as_ref()).unwrap());
+    }
+
+    #[test]
+    fn admin_state_fresh_bypasses_cached_file_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Identity::open_or_create(dir.path()).unwrap();
+        let mut disk_state = host.state().unwrap();
+        let verifier = admin_password::verifier("piulink", "new-handoff-pass", "0123456789abcdef");
+        admin_password::apply(&mut disk_state, &verifier);
+        save(&dir.path().join("state.json"), &disk_state).unwrap();
+
+        // Force the in-memory cache to hold a stale state with the exact same FileStamp as disk,
+        // simulating a same-quantum write during sign-in handoff.
+        {
+            let mut guard = host.writer.lock().unwrap();
+            let stamp = FileStamp::of(&dir.path().join("state.json")).unwrap();
+            let stale_state = json!({"root":{"uniqueid": host.id, "named_devices": []}});
+            *guard = Some(build_cached_profile(stamp, stale_state, &host.resolver).unwrap());
+        }
+
+        let cached = host.admin_state(None).unwrap();
+        assert!(
+            !admin_password::matches(&cached, "piulink", "new-handoff-pass"),
+            "cached admin_state should reflect stale FileStamp snapshot"
+        );
+
+        let fresh = host.admin_state_fresh(None).unwrap();
+        assert!(
+            admin_password::matches(&fresh, "piulink", "new-handoff-pass"),
+            "admin_state_fresh must bypass FileStamp cache and read updated state.json"
+        );
     }
 }

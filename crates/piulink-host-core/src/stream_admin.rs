@@ -180,6 +180,18 @@ fn prelogin_admin_credentials() -> Option<(String, String)> {
     Some(("piulink-prelogin".to_string(), token))
 }
 
+fn encode_basic_auth(user: &str, pass: &str) -> String {
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    format!("Basic {basic}")
+}
+
+fn managed_auth_header() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    read_stream_admin_credentials().map(|(user, pass)| encode_basic_auth(&user, &pass))
+}
+
 fn auth_header_from_credentials() -> Result<String> {
     // Loopback tests use explicit mock credentials via the *_at helpers. Never
     // send a test session's display actions to the user's running Host.
@@ -189,8 +201,7 @@ fn auth_header_from_credentials() -> Result<String> {
     let Some((user, pass)) = prelogin_admin_credentials().or_else(read_stream_admin_credentials) else {
         anyhow::bail!("Stream host admin credentials not found in Windows Credential Manager.");
     };
-    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-    Ok(format!("Basic {basic}"))
+    Ok(encode_basic_auth(&user, &pass))
 }
 
 fn send_admin_request(
@@ -340,6 +351,12 @@ fn store_csrf_token(port: u16, token: String) {
     }
 }
 
+fn clear_csrf_token(port: u16) {
+    if let Ok(mut map) = csrf_token_cache().lock() {
+        map.remove(&port);
+    }
+}
+
 fn is_csrf_error(status: u16, val: &serde_json::Value) -> bool {
     matches!(status, 400 | 403)
         && val
@@ -348,7 +365,7 @@ fn is_csrf_error(status: u16, val: &serde_json::Value) -> bool {
             .is_some_and(|e| e.to_ascii_lowercase().contains("csrf"))
 }
 
-fn send_admin_post_with_csrf(
+fn send_admin_post_with_csrf_once(
     port: u16,
     expected_spki_upper: Option<&str>,
     auth_header: &str,
@@ -382,6 +399,76 @@ fn send_admin_post_with_csrf(
     Ok((status, val, raw_body))
 }
 
+fn send_admin_post_with_csrf_and_fallback<F>(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+    auth_header: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    fallback_auth: F,
+) -> Result<(u16, serde_json::Value, String)>
+where
+    F: FnOnce() -> Option<String>,
+{
+    let (status, val, raw_body) =
+        send_admin_post_with_csrf_once(port, expected_spki_upper, auth_header, path, body)?;
+    if status == 401 {
+        clear_csrf_token(port);
+        if let Some(fallback_header) = fallback_auth().filter(|h| h != auth_header) {
+            return send_admin_post_with_csrf_once(
+                port,
+                expected_spki_upper,
+                &fallback_header,
+                path,
+                body,
+            );
+        }
+    }
+    Ok((status, val, raw_body))
+}
+
+fn send_admin_post_with_csrf(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+    auth_header: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<(u16, serde_json::Value, String)> {
+    send_admin_post_with_csrf_and_fallback(
+        port,
+        expected_spki_upper,
+        auth_header,
+        path,
+        body,
+        managed_auth_header,
+    )
+}
+
+fn post_admin_json_response_with_fallback<F>(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+    auth_header: &str,
+    path: &str,
+    body: &serde_json::Value,
+    fallback_auth: F,
+) -> Result<serde_json::Value>
+where
+    F: FnOnce() -> Option<String>,
+{
+    let (status, val, raw_body) = send_admin_post_with_csrf_and_fallback(
+        port,
+        expected_spki_upper,
+        auth_header,
+        path,
+        Some(body),
+        fallback_auth,
+    )?;
+    if status != 200 {
+        bail!("{}", format_admin_http_error(path, status, &val, &raw_body));
+    }
+    Ok(val)
+}
+
 fn post_admin_json_response(
     port: u16,
     expected_spki_upper: Option<&str>,
@@ -389,12 +476,14 @@ fn post_admin_json_response(
     path: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value> {
-    let (status, val, raw_body) =
-        send_admin_post_with_csrf(port, expected_spki_upper, auth_header, path, Some(body))?;
-    if status != 200 {
-        bail!("{}", format_admin_http_error(path, status, &val, &raw_body));
-    }
-    Ok(val)
+    post_admin_json_response_with_fallback(
+        port,
+        expected_spki_upper,
+        auth_header,
+        path,
+        body,
+        managed_auth_header,
+    )
 }
 
 fn post_admin_json(
@@ -719,12 +808,16 @@ fn parse_stream_host_state(val: &serde_json::Value) -> StreamHostState {
     }
 }
 
-fn get_stream_state_at(
+fn get_stream_state_at_with_fallback<F>(
     port: u16,
     expected_spki_upper: Option<&str>,
     auth_header: &str,
-) -> Result<StreamHostState> {
-    let (status, val, raw_body) = send_admin_request(
+    fallback_auth: F,
+) -> Result<StreamHostState>
+where
+    F: FnOnce() -> Option<String>,
+{
+    let (mut status, mut val, mut raw_body) = send_admin_request(
         port,
         expected_spki_upper,
         auth_header,
@@ -733,6 +826,20 @@ fn get_stream_state_at(
         None,
         None,
     )?;
+    if status == 401 {
+        clear_csrf_token(port);
+        if let Some(fallback_header) = fallback_auth().filter(|h| h != auth_header) {
+            (status, val, raw_body) = send_admin_request(
+                port,
+                expected_spki_upper,
+                &fallback_header,
+                "GET",
+                "/api/piulink/state",
+                None,
+                None,
+            )?;
+        }
+    }
     if status != 200 {
         bail!(
             "{}",
@@ -740,6 +847,14 @@ fn get_stream_state_at(
         );
     }
     Ok(parse_stream_host_state(&val))
+}
+
+fn get_stream_state_at(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+    auth_header: &str,
+) -> Result<StreamHostState> {
+    get_stream_state_at_with_fallback(port, expected_spki_upper, auth_header, managed_auth_header)
 }
 
 /// Queries live stream count, capabilities, and display inventory from `piulink-stream-host` (`48990`).
@@ -1267,5 +1382,170 @@ mod tests {
             matches!(err, rustls::Error::General(_)),
             "expected rustls::Error::General on empty allowed SPKI list, got {err:?}"
         );
+    }
+
+    #[test]
+    fn post_falls_back_to_managed_credentials_on_401_and_clears_stale_csrf() {
+        let id = HostTlsIdentity::generate().unwrap();
+        let tls_cfg = id.build_server_config().unwrap();
+        let spki = id.spki_fingerprint_sha256_upper.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let prelogin_auth = encode_basic_auth("piulink-prelogin", "0123456789abcdef0123456789abcdef");
+        let managed_auth = encode_basic_auth("piulink", "managed-secret-after-handoff");
+        store_csrf_token(port, "stale-prelogin-csrf".to_string());
+
+        let prelogin_expected = prelogin_auth.clone();
+        let managed_expected = managed_auth.clone();
+        let handle = std::thread::spawn(move || {
+            let mut observed_steps = Vec::new();
+            for step in 0..4 {
+                let (tcp, _) = listener.accept().unwrap();
+                let conn = rustls::ServerConnection::new(tls_cfg.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(conn, tcp);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (code, body) = match step {
+                    0 => {
+                        assert!(raw.starts_with("POST /api/piulink/device-access "));
+                        assert!(raw.contains(&format!("Authorization: {prelogin_expected}")));
+                        assert!(raw.contains("X-CSRF-Token: stale-prelogin-csrf"));
+                        observed_steps.push("prelogin-401");
+                        (401, r#"{"status":false}"#)
+                    }
+                    1 => {
+                        assert!(raw.starts_with("POST /api/piulink/device-access "));
+                        assert!(raw.contains(&format!("Authorization: {managed_expected}")));
+                        assert!(
+                            !raw.contains("X-CSRF-Token: stale-prelogin-csrf"),
+                            "stale CSRF token must be cleared before managed fallback retry"
+                        );
+                        observed_steps.push("managed-403-csrf");
+                        (403, r#"{"status":false,"error":"Missing CSRF token"}"#)
+                    }
+                    2 => {
+                        assert!(raw.starts_with("GET /api/csrf-token "));
+                        assert!(raw.contains(&format!("Authorization: {managed_expected}")));
+                        observed_steps.push("managed-csrf-fetch");
+                        (200, r#"{"csrf_token":"fresh-managed-csrf"}"#)
+                    }
+                    _ => {
+                        assert!(raw.starts_with("POST /api/piulink/device-access "));
+                        assert!(raw.contains(&format!("Authorization: {managed_expected}")));
+                        assert!(raw.contains("X-CSRF-Token: fresh-managed-csrf"));
+                        observed_steps.push("managed-200");
+                        (200, r#"{"status":true}"#)
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            observed_steps
+        });
+
+        let val = post_admin_json_response_with_fallback(
+            port,
+            Some(&spki),
+            &prelogin_auth,
+            "/api/piulink/device-access",
+            &serde_json::json!({ "action": "arm" }),
+            || Some(managed_auth.clone()),
+        )
+        .unwrap();
+        assert_eq!(val["status"], serde_json::json!(true));
+        assert_eq!(
+            handle.join().unwrap(),
+            vec!["prelogin-401", "managed-403-csrf", "managed-csrf-fetch", "managed-200"]
+        );
+        assert_eq!(
+            cached_csrf_token(port).as_deref(),
+            Some("fresh-managed-csrf")
+        );
+        clear_csrf_token(port);
+    }
+
+    #[test]
+    fn post_does_not_retry_401_when_fallback_is_absent_or_unchanged() {
+        let (port, spki, handle) = spawn_mock_admin(401, serde_json::json!({ "status": false }));
+        let err = post_admin_json_response_with_fallback(
+            port,
+            Some(&spki),
+            "Basic dGVzdDp0ZXN0",
+            "/api/piulink/device-access",
+            &serde_json::json!({ "action": "arm" }),
+            || None,
+        )
+        .unwrap_err()
+        .to_string();
+        let _ = handle.join().unwrap();
+        assert!(err.contains("HTTP 401"), "got: {err}");
+
+        let (port2, spki2, handle2) =
+            spawn_mock_admin(401, serde_json::json!({ "status": false }));
+        let err2 = post_admin_json_response_with_fallback(
+            port2,
+            Some(&spki2),
+            "Basic dGVzdDp0ZXN0",
+            "/api/piulink/device-access",
+            &serde_json::json!({ "action": "arm" }),
+            || Some("Basic dGVzdDp0ZXN0".to_string()),
+        )
+        .unwrap_err()
+        .to_string();
+        let _ = handle2.join().unwrap();
+        assert!(err2.contains("HTTP 401"), "got: {err2}");
+    }
+
+    #[test]
+    fn get_stream_state_falls_back_to_managed_credentials_on_401() {
+        let id = HostTlsIdentity::generate().unwrap();
+        let tls_cfg = id.build_server_config().unwrap();
+        let spki = id.spki_fingerprint_sha256_upper.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let prelogin_auth = encode_basic_auth("piulink-prelogin", "0123456789abcdef0123456789abcdef");
+        let managed_auth = encode_basic_auth("piulink", "managed-secret-after-handoff");
+
+        let prelogin_expected = prelogin_auth.clone();
+        let managed_expected = managed_auth.clone();
+        let handle = std::thread::spawn(move || {
+            for step in 0..2 {
+                let (tcp, _) = listener.accept().unwrap();
+                let conn = rustls::ServerConnection::new(tls_cfg.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(conn, tcp);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (code, body) = if step == 0 {
+                    assert!(raw.contains(&format!("Authorization: {prelogin_expected}")));
+                    (401, r#"{"status":false}"#)
+                } else {
+                    assert!(raw.contains(&format!("Authorization: {managed_expected}")));
+                    (200, r#"{"activeStreams":0,"busy":false}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let state = get_stream_state_at_with_fallback(
+            port,
+            Some(&spki),
+            &prelogin_auth,
+            || Some(managed_auth.clone()),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(state.active_streams, 0);
+        assert!(!state.is_busy());
     }
 }

@@ -793,4 +793,74 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn legacy_sunshine_state_without_uniqueid_migrates_cleanly() -> Result<()> {
+        let fixture = Fixture::new(true)?;
+        let legacy = fixture.begin_legacy()?;
+        let (cert, key) = windows::new_identity()?;
+        fs::write(legacy.join(LEGACY_FILES[0]), &cert)?;
+        fs::write(legacy.join(LEGACY_FILES[1]), key.as_bytes())?;
+        let verifier = admin_password::verifier("legacy-user", "legacy-pass", "0123456789abcdef");
+        let mut legacy_state = serde_json::json!({});
+        admin_password::apply(&mut legacy_state, &verifier);
+        fs::write(
+            legacy.join(LEGACY_FILES[2]),
+            serde_json::to_vec(&legacy_state)?,
+        )?;
+
+        fixture.initialize(|| Ok(None), |_| Ok(()))?;
+
+        let identity = identity::Identity::open(&fixture.profile)?;
+        assert_eq!(identity.public_pem, cert);
+        let id = Uuid::parse_str(&identity.id)?;
+        assert!(!id.is_nil());
+        assert!(admin_password::matches(
+            &identity.state()?,
+            "legacy-user",
+            "legacy-pass"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_sunshine_state_variants_without_valid_uniqueid_migrate_and_preserve_pairings() -> Result<()> {
+        let (client_cert, _) = windows::new_identity()?;
+        let client_pem = String::from_utf8(client_cert)?;
+        let cases = [
+            json!({}),
+            json!({"root": {}}),
+            json!({"root": {"uniqueid": ""}}),
+            json!({"root": {"uniqueid": "00000000-0000-0000-0000-000000000000"}}),
+            json!({"root": {"uniqueid": "not-a-uuid"}}),
+            json!({"root": {"named_devices": [{"uuid": "dev-legacy", "name": "Legacy Device", "cert": client_pem}]}}),
+        ];
+
+        for (idx, legacy_state) in cases.into_iter().enumerate() {
+            let fixture = Fixture::new(true)?;
+            let legacy = fixture.begin_legacy()?;
+            let (cert, key) = windows::new_identity()?;
+            fs::write(legacy.join(LEGACY_FILES[0]), &cert)?;
+            fs::write(legacy.join(LEGACY_FILES[1]), key.as_bytes())?;
+            fs::write(
+                legacy.join(LEGACY_FILES[2]),
+                serde_json::to_vec(&legacy_state)?,
+            )?;
+
+            fixture.initialize(|| Ok(None), |_| Ok(()))?;
+
+            let identity = identity::Identity::open(&fixture.profile)?;
+            assert_eq!(identity.public_pem, cert, "case {idx}");
+            let id = Uuid::parse_str(&identity.id)?;
+            assert!(!id.is_nil(), "case {idx}");
+            if idx == 5 {
+                let client_der = identity::certificate(client_pem.as_bytes())?;
+                assert!(
+                    identity.authorized(client_der.as_ref())?,
+                    "paired client must be preserved when backfilling uniqueid"
+                );
+            }
+        }
+        Ok(())
+    }
 }

@@ -628,13 +628,21 @@ fn handle<R: BufRead>(
             transfer_body(r, length, encoding, 4096, &mut io::sink())?;
         }
     }
-    let state = host.identity.admin_state(credentials.vault())?;
+    let mut state = host.identity.admin_state(credentials.vault())?;
     let auth_header = field("Authorization")?.unwrap_or("");
-    let auth_ok = match credentials {
+    let mut auth_ok = match credentials {
         // In pre-login SYSTEM mode, never trust Basic Auth credentials from user-writable state.json.
         CredentialMode::PreloginOnly => prelogin_token_authenticated(auth_header),
         _ => prelogin_token_authenticated(auth_header) || authenticated(auth_header, &state),
     };
+    if !auth_ok && !matches!(credentials, CredentialMode::PreloginOnly) {
+        if let Ok(fresh_state) = host.identity.admin_state_fresh(credentials.vault()) {
+            if authenticated(auth_header, &fresh_state) {
+                state = fresh_state;
+                auth_ok = true;
+            }
+        }
+    }
     if !auth_ok {
         if upload_cover {
             let _ = discard_cover_body(r);

@@ -12,6 +12,58 @@ use std::io::{BufReader, Read, Write};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+const STREAM_ADMIN_AUTH_FAILED_MESSAGE: &str =
+    "Host 本地管理凭据不同步，请重启 PiuLink Host 服务 (Host local stream admin credentials out of sync; restart PiuLink Host service).";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StreamAdminErrorMapping {
+    status: u16,
+    code: &'static str,
+    upstream: Option<u16>,
+    message: Option<&'static str>,
+}
+
+fn classify_stream_admin_error(detail: &str, default_code: &'static str) -> StreamAdminErrorMapping {
+    let upstream = extract_upstream_http_status(detail);
+    match upstream {
+        Some(401) => StreamAdminErrorMapping {
+            status: 502,
+            code: "stream_admin_auth_failed",
+            upstream,
+            message: Some(STREAM_ADMIN_AUTH_FAILED_MESSAGE),
+        },
+        Some(409) => StreamAdminErrorMapping {
+            status: 409,
+            code: "stream_active",
+            upstream,
+            message: None,
+        },
+        _ => StreamAdminErrorMapping {
+            status: 503,
+            code: default_code,
+            upstream,
+            message: None,
+        },
+    }
+}
+
+fn build_stream_admin_error_body(
+    mapped: &StreamAdminErrorMapping,
+    detail: &str,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "error": mapped.code,
+        "detail": detail,
+        "upstreamStatus": mapped.upstream,
+    });
+    if let Some(message) = mapped.message {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("message".to_string(), serde_json::json!(message));
+        }
+    }
+    body
+}
+
 pub(super) fn handle_displays_select_route<S: Read + Write>(
     ctx: &CompanionContext,
     mut reader: BufReader<&mut S>,
@@ -123,26 +175,17 @@ pub(super) fn handle_displays_select_route<S: Read + Write>(
         let allow_shared = !req.exclusive_display.unwrap_or(false) && !wants_managed_vdd;
         if let Err(err) = ctx.arm_stream_launch(&request_id, fp, peer_ip) {
             let detail = err.to_string();
-            let upstream = extract_upstream_http_status(&detail);
-            let status = if upstream == Some(409) { 409 } else { 503 };
-            let code = if status == 409 {
-                "stream_active"
-            } else {
-                "stream_launch_arm_failed"
-            };
+            let mapped = classify_stream_admin_error(&detail, "stream_launch_arm_failed");
             if let Some(r) = ctx.recovery.as_ref() {
                 r.append_diag_line(&format!(
-                    "PREPARE_ERR status={status} code={code} detail={detail}"
+                    "PREPARE_ERR status={} code={} detail={detail}",
+                    mapped.status, mapped.code
                 ));
             }
             return write_json_response(
                 reader.into_inner(),
-                status,
-                &serde_json::json!({
-                    "error": code,
-                    "detail": detail,
-                    "upstreamStatus": upstream,
-                }),
+                mapped.status,
+                &build_stream_admin_error_body(&mapped, &detail),
             );
         }
         let joined_shared = match ctx.prepare_display_lease_shared(
@@ -161,28 +204,15 @@ pub(super) fn handle_displays_select_route<S: Read + Write>(
                     fp,
                 );
                 let detail = err.to_string();
-                let upstream = extract_upstream_http_status(&detail);
-                if upstream == Some(409) {
-                    return write_json_response(
-                        reader.into_inner(),
-                        409,
-                        &serde_json::json!({
-                            "error": "stream_active",
-                            "retrySamePermit": true,
-                            "detail": detail,
-                            "upstreamStatus": upstream,
-                        }),
-                    );
+                let mapped =
+                    classify_stream_admin_error(&detail, "display_lease_prepare_failed");
+                let mut body = build_stream_admin_error_body(&mapped, &detail);
+                if mapped.status == 409 {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.insert("retrySamePermit".to_string(), serde_json::json!(true));
+                    }
                 }
-                return write_json_response(
-                    reader.into_inner(),
-                    503,
-                    &serde_json::json!({
-                        "error": "display_lease_prepare_failed",
-                        "detail": detail,
-                        "upstreamStatus": upstream,
-                    }),
-                );
+                return write_json_response(reader.into_inner(), mapped.status, &body);
             }
         };
         if joined_shared {
@@ -200,21 +230,12 @@ pub(super) fn handle_displays_select_route<S: Read + Write>(
                     fp,
                 );
                 let detail = err.to_string();
-                let upstream = extract_upstream_http_status(&detail);
-                let status = if upstream == Some(409) { 409 } else { 503 };
-                let code = if status == 409 {
-                    "stream_active"
-                } else {
-                    "display_lease_prepare_failed"
-                };
+                let mapped =
+                    classify_stream_admin_error(&detail, "display_lease_prepare_failed");
                 return write_json_response(
                     reader.into_inner(),
-                    status,
-                    &serde_json::json!({
-                        "error": code,
-                        "detail": detail,
-                        "upstreamStatus": upstream,
-                    }),
+                    mapped.status,
+                    &build_stream_admin_error_body(&mapped, &detail),
                 );
             }
             let selected_display_id = ctx
@@ -371,6 +392,17 @@ pub(super) fn handle_displays_select_route<S: Read + Write>(
                             fp,
                         );
                         let upstream = extract_upstream_http_status(&detail);
+                        if upstream == Some(401) {
+                            let mapped = classify_stream_admin_error(
+                                &detail,
+                                "display_lease_prepare_failed",
+                            );
+                            return write_json_response(
+                                reader.into_inner(),
+                                mapped.status,
+                                &build_stream_admin_error_body(&mapped, &detail),
+                            );
+                        }
                         let status = if matches!(upstream, Some(400 | 409)) {
                             409
                         } else {
@@ -412,21 +444,14 @@ pub(super) fn handle_displays_select_route<S: Read + Write>(
                             fp,
                         );
                         let fb_detail = fallback_err.to_string();
-                        let upstream = extract_upstream_http_status(&fb_detail);
-                        let status = if upstream == Some(409) { 409 } else { 503 };
-                        let code = if status == 409 {
-                            "stream_active"
-                        } else {
-                            "display_lease_prepare_failed"
-                        };
+                        let mapped = classify_stream_admin_error(
+                            &fb_detail,
+                            "display_lease_prepare_failed",
+                        );
                         return write_json_response(
                             reader.into_inner(),
-                            status,
-                            &serde_json::json!({
-                                "error": code,
-                                "detail": fb_detail,
-                                "upstreamStatus": upstream,
-                            }),
+                            mapped.status,
+                            &build_stream_admin_error_body(&mapped, &fb_detail),
                         );
                     }
                 }
@@ -544,15 +569,12 @@ pub(super) fn handle_displays_lease_route<S: Read + Write>(
                             }
                         }
                         let detail = err.to_string();
-                        let status =
-                            extract_upstream_http_status(&detail).unwrap_or(503);
+                        let mapped =
+                            classify_stream_admin_error(&detail, "stream_launch_arm_failed");
                         return write_json_response(
                             reader.into_inner(),
-                            status,
-                            &serde_json::json!({
-                                "error": "stream_launch_arm_failed",
-                                "detail": detail,
-                            }),
+                            mapped.status,
+                            &build_stream_admin_error_body(&mapped, &detail),
                         );
                     }
                 }
@@ -750,4 +772,138 @@ fn enqueue_lease_repair(ctx: CompanionContext) {
     let mut guard = pair.0.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some((ctx, 0));
     pair.1.notify_one();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+
+    struct MemoryStream {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl MemoryStream {
+        fn new(body: &[u8]) -> Self {
+            Self {
+                input: Cursor::new(body.to_vec()),
+                output: Vec::new(),
+            }
+        }
+
+        fn parse_response(&self) -> (u16, serde_json::Value) {
+            let text = String::from_utf8_lossy(&self.output);
+            let status = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let body = text
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b)
+                .unwrap_or("{}");
+            let json: serde_json::Value =
+                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+            (status, json)
+        }
+    }
+
+    impl Read for MemoryStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemoryStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn classify_stream_admin_error_splits_401_from_503_and_409() {
+        let mapped_401 = classify_stream_admin_error(
+            "Stream admin /api/piulink/device-access failed with HTTP 401: {\"status\":false}",
+            "stream_launch_arm_failed",
+        );
+        assert_eq!(mapped_401.status, 502);
+        assert_eq!(mapped_401.code, "stream_admin_auth_failed");
+        assert_eq!(mapped_401.upstream, Some(401));
+        assert!(mapped_401
+            .message
+            .is_some_and(|m| m.contains("凭据不同步") && m.contains("PiuLink Host")));
+
+        let mapped_409 = classify_stream_admin_error(
+            "Stream admin /api/piulink/device-access failed with HTTP 409: busy",
+            "stream_launch_arm_failed",
+        );
+        assert_eq!(mapped_409.status, 409);
+        assert_eq!(mapped_409.code, "stream_active");
+        assert_eq!(mapped_409.upstream, Some(409));
+        assert_eq!(mapped_409.message, None);
+
+        let mapped_500 = classify_stream_admin_error(
+            "Stream admin /api/piulink/device-access failed with HTTP 500: boom",
+            "stream_launch_arm_failed",
+        );
+        assert_eq!(mapped_500.status, 503);
+        assert_eq!(mapped_500.code, "stream_launch_arm_failed");
+        assert_eq!(mapped_500.upstream, Some(500));
+        assert_eq!(mapped_500.message, None);
+    }
+
+    #[test]
+    fn displays_select_and_lease_return_stream_admin_auth_failed_on_upstream_401() {
+        let mut ctx = CompanionContext::new("HOST-FP");
+        ctx.test_arm_stream_launch = Some(Arc::new(|_, _, _| {
+            anyhow::bail!(
+                "Stream admin /api/piulink/device-access failed with HTTP 401: {{\"status\":false}}"
+            )
+        }));
+
+        let select_body = br#"{"requestId":"11111111-1111-4111-8111-111111111111"}"#;
+        let mut select_stream = MemoryStream::new(select_body);
+        handle_displays_select_route(
+            &ctx,
+            BufReader::new(&mut select_stream),
+            select_body.len(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Some("PEER-FP"),
+        )
+        .unwrap();
+        let (status, json) = select_stream.parse_response();
+        assert_eq!(status, 502);
+        assert_eq!(json["error"], "stream_admin_auth_failed");
+        assert_eq!(json["upstreamStatus"], 401);
+        assert!(json["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("凭据不同步")));
+
+        let lease_body = br#"{"requestId":"11111111-1111-4111-8111-111111111111","action":"acquire"}"#;
+        let mut lease_stream = MemoryStream::new(lease_body);
+        handle_displays_lease_route(
+            &ctx,
+            BufReader::new(&mut lease_stream),
+            lease_body.len(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Some("PEER-FP"),
+        )
+        .unwrap();
+        let (lease_status, lease_json) = lease_stream.parse_response();
+        assert_eq!(lease_status, 502);
+        assert_eq!(lease_json["error"], "stream_admin_auth_failed");
+        assert_eq!(lease_json["upstreamStatus"], 401);
+        assert!(lease_json["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("凭据不同步")));
+    }
 }
