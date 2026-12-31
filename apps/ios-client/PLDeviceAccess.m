@@ -31,6 +31,42 @@ static NSString *PLInviteRequiredMessage(TemporaryHost *host) {
         : @"主机的邀请已过期或不可用，请在主机重新生成邀请后再试。";
 }
 
+static NSString *PLAuthFailureReasonForStatus(NSString *status) {
+    if (!status.length) return @"rejected";
+    if ([status isEqualToString:@"PasswordRejected"]) return @"password_rejected";
+    if ([status isEqualToString:@"ApprovalDenied"] || [status isEqualToString:@"Declined"]) return @"host_declined";
+    if ([status isEqualToString:@"InviteRequired"]) return @"invite_required";
+    if ([status isEqualToString:@"LanOnlyRouteMismatch"]) return @"lan_only_mismatch";
+    if ([status isEqualToString:@"ProofRejected"] ||
+        [status isEqualToString:@"Revoked"] ||
+        [status isEqualToString:@"HostKeyMismatch"] ||
+        [status isEqualToString:@"PeerCertChanged"]) {
+        return @"cert_mismatch";
+    }
+    if ([status isEqualToString:@"Unavailable"]) return @"offline";
+    if ([status isEqualToString:@"ApprovalTimedOut"]) return @"timeout";
+    if ([status isEqualToString:@"ApprovalInterrupted"]) return @"protocol";
+    return @"rejected";
+}
+
+static BOOL PLIsCertMismatchFailureStatus(NSString *status) {
+    return [status isEqualToString:@"ProofRejected"] ||
+        [status isEqualToString:@"Revoked"] ||
+        [status isEqualToString:@"HostKeyMismatch"] ||
+        [status isEqualToString:@"PeerCertChanged"];
+}
+
+static BOOL PLIsCertMismatchError(NSError *error) {
+    if (!error) return NO;
+    NSString *desc = [NSString stringWithFormat:@"%@ %@", error.localizedDescription ?: @"", error.localizedFailureReason ?: @""].lowercaseString;
+    return [desc containsString:@"cert"] ||
+        [desc containsString:@"pin"] ||
+        [desc containsString:@"fingerprint"] ||
+        [desc containsString:@"paired_tls_required"] ||
+        [desc containsString:@"handshake"] ||
+        [desc containsString:@"tls"];
+}
+
 @interface PLDeviceAccess ()
 @property (strong) UIViewController *presenter;
 @property (strong) TemporaryHost *host;
@@ -485,8 +521,9 @@ static NSString * const PLRememberedPasswordService = @"com.atipiu.piulink.remem
         }
         NSString *saved = pairedCertificate.length ? MobileCertificatePin(pairedCertificate, &error) : nil;
         if (error || (invite.hostKey.length && saved.length && ![saved isEqual:invite.hostKey])) {
-            PLConnectionFailureDetail(@"auth", @"tls", @"HostKeyMismatch", 0, -1, (int)error.code);
-            [request fail:@"主机身份与保存的配对记录不符。"]; return;
+            PLConnectionFailureDetail(@"auth", @"cert_mismatch", @"HostKeyMismatch", 0, -1, (int)error.code);
+            [request fail:@"主机身份证书与本机保存的配对记录不符（可能主机已重装或重置证书）。可清除旧配对记录后重新配对。" offerRepair:YES];
+            return;
         }
         if (invite.lanOnly) {
             NSArray<NSString *> *routes = [PiuLinkInvite localAddresses:link];
@@ -502,7 +539,7 @@ static NSString * const PLRememberedPasswordService = @"com.atipiu.piulink.remem
                 }
             }
             if (!allowed) {
-                PLConnectionFailureDetail(@"auth", @"rejected", @"LanOnlyRouteMismatch", 0, -1, 0);
+                PLConnectionFailureDetail(@"auth", @"lan_only_mismatch", @"LanOnlyRouteMismatch", 0, -1, 0);
                 [request fail:@"这台主机的邀请仅用于指定的局域网地址和端口。"];
                 return;
             }
@@ -714,13 +751,43 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     });
 }
 
+- (void)clearLocalPairingForRepair {
+    self.host.serverCert = nil;
+    self.host.pairState = PairStateUnpaired;
+    [PLDeviceAccess clearPermitForHostID:self.hostID];
+    [PLDeviceAccess clearRememberedPasswordForHostID:self.hostID];
+    [PLDeviceAccess clearWarmAuthRejectionForHostID:self.hostID];
+    if (self.host) {
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:[PLDeviceAccess marker:self.host]];
+    }
+    Log(LOG_I, @"Cleared stale local pairing state for host %@ after cert_mismatch", self.hostID ?: @"unknown");
+}
+
 - (void)fail:(NSString *)message {
+    [self fail:message offerRepair:NO];
+}
+
+- (void)fail:(NSString *)message offerRepair:(BOOL)offerRepair {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.completed || self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
         [self cancelInFlightSockets];
         [self dismissChallengeIfNeeded];
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"连接未完成" message:message preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){ [self finishWithGrant:nil]; }]];
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:offerRepair ? @"配对证书已失效" : @"连接未完成"
+                                                                       message:message
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        if (offerRepair && self.host.serverCert.length) {
+            [alert addAction:[UIAlertAction actionWithTitle:@"清除旧配对并重配" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action){
+                [self clearLocalPairingForRepair];
+                [self finishWithGrant:nil];
+            }]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){
+                [self finishWithGrant:nil];
+            }]];
+        } else {
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){
+                [self finishWithGrant:nil];
+            }]];
+        }
         [self presentDialog:alert];
     });
 }
@@ -730,8 +797,8 @@ static NSString *PLConfirmedHostPin(NSString *text) {
         return NO;
     }
     if (self.host.serverCert.length && ![self.host.serverCert isEqual:grant.certificate]) {
-        PLConnectionFailureDetail(@"auth", @"tls", @"PeerCertChanged", self.companionPort, elapsedMs, 0);
-        [self fail:@"配对期间主机证书已改变。"];
+        PLConnectionFailureDetail(@"auth", @"cert_mismatch", @"PeerCertChanged", self.companionPort, elapsedMs, 0);
+        [self fail:@"配对期间主机证书已变更（主机可能已重装或重置）。请清除旧配对记录后重新连接配对。" offerRepair:YES];
         return YES;
     }
     if (![self.gameStreamRoute isEqualToString:self.host.activeAddress] ||
@@ -800,8 +867,12 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                     [self fail:[NSString stringWithFormat:@"无法连接主机的设备授权服务（TCP %u）。请检查电脑上的 PiuLink 主机是否正在运行。",
                         (unsigned)self.companionPort]];
                 } else {
-                    PLConnectionFailureDetail(@"auth", @"tls", PLAuthorizeExchangeSymbol(error), self.companionPort, elapsedMs, (int)error.code);
-                    [self fail:@"设备授权未完成。请检查主机上的授权状态后重试。"];
+                    BOOL certMismatch = self.host.serverCert.length > 0 && PLIsCertMismatchError(error);
+                    PLConnectionFailureDetail(@"auth", certMismatch ? @"cert_mismatch" : @"tls", PLAuthorizeExchangeSymbol(error), self.companionPort, elapsedMs, (int)error.code);
+                    [self fail:certMismatch
+                        ? @"设备证书校验未通过（主机可能已重装或重置配对）。可清除旧配对记录后重新配对。"
+                        : @"设备授权未完成。请检查主机上的授权状态后重试。"
+                   offerRepair:certMismatch];
                 }
                 return;
             }
@@ -810,12 +881,12 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 [PLDeviceAccess recordWarmAuthRejection:grant.status forHostID:self.hostID];
             }
             if ([grant.status isEqualToString:@"ApprovalDenied"]) {
-                PLConnectionFailureDetail(@"auth", @"rejected", grant.status, self.companionPort, elapsedMs, 0);
+                PLConnectionFailureDetail(@"auth", @"host_declined", grant.status, self.companionPort, elapsedMs, 0);
                 [self fail:@"主机已拒绝本次连接"];
                 return;
             }
             if ([grant.status isEqualToString:@"Declined"]) {
-                PLConnectionFailureDetail(@"auth", @"rejected", grant.status, self.companionPort, elapsedMs, 0);
+                PLConnectionFailureDetail(@"auth", @"host_declined", grant.status, self.companionPort, elapsedMs, 0);
                 if (self.challenge) {
                     [self showChallengeWithError:@"主机已拒绝本次授权请求，请输入连接密码或重试。"
                                      waitingHost:NO
@@ -827,7 +898,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
             }
             if ([grant.status isEqualToString:@"ApprovalTimedOut"] || [grant.status isEqualToString:@"ApprovalInterrupted"]) {
                 PLConnectionFailureDetail(@"auth",
-                    [grant.status isEqualToString:@"ApprovalTimedOut"] ? @"timeout" : @"protocol",
+                    PLAuthFailureReasonForStatus(grant.status),
                     grant.status, self.companionPort, elapsedMs, 0);
                 if (self.challenge) {
                     [self showChallengeWithError:@"主机未响应授权请求，请输入连接密码或重试。" waitingHost:NO clearPassword:NO];
@@ -836,13 +907,16 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 }
                 return;
             }
+            BOOL certMismatch = PLIsCertMismatchFailureStatus(grant.status);
             PLConnectionFailureDetail(@"auth",
-                [grant.status isEqualToString:@"Unavailable"] ? @"offline" : @"rejected",
+                PLAuthFailureReasonForStatus(grant.status),
                 grant.status.length ? grant.status : @"AuthRejected", self.companionPort, elapsedMs, 0);
             NSString *failureMessage = [grant.status isEqualToString:@"InviteRequired"]
                 ? PLInviteRequiredMessage(self.host)
-                : @"主机未授权此设备。";
-            [self fail:failureMessage];
+                : certMismatch
+                    ? @"设备配对凭据已失效或主机已撤销授权。可清除旧配对记录后重新配对。"
+                    : @"主机未授权此设备。";
+            [self fail:failureMessage offerRepair:certMismatch];
         });
     });
 }
@@ -906,7 +980,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 [PLDeviceAccess recordWarmAuthRejection:grant.status forHostID:self.hostID];
             }
             if ([grant.status isEqualToString:@"PasswordRejected"]) {
-                PLConnectionFailureDetail(@"auth", @"rejected", @"PasswordRejected", self.companionPort, elapsedMs, 0);
+                PLConnectionFailureDetail(@"auth", @"password_rejected", @"PasswordRejected", self.companionPort, elapsedMs, 0);
                 self.wrongPasswordAttempts += 1;
                 if (self.wrongPasswordAttempts >= 3) {
                     [self fail:@"密码连续错误 3 次，已退出本次连接"];
@@ -922,12 +996,12 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 return;
             }
             if ([grant.status isEqualToString:@"ApprovalDenied"]) {
-                PLConnectionFailureDetail(@"auth", @"rejected", grant.status, self.companionPort, elapsedMs, 0);
+                PLConnectionFailureDetail(@"auth", @"host_declined", grant.status, self.companionPort, elapsedMs, 0);
                 [self fail:@"主机已拒绝本次连接"];
                 return;
             }
             if ([grant.status isEqualToString:@"Declined"]) {
-                PLConnectionFailureDetail(@"auth", @"rejected", grant.status, self.companionPort, elapsedMs, 0);
+                PLConnectionFailureDetail(@"auth", @"host_declined", grant.status, self.companionPort, elapsedMs, 0);
                 if (self.challenge) {
                     [self showChallengeWithError:@"主机已拒绝本次授权请求，请输入连接密码或重试。"
                                      waitingHost:self.approvalInFlight
@@ -937,13 +1011,16 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 }
                 return;
             }
+            BOOL certMismatch = PLIsCertMismatchFailureStatus(grant.status);
             PLConnectionFailureDetail(@"auth",
-                [grant.status isEqualToString:@"Unavailable"] ? @"offline" : @"rejected",
+                PLAuthFailureReasonForStatus(grant.status),
                 grant.status.length ? grant.status : @"AuthRejected", self.companionPort, elapsedMs, 0);
             NSString *failureMessage = [grant.status isEqualToString:@"InviteRequired"]
                 ? PLInviteRequiredMessage(self.host)
-                : @"主机未授权此设备。";
-            [self fail:failureMessage];
+                : certMismatch
+                    ? @"设备配对凭据已失效或主机已撤销授权。可清除旧配对记录后重新配对。"
+                    : @"主机未授权此设备。";
+            [self fail:failureMessage offerRepair:certMismatch];
         });
     });
 }
@@ -1011,8 +1088,12 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                         (unsigned)self.companionPort]];
                     Log(LOG_W, @"Protected device access service not reachable on TCP %u", (unsigned)self.companionPort);
                 } else {
-                    PLConnectionFailureDetail(@"auth", @"tls", PLAuthorizeExchangeSymbol(error), self.companionPort, elapsedMs, (int)error.code);
-                    [self fail:@"设备授权未完成。请检查主机上的授权状态后重试。"];
+                    BOOL certMismatch = self.host.serverCert.length > 0 && PLIsCertMismatchError(error);
+                    PLConnectionFailureDetail(@"auth", certMismatch ? @"cert_mismatch" : @"tls", PLAuthorizeExchangeSymbol(error), self.companionPort, elapsedMs, (int)error.code);
+                    [self fail:certMismatch
+                        ? @"设备证书校验未通过（主机可能已重装或重置配对）。可清除旧配对记录后重新配对。"
+                        : @"设备授权未完成。请检查主机上的授权状态后重试。"
+                   offerRepair:certMismatch];
                     Log(LOG_W, @"Protected device authorization exchange failed on TCP %u (domain=%@, code=%ld)",
                         (unsigned)self.companionPort, error.domain ?: @"unknown", (long)error.code);
                 }
@@ -1035,16 +1116,16 @@ static NSString *PLConfirmedHostPin(NSString *text) {
             BOOL declinedSoft = [grant.status isEqualToString:@"Declined"] && self.challenge != nil;
             if (unanswered) {
                 PLConnectionFailureDetail(@"auth",
-                    [grant.status isEqualToString:@"ApprovalTimedOut"] ? @"timeout" : @"protocol",
+                    PLAuthFailureReasonForStatus(grant.status),
                     grant.status, self.companionPort, elapsedMs, 0);
             } else if (declinedSoft) {
-                PLConnectionFailureDetail(@"auth", @"rejected", grant.status, self.companionPort, elapsedMs, 0);
+                PLConnectionFailureDetail(@"auth", @"host_declined", grant.status, self.companionPort, elapsedMs, 0);
                 [self showChallengeWithError:@"主机已拒绝本次授权请求，请输入连接密码或重试。"
                                  waitingHost:NO
                                clearPassword:NO];
                 return;
             } else if ([grant.status isEqualToString:@"PasswordRejected"]) {
-                PLConnectionFailureDetail(@"auth", @"rejected", @"PasswordRejected", self.companionPort, elapsedMs, 0);
+                PLConnectionFailureDetail(@"auth", @"password_rejected", @"PasswordRejected", self.companionPort, elapsedMs, 0);
                 [PLDeviceAccess clearRememberedPasswordForHostID:self.hostID];
                 [PLDeviceAccess consumePendingRememberPasswordForHostID:self.hostID];
                 if (!usedRememberedPassword) {
@@ -1055,15 +1136,18 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                     }
                 }
             } else if (![grant.status isEqualToString:@"PasswordRequired"] && !initialProofRecovery) {
+                BOOL certMismatch = PLIsCertMismatchFailureStatus(grant.status);
                 PLConnectionFailureDetail(@"auth",
-                    [grant.status isEqualToString:@"Unavailable"] ? @"offline" : @"rejected",
+                    PLAuthFailureReasonForStatus(grant.status),
                     grant.status.length ? grant.status : @"AuthRejected", self.companionPort, elapsedMs, 0);
                 NSString *failureMessage = ([grant.status isEqualToString:@"Declined"] || [grant.status isEqualToString:@"ApprovalDenied"])
                     ? @"主机已拒绝本次连接"
                     : [grant.status isEqualToString:@"InviteRequired"]
                         ? PLInviteRequiredMessage(self.host)
-                        : @"主机未授权此设备。";
-                [self fail:failureMessage]; return;
+                        : certMismatch
+                            ? @"设备配对凭据已失效或主机已撤销授权。可清除旧配对记录后重新配对。"
+                            : @"主机未授权此设备。";
+                [self fail:failureMessage offerRepair:certMismatch]; return;
             }
             if (self.challenge) {
                 // Unified waiting + concurrent password flow: immediately trigger Host approval in

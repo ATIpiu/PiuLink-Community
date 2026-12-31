@@ -233,7 +233,10 @@ impl VideoSurface {
                         presenter
                     }
                     Err(err) => {
-                        let _ = init_tx.send(Err(io::Error::other(err)));
+                        let _ = init_tx.send(Err(io::Error::other(format!(
+                            "[stage=d3d_presenter_new size={}x{} color={color:?}] {err}",
+                            size.0, size.1
+                        ))));
                         return;
                     }
                 };
@@ -790,7 +793,13 @@ fn dimensions(area: RECT) -> io::Result<(u32, u32)> {
     let width = area.right.saturating_sub(area.left);
     let height = area.bottom.saturating_sub(area.top);
     if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
-        return Err(io::ErrorKind::InvalidInput.into());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "[stage=video_surface_dimensions] invalid surface rect {}x{} (left={} top={} right={} bottom={})",
+                width, height, area.left, area.top, area.right, area.bottom
+            ),
+        ));
     }
     Ok((width as u32, height as u32))
 }

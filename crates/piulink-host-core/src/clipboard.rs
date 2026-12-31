@@ -308,13 +308,10 @@ fn resolve_linux_clipboard_backend(
     has_xclip: bool,
     has_xsel: bool,
 ) -> LinuxClipboardBackend {
-    if is_wayland {
-        return if has_wl_clipboard {
-            LinuxClipboardBackend::WlClipboard
-        } else {
-            LinuxClipboardBackend::None
-        };
+    if is_wayland && has_wl_clipboard {
+        return LinuxClipboardBackend::WlClipboard;
     }
+    // On Wayland without wl-clipboard, fall back to XWayland X11 utilities when available.
     if has_x11 && has_xclip {
         return LinuxClipboardBackend::Xclip;
     }
@@ -601,8 +598,18 @@ mod tests {
 
     #[test]
     fn linux_clipboard_backend_selection_matches_client_rules() {
+        // Wayland without wl-clipboard falls back to XWayland X11 utilities when available.
         assert_eq!(
             resolve_linux_clipboard_backend(true, true, false, true, true),
+            LinuxClipboardBackend::Xclip
+        );
+        assert_eq!(
+            resolve_linux_clipboard_backend(true, true, false, false, true),
+            LinuxClipboardBackend::Xsel
+        );
+        // Pure Wayland without wl-clipboard and without X11 returns None.
+        assert_eq!(
+            resolve_linux_clipboard_backend(true, false, false, true, true),
             LinuxClipboardBackend::None
         );
         assert_eq!(

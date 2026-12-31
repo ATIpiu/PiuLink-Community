@@ -2,20 +2,133 @@
 //!
 //! Prefers `wl-paste` / `wl-copy` on Wayland sessions, falling back to `xclip` or `xsel`.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_millis(1500);
 
 static CLIPBOARD_SEQ: AtomicU64 = AtomicU64::new(1);
 static LAST_TEXT: Mutex<Option<String>> = Mutex::new(None);
 static LAST_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+fn detect_wayland_display_env() -> Option<String> {
+    if let Ok(val) = std::env::var("WAYLAND_DISPLAY") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = runtime_dir.trim();
+        if !trimmed.is_empty() {
+            for candidate in ["wayland-0", "wayland-1"] {
+                if std::path::Path::new(trimmed).join(candidate).exists() {
+                    return Some(candidate.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn prefer_wayland() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some()
+    detect_wayland_display_env().is_some()
+}
+
+fn apply_detected_session_env(cmd: &mut Command) {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        if let Some(wayland) = detect_wayland_display_env() {
+            cmd.env("WAYLAND_DISPLAY", wayland);
+        }
+    }
+}
+
+fn run_command_output_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
+    apply_detected_session_env(&mut cmd);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take((MAX_CLIPBOARD_BYTES + 1) as u64);
+        let _ = limited.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().unwrap_or_default();
+                return status.success().then_some(bytes);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+}
+
+fn run_command_write_with_timeout(
+    mut cmd: Command,
+    payload: &[u8],
+    timeout: Duration,
+) -> bool {
+    apply_detected_session_env(&mut cmd);
+    let Ok(mut child) = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if !payload.is_empty() && stdin.write_all(payload).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// Truncates a raw UTF-8 byte buffer to at most `max_bytes` without ever splitting
@@ -80,16 +193,11 @@ pub(super) fn read_text() -> Result<(String, u64), &'static str> {
 
     let mut text = None;
     for (bin, args) in candidates {
-        if let Ok(out) = Command::new(bin)
-            .args(*args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                text = Some(truncate_utf8_bytes(&out.stdout, MAX_CLIPBOARD_BYTES));
-                break;
-            }
+        let mut cmd = Command::new(bin);
+        cmd.args(*args);
+        if let Some(stdout) = run_command_output_with_timeout(cmd, CLIPBOARD_CMD_TIMEOUT) {
+            text = Some(truncate_utf8_bytes(&stdout, MAX_CLIPBOARD_BYTES));
+            break;
         }
     }
 
@@ -144,29 +252,14 @@ pub(super) fn write_text(text: &str) -> Result<u64, &'static str> {
     };
 
     for (bin, args) in candidates {
-        let mut child = match Command::new(bin)
-            .args(*args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            if !text.is_empty() {
-                let _ = stdin.write_all(text.as_bytes());
+        let mut cmd = Command::new(bin);
+        cmd.args(*args);
+        if run_command_write_with_timeout(cmd, text.as_bytes(), CLIPBOARD_CMD_TIMEOUT) {
+            if let Ok(mut guard) = LAST_TEXT.lock() {
+                *guard = Some(text.to_owned());
             }
-        }
-        if let Ok(status) = child.wait() {
-            if status.success() {
-                if let Ok(mut guard) = LAST_TEXT.lock() {
-                    *guard = Some(text.to_owned());
-                }
-                let seq = CLIPBOARD_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-                return Ok(seq);
-            }
+            let seq = CLIPBOARD_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+            return Ok(seq);
         }
     }
 
@@ -192,15 +285,8 @@ cb.store()
 while Gtk.events_pending():
     Gtk.main_iteration()
 "#;
-    let mut cmd = gtk3_python_command(SCRIPT);
-    cmd.stdin(Stdio::piped()).stdout(Stdio::null());
-    let Ok(mut child) = cmd.spawn() else {
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
-    }
-    child.wait().is_ok_and(|s| s.success())
+    let cmd = gtk3_python_command(SCRIPT);
+    run_command_write_with_timeout(cmd, text.as_bytes(), CLIPBOARD_CMD_TIMEOUT)
 }
 
 fn percent_decode_uri_path(raw: &str) -> String {
@@ -263,14 +349,11 @@ pub(super) fn read_files() -> Vec<PathBuf> {
     };
 
     for (bin, args) in candidates {
-        if let Ok(out) = Command::new(bin)
-            .args(*args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            if out.status.success() && !out.stdout.is_empty() {
-                let text = String::from_utf8_lossy(&out.stdout);
+        let mut cmd = Command::new(bin);
+        cmd.args(*args);
+        if let Some(stdout) = run_command_output_with_timeout(cmd, CLIPBOARD_CMD_TIMEOUT) {
+            if !stdout.is_empty() {
+                let text = String::from_utf8_lossy(&stdout);
                 let paths = parse_uri_list(&text);
                 if !paths.is_empty() {
                     return paths;
@@ -301,12 +384,8 @@ t = cb.wait_for_text()
 if t is not None:
     sys.stdout.buffer.write(t.encode('utf-8'))
 "#;
-    let out = gtk3_python_command(SCRIPT).output().ok()?;
-    if out.status.success() {
-        Some(truncate_utf8_bytes(&out.stdout, MAX_CLIPBOARD_BYTES))
-    } else {
-        None
-    }
+    let stdout = run_command_output_with_timeout(gtk3_python_command(SCRIPT), CLIPBOARD_CMD_TIMEOUT)?;
+    Some(truncate_utf8_bytes(&stdout, MAX_CLIPBOARD_BYTES))
 }
 
 fn read_files_via_gtk3() -> Vec<PathBuf> {
@@ -322,11 +401,11 @@ for mime in ('text/uri-list', 'x-special/gnome-copied-files'):
             sys.stdout.buffer.write(data)
             sys.exit(0)
 "#;
-    let Ok(out) = gtk3_python_command(SCRIPT).output() else {
+    let Some(stdout) = run_command_output_with_timeout(gtk3_python_command(SCRIPT), CLIPBOARD_CMD_TIMEOUT) else {
         return Vec::new();
     };
-    if out.status.success() && !out.stdout.is_empty() {
-        let text = String::from_utf8_lossy(&out.stdout);
+    if !stdout.is_empty() {
+        let text = String::from_utf8_lossy(&stdout);
         return parse_uri_list(&text);
     }
     Vec::new()
@@ -370,5 +449,28 @@ mod tests {
         assert_eq!(truncate_utf8_bytes(s.as_bytes(), 14), "中文测试");
         assert_eq!(truncate_utf8_bytes(s.as_bytes(), 16), "中文测试🎉");
         assert!(!truncate_utf8_bytes(s.as_bytes(), 14).contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn command_timeout_kills_hanging_process_without_blocking() {
+        #[cfg(unix)]
+        let cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("5");
+            c
+        };
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = Command::new("ping");
+            c.args(["-n", "6", "127.0.0.1"]);
+            c
+        };
+        let started = Instant::now();
+        let ok = run_command_write_with_timeout(cmd, b"", Duration::from_millis(120));
+        assert!(!ok, "hanging command must time out and return false");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout guard must bound execution time"
+        );
     }
 }

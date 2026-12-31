@@ -500,6 +500,40 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
     [presenter presentViewController:sheet animated:YES completion:nil];
 }
 
+- (void)presentAlertSerialized:(UIAlertController *)alert retryCount:(NSInteger)retryCount {
+    if (!alert) return;
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self presentAlertSerialized:alert retryCount:retryCount];
+        });
+        return;
+    }
+    UIViewController *presenter = self.presenter;
+    if (!presenter || !presenter.viewIfLoaded.window) return;
+    UIViewController *presented = presenter.presentedViewController;
+    if (!presented) {
+        [presenter presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    if (presented.isBeingDismissed) {
+        id<UIViewControllerTransitionCoordinator> transition =
+            presented.transitionCoordinator ?: presenter.transitionCoordinator;
+        if (transition) {
+            __weak typeof(self) weakSelf = self;
+            [transition animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                [weakSelf presentAlertSerialized:alert retryCount:retryCount + 1];
+            }];
+            return;
+        }
+    }
+    if (retryCount < 10 && (presented.isBeingDismissed || [presented isKindOfClass:UIAlertController.class])) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            [weakSelf presentAlertSerialized:alert retryCount:retryCount + 1];
+        });
+    }
+}
+
 - (void)presentCustomChordPrompt {
     [self presentCustomChordPromptWithInitialChord:nil initialLabel:nil];
 }
@@ -507,7 +541,11 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
 - (void)presentCustomChordPromptWithInitialChord:(nullable NSString *)initialChord
                                     initialLabel:(nullable NSString *)initialLabel {
     UIViewController *presenter = self.presenter;
-    if (!presenter || presenter.presentedViewController) return;
+    if (!presenter) return;
+    UIViewController *presented = presenter.presentedViewController;
+    if (presented && !presented.isBeingDismissed && ![presented isKindOfClass:UIAlertController.class]) {
+        return;
+    }
     if (self.customShortcuts.count >= kPLBottomMaxCustomShortcuts) {
         UIAlertController *limitAlert = [UIAlertController
             alertControllerWithTitle:PLClientText(@"Shortcut limit reached", @"自定义快捷键已达上限")
@@ -516,7 +554,7 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
                      (long)kPLBottomMaxCustomShortcuts]
             preferredStyle:UIAlertControllerStyleAlert];
         [limitAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"确定") style:UIAlertActionStyleDefault handler:nil]];
-        [presenter presentViewController:limitAlert animated:YES completion:nil];
+        [self presentAlertSerialized:limitAlert retryCount:0];
         return;
     }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:PLClientText(@"Custom Chord", @"自定义组合键")
@@ -534,7 +572,10 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
         tf.text = initialLabel ?: @"";
     }];
     [alert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Add", @"添加") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
         [alert.view endEditing:YES];
         NSString *rawChord = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
         NSString *label = [alert.textFields.lastObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
@@ -587,27 +628,21 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
                                     @"每个自定义组合键仅支持 1 个普通主键（可搭配 Ctrl/Alt/Shift/Win 修饰键）。");
         }
         if (errorMsg) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                UIViewController *errPresenter = self.presenter;
-                if (!errPresenter) return;
-                UIAlertController *errAlert = [UIAlertController
-                    alertControllerWithTitle:PLClientText(@"Invalid key chord", @"组合键格式无效")
-                    message:errorMsg
-                    preferredStyle:UIAlertControllerStyleAlert];
-                [errAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Edit", @"修改") style:UIAlertActionStyleDefault handler:^(UIAlertAction *retry) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        [self presentCustomChordPromptWithInitialChord:rawChord initialLabel:label];
-                    });
-                }]];
-                [errAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
-                [errPresenter presentViewController:errAlert animated:YES completion:nil];
-            });
+            UIAlertController *errAlert = [UIAlertController
+                alertControllerWithTitle:PLClientText(@"Invalid key chord", @"组合键格式无效")
+                message:errorMsg
+                preferredStyle:UIAlertControllerStyleAlert];
+            [errAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Edit", @"修改") style:UIAlertActionStyleDefault handler:^(UIAlertAction *retry) {
+                [strongSelf presentCustomChordPromptWithInitialChord:rawChord initialLabel:label];
+            }]];
+            [errAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
+            [strongSelf presentAlertSerialized:errAlert retryCount:0];
             return;
         }
         NSString *finalLabel = label.length > 0 ? label : [PLRightDockConfig formatChordWithKeyCode:vk modifiers:mods];
-        [self addShortcutWithLabel:finalLabel vk:vk mods:mods];
+        [strongSelf addShortcutWithLabel:finalLabel vk:vk mods:mods];
     }]];
-    [presenter presentViewController:alert animated:YES completion:nil];
+    [self presentAlertSerialized:alert retryCount:0];
 }
 
 - (void)addShortcutWithLabel:(NSString *)label vk:(NSInteger)vk mods:(NSInteger)mods {

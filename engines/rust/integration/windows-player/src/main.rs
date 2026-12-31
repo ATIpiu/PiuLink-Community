@@ -79,7 +79,15 @@ fn main() -> std::process::ExitCode {
     match window::run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("PiuLink player: {error}");
+            if let Some(code) = error.raw_os_error() {
+                eprintln!(
+                    "PiuLink player: {error} [kind={:?} os_err=0x{:08x}]",
+                    error.kind(),
+                    code as u32
+                );
+            } else {
+                eprintln!("PiuLink player: {error} [kind={:?}]", error.kind());
+            }
             if window::retryable_error(&error) {
                 std::process::ExitCode::from(10)
             } else {

@@ -130,8 +130,22 @@ fn show_picture(
     Ok(())
 }
 
+fn stage_error(stage: &'static str, detail: &str, error: io::Error) -> io::Error {
+    let kind = error.kind();
+    let os_suffix = error
+        .raw_os_error()
+        .map(|code| format!(" os_err=0x{:08x}", code as u32))
+        .unwrap_or_default();
+    if detail.is_empty() {
+        io::Error::new(kind, format!("[stage={stage}{os_suffix}] {error}"))
+    } else {
+        io::Error::new(kind, format!("[stage={stage} {detail}{os_suffix}] {error}"))
+    }
+}
+
 pub fn run() -> io::Result<()> {
-    let mut config = PlayerConfig::read()?;
+    let mut config = PlayerConfig::read()
+        .map_err(|err| stage_error("config_read", "", err))?;
     let name = std::env::var("PIULINK_ENGINE_PIPE").ok().filter(|name| {
         (10..=160).contains(&name.len())
             && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
@@ -184,7 +198,11 @@ pub fn run() -> io::Result<()> {
             ..Default::default()
         };
         if RegisterClassW(&class) == 0 {
-            return Err(io::Error::last_os_error());
+            return Err(stage_error(
+                "register_window_class",
+                "",
+                io::Error::last_os_error(),
+            ));
         }
         let (width, height) = initial_size(config.width, config.height);
         let window_title = config
@@ -209,7 +227,11 @@ pub fn run() -> io::Result<()> {
             null(),
         );
         if window.is_null() {
-            return Err(io::Error::last_os_error());
+            return Err(stage_error(
+                "create_window",
+                &format!("width={width} height={height}"),
+                io::Error::last_os_error(),
+            ));
         }
         ImmAssociateContext(window, 0);
         let gamepad_input = if config.show_virtual_gamepad {
@@ -249,28 +271,45 @@ pub fn run() -> io::Result<()> {
             } else {
                 VideoColor::Hdr10
             };
-            if let Ok(surface) = VideoSurface::new(window, frame, color) {
-                surface.set_target_fps(config.fps);
-                state.bind_gpu_surface(window, &surface);
-                state.surface.replace(Some(surface));
-                true
-            } else {
-                config.hdr = false;
-                let sdr_color = match (config.enable_yuv444, state.full_color_range) {
-                    (true, true) => VideoColor::Bt709Full444,
-                    (true, false) => VideoColor::Bt709Limited444,
-                    (false, true) => VideoColor::Bt709Full,
-                    (false, false) => VideoColor::Bt709Limited,
-                };
-                if let Ok(sdr_surface) = VideoSurface::new(window, frame, sdr_color) {
-                    sdr_surface.set_target_fps(config.fps);
-                    state.bind_gpu_surface(window, &sdr_surface);
-                    state.surface.replace(Some(sdr_surface));
+            match VideoSurface::new(window, frame, color) {
+                Ok(surface) => {
+                    surface.set_target_fps(config.fps);
+                    state.bind_gpu_surface(window, &surface);
+                    state.surface.replace(Some(surface));
+                    true
                 }
-                crate::stream_bar::push_hot_apply_toast(
-                    "当前显示器未开启 HDR，已自动平滑切换为 SDR 串流",
-                );
-                false
+                Err(hdr_err) => {
+                    eprintln!(
+                        "PiuLink player: HDR surface init failed, falling back to SDR [stage=hdr_surface_init rect={}x{} color={color:?}]: {hdr_err}",
+                        frame.right - frame.left,
+                        frame.bottom - frame.top
+                    );
+                    config.hdr = false;
+                    let sdr_color = match (config.enable_yuv444, state.full_color_range) {
+                        (true, true) => VideoColor::Bt709Full444,
+                        (true, false) => VideoColor::Bt709Limited444,
+                        (false, true) => VideoColor::Bt709Full,
+                        (false, false) => VideoColor::Bt709Limited,
+                    };
+                    match VideoSurface::new(window, frame, sdr_color) {
+                        Ok(sdr_surface) => {
+                            sdr_surface.set_target_fps(config.fps);
+                            state.bind_gpu_surface(window, &sdr_surface);
+                            state.surface.replace(Some(sdr_surface));
+                        }
+                        Err(sdr_err) => {
+                            eprintln!(
+                                "PiuLink player: SDR fallback surface init failed [stage=sdr_fallback_surface_init rect={}x{} color={sdr_color:?}]: {sdr_err}",
+                                frame.right - frame.left,
+                                frame.bottom - frame.top
+                            );
+                        }
+                    }
+                    crate::stream_bar::push_hot_apply_toast(
+                        "当前显示器未开启 HDR，已自动平滑切换为 SDR 串流",
+                    );
+                    false
+                }
             }
         } else {
             false
@@ -342,9 +381,17 @@ pub fn run() -> io::Result<()> {
         }
         state.sync_remote_cursor();
         let worker = thread::spawn(move || {
+            let stream_ctx = format!(
+                "width={} height={} fps={} hdr={} yuv444={}",
+                config.width, config.height, config.fps, config.hdr, config.enable_yuv444
+            );
             let result = config
                 .setup()
-                .and_then(|request| play(&request, &stop, &mut hooks));
+                .map_err(|err| stage_error("stream_setup", &stream_ctx, err))
+                .and_then(|request| {
+                    play(&request, &stop, &mut hooks)
+                        .map_err(|err| stage_error("playback", &stream_ctx, err))
+                });
             let detail = match result.as_ref() {
                 Ok(()) => 0,
                 Err(error) if retryable_error(error) => 1,

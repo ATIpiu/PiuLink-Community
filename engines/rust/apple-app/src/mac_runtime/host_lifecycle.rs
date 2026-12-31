@@ -22,6 +22,76 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+const MIN_MACOS_HOST_MAJOR_VERSION: u32 = 13;
+
+pub(crate) fn parse_macos_major_version(version_str: &str) -> Option<u32> {
+    let first = version_str.trim().split('.').next()?.trim();
+    first.parse::<u32>().ok()
+}
+
+fn detect_macos_product_version() -> Option<String> {
+    let out = Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ver = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!ver.is_empty()).then_some(ver)
+}
+
+pub(crate) fn macos_host_unsupported_reason(version_str: &str) -> Option<String> {
+    let major = parse_macos_major_version(version_str)?;
+    if major < MIN_MACOS_HOST_MAJOR_VERSION {
+        Some(format!(
+            "macOS 被控端需要 macOS 13.0 及以上版本（ScreenCaptureKit），当前系统为 macOS {version_str}，仅支持作为主控端连接其他设备。"
+        ))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn evaluate_tcc_desync_warning(
+    screen_allowed: bool,
+    input_allowed: bool,
+    display_count: Option<usize>,
+) -> Option<String> {
+    if screen_allowed && display_count == Some(0) {
+        return Some(
+            "录屏权限已勾选但采集组件（labs.atipiu.piulink.mac.capture）未获取到显示器，可能存在多组件 TCC 签名失步；请点击「重置权限」后退出应用并在系统设置重新勾选 PiuLink。"
+                .into(),
+        );
+    }
+    if !screen_allowed && input_allowed {
+        return Some(
+            "未授权（辅助功能已授权但录屏权限失步，可能导致仅能操控键鼠却看不到应用窗口；请重置 TCC 权限并在系统设置重新勾选 PiuLink 后重启应用）"
+                .into(),
+        );
+    }
+    None
+}
+
+fn write_export_with_fallback(
+    primary_dir: &Path,
+    fallback_dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    if fs::create_dir_all(primary_dir).is_ok() {
+        let primary_path = primary_dir.join(filename);
+        if fs::write(&primary_path, bytes).is_ok() {
+            return Ok(primary_path);
+        }
+    }
+    fs::create_dir_all(fallback_dir)
+        .map_err(|e| format!("创建回退导出目录 {} 失败：{e}", fallback_dir.display()))?;
+    let fallback_path = fallback_dir.join(filename);
+    fs::write(&fallback_path, bytes)
+        .map_err(|e| format!("写入导出文件 {} 失败：{e}", fallback_path.display()))?;
+    Ok(fallback_path)
+}
+
 pub fn installed_app_version() -> String {
     std::env::current_exe()
         .ok()
@@ -46,9 +116,13 @@ impl MacRuntime {
         let name = local_machine_name();
         state.machine_name = name.clone();
         state.host_summary.machine_name = name;
+        let macos_unsupported = detect_macos_product_version()
+            .and_then(|ver| macos_host_unsupported_reason(&ver));
+
         state.host_settings.installed = self.paths.host_bin.exists();
-        state.host_summary.available = self.paths.host_bin.exists();
-        state.host_summary.can_start = self.paths.host_bin.exists() && self.paths.capture_bin.exists();
+        state.host_summary.available = self.paths.host_bin.exists() && macos_unsupported.is_none();
+        state.host_summary.can_start =
+            self.paths.host_bin.exists() && self.paths.capture_bin.exists() && macos_unsupported.is_none();
         state.host_settings.inbox_path = file_inbox_dir().display().to_string();
 
         let port = read_host_port(&host_profile_dir());
@@ -84,7 +158,10 @@ impl MacRuntime {
         state.skipped_update_version = skipped_update_version;
 
         // Auto-start PiuLinkHost if available
-        if state.host_summary.can_start {
+        if let Some(reason) = macos_unsupported {
+            state.host_settings.running = false;
+            state.host_summary.error = Some(reason);
+        } else if state.host_summary.can_start {
             if let Err(e) = self.start_host(port, &state.machine_name) {
                 state.host_summary.error = Some(e);
                 state.host_settings.running = false;
@@ -112,6 +189,17 @@ impl MacRuntime {
     }
 
     pub fn check_screen_access(&mut self, prompt: bool, state: &mut AppleAppState) -> bool {
+        if let Some(ver) = detect_macos_product_version() {
+            if let Some(reason) = macos_host_unsupported_reason(&ver) {
+                state.host_settings.screen_access_allowed = false;
+                state.host_settings.screen_access_status = format!(
+                    "系统版本不支持（当前 macOS {ver}，被控端需 macOS 13+ ScreenCaptureKit）"
+                );
+                state.host_summary.can_start = false;
+                state.host_summary.error = Some(reason);
+                return false;
+            }
+        }
         let was_allowed = state.host_settings.screen_access_allowed;
         let arg = if prompt { "--screen-access-request" } else { "--screen-access" };
         let allowed = run_bounded_cmd(&self.paths.capture_bin, &[arg], Duration::from_secs(4))
@@ -346,9 +434,13 @@ impl MacRuntime {
         let name = local_machine_name();
         state.machine_name = name.clone();
         state.host_summary.machine_name = name;
+        let macos_unsupported = detect_macos_product_version()
+            .and_then(|ver| macos_host_unsupported_reason(&ver));
+
         state.host_settings.installed = self.paths.host_bin.exists();
-        state.host_summary.available = self.paths.host_bin.exists();
-        state.host_summary.can_start = self.paths.host_bin.exists() && self.paths.capture_bin.exists();
+        state.host_summary.available = self.paths.host_bin.exists() && macos_unsupported.is_none();
+        state.host_summary.can_start =
+            self.paths.host_bin.exists() && self.paths.capture_bin.exists() && macos_unsupported.is_none();
         state.host_settings.inbox_path = file_inbox_dir().display().to_string();
 
         let port = read_host_port(&host_profile_dir());
@@ -368,18 +460,19 @@ impl MacRuntime {
     }
 
     pub fn export_skill_zip(&self) -> Result<PathBuf, String> {
-        let out_dir = home_dir().join("Downloads");
-        fs::create_dir_all(&out_dir).map_err(|e| format!("创建 Skill 导出目录失败：{e}"))?;
-        let out_path = out_dir.join("piulink-diagnose-skill.zip");
-        fs::write(&out_path, crate::cli::build_portable_skill_zip())
-            .map_err(|e| format!("导出 AI 诊断 Skill 包失败：{e}"))?;
-        Ok(out_path)
+        let primary = home_dir().join("Downloads");
+        let fallback = home_dir().join("Library/Logs/PiuLink");
+        write_export_with_fallback(
+            &primary,
+            &fallback,
+            "piulink-diagnose-skill.zip",
+            &crate::cli::build_portable_skill_zip(),
+        )
     }
 
     pub fn export_diagnostics_report(&self, state: &AppleAppState) -> Result<PathBuf, String> {
-        let out_dir = home_dir().join("Downloads");
-        fs::create_dir_all(&out_dir).map_err(|e| format!("创建诊断报告目录失败：{e}"))?;
-        let out_path = out_dir.join("PiuLink-Diagnostics-Report.md");
+        let primary = home_dir().join("Downloads");
+        let fallback = home_dir().join("Library/Logs/PiuLink");
         let logs = self.read_recent_logs();
         let report = format!(
             "# PiuLink macOS 脱敏诊断摘要\n\n             - 机器名称：{}\n             - 安装路径：{}\n             - 路径异常 / App Translocation：{}\n             - 主机状态：{}\n             - 监听端口：{}\n             - 录屏权限：{}\n             - 辅助功能：{}\n             - 最近错误：{}\n\n             ## 最近日志\n\n```text\n{}\n```\n",
@@ -398,8 +491,12 @@ impl MacRuntime {
             if logs.trim().is_empty() { "（暂无日志）" } else { logs.trim() },
         );
         let redacted = redact_diagnostics_text(&report);
-        fs::write(&out_path, redacted).map_err(|e| format!("导出诊断报告失败：{e}"))?;
-        Ok(out_path)
+        write_export_with_fallback(
+            &primary,
+            &fallback,
+            "PiuLink-Diagnostics-Report.md",
+            redacted.as_bytes(),
+        )
     }
 
     pub fn upload_diagnostics_report(
@@ -520,16 +617,25 @@ impl MacRuntime {
     pub fn probe_helpers(&mut self, state: &mut AppleAppState) {
         self.check_app_install_location(state);
         let screen_allowed = self.check_screen_access(false, state);
+        let mut display_count: Option<usize> = None;
         if screen_allowed {
             if let Ok(out) = run_bounded_cmd(&self.paths.capture_bin, &["--list-displays"], Duration::from_secs(4)) {
                 if let Ok(displays) = serde_json::from_str::<Vec<CaptureDisplayJson>>(out.trim()) {
+                    display_count = Some(displays.len());
                     if !displays.is_empty() {
                         state.host_settings.screen_access_status = format!("已授权（{} 个显示器）", displays.len());
                     }
                 }
             }
         }
-        let _ = self.check_input_access(false, state);
+        let input_allowed = self.check_input_access(false, state);
+        if state.host_summary.can_start {
+            if let Some(desync_warning) =
+                evaluate_tcc_desync_warning(screen_allowed, input_allowed, display_count)
+            {
+                state.host_settings.screen_access_status = desync_warning;
+            }
+        }
         if let Ok(out) = run_bounded_cmd(&self.paths.virtual_display_bin, &["--check"], Duration::from_secs(3)) {
             let available = !out.contains("\"available\":false");
             state.host_settings.can_create_virtual_display = available;
@@ -596,6 +702,11 @@ impl MacRuntime {
     }
 
     pub fn start_host(&mut self, port: u16, machine_name: &str) -> Result<(), String> {
+        if let Some(ver) = detect_macos_product_version() {
+            if let Some(reason) = macos_host_unsupported_reason(&ver) {
+                return Err(reason);
+            }
+        }
         {
             let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if g.child.is_some() && g.ready {
@@ -1301,5 +1412,29 @@ mod tests {
         assert!(plist.contains("<string>labs.atipiu.piulink.mac</string>"));
         assert!(plist.contains("<string>/usr/bin/open</string><string>-a</string><string>/Applications/PiuLink.app</string>"));
         assert!(!plist.contains("Contents/MacOS/piulink-mac"));
+    }
+
+    #[test]
+    fn macos_host_version_gate_blocks_monterey_and_allows_ventura_plus() {
+        assert_eq!(parse_macos_major_version("12.7.6"), Some(12));
+        assert_eq!(parse_macos_major_version("13.0"), Some(13));
+        assert_eq!(parse_macos_major_version("15.3.1"), Some(15));
+        let msg = macos_host_unsupported_reason("12.7.6").expect("macOS 12 must be gated");
+        assert!(msg.contains("13.0"));
+        assert!(msg.contains("ScreenCaptureKit"));
+        assert!(macos_host_unsupported_reason("13.0").is_none());
+        assert!(macos_host_unsupported_reason("14.6.1").is_none());
+    }
+
+    #[test]
+    fn tcc_desync_warning_flags_half_authorized_and_zero_display_states() {
+        assert!(evaluate_tcc_desync_warning(true, true, Some(1)).is_none());
+        let zero_disp = evaluate_tcc_desync_warning(true, true, Some(0))
+            .expect("screen allowed with 0 displays should warn of capture bundle TCC desync");
+        assert!(zero_disp.contains("labs.atipiu.piulink.mac.capture"));
+        let input_only = evaluate_tcc_desync_warning(false, true, None)
+            .expect("input allowed without screen access should warn of TCC desync");
+        assert!(input_only.contains("TCC"));
+        assert!(evaluate_tcc_desync_warning(false, false, None).is_none());
     }
 }

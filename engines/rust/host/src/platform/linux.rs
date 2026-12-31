@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString},
     fs,
-    io::Write,
+    io::{Read, Write},
     mem::transmute,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -717,6 +717,31 @@ fn find_vaapi_render_device() -> Option<String> {
         .then(|| "/dev/dri/renderD128".to_string())
 }
 
+fn is_hw_ffmpeg_encoder(encoder: &str) -> bool {
+    encoder.ends_with("_nvenc") || encoder.ends_with("_vaapi") || encoder.ends_with("_qsv")
+}
+
+fn software_fallback_encoder(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "libx264",
+        VideoCodec::Hevc => "libx265",
+    }
+}
+
+fn read_bounded_stderr(stderr: Option<std::process::ChildStderr>, max_bytes: usize) -> String {
+    let Some(mut pipe) = stderr else {
+        return String::new();
+    };
+    let mut buf = Vec::with_capacity(max_bytes.min(512));
+    let _ = pipe.by_ref().take(max_bytes as u64).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 fn probe_ffmpeg_hw_encoder(ffmpeg: &Path, encoder: &str, vaapi_dev: Option<&str>) -> bool {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error"]);
@@ -741,25 +766,51 @@ fn probe_ffmpeg_hw_encoder(ffmpeg: &Path, encoder: &str, vaapi_dev: Option<&str>
     cmd.args(["-c:v", encoder, "-f", "null", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let Ok(mut child) = cmd.spawn() else {
+        eprintln!(
+            "[piulink-linux] hw encoder probe spawn failed: encoder={encoder} vaapi={:?}",
+            vaapi_dev
+        );
         return false;
     };
+    let stderr_pipe = child.stderr.take();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => {
+                if status.success() {
+                    return true;
+                }
+                let detail = read_bounded_stderr(stderr_pipe, 512);
+                eprintln!(
+                    "[piulink-linux] hw encoder probe failed: encoder={encoder} vaapi={:?} status={status} stderr={}",
+                    vaapi_dev,
+                    if detail.is_empty() { "<empty>" } else { &detail }
+                );
+                return false;
+            }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let detail = read_bounded_stderr(stderr_pipe, 512);
+                    eprintln!(
+                        "[piulink-linux] hw encoder probe timed out (3s): encoder={encoder} vaapi={:?} stderr={}",
+                        vaapi_dev,
+                        if detail.is_empty() { "<empty>" } else { &detail }
+                    );
                     return false;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            Err(_) => {
+            Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                eprintln!(
+                    "[piulink-linux] hw encoder probe wait error: encoder={encoder} vaapi={:?} err={err}",
+                    vaapi_dev
+                );
                 return false;
             }
         }
@@ -4000,95 +4051,127 @@ impl HostPlatformBackend for LinuxHostBackend {
             _ => "0",
         };
         let fps = req.fps.max(1);
-        let mut cmd = Command::new(&ffmpeg);
-        cmd.args(["-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay"]);
+        let auto_selected =
+            preferred_enc.trim().is_empty() || preferred_enc.trim().eq_ignore_ascii_case("auto");
 
-        if encoder.ends_with("_vaapi") {
-            if let Some(vaapi_dev) = find_vaapi_render_device() {
-                cmd.args(["-vaapi_device", &vaapi_dev]);
+        let build_cmd = |selected_encoder: &str| {
+            let mut cmd = Command::new(&ffmpeg);
+            cmd.args(["-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay"]);
+
+            if selected_encoder.ends_with("_vaapi") {
+                if let Some(vaapi_dev) = find_vaapi_render_device() {
+                    cmd.args(["-vaapi_device", &vaapi_dev]);
+                }
             }
-        }
 
-        if use_testsrc {
-            cmd.args([
-                "-re",
-                "-f",
-                "lavfi",
-                "-i",
-                &format!("testsrc2=size={}x{}:rate={fps}", req.width, req.height),
-            ]);
-        } else {
-            let mut input_spec = display.clone();
-            if let Some(disp_id) = req.display_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if let Ok(out) = Command::new("xrandr")
-                    .env("DISPLAY", &display)
-                    .arg("--query")
-                    .output()
+            if use_testsrc {
+                cmd.args([
+                    "-re",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("testsrc2=size={}x{}:rate={fps}", req.width, req.height),
+                ]);
+            } else {
+                let mut input_spec = display.clone();
+                if let Some(disp_id) =
+                    req.display_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 {
-                    if out.status.success() {
-                        let text = String::from_utf8_lossy(&out.stdout);
-                        for line in text.lines() {
-                            if let Some(rest) = line.strip_prefix(disp_id).filter(|r| r.starts_with(" connected")) {
-                                for tok in rest.split_whitespace() {
-                                    if let Some((wh, off)) = tok.split_once('+') {
-                                        if let (Some((w, h)), Some((ox, oy))) =
-                                            (wh.split_once('x'), off.split_once('+'))
-                                        {
-                                            if w.parse::<u32>().is_ok()
-                                                && h.parse::<u32>().is_ok()
-                                                && ox.parse::<i32>().is_ok()
-                                                && oy.parse::<i32>().is_ok()
+                    if let Ok(out) = Command::new("xrandr")
+                        .env("DISPLAY", &display)
+                        .arg("--query")
+                        .output()
+                    {
+                        if out.status.success() {
+                            let text = String::from_utf8_lossy(&out.stdout);
+                            for line in text.lines() {
+                                if let Some(rest) = line
+                                    .strip_prefix(disp_id)
+                                    .filter(|r| r.starts_with(" connected"))
+                                {
+                                    for tok in rest.split_whitespace() {
+                                        if let Some((wh, off)) = tok.split_once('+') {
+                                            if let (Some((w, h)), Some((ox, oy))) =
+                                                (wh.split_once('x'), off.split_once('+'))
                                             {
-                                                cmd.args(["-video_size", &format!("{w}x{h}")]);
-                                                input_spec = format!("{display}+{ox},{oy}");
-                                                break;
+                                                if w.parse::<u32>().is_ok()
+                                                    && h.parse::<u32>().is_ok()
+                                                    && ox.parse::<i32>().is_ok()
+                                                    && oy.parse::<i32>().is_ok()
+                                                {
+                                                    cmd.args(["-video_size", &format!("{w}x{h}")]);
+                                                    input_spec = format!("{display}+{ox},{oy}");
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
+                                    break;
                                 }
-                                break;
                             }
                         }
                     }
                 }
+                cmd.args([
+                    "-f",
+                    "x11grab",
+                    "-draw_mouse",
+                    draw_mouse,
+                    "-framerate",
+                    &fps.to_string(),
+                    "-i",
+                    &input_spec,
+                ]);
             }
-            cmd.args([
-                "-f",
-                "x11grab",
-                "-draw_mouse",
-                draw_mouse,
-                "-framerate",
-                &fps.to_string(),
-                "-i",
-                &input_spec,
-            ]);
-        }
 
-        let scale_vf = format!(
-            "scale={0}:{1}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={0}:{1}:(ow-iw)/2:(oh-ih)/2",
-            req.width, req.height
-        );
-        if encoder.ends_with("_vaapi") {
-            cmd.args([
-                "-vf",
-                &format!("{scale_vf},format=nv12,hwupload"),
-            ]);
-        } else {
-            cmd.args(["-vf", &scale_vf, "-pix_fmt", "yuv420p"]);
-        }
+            let scale_vf = format!(
+                "scale={0}:{1}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={0}:{1}:(ow-iw)/2:(oh-ih)/2",
+                req.width, req.height
+            );
+            if selected_encoder.ends_with("_vaapi") {
+                cmd.args(["-vf", &format!("{scale_vf},format=nv12,hwupload")]);
+            } else {
+                cmd.args(["-vf", &scale_vf, "-pix_fmt", "yuv420p"]);
+            }
 
-        cmd.args(build_ffmpeg_encoder_args(
-            &encoder,
-            req.codec,
-            req.bitrate_kbps,
-            fps,
-        ));
-        cmd.args(["-flush_packets", "1", "-max_delay", "0", "-f", muxer, "pipe:1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        cmd.spawn()
-            .with_context(|| format!("failed to spawn Linux capture/encoder ({ffmpeg})"))
+            cmd.args(build_ffmpeg_encoder_args(
+                selected_encoder,
+                req.codec,
+                req.bitrate_kbps,
+                fps,
+            ));
+            cmd.args(["-flush_packets", "1", "-max_delay", "0", "-f", muxer, "pipe:1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit());
+            cmd
+        };
+
+        let mut child = build_cmd(&encoder)
+            .spawn()
+            .with_context(|| format!("failed to spawn Linux capture/encoder ({ffmpeg})"))?;
+
+        // Runtime hardware-encoder fallback: if a 256x256 probe succeeded but opening the
+        // full-resolution stream fails immediately (e.g. NVENC session limit / unsupported
+        // resolution), fall back once to software encoding so streaming still starts.
+        if auto_selected && is_hw_ffmpeg_encoder(&encoder) {
+            std::thread::sleep(Duration::from_millis(120));
+            if let Ok(Some(status)) = child.try_wait() {
+                if !status.success() {
+                    let fallback = software_fallback_encoder(req.codec);
+                    eprintln!(
+                        "[piulink-linux] hardware encoder '{encoder}' exited early ({status}) at {}x{}@{}fps; falling back to software encoder '{fallback}'",
+                        req.width, req.height, fps
+                    );
+                    child = build_cmd(fallback).spawn().with_context(|| {
+                        format!(
+                            "failed to spawn Linux software fallback encoder '{fallback}' ({ffmpeg})"
+                        )
+                    })?;
+                }
+            }
+        }
+        Ok(child)
     }
 
     fn open_input_sink(&self, video: [u32; 2]) -> Box<dyn InputSink> {
@@ -4347,5 +4430,16 @@ mod tests {
         assert!(PortalBlockReason::ApprovalTimeout.chinese_log().contains("授权超时"));
         assert!(PortalBlockReason::ApprovalTimeout.slate_zh().1.contains("允许"));
         assert_eq!(escape_drawtext_value("测试:100%'a\\b"), "测试\\:100\\%\\'a\\\\b");
+    }
+
+    #[test]
+    fn hw_encoder_classifier_and_software_fallback_match_codecs() {
+        assert!(is_hw_ffmpeg_encoder("h264_nvenc"));
+        assert!(is_hw_ffmpeg_encoder("hevc_vaapi"));
+        assert!(is_hw_ffmpeg_encoder("h264_qsv"));
+        assert!(!is_hw_ffmpeg_encoder("libx264"));
+        assert!(!is_hw_ffmpeg_encoder("libx265"));
+        assert_eq!(software_fallback_encoder(VideoCodec::H264), "libx264");
+        assert_eq!(software_fallback_encoder(VideoCodec::Hevc), "libx265");
     }
 }

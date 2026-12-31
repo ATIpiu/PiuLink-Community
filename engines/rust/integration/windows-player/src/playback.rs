@@ -38,6 +38,9 @@ const OVERLOAD_DROP_THRESHOLD: usize = 2;
 const OVERLOAD_CONSECUTIVE_SAMPLES: u32 = 2;
 const DECODE_BOTTLENECK_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const OVERLOAD_LOW_LOSS_PERCENT: f32 = 1.0;
+const OVERLOAD_FPS_HEADROOM_FACTOR: f32 = 1.15;
+const OVERLOAD_MIN_FPS_CAP: u16 = 30;
+const OVERLOAD_MAX_PFRAME_GRACE_MS: u32 = 25;
 const OVERLOAD_IDR_COOLDOWN_STEPS: [Duration; 4] = [
     Duration::from_millis(250),
     Duration::from_millis(400),
@@ -47,6 +50,7 @@ const OVERLOAD_IDR_COOLDOWN_STEPS: [Duration; 4] = [
 
 #[derive(Debug)]
 struct DecodeOverloadState {
+    target_fps: u16,
     frame_budget_ms: f32,
     recent_drops: VecDeque<Instant>,
     over_budget_samples: u32,
@@ -55,12 +59,15 @@ struct DecodeOverloadState {
     last_bottleneck_log: Option<Instant>,
     backoff_level: usize,
     consecutive_gap_idrs: u32,
+    applied_fps_cap: Option<u16>,
 }
 
 impl DecodeOverloadState {
     fn new(fps: u16) -> Self {
+        let target_fps = fps.max(1);
         Self {
-            frame_budget_ms: 1000.0 / f32::from(fps.max(1)),
+            target_fps,
+            frame_budget_ms: 1000.0 / f32::from(target_fps),
             recent_drops: VecDeque::new(),
             over_budget_samples: 0,
             last_decode_ms: None,
@@ -68,6 +75,65 @@ impl DecodeOverloadState {
             last_bottleneck_log: None,
             backoff_level: 0,
             consecutive_gap_idrs: 0,
+            applied_fps_cap: None,
+        }
+    }
+
+    /// Computes a sustainable FPS cap below `target_fps` when the decoder is consistently
+    /// over budget under low network loss (GH#37 >60 FPS decode overload avalanche).
+    fn recommended_fps_cap(&self) -> Option<u16> {
+        if self.target_fps <= OVERLOAD_MIN_FPS_CAP || !self.low_network_loss() {
+            return None;
+        }
+        let decode_ms = self.last_decode_ms?;
+        if !decode_ms.is_finite() || decode_ms <= self.frame_budget_ms {
+            return None;
+        }
+        if self.over_budget_samples < OVERLOAD_CONSECUTIVE_SAMPLES
+            && self.recent_drops.len() < OVERLOAD_DROP_THRESHOLD
+        {
+            return None;
+        }
+        let raw_cap = (1000.0 / (decode_ms * OVERLOAD_FPS_HEADROOM_FACTOR)).floor() as u16;
+        let stepped = match raw_cap {
+            0..=37 => 30,
+            38..=52 => 45,
+            53..=75 => 60,
+            76..=105 => 90,
+            _ => 120,
+        };
+        let cap = stepped.max(OVERLOAD_MIN_FPS_CAP);
+        (cap < self.target_fps).then_some(cap)
+    }
+
+    /// Applies a lower sustainable FPS cap once per step-down and returns the newly applied cap.
+    fn maybe_apply_fps_cap(&mut self) -> Option<u16> {
+        let cap = self.recommended_fps_cap()?;
+        if self.applied_fps_cap.is_none_or(|prev| cap < prev) {
+            self.applied_fps_cap = Some(cap);
+            self.frame_budget_ms = 1000.0 / f32::from(cap);
+            return Some(cap);
+        }
+        None
+    }
+
+    /// Returns how long `enqueue_decode_unit` should wait for a free decode queue slot
+    /// before dropping a frame and forcing a full-GOP IDR stall.
+    /// Under low-loss decode overload, waiting ~1 decode frame time lets the hardware
+    /// decoder drain a slot cleanly instead of triggering a queue-full -> drop-P -> wait-IDR avalanche.
+    fn enqueue_grace_ms(&mut self, is_keyframe: bool, now: Instant) -> u32 {
+        if is_keyframe {
+            return 20;
+        }
+        if self.is_overloaded(now) {
+            let decode_wait = self
+                .last_decode_ms
+                .filter(|ms| ms.is_finite() && *ms > 0.0)
+                .map(|ms| ms.ceil() as u32)
+                .unwrap_or(16);
+            decode_wait.clamp(8, OVERLOAD_MAX_PFRAME_GRACE_MS)
+        } else {
+            5
         }
     }
 
@@ -883,6 +949,21 @@ pub fn play(
                                 backoff_ms,
                             );
                         }
+                        if let Some(capped_fps) = overload.maybe_apply_fps_cap() {
+                            trace_playback_event(
+                                "decode.overload_fps_cap",
+                                &format!(
+                                    "targetFps={} cappedFps={} decodeMs={:.2} recentDrops={}",
+                                    overload.target_fps,
+                                    capped_fps,
+                                    sample.decode_ms.unwrap_or(0.0),
+                                    overload.recent_drops.len()
+                                ),
+                            );
+                            let _ = video_tx.send(VideoEvent::Notice(format!(
+                                "本机解码已达上限，已启用平滑背压保护（建议将目标帧率调整至 {capped_fps} FPS）"
+                            )));
+                        }
                         rate_sample = now;
                         let _ = video_tx.send(VideoEvent::Sample { sample });
                     }
@@ -1219,13 +1300,15 @@ fn drain_receive_events(
                     overload.reset_receiver_gap_idr();
                 }
                 let timestamp = clock.sample(unit.timestamp_90khz);
-                match enqueue_decode_unit(
+                let grace_ms = overload.enqueue_grace_ms(unit.keyframe, Instant::now());
+                match enqueue_decode_unit_with_grace(
                     decode_tx,
                     DecodeUnit {
                         bytes: unit.bytes,
                         timestamp,
                         keyframe: unit.keyframe,
                     },
+                    grace_ms,
                     worker_stopped,
                     local_stop,
                 ) {
@@ -1306,15 +1389,24 @@ enum EnqueueDecode {
     Disconnected,
 }
 
+#[cfg(test)]
 fn enqueue_decode_unit(
     decode_tx: &mpsc::SyncSender<DecodeUnit>,
-    mut unit: DecodeUnit,
+    unit: DecodeUnit,
     stopped: &AtomicBool,
     local_stop: &AtomicBool,
 ) -> EnqueueDecode {
-    // Give interframes a brief 5 ms grace window when the queue is full so a
-    // 1 ms hardware decoder can drain a slot before we discard the entire GOP.
     let retry_limit = if unit.keyframe { 20 } else { 5 };
+    enqueue_decode_unit_with_grace(decode_tx, unit, retry_limit, stopped, local_stop)
+}
+
+fn enqueue_decode_unit_with_grace(
+    decode_tx: &mpsc::SyncSender<DecodeUnit>,
+    mut unit: DecodeUnit,
+    retry_limit: u32,
+    stopped: &AtomicBool,
+    local_stop: &AtomicBool,
+) -> EnqueueDecode {
     for attempt in 0..=retry_limit {
         match decode_tx.try_send(unit) {
             Ok(()) => return EnqueueDecode::Queued,
@@ -2696,5 +2788,39 @@ mod tests {
         let avg_ms = us_total.load(Ordering::Relaxed) as f32
             / (frame_count.load(Ordering::Relaxed) as f32 * 1000.0);
         assert!((avg_ms - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn decode_overload_recommends_sustainable_fps_cap_and_expands_pframe_grace() {
+        let mut overload = DecodeOverloadState::new(120);
+        let t0 = Instant::now();
+        // Normal fast decode -> default 5ms P-frame grace, no FPS cap.
+        assert!(!overload.record_sample(Some(4.0), Some(0.0), t0));
+        assert_eq!(overload.enqueue_grace_ms(false, t0), 5);
+        assert_eq!(overload.recommended_fps_cap(), None);
+
+        // Sustained 15.9ms decode at 120 FPS with 0% network loss (GH#37 scenario).
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t0 + Duration::from_secs(2);
+        assert!(!overload.record_sample(Some(15.9), Some(0.0), t1));
+        assert!(overload.record_sample(Some(15.9), Some(0.0), t2));
+        // 1000 / (15.9 * 1.15) = 54.68 -> stepped cap 60 FPS (< 120).
+        assert_eq!(overload.recommended_fps_cap(), Some(60));
+        assert_eq!(overload.maybe_apply_fps_cap(), Some(60));
+        // Repeated call at same level does not spam another notice.
+        assert_eq!(overload.maybe_apply_fps_cap(), None);
+        // P-frame grace expands to ~16ms so decoder can drain a slot instead of GOP avalanche.
+        assert_eq!(overload.enqueue_grace_ms(false, t2), 16);
+        assert_eq!(overload.enqueue_grace_ms(true, t2), 20);
+    }
+
+    #[test]
+    fn decode_overload_does_not_cap_fps_under_high_network_loss() {
+        let mut overload = DecodeOverloadState::new(120);
+        let t0 = Instant::now();
+        overload.record_sample(Some(18.0), Some(5.0), t0);
+        overload.record_sample(Some(18.0), Some(5.0), t0 + Duration::from_secs(1));
+        assert_eq!(overload.recommended_fps_cap(), None);
+        assert_eq!(overload.enqueue_grace_ms(false, t0 + Duration::from_secs(1)), 5);
     }
 }
