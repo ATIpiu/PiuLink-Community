@@ -18,7 +18,7 @@
 
 ## 局部规则与边界
 
-- `rendezvous` 仅做地址登记与短期信令交换，不承载媒体流 TURN 中继；打洞成功会话不落盘，失败审计日志严禁记录 `ticket`、`key`、`proof`、`cert`、`fingerprint` 等敏感凭据。
+- `rendezvous` 主职责为地址登记与短期信令交换；可选启用 `PIULINK_TCP_RELAY_ADDR` 抗 UDP QoS 外层 TCP 透明帧转发（由 `leaseId + ticket` 常量时间校验配对，零明文凭据落盘）。打洞成功会话不落盘，失败审计日志严禁记录 `ticket`、`key`、`proof`、`cert`、`fingerprint` 等敏感凭据。
 - 诊断上传与远程协助必须在用户明确授权下执行，原始诊断与私钥留在私有运维范围。
 - 客户端侧隧道实现归 [engines/rust/tunnel/](../engines/rust/tunnel/README.md)，不在此目录维护。
 

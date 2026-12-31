@@ -419,16 +419,38 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                 };
                 let mut hold_guard = (cmd.action != "resize")
                     .then(|| acquire_topology_hold(host_fp, &cmd.session_id, peer_fp, 7000));
-                match resize_display_mode(&target.windows_name, w, h, display_hz) {
+                let resize_attempt = resize_display_mode(&target.windows_name, w, h, display_hz)
+                    .or_else(|initial_err| {
+                        if !target.is_virtual {
+                            return Err(initial_err);
+                        }
+                        let inject_hz = display_hz.unwrap_or(before.2.max(60));
+                        match crate::virtual_devices::inject_vdd_dynamic_custom_mode(
+                            w,
+                            h,
+                            Some(inject_hz),
+                        ) {
+                            Ok(true) => {
+                                let _ = crate::virtual_devices::refresh_vdd_display_modes();
+                                resize_display_mode(&target.windows_name, w, h, display_hz)
+                            }
+                            Ok(false) => Err(initial_err),
+                            Err(_) => Err(initial_err),
+                        }
+                    });
+                match resize_attempt {
                     Ok(applied) => active_override = Some(applied),
-                    Err(_) => {
+                    Err(resize_err) => {
                         if let Some(g) = hold_guard.as_mut() {
                             g.release_now();
                         }
                         return write_json_response(
                             reader.into_inner(),
                             409,
-                            &serde_json::json!({"error": "display_mode_unavailable"}),
+                            &serde_json::json!({
+                                "error": "display_mode_unavailable",
+                                "message": format!("当前显示器不支持 {w}×{h} 分辨率（{resize_err}）"),
+                            }),
                         );
                     }
                 }
@@ -491,6 +513,7 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                     &serde_json::json!({
                                         "error": "display_mode_unavailable",
                                         "rollbackFailed": rollback_failed,
+                                        "message": format!("切换到 {w}×{h} 时视频编码器未能按时就绪，已恢复原分辨率（{err}）"),
                                     }),
                                 );
                             }

@@ -68,6 +68,7 @@
     <string name="stream_takeover_title">电脑已有串流会话</string>
     <string name="stream_takeover_message">要结束当前会话并连接吗？其他控制端会断开，正在串流的应用可能会关闭。</string>
     <string name="stream_takeover_end">结束旧会话并连接</string>
+    <string name="stream_takeover_join_shared">共享桌面加入</string>
     <string name="stream_takeover_wait">继续等待</string>
     <string name="stream_takeover_stopping">正在结束旧会话…</string>
     <string name="stream_takeover_failed">电脑未能结束旧会话。</string>

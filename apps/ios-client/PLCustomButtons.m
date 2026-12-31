@@ -4,6 +4,448 @@
 
 static NSString *const PLCustomButtonsDefaultsKey = @"PiuLink.CustomScreenButtons.v1";
 static NSString *const PLCustomButtonsVisibleKey = @"PiuLink.CustomScreenButtons.Visible.v1";
+static NSString *const PLCameraLookPadDefaultsKey = @"PiuLink.CameraLookPad.v1";
+
+static const int PLMouseButtonLeft   = 1;
+static const int PLMouseButtonMiddle = 2;
+static const int PLMouseButtonRight  = 3;
+
+#pragma mark - PLCameraLookPadConfig
+
+@implementation PLCameraLookPadConfig
+
++ (instancetype)defaultConfig {
+    PLCameraLookPadConfig *cfg = [PLCameraLookPadConfig new];
+    [cfg resetToDefaults];
+    return cfg;
+}
+
+- (void)resetToDefaults {
+    self.enabled = NO;
+    self.mode = PLCameraLookPadModeFreeLook;
+    self.sensitivity = 1.2;
+    self.invertX = NO;
+    self.invertY = NO;
+    self.centerX = 0.75;
+    self.centerY = 0.50;
+    self.widthRatio = 0.48;
+    self.heightRatio = 0.86;
+    self.opacity = 0.18;
+}
+
++ (instancetype)loadConfig {
+    NSDictionary *dict = [NSUserDefaults.standardUserDefaults dictionaryForKey:PLCameraLookPadDefaultsKey];
+    return [self fromDictionary:dict];
+}
+
+- (void)save {
+    [NSUserDefaults.standardUserDefaults setObject:[self toDictionary] forKey:PLCameraLookPadDefaultsKey];
+}
+
+- (NSDictionary *)toDictionary {
+    return @{
+        @"enabled": @(self.enabled),
+        @"mode": @(self.mode),
+        @"sensitivity": @(self.sensitivity),
+        @"invertX": @(self.invertX),
+        @"invertY": @(self.invertY),
+        @"centerX": @(self.centerX),
+        @"centerY": @(self.centerY),
+        @"widthRatio": @(self.widthRatio),
+        @"heightRatio": @(self.heightRatio),
+        @"opacity": @(self.opacity),
+    };
+}
+
++ (instancetype)fromDictionary:(nullable NSDictionary *)dict {
+    PLCameraLookPadConfig *cfg = [self defaultConfig];
+    if (![dict isKindOfClass:NSDictionary.class]) return cfg;
+    if (dict[@"enabled"]) cfg.enabled = [dict[@"enabled"] boolValue];
+    NSInteger m = [dict[@"mode"] integerValue];
+    cfg.mode = (m >= PLCameraLookPadModeFreeLook && m <= PLCameraLookPadModeLeftDrag)
+        ? (PLCameraLookPadMode)m : PLCameraLookPadModeFreeLook;
+    if (dict[@"sensitivity"]) {
+        cfg.sensitivity = MAX(0.3, MIN(3.0, [dict[@"sensitivity"] doubleValue]));
+    }
+    if (dict[@"invertX"]) cfg.invertX = [dict[@"invertX"] boolValue];
+    if (dict[@"invertY"]) cfg.invertY = [dict[@"invertY"] boolValue];
+    if (dict[@"centerX"]) cfg.centerX = MAX(0.05, MIN(0.95, [dict[@"centerX"] doubleValue]));
+    if (dict[@"centerY"]) cfg.centerY = MAX(0.08, MIN(0.92, [dict[@"centerY"] doubleValue]));
+    if (dict[@"widthRatio"]) cfg.widthRatio = MAX(0.20, MIN(1.00, [dict[@"widthRatio"] doubleValue]));
+    if (dict[@"heightRatio"]) cfg.heightRatio = MAX(0.20, MIN(1.00, [dict[@"heightRatio"] doubleValue]));
+    if (dict[@"opacity"]) cfg.opacity = MAX(0.0, MIN(1.0, [dict[@"opacity"] doubleValue]));
+    return cfg;
+}
+
++ (NSString *)labelForMode:(PLCameraLookPadMode)mode {
+    switch (mode) {
+        case PLCameraLookPadModeRightDrag: return @"右键旋转 (MMO)";
+        case PLCameraLookPadModeLeftDrag:  return @"左键旋转";
+        case PLCameraLookPadModeFreeLook:
+        default:                           return @"自由视角 (FPS/TPS)";
+    }
+}
+
+@end
+
+#pragma mark - PLGameKeybindPreset
+
+@implementation PLGameKeybindPreset
+
++ (PLCustomScreenButton *)btn:(NSString *)label vk:(NSInteger)vk x:(CGFloat)x y:(CGFloat)y size:(CGFloat)size {
+    PLCustomScreenButton *b = [PLCustomScreenButton buttonWithLabel:label keyCode:vk modifiers:0];
+    b.centerX = x;
+    b.centerY = y;
+    b.size = size;
+    b.opacity = 0.78;
+    return b;
+}
+
++ (NSArray<PLGameKeybindPreset *> *)builtInPresets {
+    NSMutableArray<PLGameKeybindPreset *> *list = [NSMutableArray array];
+
+    // 1. 3D 通用 / FPS
+    {
+        PLGameKeybindPreset *p = [PLGameKeybindPreset new];
+        p.presetId = @"builtin_3d_fps";
+        p.name = @"3D 通用 / FPS（右半屏视角）";
+        p.subtitle = @"右半屏自由转视角 · 开火/瞄准/跳跃/换弹/互动";
+        p.lookMode = PLCameraLookPadModeFreeLook;
+        p.lookSensitivity = 1.1;
+        p.buttons = @[
+            [self btn:@"疾跑" vk:0xA0 x:0.07 y:0.44 size:54],
+            [self btn:@"下蹲" vk:0xA2 x:0.07 y:0.29 size:50],
+            [self btn:@"背包" vk:0x09 x:0.17 y:0.15 size:48],
+            [self btn:@"Esc" vk:0x1B x:0.07 y:0.15 size:46],
+            [self btn:@"开火" vk:0x01 x:0.86 y:0.64 size:76],
+            [self btn:@"瞄准" vk:0x02 x:0.74 y:0.74 size:62],
+            [self btn:@"跳跃" vk:0x20 x:0.89 y:0.85 size:64],
+            [self btn:@"换弹" vk:0x52 x:0.66 y:0.60 size:52],
+            [self btn:@"互动" vk:0x45 x:0.76 y:0.46 size:52],
+            [self btn:@"拾取" vk:0x46 x:0.88 y:0.44 size:52],
+            [self btn:@"Q"   vk:0x51 x:0.66 y:0.42 size:50],
+            [self btn:@"投掷" vk:0x47 x:0.62 y:0.82 size:48],
+        ];
+        [list addObject:p];
+    }
+
+    // 2. 原神 / 鸣潮 / 绝区零
+    {
+        PLGameKeybindPreset *p = [PLGameKeybindPreset new];
+        p.presetId = @"builtin_3d_arpg";
+        p.name = @"原神 / 鸣潮 / 绝区零";
+        p.subtitle = @"右半屏自由转视角 · 普攻/闪避/E/Q/切人 1-4";
+        p.lookMode = PLCameraLookPadModeFreeLook;
+        p.lookSensitivity = 1.05;
+        p.buttons = @[
+            [self btn:@"菜单" vk:0x1B x:0.06 y:0.14 size:46],
+            [self btn:@"地图" vk:0x4D x:0.15 y:0.14 size:46],
+            [self btn:@"背包" vk:0x42 x:0.24 y:0.14 size:46],
+            [self btn:@"光标" vk:0xA4 x:0.07 y:0.42 size:50],
+            [self btn:@"1"    vk:0x31 x:0.93 y:0.20 size:44],
+            [self btn:@"2"    vk:0x32 x:0.93 y:0.31 size:44],
+            [self btn:@"3"    vk:0x33 x:0.93 y:0.42 size:44],
+            [self btn:@"4"    vk:0x34 x:0.93 y:0.53 size:44],
+            [self btn:@"普攻" vk:0x01 x:0.85 y:0.74 size:76],
+            [self btn:@"闪避" vk:0x02 x:0.73 y:0.83 size:62],
+            [self btn:@"跳跃" vk:0x20 x:0.87 y:0.89 size:58],
+            [self btn:@"战技E" vk:0x45 x:0.74 y:0.64 size:58],
+            [self btn:@"大招Q" vk:0x51 x:0.64 y:0.75 size:58],
+            [self btn:@"拾取F" vk:0x46 x:0.66 y:0.52 size:52],
+        ];
+        [list addObject:p];
+    }
+
+    // 3. 黑神话：悟空 / 魂系动作
+    {
+        PLGameKeybindPreset *p = [PLGameKeybindPreset new];
+        p.presetId = @"builtin_3d_souls";
+        p.name = @"黑神话：悟空 / 魂系动作";
+        p.subtitle = @"右半屏自由转视角 · 轻击/重击/翻滚/锁定/葫芦/法术";
+        p.lookMode = PLCameraLookPadModeFreeLook;
+        p.lookSensitivity = 1.1;
+        p.buttons = @[
+            [self btn:@"菜单" vk:0x1B x:0.06 y:0.14 size:46],
+            [self btn:@"行囊" vk:0x42 x:0.16 y:0.14 size:46],
+            [self btn:@"疾奔" vk:0xA0 x:0.07 y:0.44 size:54],
+            [self btn:@"定身1" vk:0x31 x:0.40 y:0.88 size:48],
+            [self btn:@"身法2" vk:0x32 x:0.48 y:0.88 size:48],
+            [self btn:@"毫毛3" vk:0x33 x:0.56 y:0.88 size:48],
+            [self btn:@"变身4" vk:0x34 x:0.64 y:0.88 size:48],
+            [self btn:@"轻击" vk:0x01 x:0.86 y:0.70 size:76],
+            [self btn:@"重击" vk:0x02 x:0.74 y:0.72 size:64],
+            [self btn:@"翻滚" vk:0x20 x:0.88 y:0.88 size:64],
+            [self btn:@"锁定" vk:0x04 x:0.87 y:0.46 size:54],
+            [self btn:@"葫芦R" vk:0x52 x:0.75 y:0.52 size:54],
+            [self btn:@"精魄F" vk:0x46 x:0.64 y:0.62 size:52],
+        ];
+        [list addObject:p];
+    }
+
+    // 4. 魔兽世界 / FF14 (MMO 右键视角)
+    {
+        PLGameKeybindPreset *p = [PLGameKeybindPreset new];
+        p.presetId = @"builtin_3d_mmo";
+        p.name = @"魔兽世界 / FF14（MMO 右键视角）";
+        p.subtitle = @"右半屏自动按住右键转视角 · 技能栏 1-6 / Tab 切目标";
+        p.lookMode = PLCameraLookPadModeRightDrag;
+        p.lookSensitivity = 1.0;
+        p.buttons = @[
+            [self btn:@"Esc"  vk:0x1B x:0.06 y:0.14 size:46],
+            [self btn:@"地图" vk:0x4D x:0.15 y:0.14 size:46],
+            [self btn:@"背包" vk:0x42 x:0.24 y:0.14 size:46],
+            [self btn:@"切目标" vk:0x09 x:0.07 y:0.44 size:54],
+            [self btn:@"1"    vk:0x31 x:0.36 y:0.88 size:48],
+            [self btn:@"2"    vk:0x32 x:0.44 y:0.88 size:48],
+            [self btn:@"3"    vk:0x33 x:0.52 y:0.88 size:48],
+            [self btn:@"4"    vk:0x34 x:0.60 y:0.88 size:48],
+            [self btn:@"5"    vk:0x35 x:0.68 y:0.88 size:48],
+            [self btn:@"6"    vk:0x36 x:0.76 y:0.88 size:48],
+            [self btn:@"Q"    vk:0x51 x:0.67 y:0.68 size:52],
+            [self btn:@"E"    vk:0x45 x:0.77 y:0.68 size:52],
+            [self btn:@"R"    vk:0x52 x:0.77 y:0.52 size:52],
+            [self btn:@"互动F" vk:0x46 x:0.88 y:0.52 size:52],
+            [self btn:@"跳跃" vk:0x20 x:0.88 y:0.86 size:60],
+            [self btn:@"左键" vk:0x01 x:0.88 y:0.69 size:58],
+        ];
+        [list addObject:p];
+    }
+
+    // 5. 三角洲 / PUBG / 瓦罗兰特
+    {
+        PLGameKeybindPreset *p = [PLGameKeybindPreset new];
+        p.presetId = @"builtin_tactical_shooter";
+        p.name = @"三角洲 / PUBG / 瓦罗兰特";
+        p.subtitle = @"右半屏 1.25x 视角 · 左右双开火 / 开镜 / Q E 探头";
+        p.lookMode = PLCameraLookPadModeFreeLook;
+        p.lookSensitivity = 1.25;
+        p.buttons = @[
+            [self btn:@"左开火" vk:0x01 x:0.10 y:0.36 size:66],
+            [self btn:@"冲刺" vk:0xA0 x:0.21 y:0.44 size:48],
+            [self btn:@"背包" vk:0x09 x:0.16 y:0.14 size:46],
+            [self btn:@"地图" vk:0x4D x:0.25 y:0.14 size:46],
+            [self btn:@"开火" vk:0x01 x:0.86 y:0.64 size:74],
+            [self btn:@"开镜" vk:0x02 x:0.90 y:0.42 size:62],
+            [self btn:@"左探Q" vk:0x51 x:0.66 y:0.36 size:50],
+            [self btn:@"右探E" vk:0x45 x:0.76 y:0.36 size:50],
+            [self btn:@"换弹R" vk:0x52 x:0.73 y:0.58 size:52],
+            [self btn:@"互动F" vk:0x46 x:0.63 y:0.54 size:50],
+            [self btn:@"跳"   vk:0x20 x:0.90 y:0.85 size:58],
+            [self btn:@"蹲C"  vk:0x43 x:0.79 y:0.86 size:50],
+            [self btn:@"趴Z"  vk:0x5A x:0.69 y:0.86 size:48],
+            [self btn:@"雷G"  vk:0x47 x:0.59 y:0.86 size:46],
+        ];
+        [list addObject:p];
+    }
+
+    // 6. 我的世界 / 沙盒建造
+    {
+        PLGameKeybindPreset *p = [PLGameKeybindPreset new];
+        p.presetId = @"builtin_sandbox_mc";
+        p.name = @"我的世界 / 沙盒建造";
+        p.subtitle = @"右半屏自由转视角 · 挖掘/放置/跳跃/潜行/背包";
+        p.lookMode = PLCameraLookPadModeFreeLook;
+        p.lookSensitivity = 1.05;
+        p.buttons = @[
+            [self btn:@"菜单" vk:0x1B x:0.06 y:0.14 size:46],
+            [self btn:@"潜行" vk:0xA0 x:0.07 y:0.44 size:54],
+            [self btn:@"疾跑" vk:0xA2 x:0.17 y:0.44 size:50],
+            [self btn:@"挖掘" vk:0x01 x:0.86 y:0.66 size:74],
+            [self btn:@"放置" vk:0x02 x:0.74 y:0.74 size:64],
+            [self btn:@"跳跃" vk:0x20 x:0.88 y:0.86 size:64],
+            [self btn:@"背包E" vk:0x45 x:0.76 y:0.48 size:54],
+            [self btn:@"丢弃Q" vk:0x51 x:0.65 y:0.48 size:50],
+            [self btn:@"副手F" vk:0x46 x:0.88 y:0.46 size:50],
+        ];
+        [list addObject:p];
+    }
+
+    return [list copy];
+}
+
+@end
+
+#pragma mark - UU-Style Right-Half 3D Camera Look Pad View
+
+@interface PLCameraLookPadView : UIView
+@property (nonatomic, strong) PLCameraLookPadConfig *config;
+@property (nonatomic, assign) BOOL editing;
+@property (nonatomic, copy, nullable) void (^onMouseMove)(short dx, short dy);
+@property (nonatomic, copy, nullable) void (^onMouseButton)(int button, BOOL pressed);
+@property (nonatomic, copy, nullable) void (^onConfigChanged)(void);
+- (void)forceRelease;
+- (void)syncAppearance;
+@end
+
+@implementation PLCameraLookPadView {
+    UITouch *_activeTouch;
+    CGPoint _lastTouchPoint;
+    CGFloat _remainderX;
+    CGFloat _remainderY;
+    int _heldMouseButton;
+
+    BOOL _resizingInEdit;
+    CGPoint _dragStartTouch;
+    CGPoint _dragStartCenter;
+    CGSize _resizeStartRatio;
+
+    UILabel *_editLabel;
+    UIView *_resizeHandle;
+}
+
+- (instancetype)initWithConfig:(PLCameraLookPadConfig *)config {
+    self = [super initWithFrame:CGRectZero];
+    if (self) {
+        _config = config;
+        self.multipleTouchEnabled = YES;
+        self.exclusiveTouch = NO;
+        self.layer.cornerRadius = 14.0;
+
+        _editLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _editLabel.textAlignment = NSTextAlignmentCenter;
+        _editLabel.numberOfLines = 2;
+        _editLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        _editLabel.textColor = [UIColor colorWithRed:224/255.0 green:242/255.0 blue:254/255.0 alpha:0.95];
+        _editLabel.userInteractionEnabled = NO;
+        [self addSubview:_editLabel];
+
+        _resizeHandle = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 22, 22)];
+        _resizeHandle.backgroundColor = [UIColor colorWithRed:56/255.0 green:189/255.0 blue:248/255.0 alpha:0.95];
+        _resizeHandle.layer.cornerRadius = 11.0;
+        _resizeHandle.userInteractionEnabled = NO;
+        [self addSubview:_resizeHandle];
+
+        [self syncAppearance];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _editLabel.frame = CGRectInset(self.bounds, 10, 10);
+    _resizeHandle.frame = CGRectMake(CGRectGetWidth(self.bounds) - 26, CGRectGetHeight(self.bounds) - 26, 22, 22);
+}
+
+- (void)syncAppearance {
+    if (_editing) {
+        self.backgroundColor = [UIColor colorWithRed:56/255.0 green:189/255.0 blue:248/255.0 alpha:0.20];
+        self.layer.borderWidth = 2.0;
+        self.layer.borderColor = [UIColor colorWithRed:56/255.0 green:189/255.0 blue:248/255.0 alpha:0.92].CGColor;
+        _editLabel.hidden = NO;
+        _resizeHandle.hidden = NO;
+        _editLabel.text = [NSString stringWithFormat:@"3D 视角区域\n%@ · %.1fx",
+                           [PLCameraLookPadConfig labelForMode:_config.mode], _config.sensitivity];
+    } else {
+        self.backgroundColor = UIColor.clearColor;
+        self.layer.borderWidth = 1.0;
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:MAX(0.0, MIN(0.30, _config.opacity))].CGColor;
+        _editLabel.hidden = YES;
+        _resizeHandle.hidden = YES;
+    }
+}
+
+- (void)forceRelease {
+    if (_heldMouseButton != 0) {
+        int btn = _heldMouseButton;
+        _heldMouseButton = 0;
+        if (self.onMouseButton) self.onMouseButton(btn, NO);
+    }
+    _activeTouch = nil;
+    _remainderX = 0;
+    _remainderY = 0;
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    UITouch *touch = touches.anyObject;
+    if (!touch) return;
+    if (_editing) {
+        _activeTouch = touch;
+        _dragStartTouch = [touch locationInView:self.superview];
+        _dragStartCenter = self.center;
+        _resizeStartRatio = CGSizeMake(_config.widthRatio, _config.heightRatio);
+        CGPoint local = [touch locationInView:self];
+        _resizingInEdit = (local.x >= CGRectGetWidth(self.bounds) - 44 &&
+                           local.y >= CGRectGetHeight(self.bounds) - 44);
+        return;
+    }
+    if (_activeTouch != nil) return;
+    _activeTouch = touch;
+    _lastTouchPoint = [touch locationInView:self];
+    _remainderX = 0;
+    _remainderY = 0;
+    if (_config.mode == PLCameraLookPadModeRightDrag) {
+        _heldMouseButton = PLMouseButtonRight;
+        if (self.onMouseButton) self.onMouseButton(_heldMouseButton, YES);
+    } else if (_config.mode == PLCameraLookPadModeLeftDrag) {
+        _heldMouseButton = PLMouseButtonLeft;
+        if (self.onMouseButton) self.onMouseButton(_heldMouseButton, YES);
+    }
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (!_activeTouch || ![touches containsObject:_activeTouch]) return;
+    if (_editing) {
+        UIView *parent = self.superview;
+        CGFloat pw = CGRectGetWidth(parent.bounds);
+        CGFloat ph = CGRectGetHeight(parent.bounds);
+        if (pw <= 0 || ph <= 0) return;
+        CGPoint cur = [_activeTouch locationInView:parent];
+        CGFloat dx = cur.x - _dragStartTouch.x;
+        CGFloat dy = cur.y - _dragStartTouch.y;
+        if (_resizingInEdit) {
+            _config.widthRatio = MAX(0.20, MIN(1.00, _resizeStartRatio.width + dx / pw));
+            _config.heightRatio = MAX(0.20, MIN(1.00, _resizeStartRatio.height + dy / ph));
+        } else {
+            CGFloat cx = MAX(0.05 * pw, MIN(0.95 * pw, _dragStartCenter.x + dx));
+            CGFloat cy = MAX(0.08 * ph, MIN(0.92 * ph, _dragStartCenter.y + dy));
+            _config.centerX = cx / pw;
+            _config.centerY = cy / ph;
+        }
+        if (self.onConfigChanged) self.onConfigChanged();
+        return;
+    }
+    CGPoint pt = [_activeTouch locationInView:self];
+    CGFloat sens = MAX(0.3, MIN(3.0, _config.sensitivity));
+    CGFloat dx = (pt.x - _lastTouchPoint.x) * sens;
+    CGFloat dy = (pt.y - _lastTouchPoint.y) * sens;
+    if (_config.invertX) dx = -dx;
+    if (_config.invertY) dy = -dy;
+    _lastTouchPoint = pt;
+    _remainderX += dx;
+    _remainderY += dy;
+    short sendX = (short)MAX(-32000, MIN(32000, llround(_remainderX)));
+    short sendY = (short)MAX(-32000, MIN(32000, llround(_remainderY)));
+    _remainderX -= sendX;
+    _remainderY -= sendY;
+    if ((sendX != 0 || sendY != 0) && self.onMouseMove) {
+        self.onMouseMove(sendX, sendY);
+    }
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_activeTouch && [touches containsObject:_activeTouch]) {
+        if (_editing) {
+            _activeTouch = nil;
+            _resizingInEdit = NO;
+            [_config save];
+        } else {
+            [self forceRelease];
+        }
+    }
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_activeTouch && [touches containsObject:_activeTouch]) {
+        if (_editing) {
+            _activeTouch = nil;
+            _resizingInEdit = NO;
+        } else {
+            [self forceRelease];
+        }
+    }
+}
+
+@end
 
 static const char PLCBModShift = 0x01;
 static const char PLCBModCtrl  = 0x02;
@@ -327,6 +769,8 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
     NSMutableDictionary<NSString *, NSMutableSet<NSValue *> *> *_activeHoldersByKey;
     NSMutableDictionary<NSNumber *, NSMutableSet<NSValue *> *> *_activeHoldersByVK;
     NSMutableDictionary<NSNumber *, NSMutableSet<NSValue *> *> *_activeHoldersByModBit;
+    PLCameraLookPadConfig *_cameraLookConfig;
+    PLCameraLookPadView *_cameraLookPad;
     UIView *_editToolbar;
     UISlider *_sizeSlider;
     UISlider *_opacitySlider;
@@ -334,6 +778,14 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
     UIButton *_deleteBtn;
     __weak PLCustomButtonPadView *_selectedPad;
     BOOL _editing;
+}
+
+- (PLCameraLookPadConfig *)cameraLookConfig {
+    return _cameraLookConfig;
+}
+
+- (BOOL)hasActiveOverlayContent {
+    return _editing || (_buttonsVisible && (_models.count > 0 || _cameraLookConfig.enabled));
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -347,8 +799,10 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
         _activeHoldersByVK = [NSMutableDictionary dictionary];
         _activeHoldersByModBit = [NSMutableDictionary dictionary];
         _models = [self loadModels];
+        _cameraLookConfig = [PLCameraLookPadConfig loadConfig];
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
         _buttonsVisible = [defaults objectForKey:PLCustomButtonsVisibleKey] == nil ? YES : [defaults boolForKey:PLCustomButtonsVisibleKey];
+        [self buildCameraLookPad];
         [self buildEditToolbar];
         [self rebuildPads];
 
@@ -359,6 +813,25 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
         }
     }
     return self;
+}
+
+- (void)buildCameraLookPad {
+    _cameraLookPad = [[PLCameraLookPadView alloc] initWithConfig:_cameraLookConfig];
+    __weak typeof(self) weakSelf = self;
+    _cameraLookPad.onMouseMove = ^(short dx, short dy) {
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf.onMouseMove) strongSelf.onMouseMove(dx, dy);
+    };
+    _cameraLookPad.onMouseButton = ^(int button, BOOL pressed) {
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf.onMouseButton) strongSelf.onMouseButton(button, pressed);
+    };
+    _cameraLookPad.onConfigChanged = ^{
+        typeof(self) strongSelf = weakSelf;
+        [strongSelf setNeedsLayout];
+        [strongSelf->_cameraLookPad syncAppearance];
+    };
+    [self insertSubview:_cameraLookPad atIndex:0];
 }
 
 - (void)dealloc {
@@ -398,6 +871,18 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
     for (PLCustomButtonPadView *pad in _pads) {
         pad.hidden = !show;
     }
+    _cameraLookPad.hidden = !(show && _cameraLookConfig.enabled);
+    [_cameraLookPad syncAppearance];
+}
+
+- (void)setCameraLookEnabled:(BOOL)enabled {
+    _cameraLookConfig.enabled = enabled;
+    [_cameraLookConfig save];
+    if (!enabled) {
+        [_cameraLookPad forceRelease];
+    }
+    [self syncVisibility];
+    [self setNeedsLayout];
 }
 
 - (NSMutableArray<PLCustomScreenButton *> *)loadModels {
@@ -429,13 +914,15 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
     _editToolbar.hidden = YES;
 
     UIButton *addBtn = [self toolbarButton:@"＋ 添加" accent:YES action:@selector(openAddButtonEditor)];
+    UIButton *presetBtn = [self toolbarButton:@"预设" accent:NO action:@selector(presentPresetPicker)];
+    UIButton *camBtn = [self toolbarButton:@"3D视角" accent:NO action:@selector(openCameraLookSettings)];
     _editBtn = [self toolbarButton:@"修改" accent:NO action:@selector(editSelectedTapped)];
     _deleteBtn = [self toolbarButton:@"删除" accent:NO action:@selector(deleteSelectedTapped)];
     [_deleteBtn setTitleColor:[UIColor colorWithRed:255/255.0 green:138/255.0 blue:140/255.0 alpha:1] forState:UIControlStateNormal];
     UIButton *resetBtn = [self toolbarButton:@"清空" accent:NO action:@selector(resetAllTapped)];
     UIButton *doneBtn = [self toolbarButton:@"完成" accent:YES action:@selector(doneEditingTapped)];
 
-    UIStackView *topRow = [[UIStackView alloc] initWithArrangedSubviews:@[addBtn, _editBtn, _deleteBtn, resetBtn, doneBtn]];
+    UIStackView *topRow = [[UIStackView alloc] initWithArrangedSubviews:@[addBtn, presetBtn, camBtn, _editBtn, _deleteBtn, resetBtn, doneBtn]];
     topRow.axis = UILayoutConstraintAxisHorizontal;
     topRow.spacing = 6;
     topRow.distribution = UIStackViewDistributionFillProportionally;
@@ -516,6 +1003,13 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
                                ((p.model.modifiers & 4) ? PLCBModAlt   : 0) |
                                ((p.model.modifiers & 8) ? PLCBModMeta  : 0));
             short vk = (short)p.model.keyCode;
+            if (mods == 0 && (vk == 0x01 || vk == 0x02 || vk == 0x04)) {
+                int mouseBtn = (vk == 0x01) ? PLMouseButtonLeft : (vk == 0x02 ? PLMouseButtonRight : PLMouseButtonMiddle);
+                if (strongSelf.onMouseButton) {
+                    strongSelf.onMouseButton(mouseBtn, pressed);
+                }
+                return;
+            }
             if (mods != 0 && !strongSelf.onKeyEvent) {
                 if (pressed && strongSelf.onChordTap) {
                     strongSelf.onChordTap(vk, mods);
@@ -643,6 +1137,13 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
     if (w <= 0 || h <= 0) return;
     UIEdgeInsets safe = self.safeAreaInsets;
 
+    CGFloat camW = MAX(80.0, MIN(w, _cameraLookConfig.widthRatio * w));
+    CGFloat camH = MAX(80.0, MIN(h, _cameraLookConfig.heightRatio * h));
+    CGFloat camCx = MAX(camW * 0.5, MIN(w - camW * 0.5, _cameraLookConfig.centerX * w));
+    CGFloat camCy = MAX(camH * 0.5, MIN(h - camH * 0.5, _cameraLookConfig.centerY * h));
+    _cameraLookPad.bounds = CGRectMake(0, 0, camW, camH);
+    _cameraLookPad.center = CGPointMake(camCx, camCy);
+
     for (PLCustomButtonPadView *pad in _pads) {
         CGFloat s = pad.model.size;
         CGFloat cx = MAX(s * 0.5, MIN(w - s * 0.5, pad.model.centerX * w));
@@ -651,7 +1152,7 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
         pad.center = CGPointMake(cx, cy);
     }
 
-    CGFloat tbW = MIN(w - 24, 380);
+    CGFloat tbW = MIN(w - 24, 460);
     CGFloat tbH = 82;
     _editToolbar.frame = CGRectMake((w - tbW) * 0.5, MAX(12, safe.top + 8), tbW, tbH);
 }
@@ -671,6 +1172,12 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
             return [pad hitTest:pp withEvent:event];
         }
     }
+    if (!_cameraLookPad.hidden) {
+        CGPoint cp = [self convertPoint:point toView:_cameraLookPad];
+        if (CGRectContainsPoint(_cameraLookPad.bounds, cp)) {
+            return [_cameraLookPad hitTest:cp withEvent:event];
+        }
+    }
     return nil;
 }
 
@@ -682,7 +1189,10 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:PLCustomButtonsVisibleKey];
     } else {
         [self saveModels];
+        [_cameraLookConfig save];
     }
+    _cameraLookPad.editing = editing;
+    [_cameraLookPad syncAppearance];
     for (PLCustomButtonPadView *pad in _pads) {
         pad.editing = editing;
         [pad syncAppearance];
@@ -715,6 +1225,7 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
 }
 
 - (void)releaseAllKeys {
+    [_cameraLookPad forceRelease];
     for (PLCustomButtonPadView *pad in _pads) {
         [pad forceRelease];
     }
@@ -829,6 +1340,151 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
         [strongSelf rebuildPads];
     }]];
     [vc presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)openCameraLookSettings {
+    UIViewController *vc = self.presenter;
+    if (!vc) return;
+    while (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) {
+        vc = vc.presentedViewController;
+    }
+    NSString *msg = [NSString stringWithFormat:@"当前：%@ · %@ · %.1fx",
+                     _cameraLookConfig.enabled ? @"已开启" : @"已关闭",
+                     [PLCameraLookPadConfig labelForMode:_cameraLookConfig.mode],
+                     _cameraLookConfig.sensitivity];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"3D 视角区域设置"
+                                                                   message:msg
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:_cameraLookConfig.enabled ? @"关闭右半屏 3D 视角区" : @"开启右半屏 3D 视角区"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *a) {
+        typeof(self) s = weakSelf;
+        if (s) [s setCameraLookEnabled:!s->_cameraLookConfig.enabled];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"模式：自由视角（FPS / 原神 / 黑神话）"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *a) {
+        typeof(self) s = weakSelf;
+        if (!s) return;
+        s->_cameraLookConfig.enabled = YES;
+        s->_cameraLookConfig.mode = PLCameraLookPadModeFreeLook;
+        [s->_cameraLookConfig save];
+        [s syncVisibility];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"模式：按住右键旋转（魔兽 / FF14 MMO）"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *a) {
+        typeof(self) s = weakSelf;
+        if (!s) return;
+        s->_cameraLookConfig.enabled = YES;
+        s->_cameraLookConfig.mode = PLCameraLookPadModeRightDrag;
+        [s->_cameraLookConfig save];
+        [s syncVisibility];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"灵敏度：0.8x（精细瞄准）"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *a) {
+        typeof(self) s = weakSelf;
+        if (!s) return;
+        s->_cameraLookConfig.sensitivity = 0.8;
+        [s->_cameraLookConfig save];
+        [s->_cameraLookPad syncAppearance];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"灵敏度：1.2x（标准 3D）"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *a) {
+        typeof(self) s = weakSelf;
+        if (!s) return;
+        s->_cameraLookConfig.sensitivity = 1.2;
+        [s->_cameraLookConfig save];
+        [s->_cameraLookPad syncAppearance];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"灵敏度：1.8x（快速转身）"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *a) {
+        typeof(self) s = weakSelf;
+        if (!s) return;
+        s->_cameraLookConfig.sensitivity = 1.8;
+        [s->_cameraLookConfig save];
+        [s->_cameraLookPad syncAppearance];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:_cameraLookConfig.invertY ? @"取消反转 Y 轴" : @"反转 Y 轴"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *a) {
+        typeof(self) s = weakSelf;
+        if (!s) return;
+        s->_cameraLookConfig.invertY = !s->_cameraLookConfig.invertY;
+        [s->_cameraLookConfig save];
+        [s->_cameraLookPad syncAppearance];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"重置为右半屏默认位置"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *a) {
+        typeof(self) s = weakSelf;
+        if (!s) return;
+        BOOL wasEnabled = s->_cameraLookConfig.enabled;
+        [s->_cameraLookConfig resetToDefaults];
+        s->_cameraLookConfig.enabled = wasEnabled;
+        [s->_cameraLookConfig save];
+        [s setNeedsLayout];
+        [s->_cameraLookPad syncAppearance];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = _editToolbar ?: self;
+    sheet.popoverPresentationController.sourceRect = (_editToolbar ?: self).bounds;
+    [vc presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)presentPresetPicker {
+    UIViewController *vc = self.presenter;
+    if (!vc) return;
+    while (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) {
+        vc = vc.presentedViewController;
+    }
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"热门 3D 游戏按键预设"
+                                                                   message:@"自动配置右半屏 3D 视角区与常用键位"
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    for (PLGameKeybindPreset *preset in [PLGameKeybindPreset builtInPresets]) {
+        [sheet addAction:[UIAlertAction actionWithTitle:preset.name
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *a) {
+            [weakSelf applyBuiltInPresetWithId:preset.presetId];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = _editToolbar ?: self;
+    sheet.popoverPresentationController.sourceRect = (_editToolbar ?: self).bounds;
+    [vc presentViewController:sheet animated:YES completion:nil];
+}
+
+- (BOOL)applyBuiltInPresetWithId:(NSString *)presetId {
+    if (presetId.length == 0) return NO;
+    for (PLGameKeybindPreset *preset in [PLGameKeybindPreset builtInPresets]) {
+        if ([preset.presetId isEqualToString:presetId]) {
+            [self releaseAllKeys];
+            _models = [preset.buttons mutableCopy];
+            _buttonsVisible = YES;
+            [NSUserDefaults.standardUserDefaults setBool:YES forKey:PLCustomButtonsVisibleKey];
+            [self saveModels];
+
+            [_cameraLookConfig resetToDefaults];
+            _cameraLookConfig.enabled = YES;
+            _cameraLookConfig.mode = preset.lookMode;
+            _cameraLookConfig.sensitivity = preset.lookSensitivity;
+            [_cameraLookConfig save];
+
+            [self rebuildPads];
+            [self syncVisibility];
+            [self setNeedsLayout];
+            if (self.onPresetApplied) {
+                self.onPresetApplied(preset);
+            }
+            return YES;
+        }
+    }
+    return NO;
 }
 
 - (void)doneEditingTapped {

@@ -3756,11 +3756,11 @@ document.addEventListener('keydown', event => {
         let validCount = 0;
         for (const entry of data.items) {
           if (!entry) continue;
-          const lang = (navigator.language || 'zh-CN').toLowerCase();
+          const lang = (navigator.language || 'zh-CN').toLowerCase().replace(/_/g, '-');
           const isZh = lang.startsWith('zh');
           const isTw = lang.includes('hant') || lang.startsWith('zh-tw') || lang.startsWith('zh-hk') || lang.startsWith('zh-mo');
-          let title = typeof entry.title === 'string' ? entry.title : '';
-          let body = typeof entry.body === 'string' ? entry.body : '';
+          let title = typeof entry.title === 'string' ? entry.title.trim() : '';
+          let body = typeof entry.body === 'string' ? entry.body.trim() : '';
           if (entry.locales && typeof entry.locales === 'object') {
             const keys = Object.keys(entry.locales);
             let k = '';
@@ -3770,8 +3770,12 @@ document.addEventListener('keydown', event => {
               k = keys.find(x => x.toLowerCase().replace(/_/g, '-') === lang || x.toLowerCase().replace(/_/g, '-') === base) || keys.find(x => x.toLowerCase() === 'en') || '';
             }
             if (k && entry.locales[k] && typeof entry.locales[k].title === 'string' && typeof entry.locales[k].body === 'string') {
-              title = entry.locales[k].title;
-              body = entry.locales[k].body;
+              const locTitle = entry.locales[k].title.trim();
+              const locBody = entry.locales[k].body.trim();
+              if (locTitle && locBody) {
+                title = locTitle;
+                body = locBody;
+              }
             }
           }
           if (!title || !body) continue;
@@ -3811,7 +3815,7 @@ document.addEventListener('keydown', event => {
   }
   async function checkUpdates() {
     if (state.appStore) return true;
-    if (!state.version) return false;
+    if (!state.version || !parseSemverTriple(state.version)) return false;
     const channel = (typeof state.updateChannel === 'string' && state.updateChannel.trim())
       ? state.updateChannel.trim()
       : (state.isIos ? 'ios-client' : '');
@@ -3821,9 +3825,11 @@ document.addEventListener('keydown', event => {
       try {
         const catalog = await fetchJsonWithTimeout(url, 8000);
         const rel = catalog && catalog[channel];
-        if (!rel || !rel.version) continue;
-        if (isNewer(rel.version, state.version) && rel.version !== skipped) {
-          appleUpdate = { version: rel.version, tag: rel.tag || ('v' + rel.version) };
+        if (!rel || typeof rel.version !== 'string') continue;
+        const relVersion = rel.version.trim();
+        if (!parseSemverTriple(relVersion)) continue;
+        if (isNewer(relVersion, state.version) && relVersion !== skipped) {
+          appleUpdate = { version: relVersion, tag: (typeof rel.tag === 'string' && rel.tag.trim()) ? rel.tag.trim() : ('v' + relVersion) };
           repaintHome();
         }
         return true;

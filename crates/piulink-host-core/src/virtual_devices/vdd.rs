@@ -105,13 +105,37 @@ pub(crate) fn clear_owned_vdd_lease_marker_in(program_data: &Path) {
     let _ = fs::remove_file(program_data.join("PiuLink").join("owned-vdd-lease.marker"));
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn sync_owned_vdd_idle_disabled_marker_in(program_data: &Path, enabled: bool) {
+    let marker = program_data
+        .join("PiuLink")
+        .join("owned-vdd-idle-disabled.marker");
+    if enabled {
+        let _ = fs::remove_file(marker);
+    } else {
+        if let Some(parent) = marker.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(marker, b"1");
+    }
+}
+
 #[cfg(windows)]
-fn clear_owned_vdd_lease_marker() {
-    let base = std::env::var_os("ProgramData")
+fn program_data_root() -> PathBuf {
+    std::env::var_os("ProgramData")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    clear_owned_vdd_lease_marker_in(&base);
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+}
+
+#[cfg(windows)]
+fn clear_owned_vdd_lease_marker() {
+    clear_owned_vdd_lease_marker_in(&program_data_root());
+}
+
+#[cfg(windows)]
+fn sync_owned_vdd_idle_disabled_marker(enabled: bool) {
+    sync_owned_vdd_idle_disabled_marker_in(&program_data_root(), enabled);
 }
 
 #[cfg(windows)]
@@ -488,6 +512,7 @@ pub fn set_vdd_enabled(enabled: bool) -> Result<VddDeviceInfo> {
             if !enabled {
                 clear_owned_vdd_lease_marker();
             }
+            sync_owned_vdd_idle_disabled_marker(enabled);
             return Ok(before);
         }
 
@@ -531,6 +556,7 @@ pub fn set_vdd_enabled(enabled: bool) -> Result<VddDeviceInfo> {
         if !enabled {
             clear_owned_vdd_lease_marker();
         }
+        sync_owned_vdd_idle_disabled_marker(enabled);
         Ok(after)
     }
 }
@@ -657,6 +683,7 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
             if !enabled {
                 clear_owned_vdd_lease_marker();
             }
+            sync_owned_vdd_idle_disabled_marker(enabled);
             return Ok(before);
         }
 
@@ -737,6 +764,7 @@ pub fn set_vdd_enabled_elevated(enabled: bool) -> Result<VddDeviceInfo> {
         if !enabled {
             clear_owned_vdd_lease_marker();
         }
+        sync_owned_vdd_idle_disabled_marker(enabled);
         Ok(after)
     }
 }
@@ -1000,7 +1028,7 @@ pub(super) fn vdd_release_download_urls(want_arm64: bool) -> Vec<String> {
     let arch_asset = if want_arm64 {
         "VirtualDisplayDriver-ARM64.Driver.Only.zip"
     } else {
-        "VirtualDisplayDriver-x64.Driver.Only.zip"
+        "VirtualDisplayDriver-x86.Driver.Only.zip"
     };
     vec![
         format!(
@@ -1245,7 +1273,7 @@ fn download_latest_vdd_release() -> Result<(PathBuf, Option<PathBuf>)> {
     let zip_path = base_dir.join(if want_arm64 {
         "VirtualDisplayDriver-ARM64.Driver.Only.zip"
     } else {
-        "VirtualDisplayDriver-x64.Driver.Only.zip"
+        "VirtualDisplayDriver-x86.Driver.Only.zip"
     });
     fs::create_dir_all(&base_dir)?;
 
@@ -1406,21 +1434,55 @@ pub fn install_vdd_from_winget() -> Result<VddDeviceInfo> {
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .and_then(|mut child| {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                    loop {
+                    use std::io::Read;
+                    // Drain stdout/stderr concurrently so winget progress output cannot
+                    // fill the OS pipe buffer and deadlock try_wait until timeout.
+                    let stdout_handle = child.stdout.take().map(|mut pipe| {
+                        std::thread::spawn(move || {
+                            let mut buf = Vec::new();
+                            let _ = pipe.read_to_end(&mut buf);
+                            buf
+                        })
+                    });
+                    let stderr_handle = child.stderr.take().map(|mut pipe| {
+                        std::thread::spawn(move || {
+                            let mut buf = Vec::new();
+                            let _ = pipe.read_to_end(&mut buf);
+                            buf
+                        })
+                    });
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+                    let status = loop {
                         match child.try_wait()? {
-                            Some(_) => return child.wait_with_output(),
+                            Some(status) => break status,
                             None if std::time::Instant::now() >= deadline => {
                                 let _ = child.kill();
                                 let _ = child.wait();
+                                if let Some(h) = stdout_handle {
+                                    let _ = h.join();
+                                }
+                                if let Some(h) = stderr_handle {
+                                    let _ = h.join();
+                                }
                                 return Err(std::io::Error::new(
                                     std::io::ErrorKind::TimedOut,
-                                    "winget install timed out after 30s",
+                                    "winget install timed out after 90s",
                                 ));
                             }
                             None => std::thread::sleep(std::time::Duration::from_millis(100)),
                         }
-                    }
+                    };
+                    let stdout = stdout_handle
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    let stderr = stderr_handle
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    Ok(std::process::Output {
+                        status,
+                        stdout,
+                        stderr,
+                    })
                 });
             match out {
                 Err(err) => {
@@ -1990,6 +2052,23 @@ mod lease_marker_tests {
 
         // Second call when missing is a clean no-op.
         clear_owned_vdd_lease_marker_in(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_owned_vdd_idle_disabled_marker_writes_on_disable_and_clears_on_enable() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-vdd-idle-marker-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let marker = dir.join("PiuLink").join("owned-vdd-idle-disabled.marker");
+
+        sync_owned_vdd_idle_disabled_marker_in(&dir, false);
+        assert!(marker.is_file());
+
+        sync_owned_vdd_idle_disabled_marker_in(&dir, true);
+        assert!(!marker.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -580,6 +580,7 @@ fn render_loop_with(
 ) {
     let mut last_frame: Option<PendingFrame> = None;
     let mut retry_pending: Option<(u64, Instant)> = None;
+    let mut probe_cooldown_until: Option<Instant> = None;
     let mut consecutive_skips: u32 = 0;
     const MAX_CONSECUTIVE_SKIP_RETRIES: u32 = 32;
     let mut state = shared.lock_state();
@@ -599,6 +600,7 @@ fn render_loop_with(
         }
         let frame_to_draw = if dirty {
             retry_pending = None;
+            probe_cooldown_until = None;
             consecutive_skips = 0;
             last_frame
                 .as_ref()
@@ -619,10 +621,16 @@ fn render_loop_with(
                 .max(state.request_seq);
             last_frame.as_ref().map(|frame| (frame.clone(), seq))
         } else if retry_pending.is_none() && state.request_seq > state.completed_seq {
-            // Previous static frame exhausted retries; allow a fresh frame to probe recovery once.
-            last_frame
-                .as_ref()
-                .map(|frame| (frame.clone(), state.request_seq))
+            // Previous static frame exhausted retries; probe recovery with capped backoff
+            // instead of spinning at full arrival rate on every new frame (B463-01).
+            if let Some(due) = probe_cooldown_until.filter(|due| now < *due) {
+                retry_pending = Some((state.request_seq, due));
+                None
+            } else {
+                last_frame
+                    .as_ref()
+                    .map(|frame| (frame.clone(), state.request_seq))
+            }
         } else {
             None
         };
@@ -646,6 +654,7 @@ fn render_loop_with(
         if !painting {
             state.layout_dirty = false;
             retry_pending = None;
+            probe_cooldown_until = None;
             consecutive_skips = 0;
             state.completed_seq = state.completed_seq.max(seq);
             shared.done.notify_all();
@@ -688,19 +697,21 @@ fn render_loop_with(
                 state = shared.lock_state();
                 if presented {
                     retry_pending = None;
+                    probe_cooldown_until = None;
                     consecutive_skips = 0;
                     state.completed_seq = state.completed_seq.max(seq);
                     shared.done.notify_all();
                 } else if !state.layout_dirty {
                     consecutive_skips = consecutive_skips.saturating_add(1);
+                    let shift = consecutive_skips.saturating_sub(1).min(4);
+                    let backoff = retry_interval
+                        .saturating_mul(1u32 << shift)
+                        .min(Duration::from_millis(250));
                     if consecutive_skips <= MAX_CONSECUTIVE_SKIP_RETRIES {
-                        let shift = consecutive_skips.saturating_sub(1).min(4);
-                        let backoff = retry_interval
-                            .saturating_mul(1u32 << shift)
-                            .min(Duration::from_millis(250));
                         retry_pending = Some((seq.max(state.request_seq), Instant::now() + backoff));
                     } else {
                         retry_pending = None;
+                        probe_cooldown_until = Some(Instant::now() + backoff);
                         state.completed_seq = state.completed_seq.max(seq);
                         shared.done.notify_all();
                     }
@@ -815,6 +826,7 @@ mod tests {
     struct MockPresenter {
         outcomes: std::collections::VecDeque<io::Result<PresentOutcome>>,
         attempts: Arc<Mutex<Vec<u8>>>,
+        attempt_cv: Option<Arc<Condvar>>,
     }
 
     impl PresentBackend for MockPresenter {
@@ -840,6 +852,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(bytes.first().copied().unwrap_or(0));
+            if let Some(cv) = &self.attempt_cv {
+                cv.notify_all();
+            }
             self.outcomes
                 .pop_front()
                 .unwrap_or(Ok(PresentOutcome::Presented(Duration::from_millis(1))))
@@ -891,6 +906,7 @@ mod tests {
                     Ok(PresentOutcome::Presented(dur)),
                 ]),
                 attempts: presenter_attempts,
+                attempt_cv: None,
             };
             render_loop_with(&worker_shared, &mut mock, Duration::from_millis(5));
         });
@@ -954,7 +970,9 @@ mod tests {
         );
 
         let attempts = Arc::new(Mutex::new(Vec::new()));
+        let attempt_cv = Arc::new(Condvar::new());
         let presenter_attempts = Arc::clone(&attempts);
+        let presenter_cv = Arc::clone(&attempt_cv);
         let worker_shared = Arc::clone(&shared);
         let dur = Duration::from_millis(1);
         let worker = thread::spawn(move || {
@@ -964,14 +982,25 @@ mod tests {
                     Ok(PresentOutcome::Presented(dur)),
                 ]),
                 attempts: presenter_attempts,
+                attempt_cv: Some(presenter_cv),
             };
             render_loop_with(&worker_shared, &mut mock, Duration::from_millis(25));
         });
 
-        // First frame skips; immediately submitting two more frames while in backoff should
-        // coalesce to the latest frame and wait for the backoff window instead of spinning.
+        // First frame skips; wait deterministically until it enters MockPresenter before
+        // submitting two more frames so CI scheduling jitter cannot reorder the test (B463-03).
         handle.submit_frame(Arc::new(vec![0x11u8; 16]), (128, 72), 1);
-        thread::sleep(Duration::from_millis(5));
+        {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let mut guard = attempts.lock().unwrap();
+            while guard.is_empty() {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("timed out waiting for first present attempt");
+                let (next, _) = attempt_cv.wait_timeout(guard, remaining).unwrap();
+                guard = next;
+            }
+        }
         handle.submit_frame(Arc::new(vec![0x22u8; 16]), (128, 72), 2);
         handle.submit_frame(Arc::new(vec![0x33u8; 16]), (128, 72), 3);
 

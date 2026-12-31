@@ -83,6 +83,19 @@ import {
   loadVirtualWasdConfig,
   saveVirtualWasdConfig
 } from '../components/VirtualWasdOverlay';
+import {
+  RightCameraLookZone,
+  CameraLookZoneConfig,
+  CAMERA_LOOK_ZONE_VISIBLE_PREF_KEY,
+  defaultCameraLookZoneConfig,
+  loadCameraLookZoneConfig,
+  saveCameraLookZoneConfig,
+  cameraLookModeLabel
+} from '../components/RightCameraLookZone';
+import {
+  VirtualControlPresetStore,
+  parseKeysPresetData
+} from '../service/VirtualControlPresetStore';
 import { StreamSessionReport, StreamReportData, StreamReportStats, StreamReportConfigSnapshot, createEmptyStreamReport, createStreamReportConfigSnapshot, buildStreamReportDataFromSnapshot, buildStreamDiagnosticsText, markStreamReportAiLoading } from '../components/StreamSessionReport';
 import { CustomKeyManager, CustomKeyManagerHost, SessionLike } from '../service/customkey/CustomKeyManager';
 import { CustomKeyStore } from '../service/customkey/CustomKeyStore';
@@ -306,6 +319,9 @@ struct StreamPage {
   @State showVirtualWasd: boolean = false;  // 王者荣耀风格虚拟 WASD 摇杆
   @State wasdEditMode: boolean = false;  // 虚拟 WASD 摇杆编辑模式
   @State wasdConfig: VirtualWasdConfig = defaultVirtualWasdConfig();
+  @State showCameraLookZone: boolean = false;  // UU 风格右半屏 3D 视角滑动区
+  @State cameraLookZoneEditMode: boolean = false;  // 3D 视角滑动区编辑模式
+  @State cameraLookZoneConfig: CameraLookZoneConfig = defaultCameraLookZoneConfig();
   @State showBottomShortcutBar: boolean = false;  // 底部独立快捷键栏（0 遮挡远程画面）
   @State bottomBarCollapsed: boolean = false;  // 底部快捷键栏折叠为胶囊
   @State bottomBarOffsetY: number = 0;  // 底部快捷键栏垂直拖拽偏移 (vp, 向上为正)
@@ -1247,6 +1263,14 @@ struct StreamPage {
       return true;
     }
 
+    // 3D 视角滑动区编辑模式时，优先退出编辑
+    if (this.cameraLookZoneEditMode) {
+      this.cameraLookZoneEditMode = false;
+      saveCameraLookZoneConfig(this.cameraLookZoneConfig).catch(() => {});
+      ToastQueue.show({ message: '3D 视角滑动区已保存', duration: 1500 });
+      return true;
+    }
+
     // 自定义按键编辑模式时，优先退出编辑
     if (this.customKeyEditMode) {
       this.customKeyEditMode = false;
@@ -2162,6 +2186,29 @@ struct StreamPage {
         this.wasdEditMode = true;
         ToastQueue.show({ message: '已进入按键编辑模式：拖动摇杆调整位置、大小和透明度', duration: 2200 });
       },
+      onToggleCameraLookZone: (enabled: boolean) => {
+        if (!enabled && this.cameraLookZoneEditMode) {
+          this.cameraLookZoneEditMode = false;
+          saveCameraLookZoneConfig(this.cameraLookZoneConfig).catch(() => {});
+        }
+        this.showCameraLookZone = enabled;
+        PreferencesUtil.put(CAMERA_LOOK_ZONE_VISIBLE_PREF_KEY, enabled).catch(() => {});
+        if (enabled) {
+          ToastQueue.show({
+            message: `3D 视角滑动区已开启（${cameraLookModeLabel(this.cameraLookZoneConfig.mode)}）`,
+            duration: 1800
+          });
+        }
+      },
+      onEditCameraLookZone: () => {
+        this.showCameraLookZone = true;
+        PreferencesUtil.put(CAMERA_LOOK_ZONE_VISIBLE_PREF_KEY, true).catch(() => {});
+        this.cameraLookZoneEditMode = true;
+        ToastQueue.show({ message: '已进入 3D 视角滑动区编辑：拖动移位、右下角缩放、顶部切换模式', duration: 2200 });
+      },
+      onApplyKeysPreset: (presetId: string) => {
+        this.applyKeysPreset(presetId).catch(() => {});
+      },
       onOpenRightDockEditor: () => {
         this.scheduleManagedTimeout(() => this.openRightDockEditor(), 260);
       },
@@ -2828,6 +2875,26 @@ struct StreamPage {
     }
   }
 
+  private async applyKeysPreset(presetId: string): Promise<void> {
+    const records = await VirtualControlPresetStore.list('keys');
+    const target = records.find((r) => r.id === presetId);
+    if (!target) return;
+    const parsed = parseKeysPresetData(target.data);
+    if (!parsed) return;
+
+    this.showVirtualWasd = parsed.wasdEnabled;
+    PreferencesUtil.put('piulink.virtualWasd.visible', parsed.wasdEnabled).catch(() => {});
+    this.cameraLookZoneConfig = parsed.cameraLookZone;
+    this.showCameraLookZone = true;
+    saveCameraLookZoneConfig(parsed.cameraLookZone).catch(() => {});
+    PreferencesUtil.put(CAMERA_LOOK_ZONE_VISIBLE_PREF_KEY, true).catch(() => {});
+    await VirtualControlPresetStore.setActiveId('keys', target.id);
+    ToastQueue.show({
+      message: `已应用「${target.name}」· ${cameraLookModeLabel(parsed.cameraLookZone.mode)}`,
+      duration: 2000
+    });
+  }
+
   private openRightDockEditor(): void {
     this.touchInputHandler.cancelActiveInput();
     this.resetGameLookTouch();
@@ -2902,6 +2969,8 @@ struct StreamPage {
         hostDisplayTitle: this.appName || ComputerManager.getInstance().getComputer(this.computerId)?.name || '',
         gameLookMode: this.gameLookMode,
         showVirtualWasd: this.showVirtualWasd,
+        showCameraLookZone: this.showCameraLookZone,
+        cameraLookZoneMode: this.cameraLookZoneConfig.mode,
         showBottomShortcutBar: this.showBottomShortcutBar,
         floatingHandleAutoDim: this.floatingHandleAutoDim,
         hideLeftFloatingBall: this.hideLeftFloatingBall,
@@ -3320,7 +3389,7 @@ struct StreamPage {
    */
   private hasInteractiveOverlay(): boolean {
     return this.showVirtualKeyboard || this.showKeyboardPanel || this.customKeyEditMode ||
-      this.wasdEditMode || this.rightDockEditorOpen || this.rightDockEditorController !== null ||
+      this.wasdEditMode || this.cameraLookZoneEditMode || this.rightDockEditorOpen || this.rightDockEditorController !== null ||
       this.gameMenuDialogController !== null || this.showStreamReport || this.hotkeyHelpVisible;
   }
 
@@ -3517,6 +3586,8 @@ struct StreamPage {
       this.rightDockItems = await loadRightDockItems();
       this.wasdConfig = await loadVirtualWasdConfig();
       this.showVirtualWasd = await PreferencesUtil.get<boolean>('piulink.virtualWasd.visible', false);
+      this.cameraLookZoneConfig = await loadCameraLookZoneConfig();
+      this.showCameraLookZone = await PreferencesUtil.get<boolean>(CAMERA_LOOK_ZONE_VISIBLE_PREF_KEY, false);
       this.showCustomKeys = await PreferencesUtil.get<boolean>('piulink.customKeys.visible', false);
       this.showBottomShortcutBar = await PreferencesUtil.get<boolean>(BOTTOM_SHORTCUT_BAR_PREF_KEY, false);
       this.bottomBarOffsetY = await PreferencesUtil.get<number>(BOTTOM_SHORTCUT_BAR_OFFSET_Y_PREF_KEY, 0);
@@ -4862,6 +4933,30 @@ struct StreamPage {
       if (this.viewModel.isConnected && this.isDs5TouchMode(this.viewModel.touchMode) &&
         this.ds5TouchIndicators.length > 0) {
         this.Ds5TouchpadFeedbackOverlay()
+      }
+
+      // UU 风格右半屏 3D 视角滑动区（位于虚拟按键与 WASD 摇杆下方，右侧按键可正常点击，空白区滑动旋转视角）
+      if (this.viewModel.isConnected && (this.showCameraLookZone || this.cameraLookZoneEditMode) && !this.showStreamReport) {
+        RightCameraLookZone({
+          editMode: this.cameraLookZoneEditMode,
+          inputEnabled: !this.menuMouseSuspended && !this.hotkeyHelpVisible && !this.rightDockEditorOpen && !this.wasdEditMode && !this.customKeyEditMode && this.streamWindowFocused,
+          config: this.cameraLookZoneConfig,
+          onMouseMove: (dx: number, dy: number): void => {
+            MoonBridge.sendMouseMove(dx, dy);
+          },
+          onMouseButton: (button: number, isDown: boolean): void => {
+            MoonBridge.sendMouseButton(isDown ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, button);
+          },
+          onConfigChange: (cfg: CameraLookZoneConfig): void => {
+            this.cameraLookZoneConfig = cfg;
+          },
+          onExitEditMode: (): void => {
+            this.cameraLookZoneEditMode = false;
+            saveCameraLookZoneConfig(this.cameraLookZoneConfig).catch(() => {});
+            ToastQueue.show({ message: '3D 视角滑动区已保存', duration: 1500 });
+          }
+        })
+          .zIndex(this.cameraLookZoneEditMode ? 30 : 0)
       }
 
       // 自定义按键覆盖层

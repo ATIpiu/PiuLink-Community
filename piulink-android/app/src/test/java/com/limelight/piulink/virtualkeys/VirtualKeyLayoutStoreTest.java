@@ -257,8 +257,8 @@ public class VirtualKeyLayoutStoreTest {
 
     @Test
     public void layoutPresetsAreDistinctAndSerializable() {
-        assertEquals(4, VirtualKeyLayoutStore.getLayoutPresetCount());
-        assertEquals(4, VirtualKeyLayoutStore.getLayoutPresetNames().length);
+        assertEquals(10, VirtualKeyLayoutStore.getLayoutPresetCount());
+        assertEquals(10, VirtualKeyLayoutStore.getLayoutPresetNames().length);
         String standard = VirtualKeyLayoutStore.serialize(
                 VirtualKeyLayoutStore.layoutForPreset(VirtualKeyLayoutStore.LAYOUT_PRESET_STANDARD));
         assertEquals(VirtualKeyLayoutStore.serialize(VirtualKeyLayoutStore.defaultGamingLayout()), standard);
@@ -348,6 +348,54 @@ public class VirtualKeyLayoutStoreTest {
             VirtualKeyLayoutStore.normalizeLayoutSnapshot("");
             fail("blank snapshot should throw");
         } catch (org.json.JSONException expected) {
+        }
+    }
+
+    @Test
+    public void cameraPadRoundTripsThroughJsonAndAll3dPresetsIncludeRightHalfCameraPad() throws Exception {
+        VirtualKeyItem pad = VirtualKeyLayoutStore.cameraPadPresetEntry().instantiate(0.75f, 0.50f);
+        pad.setAreaPercent(0.55f, 0.88f);
+        pad.setCameraSensitivity(1.6f);
+        pad.cameraHoldButton = 3;
+        pad.cameraInvertX = true;
+        pad.cameraInvertY = true;
+
+        String raw = VirtualKeyLayoutStore.serialize(java.util.Collections.singletonList(pad));
+        List<VirtualKeyItem> restored = VirtualKeyLayoutStore.parseLayoutSnapshot(raw);
+        assertEquals(1, restored.size());
+        VirtualKeyItem out = restored.get(0);
+        assertTrue(out.isCameraPad());
+        assertEquals(0.55f, out.widthPercent, 0.001f);
+        assertEquals(0.88f, out.heightPercent, 0.001f);
+        assertEquals(1.6f, out.cameraSensitivity, 0.001f);
+        assertEquals(3, out.cameraHoldButton);
+        assertTrue(out.cameraInvertX);
+        assertTrue(out.cameraInvertY);
+
+        int[] presets3d = {
+                VirtualKeyLayoutStore.LAYOUT_PRESET_3D_FPS,
+                VirtualKeyLayoutStore.LAYOUT_PRESET_3D_ARPG,
+                VirtualKeyLayoutStore.LAYOUT_PRESET_3D_SOULS,
+                VirtualKeyLayoutStore.LAYOUT_PRESET_3D_MMO,
+                VirtualKeyLayoutStore.LAYOUT_PRESET_TACTICAL_SHOOTER,
+                VirtualKeyLayoutStore.LAYOUT_PRESET_SANDBOX_MC
+        };
+        for (int preset : presets3d) {
+            List<VirtualKeyItem> items = VirtualKeyLayoutStore.layoutForPreset(preset);
+            VirtualKeyItem camera = null;
+            for (VirtualKeyItem item : items) {
+                if (item.isCameraPad()) {
+                    camera = item;
+                    break;
+                }
+            }
+            assertTrue("3D preset " + preset + " must contain a camera pad", camera != null);
+            assertEquals(0.75f, camera.xPercent, 0.01f);
+            if (preset == VirtualKeyLayoutStore.LAYOUT_PRESET_3D_MMO) {
+                assertEquals(3, camera.cameraHoldButton);
+            } else {
+                assertEquals(0, camera.cameraHoldButton);
+            }
         }
     }
 }

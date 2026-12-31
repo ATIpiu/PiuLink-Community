@@ -81,6 +81,7 @@ public final class VirtualControlPresetStore {
     private static final String KEY_RECORDS_PREFIX = "records_";
     private static final String KEY_ACTIVE_PREFIX = "active_";
     private static final String KEY_SEEDED_PREFIX = "seeded_";
+    private static final String KEY_BUILTIN_COUNT_PREFIX = "builtin_count_";
     private static final String CUSTOM_LAYOUT_NAME = "自定义布局";
     private static final int MIN_GAMEPAD_ELEMENT_ID = 1;
     private static final int MAX_GAMEPAD_ELEMENT_ID = 16;
@@ -101,6 +102,10 @@ public final class VirtualControlPresetStore {
         return KEY_SEEDED_PREFIX + kind.id;
     }
 
+    private static String builtinCountKey(Kind kind) {
+        return KEY_BUILTIN_COUNT_PREFIX + kind.id;
+    }
+
     private static String legacyPresetsKey(Kind kind) {
         return KEY_PRESETS_PREFIX + kind.id;
     }
@@ -118,7 +123,41 @@ public final class VirtualControlPresetStore {
      */
     public static void ensureSeeded(Context context, Kind kind) {
         SharedPreferences preferences = prefs(context);
-        if (preferences.getBoolean(seededKey(kind), false)) return;
+        int currentBuiltinCount = kind == Kind.GAMEPAD
+                ? VirtualControllerLayoutPresets.count()
+                : VirtualKeyLayoutStore.getLayoutPresetCount();
+        if (preferences.getBoolean(seededKey(kind), false)) {
+            if (preferences.getInt(builtinCountKey(kind), 0) >= currentBuiltinCount) {
+                return;
+            }
+            synchronized (SEED_LOCK) {
+                if (preferences.getInt(builtinCountKey(kind), 0) >= currentBuiltinCount) {
+                    return;
+                }
+                try {
+                    List<Preset> existing = loadRecords(context, kind);
+                    List<Preset> builtins = buildBuiltInPresets(context, kind);
+                    Set<String> usedNames = new HashSet<>();
+                    for (Preset p : existing) usedNames.add(fold(p.name));
+                    boolean changed = false;
+                    for (Preset b : builtins) {
+                        if (findById(existing, b.id) == null) {
+                            String name = uniqueName(b.name, usedNames);
+                            usedNames.add(fold(name));
+                            existing.add(new Preset(b.id, name, b.data));
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
+                        String activeId = preferences.getString(activeKey(kind), "");
+                        saveRecordsAndActive(context, kind, existing, activeId, true);
+                    }
+                    preferences.edit().putInt(builtinCountKey(kind), currentBuiltinCount).apply();
+                } catch (JSONException ignored) {
+                }
+            }
+            return;
+        }
         synchronized (SEED_LOCK) {
             if (preferences.getBoolean(seededKey(kind), false)) return;
             try {
@@ -146,10 +185,7 @@ public final class VirtualControlPresetStore {
                 int legacyPreset = kind == Kind.GAMEPAD
                         ? VirtualControllerConfigurationLoader.getLayoutPreset(context)
                         : VirtualKeyLayoutStore.getLayoutPreset(context);
-                int builtinCount = kind == Kind.GAMEPAD
-                        ? VirtualControllerLayoutPresets.count()
-                        : VirtualKeyLayoutStore.getLayoutPresetCount();
-                if (activeId.isEmpty() && legacyPreset >= 0 && legacyPreset < builtinCount) {
+                if (activeId.isEmpty() && legacyPreset >= 0 && legacyPreset < currentBuiltinCount) {
                     String id = builtinId(kind, legacyPreset);
                     if (findById(records, id) != null) activeId = id;
                 }
@@ -163,6 +199,7 @@ public final class VirtualControlPresetStore {
                 if (activeId.isEmpty() && !records.isEmpty()) activeId = records.get(0).id;
 
                 saveRecordsAndActive(context, kind, records, activeId, true);
+                preferences.edit().putInt(builtinCountKey(kind), currentBuiltinCount).apply();
             } catch (JSONException e) {
                 throw new IllegalStateException("无法初始化虚拟控件预设", e);
             }

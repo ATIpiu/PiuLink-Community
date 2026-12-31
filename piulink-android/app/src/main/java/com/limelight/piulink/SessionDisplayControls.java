@@ -253,8 +253,14 @@ public final class SessionDisplayControls {
         panel.removeCallbacks(retryInventory);
         if (shown) {
             panel.post(resume);
-        } else if (picker != null) {
-            picker.dismiss();
+        } else {
+            // Preserve pending retry intent across tab/panel hide so resuming retries cleanly (B468-03).
+            if (inventoryLoadFailed && inventoryRetryCount < MAX_INVENTORY_AUTO_RETRIES) {
+                inventoryRetryPending = true;
+            }
+            if (picker != null) {
+                picker.dismiss();
+            }
         }
     }
 
@@ -265,7 +271,7 @@ public final class SessionDisplayControls {
     }
 
     private void runTarget(Runnable select) {
-        if (!visible() || requesting || inventoryLoadFailed || (picker != null && picker.isShowing())) return;
+        if (!visible() || requesting || inventoryLoadFailed || inventoryLoading || (picker != null && picker.isShowing())) return;
         select.run();
     }
 
@@ -335,7 +341,8 @@ public final class SessionDisplayControls {
 
     void refresh() {
         if (!visible() || requesting) return;
-        inventoryLoadFailed = false;
+        // Keep inventoryLoadFailed intact until loadTargets() succeeds so stale cached targets
+        // cannot be acted upon while inventory is still refreshing (B468-01).
         inventoryRetryPending = false;
         inventoryRetryCount = 0;
         panel.removeCallbacks(retryInventory);
@@ -390,14 +397,23 @@ public final class SessionDisplayControls {
                         renderTargets(result, false);
                     } else {
                         inventoryLoadFailed = true;
+                        // Invalidate any open display picker when inventory refresh fails (B468-02).
+                        stateGeneration++;
+                        if (picker != null && picker.isShowing()) {
+                            picker.dismiss();
+                        }
                         if (loadError != null && !activity.isFinishing() && !activity.isDestroyed()) {
                             android.widget.Toast.makeText(activity,
                                     activity.getString(R.string.display_targets_load_failed, loadError),
                                     android.widget.Toast.LENGTH_SHORT).show();
                         }
                         renderTargets(this.inventory, true);
-                        if (visible() && inventoryRetryCount < MAX_INVENTORY_AUTO_RETRIES) {
-                            panel.postDelayed(retryInventory, REFRESH_INTERVAL_MS * (inventoryRetryCount + 1));
+                        if (inventoryRetryCount < MAX_INVENTORY_AUTO_RETRIES) {
+                            if (visible()) {
+                                panel.postDelayed(retryInventory, REFRESH_INTERVAL_MS * (inventoryRetryCount + 1));
+                            } else {
+                                inventoryRetryPending = true;
+                            }
                         }
                     }
                 }

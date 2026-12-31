@@ -16,6 +16,8 @@ pub(super) fn render_script_core(
     let SELECTED_HOST = null;
     let ACTIVE_SESSIONS = [];
     let CUSTOM_SHORTCUTS = [];
+    let CUSTOM_SHORTCUTS_REQ_SEQ = 0;
+    let CUSTOM_SHORTCUTS_LAST_ERR = '';
     let REMOTE_BROWSE_PATH = '';
     let REMOTE_PARENT_PATH = null;
     let PENDING_AUTH_UUID = null;
@@ -850,8 +852,31 @@ pub(super) fn render_script_core(
 
     async function refreshCustomShortcuts() {{
       if (!TOKEN) return;
-      const res = await api('shortcuts').catch(() => ({{ shortcuts: [] }}));
-      CUSTOM_SHORTCUTS = Array.isArray(res.shortcuts) ? res.shortcuts : [];
+      const reqSeq = ++CUSTOM_SHORTCUTS_REQ_SEQ;
+      let res;
+      try {{
+        res = await api('shortcuts');
+      }} catch (e) {{
+        if (reqSeq !== CUSTOM_SHORTCUTS_REQ_SEQ) return;
+        const errMsg = (e && e.message) ||
+          (CURRENT_LANG.startsWith('zh') ? '加载自定义快捷键失败' : 'Failed to load custom shortcuts');
+        if (errMsg !== CUSTOM_SHORTCUTS_LAST_ERR) {{
+          CUSTOM_SHORTCUTS_LAST_ERR = errMsg;
+          toast(errMsg, true);
+        }}
+        return;
+      }}
+      if (reqSeq !== CUSTOM_SHORTCUTS_REQ_SEQ) return;
+      if (!res || !Array.isArray(res.shortcuts)) {{
+        const errMsg = CURRENT_LANG.startsWith('zh') ? '自定义快捷键数据格式异常' : 'Invalid custom shortcuts payload';
+        if (errMsg !== CUSTOM_SHORTCUTS_LAST_ERR) {{
+          CUSTOM_SHORTCUTS_LAST_ERR = errMsg;
+          toast(errMsg, true);
+        }}
+        return;
+      }}
+      CUSTOM_SHORTCUTS_LAST_ERR = '';
+      CUSTOM_SHORTCUTS = res.shortcuts;
       const wrap = document.getElementById('custom-shortcuts-list');
       if (!wrap) return;
       wrap.innerHTML = '';

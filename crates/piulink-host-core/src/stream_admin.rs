@@ -242,7 +242,8 @@ fn send_admin_request(
     let conn = ClientConnection::new(cfg, server_name)?;
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-    tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+    // Allow enough time for live_capture::replace (lock_change 4s + current_within 3s + replace 10s).
+    tcp.set_read_timeout(Some(Duration::from_secs(20)))?;
     tcp.set_write_timeout(Some(Duration::from_secs(3)))?;
     let mut tls = StreamOwned::new(conn, tcp);
 

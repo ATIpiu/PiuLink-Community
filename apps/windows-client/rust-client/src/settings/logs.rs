@@ -274,9 +274,7 @@ pub(super) fn recent() -> Result<String, String> {
             .filter(|line| !line.trim().is_empty())
             .collect();
         lines.reverse();
-        if lines.is_empty() {
-            sections.push(heading.into_owned());
-        } else {
+        if !lines.is_empty() {
             sections.push(format!("{heading}\r\n{}", lines.join("\r\n")));
         }
     }
@@ -284,10 +282,18 @@ pub(super) fn recent() -> Result<String, String> {
 }
 
 pub(super) fn clear() -> Result<(), String> {
+    let mut first_err: Option<String> = None;
     for (_, _, path) in files(&directory()?)? {
-        fs::remove_file(path).map_err(io_error)?;
+        if let Err(err) = fs::remove_file(path) {
+            if first_err.is_none() {
+                first_err = Some(io_error(err));
+            }
+        }
     }
-    Ok(())
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn tail(path: &Path, limit: u64) -> Result<(String, u64), String> {

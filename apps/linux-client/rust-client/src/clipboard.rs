@@ -225,26 +225,34 @@ fn run_output_with_timeout(program: &str, args: &[&str], timeout: Duration) -> R
         .stderr(Stdio::piped())
         .spawn()?;
     let stdout_handle = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
+        std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
             let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
+            pipe.read_to_end(&mut buf)?;
+            Ok(buf)
         })
     });
     let stderr_handle = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
+        std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
             let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
+            pipe.read_to_end(&mut buf)?;
+            Ok(buf)
         })
     });
     let status = wait_child_with_timeout(&mut child, program, timeout)?;
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let stdout = match stdout_handle {
+        Some(h) => h
+            .join()
+            .map_err(|_| anyhow::anyhow!("{program} stdout reader thread panicked"))?
+            .map_err(|err| anyhow::anyhow!("failed to read {program} stdout: {err}"))?,
+        None => Vec::new(),
+    };
+    let stderr = match stderr_handle {
+        Some(h) => h
+            .join()
+            .map_err(|_| anyhow::anyhow!("{program} stderr reader thread panicked"))?
+            .map_err(|err| anyhow::anyhow!("failed to read {program} stderr: {err}"))?,
+        None => Vec::new(),
+    };
     Ok(Output {
         status,
         stdout,

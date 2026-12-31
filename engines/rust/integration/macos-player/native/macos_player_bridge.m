@@ -3498,6 +3498,11 @@ int32_t pl_vt_decode_picture(PLVtDecoder *dec, const uint8_t *data, size_t len, 
     return 0;
 }
 
+uint64_t pl_vt_decoded_frames(PLVtDecoder *dec) {
+    if (!dec) return 0;
+    return atomic_load_explicit(&dec->decoded_frames, memory_order_acquire);
+}
+
 void pl_vt_flush(PLVtDecoder *dec) {
     if (!dec) return;
     if (dec->session) {

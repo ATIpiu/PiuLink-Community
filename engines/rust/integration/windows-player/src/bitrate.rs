@@ -12,6 +12,7 @@ const CONFIRMATION_MS: u64 = 8_000;
 const REPLY: u16 = 0x55a1;
 const SET: u32 = 1;
 const READBACK: u32 = 2;
+const WAN_IDR_STORM: u32 = 6;
 
 /// One measured interval. Optional counters stay unknown until their source reports.
 #[derive(Clone, Copy, Debug, Default)]
@@ -26,6 +27,8 @@ pub struct BitrateSample {
     pub host_ms: Option<f32>,
     pub rtt_ms: Option<u32>,
     pub fec_recovered_source_percent: Option<f32>,
+    pub idr_storm_count: u32,
+    pub wan_relief_kbps: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +63,8 @@ pub struct BitrateController {
     confirmed: Option<u32>,
     measured: Option<(u64, BitrateSample)>,
     lower_quartile: Option<u32>,
+    host_idr_storm_count: u32,
+    host_wan_relief_kbps: u32,
 }
 
 impl BitrateController {
@@ -112,6 +117,8 @@ impl BitrateController {
             confirmed: None,
             measured: None,
             lower_quartile: None,
+            host_idr_storm_count: 0,
+            host_wan_relief_kbps: 0,
         }
     }
 
@@ -200,13 +207,24 @@ impl BitrateController {
 
     /// Receives a validated encrypted control message from the session transport.
     pub fn acknowledge(&mut self, kind: u16, payload: &[u8]) {
-        let (Some((request, _)), REPLY, [op, op_b, op_c, op_d, a, b, c, d]) =
-            (self.pending, kind, payload)
-        else {
+        let (REPLY, [op, op_b, op_c, op_d, a, b, c, d]) = (kind, payload) else {
             return;
         };
         let operation = u32::from_le_bytes([*op, *op_b, *op_c, *op_d]);
-        let kbps = u32::from_le_bytes([*a, *b, *c, *d]);
+        let value = u32::from_le_bytes([*a, *b, *c, *d]);
+        if operation == WAN_IDR_STORM {
+            self.host_idr_storm_count = value >> 20;
+            self.host_wan_relief_kbps = value & 0xF_FFFF;
+            if let Some((_, ref mut sample)) = self.measured {
+                sample.idr_storm_count = self.host_idr_storm_count;
+                sample.wan_relief_kbps = self.host_wan_relief_kbps;
+            }
+            return;
+        }
+        let Some((request, _)) = self.pending else {
+            return;
+        };
+        let kbps = value;
         let matches = match request {
             Request::Read => {
                 operation == READBACK
@@ -230,12 +248,18 @@ impl BitrateController {
         self.confirmed = Some(kbps);
     }
 
-    pub fn observe(&mut self, now_ms: u64, sample: BitrateSample) {
+    pub fn observe(&mut self, now_ms: u64, mut sample: BitrateSample) {
         if self
             .measured
             .is_some_and(|(previous, _)| now_ms <= previous)
         {
             return;
+        }
+        if sample.idr_storm_count == 0 {
+            sample.idr_storm_count = self.host_idr_storm_count;
+        }
+        if sample.wan_relief_kbps == 0 {
+            sample.wan_relief_kbps = self.host_wan_relief_kbps;
         }
         self.measured = Some((now_ms, sample));
         self.lower_quartile =

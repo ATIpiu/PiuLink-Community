@@ -623,6 +623,13 @@ fn run_supervisor_loop(
     let mut stopping_workers: Vec<(String, ServerWorker)> = Vec::new();
     let mut last_active_invite: Option<(String, uuid::Uuid, Vec<String>)> = None;
 
+    if !direct_exe.is_file() {
+        eprintln!(
+            "[piulink-host] ERROR: P2P direct tunnel sidecar missing at {} (may have been quarantined by antivirus such as 360/Defender; P2P hole-punching will fail until restored via installer /repair)",
+            direct_exe.display()
+        );
+    }
+
     while !global_stop.load(Ordering::Relaxed) {
         let (desired_servers, active_invite) = {
             let mut guard = authority.lock().unwrap_or_else(|e| e.into_inner());
@@ -1262,7 +1269,17 @@ fn serve_offer(
     let verified_exe = match verify_trusted_sidecar_exe(direct_exe) {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("P2P direct sidecar verification rejected {}: {err}", direct_exe.display());
+            if !direct_exe.is_file() {
+                eprintln!(
+                    "[piulink-host] ERROR: P2P direct tunnel sidecar missing at {} (may have been quarantined by antivirus such as 360/Defender; restore via installer /repair): {err}",
+                    direct_exe.display()
+                );
+            } else {
+                eprintln!(
+                    "P2P direct sidecar verification rejected {}: {err}",
+                    direct_exe.display()
+                );
+            }
             return;
         }
     };

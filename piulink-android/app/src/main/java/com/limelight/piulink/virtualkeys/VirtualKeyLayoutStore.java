@@ -34,10 +34,25 @@ public final class VirtualKeyLayoutStore {
     public static final int LAYOUT_PRESET_COMPACT = 1;
     public static final int LAYOUT_PRESET_ARROW = 2;
     public static final int LAYOUT_PRESET_LEFT_HANDED = 3;
+    public static final int LAYOUT_PRESET_3D_FPS = 4;
+    public static final int LAYOUT_PRESET_3D_ARPG = 5;
+    public static final int LAYOUT_PRESET_3D_SOULS = 6;
+    public static final int LAYOUT_PRESET_3D_MMO = 7;
+    public static final int LAYOUT_PRESET_TACTICAL_SHOOTER = 8;
+    public static final int LAYOUT_PRESET_SANDBOX_MC = 9;
     public static final int LAYOUT_PRESET_CUSTOM = -1;
 
     private static final String[] LAYOUT_PRESET_NAMES = {
-            "标准布局", "紧凑布局", "方向键布局", "左手布局"
+            "标准布局",
+            "紧凑布局",
+            "方向键布局",
+            "左手布局",
+            "3D 通用 / FPS（右半屏视角）",
+            "原神 / 鸣潮 / 绝区零",
+            "黑神话：悟空 / 魂系动作",
+            "魔兽世界 / FF14（MMO 右键视角）",
+            "三角洲 / PUBG / 瓦罗兰特",
+            "我的世界 / 沙盒建造"
     };
     private static final float COMPACT_SCALE = 0.82f;
 
@@ -228,10 +243,182 @@ public final class VirtualKeyLayoutStore {
                 return arrowWheelGamingLayout();
             case LAYOUT_PRESET_LEFT_HANDED:
                 return leftHandedGamingLayout();
+            case LAYOUT_PRESET_3D_FPS:
+                return fps3dGamingLayout();
+            case LAYOUT_PRESET_3D_ARPG:
+                return arpg3dGamingLayout();
+            case LAYOUT_PRESET_3D_SOULS:
+                return souls3dGamingLayout();
+            case LAYOUT_PRESET_3D_MMO:
+                return mmo3dGamingLayout();
+            case LAYOUT_PRESET_TACTICAL_SHOOTER:
+                return tacticalShooterLayout();
+            case LAYOUT_PRESET_SANDBOX_MC:
+                return sandboxMinecraftLayout();
             case LAYOUT_PRESET_STANDARD:
             default:
                 return defaultGamingLayout();
         }
+    }
+
+    /** UU-style general 3D / FPS layout: WASD on left, right-half 3D camera look pad + combat keys on right. */
+    private static List<VirtualKeyItem> fps3dGamingLayout() {
+        List<VirtualKeyItem> items = new ArrayList<>();
+        items.add(cameraPad("fps_camera", "视角区", 0.75f, 0.50f, 0.50f, 0.86f, 1.0f, (byte) 0));
+        items.add(new VirtualKeyItem("fps_wasd", VirtualKeyItem.TYPE_WASD_WHEEL, "WASD", 0, (byte) 0, (byte) 0, 0.15f, 0.72f, 156f, false));
+        items.add(key("fps_shift", "疾跑", 0xA0, 0.07f, 0.44f, 52f, false));
+        items.add(key("fps_ctrl", "下蹲", 0xA2, 0.07f, 0.29f, 50f, false));
+        items.add(key("fps_tab", "背包", 0x09, 0.17f, 0.15f, 48f, false));
+        items.add(key("fps_esc", "Esc", 0x1B, 0.07f, 0.15f, 46f, false));
+
+        items.add(mouse("fps_lmb", "开火", MouseButtonPacket.BUTTON_LEFT, 0.86f, 0.64f, 76f));
+        items.add(mouse("fps_rmb", "瞄准", MouseButtonPacket.BUTTON_RIGHT, 0.74f, 0.74f, 62f));
+        items.add(key("fps_space", "跳跃", 0x20, 0.89f, 0.85f, 64f, false));
+        items.add(key("fps_r", "换弹", 0x52, 0.66f, 0.60f, 52f, false));
+        items.add(key("fps_e", "互动", 0x45, 0.76f, 0.46f, 52f, false));
+        items.add(key("fps_f", "拾取", 0x46, 0.88f, 0.44f, 52f, false));
+        items.add(key("fps_q", "Q", 0x51, 0.66f, 0.42f, 50f, false));
+        items.add(key("fps_g", "投掷", 0x47, 0.62f, 0.82f, 48f, false));
+        items.add(key("fps_1", "1", 0x31, 0.43f, 0.89f, 44f, false));
+        items.add(key("fps_2", "2", 0x32, 0.50f, 0.89f, 44f, false));
+        items.add(key("fps_3", "3", 0x33, 0.57f, 0.89f, 44f, false));
+        return items;
+    }
+
+    /** UU-style 3D open-world ARPG layout (Genshin Impact / Wuthering Waves / ZZZ). */
+    private static List<VirtualKeyItem> arpg3dGamingLayout() {
+        List<VirtualKeyItem> items = new ArrayList<>();
+        items.add(cameraPad("arpg_camera", "视角区", 0.75f, 0.50f, 0.50f, 0.86f, 1.0f, (byte) 0));
+        items.add(new VirtualKeyItem("arpg_wasd", VirtualKeyItem.TYPE_WASD_WHEEL, "WASD", 0, (byte) 0, (byte) 0, 0.15f, 0.73f, 156f, false));
+        items.add(key("arpg_esc", "菜单", 0x1B, 0.06f, 0.14f, 46f, false));
+        items.add(key("arpg_m", "地图", 0x4D, 0.15f, 0.14f, 46f, false));
+        items.add(key("arpg_b", "背包", 0x42, 0.24f, 0.14f, 46f, false));
+        items.add(key("arpg_alt", "呼出光标", 0xA4, 0.07f, 0.42f, 50f, false));
+
+        // Character switch 1-4 stacked on upper-right edge like mobile ARPGs
+        items.add(key("arpg_1", "1", 0x31, 0.93f, 0.20f, 44f, false));
+        items.add(key("arpg_2", "2", 0x32, 0.93f, 0.31f, 44f, false));
+        items.add(key("arpg_3", "3", 0x33, 0.93f, 0.42f, 44f, false));
+        items.add(key("arpg_4", "4", 0x34, 0.93f, 0.53f, 44f, false));
+
+        // Core combat arc: Attack (LMB), Dash (RMB), Jump (Space), Skill (E), Burst (Q), Interact (F)
+        items.add(mouse("arpg_lmb", "普攻", MouseButtonPacket.BUTTON_LEFT, 0.85f, 0.74f, 76f));
+        items.add(mouse("arpg_rmb", "闪避", MouseButtonPacket.BUTTON_RIGHT, 0.73f, 0.83f, 62f));
+        items.add(key("arpg_space", "跳跃", 0x20, 0.87f, 0.89f, 58f, false));
+        items.add(key("arpg_e", "战技 E", 0x45, 0.74f, 0.64f, 58f, false));
+        items.add(key("arpg_q", "大招 Q", 0x51, 0.64f, 0.75f, 58f, false));
+        items.add(key("arpg_f", "拾取 F", 0x46, 0.66f, 0.52f, 52f, false));
+        return items;
+    }
+
+    /** UU-style 3D action / Soulslike layout (Black Myth: Wukong / Elden Ring). */
+    private static List<VirtualKeyItem> souls3dGamingLayout() {
+        List<VirtualKeyItem> items = new ArrayList<>();
+        items.add(cameraPad("souls_camera", "视角区", 0.75f, 0.50f, 0.50f, 0.86f, 1.0f, (byte) 0));
+        items.add(new VirtualKeyItem("souls_wasd", VirtualKeyItem.TYPE_WASD_WHEEL, "WASD", 0, (byte) 0, (byte) 0, 0.15f, 0.73f, 156f, false));
+        items.add(key("souls_esc", "菜单", 0x1B, 0.06f, 0.14f, 46f, false));
+        items.add(key("souls_b", "行囊", 0x42, 0.16f, 0.14f, 46f, false));
+        items.add(key("souls_shift", "疾奔", 0xA0, 0.07f, 0.44f, 54f, false));
+
+        // Spells 1-4 along bottom center-right
+        items.add(key("souls_1", "定身 1", 0x31, 0.40f, 0.88f, 48f, false));
+        items.add(key("souls_2", "身法 2", 0x32, 0.48f, 0.88f, 48f, false));
+        items.add(key("souls_3", "毫毛 3", 0x33, 0.56f, 0.88f, 48f, false));
+        items.add(key("souls_4", "变身 4", 0x34, 0.64f, 0.88f, 48f, false));
+
+        // Light/Heavy attack, Dodge (Space), Lock-on (MMB), Gourd Heal (R), Spirit (F), Jump (Ctrl)
+        items.add(mouse("souls_lmb", "轻击", MouseButtonPacket.BUTTON_LEFT, 0.86f, 0.70f, 76f));
+        items.add(mouse("souls_rmb", "重击", MouseButtonPacket.BUTTON_RIGHT, 0.74f, 0.72f, 64f));
+        items.add(key("souls_space", "翻滚", 0x20, 0.88f, 0.88f, 64f, false));
+        items.add(mouse("souls_mmb", "锁定", MouseButtonPacket.BUTTON_MIDDLE, 0.87f, 0.46f, 54f));
+        items.add(key("souls_r", "葫芦 R", 0x52, 0.75f, 0.52f, 54f, false));
+        items.add(key("souls_f", "精魄 F", 0x46, 0.64f, 0.62f, 52f, false));
+        items.add(key("souls_ctrl", "跳跃", 0xA2, 0.75f, 0.88f, 52f, false));
+        return items;
+    }
+
+    /** UU-style 3D MMO layout (World of Warcraft / FF14): right-half pad holds RMB automatically while swiping. */
+    private static List<VirtualKeyItem> mmo3dGamingLayout() {
+        List<VirtualKeyItem> items = new ArrayList<>();
+        items.add(cameraPad("mmo_camera", "右键视角", 0.75f, 0.50f, 0.50f, 0.86f, 1.0f, MouseButtonPacket.BUTTON_RIGHT));
+        items.add(new VirtualKeyItem("mmo_wasd", VirtualKeyItem.TYPE_WASD_WHEEL, "WASD", 0, (byte) 0, (byte) 0, 0.14f, 0.73f, 152f, false));
+        items.add(key("mmo_esc", "Esc", 0x1B, 0.06f, 0.14f, 46f, false));
+        items.add(key("mmo_m", "地图", 0x4D, 0.15f, 0.14f, 46f, false));
+        items.add(key("mmo_b", "背包", 0x42, 0.24f, 0.14f, 46f, false));
+        items.add(key("mmo_tab", "切目标", 0x09, 0.07f, 0.44f, 54f, false));
+        items.add(key("mmo_shift", "Shift", 0xA0, 0.17f, 0.44f, 50f, false));
+
+        // Action bar 1-6 + Q/E/R/F + Space + LMB/RMB
+        items.add(key("mmo_1", "1", 0x31, 0.36f, 0.88f, 48f, false));
+        items.add(key("mmo_2", "2", 0x32, 0.44f, 0.88f, 48f, false));
+        items.add(key("mmo_3", "3", 0x33, 0.52f, 0.88f, 48f, false));
+        items.add(key("mmo_4", "4", 0x34, 0.60f, 0.88f, 48f, false));
+        items.add(key("mmo_5", "5", 0x35, 0.68f, 0.88f, 48f, false));
+        items.add(key("mmo_6", "6", 0x36, 0.76f, 0.88f, 48f, false));
+        items.add(key("mmo_q", "Q", 0x51, 0.67f, 0.68f, 52f, false));
+        items.add(key("mmo_e", "E", 0x45, 0.77f, 0.68f, 52f, false));
+        items.add(key("mmo_r", "R", 0x52, 0.77f, 0.52f, 52f, false));
+        items.add(key("mmo_f", "互动 F", 0x46, 0.88f, 0.52f, 52f, false));
+        items.add(key("mmo_space", "跳跃", 0x20, 0.88f, 0.86f, 60f, false));
+        items.add(mouse("mmo_lmb", "左键", MouseButtonPacket.BUTTON_LEFT, 0.88f, 0.69f, 58f));
+        return items;
+    }
+
+    /** UU-style tactical shooter layout (Delta Force / PUBG / Valorant) with dual fire buttons & peek Q/E. */
+    private static List<VirtualKeyItem> tacticalShooterLayout() {
+        List<VirtualKeyItem> items = new ArrayList<>();
+        items.add(cameraPad("tac_camera", "视角区", 0.75f, 0.50f, 0.50f, 0.86f, 1.15f, (byte) 0));
+        items.add(new VirtualKeyItem("tac_wasd", VirtualKeyItem.TYPE_WASD_WHEEL, "WASD", 0, (byte) 0, (byte) 0, 0.15f, 0.73f, 154f, false));
+        items.add(mouse("tac_lmb_left", "左开火", MouseButtonPacket.BUTTON_LEFT, 0.10f, 0.36f, 66f));
+        items.add(key("tac_shift", "冲刺", 0xA0, 0.21f, 0.44f, 48f, false));
+        items.add(key("tac_ctrl", "静步", 0xA2, 0.06f, 0.54f, 46f, false));
+        items.add(key("tac_tab", "背包", 0x09, 0.16f, 0.14f, 46f, false));
+        items.add(key("tac_m", "地图", 0x4D, 0.25f, 0.14f, 46f, false));
+        items.add(key("tac_esc", "Esc", 0x1B, 0.06f, 0.14f, 44f, false));
+
+        // Right-side combat cluster: Fire, ADS, Peek Q/E, Reload, Interact, Jump/Crouch/Prone, Grenade/Heal
+        items.add(mouse("tac_lmb_right", "开火", MouseButtonPacket.BUTTON_LEFT, 0.86f, 0.64f, 74f));
+        items.add(mouse("tac_rmb", "开镜", MouseButtonPacket.BUTTON_RIGHT, 0.90f, 0.42f, 62f));
+        items.add(key("tac_q", "左探 Q", 0x51, 0.66f, 0.36f, 50f, false));
+        items.add(key("tac_e", "右探 E", 0x45, 0.76f, 0.36f, 50f, false));
+        items.add(key("tac_r", "换弹 R", 0x52, 0.73f, 0.58f, 52f, false));
+        items.add(key("tac_f", "互动 F", 0x46, 0.63f, 0.54f, 50f, false));
+        items.add(key("tac_space", "跳", 0x20, 0.90f, 0.85f, 58f, false));
+        items.add(key("tac_c", "蹲 C", 0x43, 0.79f, 0.86f, 50f, false));
+        items.add(key("tac_z", "趴 Z", 0x5A, 0.69f, 0.86f, 48f, false));
+        items.add(key("tac_g", "雷 G", 0x47, 0.59f, 0.86f, 46f, false));
+        items.add(key("tac_v", "药 V", 0x56, 0.50f, 0.86f, 46f, false));
+        return items;
+    }
+
+    /** Sandbox / Minecraft 3D building layout with right-half look, wheel hotbar switching, and toggle crouch. */
+    private static List<VirtualKeyItem> sandboxMinecraftLayout() {
+        List<VirtualKeyItem> items = new ArrayList<>();
+        items.add(cameraPad("mc_camera", "视角区", 0.75f, 0.50f, 0.50f, 0.86f, 1.0f, (byte) 0));
+        items.add(new VirtualKeyItem("mc_wasd", VirtualKeyItem.TYPE_WASD_WHEEL, "WASD", 0, (byte) 0, (byte) 0, 0.15f, 0.72f, 156f, false));
+        items.add(key("mc_esc", "菜单", 0x1B, 0.06f, 0.14f, 46f, false));
+        items.add(key("mc_shift", "潜行", 0xA0, 0.07f, 0.44f, 54f, true));
+        items.add(key("mc_ctrl", "疾跑", 0xA2, 0.17f, 0.44f, 50f, false));
+
+        items.add(mouse("mc_lmb", "挖掘", MouseButtonPacket.BUTTON_LEFT, 0.86f, 0.66f, 74f));
+        items.add(mouse("mc_rmb", "放置", MouseButtonPacket.BUTTON_RIGHT, 0.74f, 0.74f, 64f));
+        items.add(key("mc_space", "跳跃", 0x20, 0.88f, 0.86f, 64f, false));
+        items.add(key("mc_e", "背包 E", 0x45, 0.76f, 0.48f, 54f, false));
+        items.add(key("mc_q", "丢弃 Q", 0x51, 0.65f, 0.48f, 50f, false));
+        items.add(key("mc_f", "副手 F", 0x46, 0.88f, 0.46f, 50f, false));
+        items.add(new VirtualKeyItem("mc_wheel_up", VirtualKeyItem.TYPE_MOUSE_SCROLL, "上一格", 0, (byte) 0, (byte) 1, 0.46f, 0.88f, 50f, false));
+        items.add(new VirtualKeyItem("mc_wheel_down", VirtualKeyItem.TYPE_MOUSE_SCROLL, "下一格", 0, (byte) 0, (byte) -1, 0.56f, 0.88f, 50f, false));
+        return items;
+    }
+
+    private static VirtualKeyItem cameraPad(String id, String label, float x, float y,
+                                            float w, float h, float sensitivity, byte holdButton) {
+        VirtualKeyItem item = new VirtualKeyItem(id, VirtualKeyItem.TYPE_CAMERA_PAD, label,
+                0, (byte) 0, (byte) 0, x, y, 160f, false);
+        item.setAreaPercent(w, h);
+        item.setCameraSensitivity(sensitivity);
+        item.cameraHoldButton = holdButton;
+        return item;
     }
 
     private static List<VirtualKeyItem> compactGamingLayout() {
@@ -263,7 +450,11 @@ public final class VirtualKeyLayoutStore {
     }
 
     private static VirtualKeyItem mouse(String id, String label, byte button, float x, float y, float sizeDp) {
-        return new VirtualKeyItem(id, VirtualKeyItem.TYPE_MOUSE_BUTTON, label, 0, button, (byte) 0, x, y, sizeDp, false);
+        VirtualKeyItem item = new VirtualKeyItem(id, VirtualKeyItem.TYPE_MOUSE_BUTTON, label, 0, button, (byte) 0, x, y, sizeDp, false);
+        if (!"左键".equals(label) && !"右键".equals(label) && !"中键".equals(label)) {
+            item.customLabel = true;
+        }
+        return item;
     }
 
     public static VirtualKeySlot[] defaultCustomWheelSlots() {
@@ -286,6 +477,11 @@ public final class VirtualKeyLayoutStore {
     public static PresetEntry customWheelPresetEntry() {
         return new PresetEntry("自定义按键轮盘", VirtualKeyItem.TYPE_CUSTOM_WHEEL, "轮盘", 0,
                 (byte) 0, (byte) 0, 92f, false, defaultCustomWheelSlots());
+    }
+
+    public static PresetEntry cameraPadPresetEntry() {
+        return new PresetEntry("3D 视角滑动区（右半屏）", VirtualKeyItem.TYPE_CAMERA_PAD, "视角区", 0,
+                (byte) 0, (byte) 0, 160f, false);
     }
 
     public static String serialize(List<VirtualKeyItem> items) {
@@ -365,7 +561,8 @@ public final class VirtualKeyLayoutStore {
         List<PresetEntry> wheels = new ArrayList<>();
         wheels.add(new PresetEntry("WASD 轮盘 (8向移动)", VirtualKeyItem.TYPE_WASD_WHEEL, "WASD", 0, (byte) 0, (byte) 0, 156f, false));
         wheels.add(new PresetEntry("方向键轮盘 (↑↓←→)", VirtualKeyItem.TYPE_ARROW_WHEEL, "方向", 0, (byte) 0, (byte) 0, 156f, false));
-        categories.add(new PresetCategory("方向轮盘", wheels));
+        wheels.add(cameraPadPresetEntry());
+        categories.add(new PresetCategory("方向轮盘与视角", wheels));
 
         List<PresetEntry> mouse = new ArrayList<>();
         mouse.add(new PresetEntry("鼠标左键", VirtualKeyItem.TYPE_MOUSE_BUTTON, "左键", 0, MouseButtonPacket.BUTTON_LEFT, (byte) 0, 68f, false));

@@ -1894,6 +1894,7 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                 String permit = null;
                 long permitIssued = 0;
                 long busySince = 0;
+                boolean forceSharedJoin = false;
                 for (;;) {
                     if (!isCurrent(activity, selected)) throw new java.io.IOException("Display request cancelled");
                     PreferenceConfiguration currentPrefs = PreferenceConfiguration.readPreferences(activity, uuid);
@@ -1908,6 +1909,13 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                         activeFps = currentPrefs.fps > 0 ? currentPrefs.fps : activeFps;
                         startupMode = new DisplayInventoryClient.Mode(activeWidth, activeHeight, activeFps);
                     }
+                    boolean requestExclusive = !forceSharedJoin && exclusive;
+                    String requestDeviceId = forceSharedJoin ? null : (display == null ? null : display.deviceId);
+                    int requestWidth = !forceSharedJoin && display != null && display.virtual && exclusive ? activeWidth : 0;
+                    int requestHeight = !forceSharedJoin && display != null && display.virtual && exclusive ? activeHeight : 0;
+                    boolean requestGather = !forceSharedJoin && display != null && !display.virtual && !exclusive &&
+                            desiredGather(activity, hostId, selected);
+                    int requestScale = forceSharedJoin ? 0 : scalePercent;
                     try {
                         // Resolution and FPS always reach the Android stream. Only a virtual
                         // display accepts a Host-side desktop mode; physical displays keep
@@ -1926,14 +1934,13 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                             endExistingStream(activity, selected, preparing, guarded.takeover.call(), expectedApp);
                         }
                         long selectStarted = android.os.SystemClock.elapsedRealtime();
-                        DisplayInventoryClient.select(activity, uuid, hostAddress,
-                                display == null ? null : display.deviceId, exclusive,
-                                display != null && display.virtual && exclusive ? activeWidth : 0,
-                                display != null && display.virtual && exclusive ? activeHeight : 0,
-                                display != null && !display.virtual && !exclusive &&
-                                        desiredGather(activity, hostId, selected), scalePercent, activeFps, lease.requestId, permit);
+                        boolean joinedShared = DisplayInventoryClient.select(activity, uuid, hostAddress,
+                                requestDeviceId, requestExclusive,
+                                requestWidth, requestHeight,
+                                requestGather, requestScale, activeFps, lease.requestId, permit);
                         LimeLog.info("PiuLink display select ready in " +
-                                (android.os.SystemClock.elapsedRealtime() - selectStarted) + " ms");
+                                (android.os.SystemClock.elapsedRealtime() - selectStarted) + " ms"
+                                + (joinedShared ? " (joined shared desktop)" : ""));
                         if (!isCurrent(activity, selected)) {
                             release(activity, lease.hostId, hostAddress, lease.requestId);
                             throw new java.io.IOException("Display request cancelled");
@@ -1946,7 +1953,18 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                             int running = http.getPairedCurrentGame();
                             if (running > 0) {
                                 guarded.takeoverOffered = true;
-                                if (confirmTakeover(activity, selected)) {
+                                int takeoverChoice = confirmTakeover(activity, selected, requestExclusive);
+                                if (takeoverChoice == TAKEOVER_JOIN_SHARED) {
+                                    forceSharedJoin = true;
+                                    busySince = 0;
+                                    if (!busy.retrySamePermit || android.os.SystemClock.elapsedRealtime() - permitIssued >= 30_000) {
+                                        permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(activity, uuid,
+                                                hostAddress, accessPassword, askOwner);
+                                        permitIssued = android.os.SystemClock.elapsedRealtime();
+                                    }
+                                    continue;
+                                }
+                                if (takeoverChoice == TAKEOVER_END_SESSION) {
                                     if (!busy.retrySamePermit || android.os.SystemClock.elapsedRealtime() - permitIssued >= 30_000) {
                                         permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(activity, uuid,
                                                 hostAddress, accessPassword, askOwner);
@@ -1973,7 +1991,7 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                         Thread.sleep(busy.recovering && waiting < 1_200 ? 150 : 500);
                     }
                 }
-                if (display != null && display.managedVirtual && exclusive && activeWidth == 0)
+                if (!forceSharedJoin && display != null && display.managedVirtual && exclusive && activeWidth == 0)
                     startupMode = DisplayInventoryClient.preparedManagedMode(activity, uuid, hostAddress, display.deviceId);
                 LimeLog.info("PiuLink display prepared in " +
                         (android.os.SystemClock.elapsedRealtime() - preparationStarted) + " ms");
@@ -2033,8 +2051,12 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
         }, "PiuLink display preparation").start();
     }
 
-    private static boolean confirmTakeover(Activity activity, Selected selected) throws Exception {
-        java.util.concurrent.CompletableFuture<Boolean> choice = new java.util.concurrent.CompletableFuture<>();
+    private static final int TAKEOVER_WAIT = 0;
+    private static final int TAKEOVER_END_SESSION = 1;
+    private static final int TAKEOVER_JOIN_SHARED = 2;
+
+    private static int confirmTakeover(Activity activity, Selected selected, boolean offerSharedJoin) throws Exception {
+        java.util.concurrent.CompletableFuture<Integer> choice = new java.util.concurrent.CompletableFuture<>();
         final AlertDialog[] dialogRef = new AlertDialog[1];
         activity.runOnUiThread(() -> {
             if (!isCurrent(activity, selected) || activity.isFinishing() || activity.isDestroyed()) {
@@ -2047,8 +2069,10 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
             };
             dialogRef[0] = new TouchDialog(activity).setTitle(R.string.stream_takeover_title)
                     .setMessage(R.string.stream_takeover_message)
-                    .setPositiveButton(R.string.stream_takeover_end, (dialog, button) -> choice.complete(true))
-                    .setNeutralButton(R.string.stream_takeover_wait, (dialog, button) -> choice.complete(false))
+                    .setPositiveButton(R.string.stream_takeover_end, (dialog, button) -> choice.complete(TAKEOVER_END_SESSION))
+                    .setNeutralButton(
+                            offerSharedJoin ? R.string.stream_takeover_join_shared : R.string.stream_takeover_wait,
+                            (dialog, button) -> choice.complete(offerSharedJoin ? TAKEOVER_JOIN_SHARED : TAKEOVER_WAIT))
                     .setNegativeButton(android.R.string.cancel, (dialog, button) -> cancel.run())
                     .setOnCancelListener(dialog -> cancel.run()).show();
         });

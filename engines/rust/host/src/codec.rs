@@ -802,6 +802,13 @@ fn probe_backend(
             native(&["--probe-encoder", id])
         };
         let mut saw_transient = native_outcome.is_transient();
+        // QuickSync's native oneVPL encoder uses shared GPU textures directly and already
+        // covers H.264/HEVC/AV1 without spawning ffmpeg-vendor.exe (which takes ~4 s per
+        // codec on Iris Xe and blows the 12 s probe budget). Skip the redundant vendor
+        // FFmpeg probe once the native QSV probe succeeds.
+        if backend == Backend::QuickSync && native_outcome.is_supported() {
+            return (ProbeOutcome::Supported, false);
+        }
         if let Some(input) = vendor.filter(|_| !chroma444) {
             let hw_outcome = probe_ffmpeg(
                 backend,

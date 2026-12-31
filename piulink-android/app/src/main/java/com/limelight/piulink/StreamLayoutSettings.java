@@ -149,6 +149,20 @@ public final class StreamLayoutSettings {
                 }
                 return true;
             });
+        } else if (StreamLayout.RIGHT_DOCK.equals(key)) {
+            item.setOnPreferenceChangeListener((pref, newValue) -> {
+                if (newValue instanceof Boolean && !(Boolean) newValue) {
+                    SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(group.getContext());
+                    if (StreamLayout.leftHandleHidden(prefs)) {
+                        android.widget.Toast.makeText(
+                                group.getContext(),
+                                "请先显示左侧悬浮球，避免隐藏所有菜单入口",
+                                android.widget.Toast.LENGTH_SHORT).show();
+                        return false;
+                    }
+                }
+                return true;
+            });
         }
         group.addPreference(item);
     }

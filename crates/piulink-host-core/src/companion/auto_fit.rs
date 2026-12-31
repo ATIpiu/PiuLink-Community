@@ -4,8 +4,7 @@
 use super::context::CompanionContext;
 use super::types::CompanionDisplay;
 use crate::display_topology::{
-    resize_display_mode_ephemeral, set_display_scale,
-    snapshot_physical_recovery_if_missing_checked, DPI_SCALE_PERCENTS,
+    get_display_scale, resize_display_mode_ephemeral, set_display_scale, DPI_SCALE_PERCENTS,
 };
 use crate::virtual_devices::{inject_vdd_dynamic_custom_mode, refresh_vdd_display_modes};
 use std::sync::Mutex;
@@ -299,12 +298,27 @@ pub(super) fn handle_auto_fit_stream(
 
     let applied_dpi_percent = client_dpi_percent.and_then(|pct| {
         let normalized = normalize_dpi_percent(pct);
-        match set_display_scale(&target.windows_name, normalized) {
-            Ok(true) => Some(normalized),
+        let target_dpi = get_display_scale(&target.windows_name)
+            .map(|info| {
+                if info.supported_percents.contains(&normalized) {
+                    normalized
+                } else {
+                    info.supported_percents
+                        .iter()
+                        .copied()
+                        .filter(|&p| p <= normalized)
+                        .max()
+                        .or_else(|| info.supported_percents.iter().copied().min())
+                        .unwrap_or(normalized)
+                }
+            })
+            .unwrap_or(normalized);
+        match set_display_scale(&target.windows_name, target_dpi) {
+            Ok(true) => Some(target_dpi),
             Ok(false) => None,
             Err(err) => {
                 let msg = format!(
-                    "AUTO_FIT_DPI_ERR session={session_id} target={} ({}) dpi={normalized}% err={err:#}",
+                    "AUTO_FIT_DPI_ERR session={session_id} target={} ({}) dpi={target_dpi}% (requested {normalized}%) err={err:#}",
                     target.device_id, target.windows_name
                 );
                 if let Some(r) = ctx.recovery.as_ref() {

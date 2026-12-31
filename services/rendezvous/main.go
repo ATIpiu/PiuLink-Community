@@ -591,6 +591,11 @@ func main() {
 	defer stop()
 	bgCtx, cancelBg := context.WithCancel(ctx)
 	defer cancelBg()
+	if tcpRelayLn, err := startOptionalTCPRelay(bgCtx); err != nil {
+		log.Printf("optional TCP anti-QoS relay disabled: %v", err)
+	} else if tcpRelayLn != nil {
+		defer tcpRelayLn.Close()
+	}
 
 	d := &directory{
 		rooms:    make(map[string]entry),

@@ -1244,7 +1244,7 @@ impl Encoder {
             return false;
         };
         let kbps = kbps.clamp(100, 800_000);
-        let Ok(mut param) = build_video_param(
+        let Ok(base_param) = build_video_param(
             self.codec,
             self.width,
             self.height,
@@ -1258,18 +1258,30 @@ impl Encoder {
         ) else {
             return false;
         };
-        let mut ext = EncodeExtParams::new(self.codec, self.color, &self.tuning);
-        let mut ext_ptrs: Vec<*mut mfxExtBuffer> = Vec::new();
-        if self.use_ext_params {
-            ext.attach(self.codec, &mut ext_ptrs, &mut param);
-        }
-        let status = unsafe { (self.api.encode_reset)(self.session, &mut param) };
-        if status >= MFX_ERR_NONE {
-            self.target_kbps = kbps;
-            true
+        // Try resetting with the same ExtBuffer setup used during Init; if Intel oneVPL
+        // declines immutable ExtBuffers on Reset, retry with pure mfxVideoParam.
+        let ext_attempts: &[bool] = if self.use_ext_params {
+            &[true, false]
         } else {
-            false
+            &[false]
+        };
+        let mut last_status = MFX_ERR_UNSUPPORTED;
+        for &with_ext in ext_attempts {
+            let mut param = base_param;
+            let mut ext = EncodeExtParams::new(self.codec, self.color, &self.tuning);
+            let mut ext_ptrs: Vec<*mut mfxExtBuffer> = Vec::new();
+            if with_ext {
+                ext.attach(self.codec, &mut ext_ptrs, &mut param);
+            }
+            let status = unsafe { (self.api.encode_reset)(self.session, &mut param) };
+            if status >= MFX_ERR_NONE {
+                self.target_kbps = kbps;
+                return true;
+            }
+            last_status = status;
         }
+        eprintln!("QSV MFXVideoENCODE_Reset({kbps} kbps) declined: status={last_status}");
+        false
     }
 
     pub fn reconfigure_resolution_with_texture(

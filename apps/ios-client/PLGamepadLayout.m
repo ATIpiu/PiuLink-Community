@@ -15,6 +15,8 @@ static const CGFloat PLCompactPresetScale = 0.82;
 
 static const char PLGamepadBasePosKey = 0;
 static const char PLGamepadBaseBoundsKey = 0;
+static const char PLGamepadBaseGenKey = 0;
+static NSString *const PLOnScreenControlsDidUpdateNotification = @"PiuLink.OnScreenControlsDidUpdate";
 
 @implementation PLVirtualControlPresetRecord
 
@@ -454,6 +456,8 @@ static const char PLGamepadBaseBoundsKey = 0;
     CGPoint _dragStartPoint;
     CGFloat _dragStartOffsetX;
     CGFloat _dragStartOffsetY;
+    NSHashTable<CALayer *> *_trackedLayers;
+    NSUInteger _baseFrameGeneration;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -463,9 +467,36 @@ static const char PLGamepadBaseBoundsKey = 0;
         self.userInteractionEnabled = NO;
         _lastLandscape = CGRectGetWidth(frame) > CGRectGetHeight(frame);
         _config = [PLGamepadLayoutConfig loadForLandscape:_lastLandscape];
+        _trackedLayers = [NSHashTable weakObjectsHashTable];
+        _baseFrameGeneration = 1;
         [self buildToolbar];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(handleOnScreenControlsDidUpdate:)
+                                                     name:PLOnScreenControlsDidUpdateNotification
+                                                   object:nil];
     }
     return self;
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)handleOnScreenControlsDidUpdate:(NSNotification *)notification {
+    UIView *sv = self.targetStreamView;
+    if (!sv || (notification.object != nil && notification.object != sv)) return;
+    CGSize containerSize = sv.bounds.size;
+    if (containerSize.width > 0 && containerSize.height > 0) {
+        BOOL landscape = containerSize.width > containerSize.height;
+        if (landscape != _lastLandscape) {
+            _lastLandscape = landscape;
+            _config = [PLGamepadLayoutConfig loadForLandscape:landscape];
+            [self syncControlsFromConfig];
+        }
+        _lastAppliedSize = containerSize;
+    }
+    [self clearCachedBaseFrames];
+    [self reapplyLayout];
 }
 
 - (void)buildToolbar {
@@ -566,24 +597,37 @@ static const char PLGamepadBaseBoundsKey = 0;
     CGFloat tbW = MIN(w - 24, 380);
     _toolbar.frame = CGRectMake((w - tbW) * 0.5, MAX(12, safe.top + 8), tbW, 118);
 
-    BOOL landscape = [self isLandscape];
-    if (landscape != _lastLandscape || !CGSizeEqualToSize(self.bounds.size, _lastAppliedSize)) {
+    CGSize containerSize = self.targetStreamView ? self.targetStreamView.bounds.size : self.bounds.size;
+    BOOL landscape = (containerSize.width > 0 && containerSize.height > 0)
+        ? (containerSize.width > containerSize.height)
+        : [self isLandscape];
+    if (landscape != _lastLandscape || !CGSizeEqualToSize(containerSize, _lastAppliedSize)) {
         _lastLandscape = landscape;
-        _lastAppliedSize = self.bounds.size;
+        _lastAppliedSize = containerSize;
         _config = [PLGamepadLayoutConfig loadForLandscape:landscape];
         [self syncControlsFromConfig];
-        // Clear cached base frames on rotation/size change so OnScreenControls fresh positions are captured
+        // Clear cached base frames on rotation/size change (including detached layers)
+        // so OnScreenControls fresh positions are captured when shown or re-attached.
         [self clearCachedBaseFrames];
         [self reapplyLayout];
     }
 }
 
 - (void)clearCachedBaseFrames {
+    _baseFrameGeneration += 1;
+    if (_baseFrameGeneration == 0) _baseFrameGeneration = 1;
+    for (CALayer *layer in _trackedLayers.allObjects) {
+        objc_setAssociatedObject(layer, &PLGamepadBasePosKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(layer, &PLGamepadBaseBoundsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(layer, &PLGamepadBaseGenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [_trackedLayers removeAllObjects];
     UIView *sv = self.targetStreamView;
     if (!sv) return;
     for (CALayer *layer in sv.layer.sublayers) {
         objc_setAssociatedObject(layer, &PLGamepadBasePosKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(layer, &PLGamepadBaseBoundsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(layer, &PLGamepadBaseGenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 }
 
@@ -621,9 +665,10 @@ static const char PLGamepadBaseBoundsKey = 0;
 
         NSValue *basePosVal = objc_getAssociatedObject(layer, &PLGamepadBasePosKey);
         NSValue *baseBoundsVal = objc_getAssociatedObject(layer, &PLGamepadBaseBoundsKey);
+        NSNumber *baseGenVal = objc_getAssociatedObject(layer, &PLGamepadBaseGenKey);
         CGPoint basePos;
         CGRect baseBounds;
-        if (basePosVal && baseBoundsVal) {
+        if (basePosVal && baseBoundsVal && baseGenVal && baseGenVal.unsignedIntegerValue == _baseFrameGeneration) {
             basePos = basePosVal.CGPointValue;
             baseBounds = baseBoundsVal.CGRectValue;
         } else {
@@ -631,7 +676,9 @@ static const char PLGamepadBaseBoundsKey = 0;
             baseBounds = layer.bounds;
             objc_setAssociatedObject(layer, &PLGamepadBasePosKey, [NSValue valueWithCGPoint:basePos], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             objc_setAssociatedObject(layer, &PLGamepadBaseBoundsKey, [NSValue valueWithCGRect:baseBounds], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(layer, &PLGamepadBaseGenKey, @(_baseFrameGeneration), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+        [_trackedLayers addObject:layer];
 
         CGFloat halfW = baseBounds.size.width * scale * 0.5;
         CGFloat halfH = baseBounds.size.height * scale * 0.5;

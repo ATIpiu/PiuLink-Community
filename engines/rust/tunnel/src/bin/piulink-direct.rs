@@ -1,5 +1,5 @@
 use piulink_tunnel::{
-    assist_p2p, updates, Config, InputConfig, Role, Stats, TunnelSession,
+    assist_p2p, qos_probe, updates, Config, InputConfig, Role, Stats, TunnelSession,
     DESKTOP_FILE_RECEIVE_PORT,
 };
 use serde::Serialize;
@@ -85,6 +85,9 @@ fn run() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
     if args.get(1).map(String::as_str) == Some("--assist-p2p") {
         return run_assist_p2p();
+    }
+    if args.get(1).map(String::as_str) == Some("qos-probe") {
+        return run_qos_probe(&args[2..]);
     }
     if args.get(1).map(String::as_str) == Some("update") {
         let sub = &args[2..];
@@ -372,4 +375,82 @@ fn run_assist_p2p() -> Result<(), String> {
     while matches!(stdin.read(&mut sink), Ok(k) if k > 0) {}
     handle.stop();
     Ok(())
+}
+
+fn run_qos_probe(sub: &[String]) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("build tokio runtime for qos-probe: {e}"))?;
+
+    match sub.first().map(String::as_str) {
+        Some("server") => {
+            let mut bind = "0.0.0.0:7444".to_string();
+            let mut i = 1;
+            while i < sub.len() {
+                if sub[i] == "--bind" && i + 1 < sub.len() {
+                    bind = sub[i + 1].clone();
+                    i += 2;
+                } else {
+                    return Err(format!("unknown qos-probe server argument: {}", sub[i]));
+                }
+            }
+            let addr: std::net::SocketAddr = bind
+                .parse()
+                .map_err(|e| format!("invalid --bind address {bind}: {e}"))?;
+            rt.block_on(qos_probe::run_probe_server(addr))
+        }
+        Some("client") => {
+            let mut target: Option<String> = None;
+            let mut cfg = qos_probe::QosProbeConfig::default();
+            let mut i = 1;
+            while i < sub.len() {
+                match sub[i].as_str() {
+                    "--target" if i + 1 < sub.len() => {
+                        target = Some(sub[i + 1].clone());
+                        i += 2;
+                    }
+                    "--steps" if i + 1 < sub.len() => {
+                        let parsed: Result<Vec<f64>, _> = sub[i + 1]
+                            .split(',')
+                            .map(|s| s.trim().parse::<f64>())
+                            .collect();
+                        cfg.steps_mbps = parsed
+                            .map_err(|e| format!("invalid --steps value: {e}"))?;
+                        i += 2;
+                    }
+                    "--payload" if i + 1 < sub.len() => {
+                        cfg.payload_bytes = sub[i + 1]
+                            .parse()
+                            .map_err(|e| format!("invalid --payload value: {e}"))?;
+                        i += 2;
+                    }
+                    "--step-ms" if i + 1 < sub.len() => {
+                        cfg.step_duration_ms = sub[i + 1]
+                            .parse()
+                            .map_err(|e| format!("invalid --step-ms value: {e}"))?;
+                        i += 2;
+                    }
+                    other => {
+                        return Err(format!("unknown qos-probe client argument: {other}"));
+                    }
+                }
+            }
+            let target_str = target.ok_or_else(|| {
+                "usage: piulink-direct qos-probe client --target HOST:PORT [--steps 2,5,10,20] [--payload 1000] [--step-ms 2000]".to_string()
+            })?;
+            let addr: std::net::SocketAddr = target_str
+                .parse()
+                .map_err(|e| format!("invalid --target address {target_str}: {e}"))?;
+            let report = rt.block_on(qos_probe::run_probe_client(addr, cfg))?;
+            let mut out = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
+            out.push(b'\n');
+            io::stdout().write_all(&out).map_err(|e| e.to_string())?;
+            io::stdout().flush().map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        _ => Err(
+            "usage: piulink-direct qos-probe server [--bind 0.0.0.0:7444] | piulink-direct qos-probe client --target HOST:PORT [--steps 2,5,10,20] [--payload 1000] [--step-ms 2000]".into(),
+        ),
+    }
 }

@@ -1181,6 +1181,35 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         }
     }
 
+    /**
+     * Neutralizes all sticks, triggers, and digital buttons for a physical input device
+     * using its real mapped controller context instead of synthesizing raw MotionEvents (B469-01/02).
+     */
+    public void neutralizeDevice(int deviceId) {
+        InputDeviceContext context = inputDeviceContexts.get(deviceId);
+        if (context == null) {
+            return;
+        }
+        boolean hadActiveState = context.inputMap != 0
+                || context.leftTrigger != 0
+                || context.rightTrigger != 0
+                || context.leftStickX != 0
+                || context.leftStickY != 0
+                || context.rightStickX != 0
+                || context.rightStickY != 0;
+        if (!hadActiveState) {
+            return;
+        }
+        context.inputMap = 0;
+        context.leftTrigger = 0;
+        context.rightTrigger = 0;
+        context.leftStickX = 0;
+        context.leftStickY = 0;
+        context.rightStickX = 0;
+        context.rightStickY = 0;
+        sendControllerInputPacket(context);
+    }
+
     private void sendControllerInputPacket(GenericControllerContext originalContext) {
         assignControllerNumberIfNeeded(originalContext);
 

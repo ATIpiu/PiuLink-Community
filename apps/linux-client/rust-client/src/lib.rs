@@ -141,12 +141,22 @@ pub struct CustomShortcut {
     pub key_name: String,
 }
 
-pub fn load_custom_shortcuts(paths: &ClientPaths) -> Vec<CustomShortcut> {
+pub fn load_custom_shortcuts(paths: &ClientPaths) -> Result<Vec<CustomShortcut>> {
     let file = paths.shortcuts_file();
-    fs::read_to_string(&file)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<CustomShortcut>>(&s).ok())
-        .unwrap_or_default()
+    let raw = match fs::read_to_string(&file) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => bail!(
+            "failed to read custom shortcuts file {}: {e}",
+            file.display()
+        ),
+    };
+    serde_json::from_str::<Vec<CustomShortcut>>(&raw).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to parse custom shortcuts file {}: {e}",
+            file.display()
+        )
+    })
 }
 
 pub fn save_custom_shortcuts(paths: &ClientPaths, shortcuts: &[CustomShortcut]) -> Result<()> {
@@ -1033,5 +1043,38 @@ mod tests {
         .expect("cli override");
         assert!(cli_spec.contains("20=27"));
         assert!(cli_spec.contains("162=91"));
+    }
+
+    #[test]
+    fn load_custom_shortcuts_distinguishes_not_found_empty_and_errors() {
+        let paths = test_paths("custom-shortcuts-load");
+        // Missing file -> valid initial empty list
+        assert_eq!(load_custom_shortcuts(&paths).unwrap(), Vec::new());
+
+        // Valid empty JSON array -> Ok([])
+        save_custom_shortcuts(&paths, &[]).unwrap();
+        assert_eq!(load_custom_shortcuts(&paths).unwrap(), Vec::new());
+
+        // Valid non-empty list -> round-trips cleanly
+        let sample = vec![CustomShortcut {
+            id: "sc-1".to_string(),
+            label: "Copy".to_string(),
+            vk: 67,
+            modifiers: 2,
+            key_name: "C".to_string(),
+        }];
+        save_custom_shortcuts(&paths, &sample).unwrap();
+        assert_eq!(load_custom_shortcuts(&paths).unwrap(), sample);
+
+        // Corrupted JSON -> Err
+        fs::write(paths.shortcuts_file(), "{broken json").unwrap();
+        assert!(load_custom_shortcuts(&paths).is_err());
+
+        // Non-NotFound I/O error (directory at file path) -> Err
+        let _ = fs::remove_file(paths.shortcuts_file());
+        fs::create_dir_all(paths.shortcuts_file()).unwrap();
+        assert!(load_custom_shortcuts(&paths).is_err());
+
+        let _ = fs::remove_dir_all(&paths.data_dir);
     }
 }

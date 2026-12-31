@@ -1,7 +1,7 @@
 use crate::dynlib::DynLib;
 use crate::yuv::{
     nv12_to_bgrx, p010le_hdr_to_bgrx, p010le_to_bgrx, yuv420p10le_hdr_to_bgrx,
-    yuv420p10le_to_bgrx, yuv420p_to_bgrx, yuv444p_to_bgrx, PixelFormat,
+    yuv420p10le_to_bgrx, yuv420p_to_bgrx, yuv444p10le_to_bgrx, yuv444p_to_bgrx, PixelFormat,
 };
 use serde::Serialize;
 use std::ffi::{c_char, c_int, c_void, CString};
@@ -198,7 +198,7 @@ const AVCOL_RANGE_JPEG: c_int = 2;
 
 #[derive(Clone, Copy, Debug)]
 struct RuntimePixFmtTable {
-    entries: [(c_int, PixelFormat); 7],
+    entries: [(c_int, PixelFormat); 8],
 }
 
 impl RuntimePixFmtTable {
@@ -220,6 +220,7 @@ impl RuntimePixFmtTable {
                 (lookup(b"yuvj444p\0", 14), PixelFormat::Yuvj444p),
                 (lookup(b"nv12\0", 23), PixelFormat::Nv12),
                 (lookup(b"yuv420p10le\0", 62), PixelFormat::Yuv420p10le),
+                (lookup(b"yuv444p10le\0", 68), PixelFormat::Yuv444p10le),
                 (lookup(b"p010le\0", 158), PixelFormat::P010le),
             ],
         }
@@ -709,6 +710,27 @@ unsafe fn extract_frame(
                     y_slice, u_slice, v_slice, ys, us, vs, width, height, full_range, bgrx,
                 );
             }
+        }
+        PixelFormat::Yuv444p10le => {
+            if f.data[0].is_null() || f.data[1].is_null() || f.data[2].is_null() {
+                return None;
+            }
+            let ys = usize::try_from(f.linesize[0]).ok()?;
+            let us = usize::try_from(f.linesize[1]).ok()?;
+            let vs = usize::try_from(f.linesize[2]).ok()?;
+            let row_min = width.checked_mul(2)?;
+            if ys < row_min || us < row_min || vs < row_min {
+                return None;
+            }
+            let y_len = ys.checked_mul(height)?;
+            let u_len = us.checked_mul(height)?;
+            let v_len = vs.checked_mul(height)?;
+            let y_slice = std::slice::from_raw_parts(f.data[0], y_len);
+            let u_slice = std::slice::from_raw_parts(f.data[1], u_len);
+            let v_slice = std::slice::from_raw_parts(f.data[2], v_len);
+            yuv444p10le_to_bgrx(
+                y_slice, u_slice, v_slice, ys, us, vs, width, height, full_range, bgrx,
+            );
         }
         PixelFormat::P010le => {
             if f.data[0].is_null() || f.data[1].is_null() {

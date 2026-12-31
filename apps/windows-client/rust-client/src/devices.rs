@@ -1,9 +1,13 @@
 use crate::commands::{Action, Device, Reply, StreamSettings};
 use std::{
+    collections::HashMap,
     fs,
     net::{IpAddr, Ipv6Addr},
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU16, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU16, Ordering},
+        Mutex, OnceLock,
+    },
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -58,6 +62,50 @@ pub(crate) const DUPLICATE_ADDRESS: &str = "这个地址已在设备列表中。
 
 // 0 = unset/unloaded (check disk once), u16::MAX = explicitly disabled (use DEFAULT_PORT)
 static CUSTOM_PORT_CACHE: AtomicU16 = AtomicU16::new(0);
+static DEVICE_SETTINGS_REVISIONS: OnceLock<Mutex<HashMap<Uuid, u64>>> = OnceLock::new();
+
+fn settings_revisions() -> &'static Mutex<HashMap<Uuid, u64>> {
+    DEVICE_SETTINGS_REVISIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn device_settings_revision(id: &str) -> u64 {
+    let Ok(uuid) = id.parse::<Uuid>() else {
+        return 0;
+    };
+    device_settings_revision_by_uuid(uuid)
+}
+
+fn device_settings_revision_by_uuid(id: Uuid) -> u64 {
+    settings_revisions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn bump_device_settings_revision(id: Uuid) -> u64 {
+    let mut map = settings_revisions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rev = map.entry(id).or_insert(0);
+    *rev = rev.saturating_add(1);
+    *rev
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum AutoConfigureUpdate {
+    /// Initialize stream settings for a device that currently has no saved stream settings.
+    Initialize {
+        settings: StreamSettings,
+        display: Option<String>,
+    },
+    /// Fall back an unsupported video codec without clobbering other fields.
+    FallbackVideoCodec {
+        expected_codec: String,
+        fallback_codec: String,
+    },
+}
 
 fn custom_port_file() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
@@ -925,6 +973,7 @@ fn handle_device_action(action: Action, cancelled: &AtomicBool) -> Result<Reply,
                     != settings.extras.effective_hud_mode();
                 profile.configure(&settings);
                 profile.set_display(display);
+                bump_device_settings_revision(id);
                 profile.device().map(Reply::Configured)
             })?;
             if display_mode_changed {
@@ -1043,12 +1092,20 @@ fn save_device(name: &str, input: &str, cancelled: &AtomicBool) -> Result<Reply,
     if network::is_self_host_address(&endpoint.host) {
         return Err(SaveError::Other("不能连接本机作为远程主机。".into()));
     }
-    store_device(name, &endpoint, link, cancelled).map_err(Into::into)
+    let resolved_name = if is_placeholder_device_name(name) {
+        network::read_host_name(&endpoint, cancelled).unwrap_or_else(|| name.to_owned())
+    } else {
+        name.to_owned()
+    };
+    store_device(&resolved_name, &endpoint, link, cancelled).map_err(Into::into)
 }
 
 pub(crate) fn is_placeholder_device_name(name: &str) -> bool {
     let trimmed = name.trim();
-    matches!(trimmed, "" | "受邀电脑" | "新电脑" | "localhost")
+    matches!(
+        trimmed,
+        "" | "受邀电脑" | "新电脑" | "远程设备" | "PiuLink 邀请连接" | "localhost"
+    ) || trimmed.starts_with("远程设备 ")
         || trimmed.parse::<std::net::IpAddr>().is_ok()
 }
 
@@ -1218,6 +1275,88 @@ pub(crate) fn auto_rename_if_placeholder(
             return Ok(false);
         };
         Ok(profile.auto_rename_if_unchanged(expected_name, new_name))
+    })
+}
+
+fn apply_auto_configure_if_unchanged(
+    profiles: &mut [repository::Profile],
+    id: Uuid,
+    current_revision: u64,
+    expected_revision: u64,
+    update: AutoConfigureUpdate,
+) -> Result<bool, String> {
+    if current_revision != expected_revision {
+        return Ok(false);
+    }
+    let Some(profile) = profiles.iter_mut().find(|p| p.id() == Some(id)) else {
+        return Ok(false);
+    };
+    let current_settings = profile.device().ok().and_then(|d| d.stream_settings);
+    match update {
+        AutoConfigureUpdate::Initialize {
+            mut settings,
+            display,
+        } => {
+            if current_settings.is_some() {
+                return Ok(false);
+            }
+            settings.display_uninitialized = false;
+            validate_settings(&settings)?;
+            if display
+                .as_deref()
+                .is_some_and(|v| v.trim().is_empty() || v.starts_with('-'))
+            {
+                return Err("请选择有效的远程显示器。".into());
+            }
+            profile.configure(&settings);
+            profile.set_display(display);
+            Ok(true)
+        }
+        AutoConfigureUpdate::FallbackVideoCodec {
+            expected_codec,
+            fallback_codec,
+        } => {
+            let Some(mut stored) = current_settings else {
+                return Ok(false);
+            };
+            if !stored.video_codec.eq_ignore_ascii_case(&expected_codec) {
+                return Ok(false);
+            }
+            stored.video_codec = fallback_codec;
+            stored.display_uninitialized = false;
+            validate_settings(&stored)?;
+            profile.configure(&stored);
+            Ok(true)
+        }
+    }
+}
+
+pub(crate) fn auto_configure_device_if_unchanged(
+    id: &str,
+    expected_revision: u64,
+    update: AutoConfigureUpdate,
+    cancelled: &AtomicBool,
+) -> Result<bool, String> {
+    check_cancelled(cancelled)?;
+    let uuid = id
+        .parse::<Uuid>()
+        .map_err(|_| repository::MISSING.to_owned())?;
+    if device_settings_revision_by_uuid(uuid) != expected_revision {
+        return Ok(false);
+    }
+    Repository::local()?.mutate(cancelled, |profiles| {
+        let current_revision = device_settings_revision_by_uuid(uuid);
+        let applied = apply_auto_configure_if_unchanged(
+            profiles,
+            uuid,
+            current_revision,
+            expected_revision,
+            update,
+        )?;
+        if applied {
+            bump_device_settings_revision(uuid);
+        }
+        Ok(applied)
     })
 }
 
@@ -2025,5 +2164,104 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_configure_respects_revision_and_never_clobbers_user_settings() {
+        let profile = repository::Profile::new("Desk", "192.168.10.20", None, None).unwrap();
+        let id = profile.id().unwrap();
+        let mut profiles = vec![profile];
+
+        // 1. Stale revision skips Initialize even when profile is still uninitialized.
+        let mut init_settings = StreamSettings::default();
+        init_settings.resolution = "2560x1440".into();
+        let skipped = apply_auto_configure_if_unchanged(
+            &mut profiles,
+            id,
+            2,
+            1,
+            AutoConfigureUpdate::Initialize {
+                settings: init_settings.clone(),
+                display: Some("DISPLAY1".into()),
+            },
+        )
+        .unwrap();
+        assert!(!skipped);
+        assert!(profiles[0].device().unwrap().stream_settings.is_none());
+
+        // 2. Matching revision applies Initialize when profile has no saved stream_settings.
+        let applied = apply_auto_configure_if_unchanged(
+            &mut profiles,
+            id,
+            1,
+            1,
+            AutoConfigureUpdate::Initialize {
+                settings: init_settings.clone(),
+                display: Some("DISPLAY1".into()),
+            },
+        )
+        .unwrap();
+        assert!(applied);
+        let dev = profiles[0].device().unwrap();
+        assert_eq!(dev.display_id.as_deref(), Some("DISPLAY1"));
+        assert_eq!(dev.stream_settings.as_ref().unwrap().resolution, "2560x1440");
+
+        // 3. Subsequent Initialize does not overwrite already-configured user settings even with matching revision.
+        let mut user_settings = StreamSettings::default();
+        user_settings.resolution = "3840x2160".into();
+        user_settings.bitrate_kbps = 150_000;
+        user_settings.video_codec = "av1".into();
+        profiles[0].configure(&user_settings);
+        let skipped_overwrite = apply_auto_configure_if_unchanged(
+            &mut profiles,
+            id,
+            1,
+            1,
+            AutoConfigureUpdate::Initialize {
+                settings: init_settings,
+                display: Some("DISPLAY2".into()),
+            },
+        )
+        .unwrap();
+        assert!(!skipped_overwrite);
+        assert_eq!(
+            profiles[0].device().unwrap().stream_settings.unwrap().resolution,
+            "3840x2160"
+        );
+
+        // 4. FallbackVideoCodec updates only video_codec when revision and expected_codec match.
+        let skipped_mismatch = apply_auto_configure_if_unchanged(
+            &mut profiles,
+            id,
+            3,
+            3,
+            AutoConfigureUpdate::FallbackVideoCodec {
+                expected_codec: "hevc".into(),
+                fallback_codec: "auto".into(),
+            },
+        )
+        .unwrap();
+        assert!(!skipped_mismatch);
+        assert_eq!(
+            profiles[0].device().unwrap().stream_settings.unwrap().video_codec,
+            "av1"
+        );
+
+        let applied_fallback = apply_auto_configure_if_unchanged(
+            &mut profiles,
+            id,
+            3,
+            3,
+            AutoConfigureUpdate::FallbackVideoCodec {
+                expected_codec: "av1".into(),
+                fallback_codec: "auto".into(),
+            },
+        )
+        .unwrap();
+        assert!(applied_fallback);
+        let final_settings = profiles[0].device().unwrap().stream_settings.unwrap();
+        assert_eq!(final_settings.video_codec, "auto");
+        assert_eq!(final_settings.resolution, "3840x2160");
+        assert_eq!(final_settings.bitrate_kbps, 150_000);
     }
 }

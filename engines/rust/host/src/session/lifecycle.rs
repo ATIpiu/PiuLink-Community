@@ -404,28 +404,43 @@ impl Sessions {
         self.registry.lock().unwrap_or_else(|e| e.into_inner()).stopping
     }
 
-    pub fn can_share_desktop(&self) -> bool {
+    pub fn share_desktop_block_reason(&self) -> Option<&'static str> {
         let state = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopping || state.launching {
-            return false;
+        if state.stopping {
+            return Some("stopping");
+        }
+        if state.launching {
+            return Some("launching");
         }
         let active_count = state.active().count();
-        if active_count == 0 || active_count >= super::MAX_SHARED_SESSIONS {
-            return false;
+        if active_count == 0 {
+            return Some("no_active_session");
+        }
+        if active_count >= super::MAX_SHARED_SESSIONS {
+            return Some("max_shared_sessions_reached");
         }
         let Some(current) = state
             .active()
             .find(|s| s.is_primary)
             .or_else(|| state.active().next())
         else {
-            return false;
+            return Some("no_active_session");
         };
-        if state.active().any(|s| {
-            !s.playing.load(Ordering::Acquire) || s.stop.flag().load(Ordering::Acquire)
-        }) {
-            return false;
+        if state.active().any(|s| s.stop.flag().load(Ordering::Acquire)) {
+            return Some("session_stopping");
         }
-        current.desktop.as_ref().and_then(Weak::upgrade).is_some()
+        if state.active().any(|s| !s.playing.load(Ordering::Acquire)) {
+            return Some("session_not_playing");
+        }
+        if current.desktop.as_ref().and_then(Weak::upgrade).is_none() {
+            return Some("no_shared_desktop_handle");
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub fn can_share_desktop(&self) -> bool {
+        self.share_desktop_block_reason().is_none()
     }
 
     pub fn display_busy(&self, owner: &[u8; 32]) -> bool {

@@ -307,7 +307,7 @@ fn health_findings_and_strict_exit_codes_cover_all_deep_failure_modes() {
     let ports = DerivedPorts::from_http(DEFAULT_HTTP_PORT);
     let healthy = make_healthy_snapshot();
     let (status, findings) =
-        evaluate_health_findings(&healthy, &ports, &[], None, Some(true));
+        evaluate_health_findings(&healthy, &ports, &[], None, Some(true), Some(true));
     assert_eq!(status, "healthy");
     assert!(findings.is_empty());
     assert_eq!(strict_health_exit_code(status, true), 0);
@@ -326,7 +326,7 @@ fn health_findings_and_strict_exit_codes_cover_all_deep_failure_modes() {
     );
     let drv_warnings = vec!["--msi-install-display: pnputil failed (exit 5)".to_string()];
     let (status_deg, findings_deg) =
-        evaluate_health_findings(&degraded, &ports, &drv_warnings, None, Some(true));
+        evaluate_health_findings(&degraded, &ports, &drv_warnings, None, Some(true), Some(true));
     assert_eq!(status_deg, "degraded");
     assert_eq!(strict_health_exit_code(status_deg, true), 4);
     assert_eq!(strict_health_exit_code(status_deg, false), 0);
@@ -365,7 +365,7 @@ fn health_findings_and_strict_exit_codes_cover_all_deep_failure_modes() {
         .with_code("DISPLAY_NOT_READY"),
     );
     let (status_unh, findings_unh) =
-        evaluate_health_findings(&unhealthy, &ports, &[], Some(&[]), Some(true));
+        evaluate_health_findings(&unhealthy, &ports, &[], Some(&[]), Some(true), Some(true));
     assert_eq!(status_unh, "unhealthy");
     assert_eq!(strict_health_exit_code(status_unh, true), 3);
     assert_eq!(strict_health_exit_code(status_unh, false), 0);
@@ -396,7 +396,7 @@ fn health_findings_and_strict_exit_codes_cover_all_deep_failure_modes() {
         None,
     ));
     let (status_pd, findings_pd) =
-        evaluate_health_findings(&port_down, &ports, &[], Some(&[]), Some(true));
+        evaluate_health_findings(&port_down, &ports, &[], Some(&[]), Some(true), Some(true));
     assert_eq!(status_pd, "unhealthy");
     assert!(findings_pd.iter().any(|f| {
         f.code == "PORT_NOT_LISTENING"
@@ -406,6 +406,20 @@ fn health_findings_and_strict_exit_codes_cover_all_deep_failure_modes() {
         f.code == "DISPLAY_NOT_READY"
             && f.suggested_command == "piulink-host vdev create-vdd --json"
     }));
+
+    // 4. Missing piulink-direct.exe -> unhealthy (exit 3) with DIRECT_TUNNEL_BINARY_MISSING
+    let (status_no_direct, findings_no_direct) =
+        evaluate_health_findings(&healthy, &ports, &[], None, Some(true), Some(false));
+    assert_eq!(status_no_direct, "unhealthy");
+    assert_eq!(strict_health_exit_code(status_no_direct, true), 3);
+    assert!(findings_no_direct.iter().any(|f| {
+        f.code == "DIRECT_TUNNEL_BINARY_MISSING" && f.severity == "error"
+    }));
+
+    let (status_none_direct, findings_none_direct) =
+        evaluate_health_findings(&healthy, &ports, &[], None, Some(true), None);
+    assert_eq!(status_none_direct, "healthy");
+    assert!(findings_none_direct.is_empty());
 }
 
 #[test]

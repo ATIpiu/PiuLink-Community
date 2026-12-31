@@ -6,11 +6,13 @@ pub mod mobile_compat;
 pub mod nat_probe;
 pub mod net_iface;
 pub mod punch;
+pub mod qos_probe;
 pub mod quic;
 pub mod raw;
 pub mod direct_punch;
 pub mod signal_v3;
 pub mod stun;
+pub mod tcp_relay;
 pub mod transport;
 pub mod updates;
 pub mod upnp;
@@ -156,6 +158,18 @@ pub struct Stats {
     pub dropped_datagrams: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TransportPreference {
+    /// Try direct UDP P2P first; fall back to outer TCP relay when configured.
+    #[default]
+    Auto,
+    /// Force direct UDP P2P only.
+    Udp,
+    /// Force outer TCP anti-QoS relay transport (zero public UDP media traffic).
+    TcpRelay,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InputConfig {
@@ -184,6 +198,10 @@ pub struct InputConfig {
     pub allow_ephemeral_port_fallback: bool,
     #[serde(default)]
     pub default_gateway_v4: Option<String>,
+    #[serde(default)]
+    pub transport_mode: TransportPreference,
+    #[serde(default)]
+    pub tcp_relay_addr: Option<String>,
 }
 
 #[derive(Clone)]
@@ -201,6 +219,8 @@ pub struct Config {
     pub tcp_ports: Vec<u16>,
     pub udp_ports: Vec<u16>,
     pub default_gateway_v4: Option<std::net::Ipv4Addr>,
+    pub transport_mode: TransportPreference,
+    pub tcp_relay_addr: Option<String>,
     pub startup_timeout: Duration,
     pub idle_timeout: Duration,
     pub allow_ephemeral_port_fallback: bool,
@@ -232,6 +252,11 @@ impl Config {
             tcp_ports: input.tcp_ports,
             udp_ports: input.udp_ports,
             default_gateway_v4,
+            transport_mode: input.transport_mode,
+            tcp_relay_addr: input
+                .tcp_relay_addr
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             startup_timeout: Duration::ZERO,
             idle_timeout: Duration::ZERO,
             allow_ephemeral_port_fallback: input.allow_ephemeral_port_fallback,
@@ -680,6 +705,7 @@ fn run_worker(
 enum TransportPath {
     V3(punch::Path),
     LegacyV2(ice::Path),
+    TcpRelay(tcp_relay::TcpRelayPath),
 }
 
 impl TransportPath {
@@ -687,6 +713,7 @@ impl TransportPath {
         match self {
             Self::V3(p) => &p.connection,
             Self::LegacyV2(p) => &p.connection,
+            Self::TcpRelay(p) => &p.conn,
         }
     }
 
@@ -694,6 +721,7 @@ impl TransportPath {
         match self {
             Self::V3(p) => p.local,
             Self::LegacyV2(p) => p.local,
+            Self::TcpRelay(p) => p.local,
         }
     }
 
@@ -701,6 +729,14 @@ impl TransportPath {
         match self {
             Self::V3(p) => p.peer,
             Self::LegacyV2(p) => p.peer,
+            Self::TcpRelay(p) => p.peer,
+        }
+    }
+
+    fn peer_label(&self) -> String {
+        match self {
+            Self::TcpRelay(p) => format!("tcp-relay:{}", p.peer),
+            _ => self.peer().to_string(),
         }
     }
 
@@ -708,15 +744,22 @@ impl TransportPath {
         match self {
             Self::V3(p) => &p.fingerprint,
             Self::LegacyV2(p) => &p.fingerprint,
+            Self::TcpRelay(p) => &p.fingerprint,
         }
     }
 
     async fn close(self) {
-        if let Self::LegacyV2(path) = self {
-            if let Some(mux) = path._udp_mux {
-                let _ = webrtc_ice::udp_mux::UDPMux::close(mux.as_ref()).await;
+        match self {
+            Self::LegacyV2(path) => {
+                if let Some(mux) = path._udp_mux {
+                    let _ = webrtc_ice::udp_mux::UDPMux::close(mux.as_ref()).await;
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(300), path.agent.close()).await;
             }
-            let _ = tokio::time::timeout(Duration::from_millis(300), path.agent.close()).await;
+            Self::TcpRelay(path) => {
+                let _ = tokio::time::timeout(Duration::from_millis(300), path.conn.close()).await;
+            }
+            Self::V3(_) => {}
         }
     }
 }
@@ -737,39 +780,79 @@ async fn establish_path(
     host_fp_ref: Option<&str>,
     stopping: Arc<AtomicBool>,
 ) -> Result<TransportPath, String> {
-    if !cfg.allow_loopback_test {
-        match punch::rendezvous_v3_with_gateway(
+    if cfg.transport_mode == TransportPreference::TcpRelay {
+        let addr = cfg
+            .tcp_relay_addr
+            .as_deref()
+            .ok_or_else(|| "transportMode=tcp-relay requires tcpRelayAddr".to_string())?;
+        return tcp_relay::connect_tcp_relay(
+            addr,
+            &cfg.lease.lease_id,
+            &cfg.lease.ticket,
+            cfg.role,
+            host_fp_ref,
+        )
+        .await
+        .map(TransportPath::TcpRelay);
+    }
+
+    let udp_res: Result<TransportPath, String> = async {
+        if !cfg.allow_loopback_test {
+            match punch::rendezvous_v3_with_gateway(
+                base,
+                &cfg.lease.lease_id,
+                &cfg.lease.ticket,
+                secret,
+                cfg.role,
+                host_fp_ref,
+                bound.map(|(iface, binder)| (iface.as_str(), binder)),
+                cfg.default_gateway_v4,
+                stopping.clone(),
+            )
+            .await
+            {
+                Ok(punch::RendezvousOutcome::Connected(path)) => return Ok(TransportPath::V3(path)),
+                Ok(punch::RendezvousOutcome::FallbackToV2) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let bound_ref = bound.map(|(iface, binder)| (iface.as_str(), binder.as_ref()));
+        ice::rendezvous(
             base,
             &cfg.lease.lease_id,
             &cfg.lease.ticket,
             secret,
             cfg.role,
             host_fp_ref,
-            bound.map(|(iface, binder)| (iface.as_str(), binder)),
-            cfg.default_gateway_v4,
-            stopping.clone(),
+            bound_ref,
+            cfg.allow_loopback_test,
+            stopping,
         )
         .await
-        {
-            Ok(punch::RendezvousOutcome::Connected(path)) => return Ok(TransportPath::V3(path)),
-            Ok(punch::RendezvousOutcome::FallbackToV2) => {}
-            Err(err) => return Err(err),
+        .map(TransportPath::LegacyV2)
+    }
+    .await;
+
+    match udp_res {
+        Ok(path) => Ok(path),
+        Err(udp_err) => {
+            if cfg.transport_mode == TransportPreference::Auto {
+                if let Some(addr) = cfg.tcp_relay_addr.as_deref() {
+                    return tcp_relay::connect_tcp_relay(
+                        addr,
+                        &cfg.lease.lease_id,
+                        &cfg.lease.ticket,
+                        cfg.role,
+                        host_fp_ref,
+                    )
+                    .await
+                    .map(TransportPath::TcpRelay)
+                    .map_err(|tcp_err| format!("{udp_err}; tcp-relay fallback failed: {tcp_err}"));
+                }
+            }
+            Err(udp_err)
         }
     }
-    let bound_ref = bound.map(|(iface, binder)| (iface.as_str(), binder.as_ref()));
-    ice::rendezvous(
-        base,
-        &cfg.lease.lease_id,
-        &cfg.lease.ticket,
-        secret,
-        cfg.role,
-        host_fp_ref,
-        bound_ref,
-        cfg.allow_loopback_test,
-        stopping,
-    )
-    .await
-    .map(TransportPath::LegacyV2)
 }
 
 async fn establish(
@@ -931,7 +1014,7 @@ async fn establish(
         }
     };
 
-    let peer_str = path.peer().to_string();
+    let peer_str = path.peer_label();
     Ok((
         ActiveSession {
             path,
@@ -1421,6 +1504,8 @@ mod tests {
                 reverse_file_transfer: false,
                 allow_ephemeral_port_fallback: false,
                 default_gateway_v4: None,
+                transport_mode: TransportPreference::Auto,
+                tcp_relay_addr: None,
             },
             false,
             0,
@@ -1443,6 +1528,8 @@ mod tests {
                 reverse_file_transfer: false,
                 allow_ephemeral_port_fallback: false,
                 default_gateway_v4: None,
+                transport_mode: TransportPreference::Auto,
+                tcp_relay_addr: None,
             },
             false,
             0,
@@ -1668,6 +1755,8 @@ mod tests {
                     reverse_file_transfer: false,
                     allow_ephemeral_port_fallback: false,
                     default_gateway_v4: None,
+                    transport_mode: TransportPreference::Auto,
+                    tcp_relay_addr: None,
                 },
                 true,
                 0,

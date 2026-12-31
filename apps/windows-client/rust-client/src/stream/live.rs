@@ -302,7 +302,7 @@ impl<'a> Coordinator<'a> {
 
     fn apply(&self, request: i32, cancel: &AtomicBool) -> Result<Option<u16>, String> {
         cancelled(cancel)?;
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let deadline = Instant::now() + Duration::from_secs(25);
         let state = self.request(json!({ "action": "list" }), deadline, cancel)?;
         let invalid = || "当前采集屏设置已改变，请刷新后重试。".to_owned();
         if request >= FIRST_TOKEN {

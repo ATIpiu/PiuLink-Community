@@ -510,6 +510,13 @@ final class GameShortcutRailController {
         railHatYByDevice.clear();
     }
 
+    void removeOverlayHatStateForDevice(int deviceId) {
+        menuHatXByDevice.delete(deviceId);
+        menuHatYByDevice.delete(deviceId);
+        railHatXByDevice.delete(deviceId);
+        railHatYByDevice.delete(deviceId);
+    }
+
     boolean handleStreamOverlayMotionNavigation(MotionEvent event) {
         if ((event.getSource() & InputDevice.SOURCE_CLASS_JOYSTICK) == 0 ||
                 event.getActionMasked() != MotionEvent.ACTION_MOVE) {

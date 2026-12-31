@@ -7,6 +7,7 @@ pub enum PixelFormat {
     Yuv444p,
     Yuvj444p,
     Yuv420p10le,
+    Yuv444p10le,
     P010le,
 }
 
@@ -22,6 +23,7 @@ impl PixelFormat {
             14 => Some(Self::Yuvj444p),    // AV_PIX_FMT_YUVJ444P
             23 => Some(Self::Nv12),        // AV_PIX_FMT_NV12
             62 => Some(Self::Yuv420p10le), // AV_PIX_FMT_YUV420P10LE
+            68 => Some(Self::Yuv444p10le), // AV_PIX_FMT_YUV444P10LE
             158 => Some(Self::P010le),     // AV_PIX_FMT_P010LE (FFmpeg 7+/8+)
             _ => None,
         }
@@ -265,6 +267,57 @@ pub fn yuv420p10le_to_bgrx(
             let uv_idx = (col / 2) * 2;
             let u10 = u16::from_le_bytes([u_line[uv_idx], u_line[uv_idx + 1]]);
             let v10 = u16::from_le_bytes([v_line[uv_idx], v_line[uv_idx + 1]]);
+            let px = if full_range {
+                yuv_full_to_bgrx((y10 >> 2) as u8, (u10 >> 2) as u8, (v10 >> 2) as u8)
+            } else {
+                yuv_limited_to_bgrx((y10 >> 2) as u8, (u10 >> 2) as u8, (v10 >> 2) as u8)
+            };
+            let off = col * 4;
+            dst_row[off..off + 4].copy_from_slice(&px);
+        }
+    }
+}
+
+/// Converts 10-bit planar YUV444P10LE (LSB-aligned 10-bit per channel, full chroma) into 8-bit BGRX32.
+#[allow(clippy::too_many_arguments)]
+pub fn yuv444p10le_to_bgrx(
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    y_stride: usize,
+    u_stride: usize,
+    v_stride: usize,
+    width: usize,
+    height: usize,
+    full_range: bool,
+    out_bgrx: &mut Vec<u8>,
+) {
+    let Some(out_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        out_bgrx.clear();
+        return;
+    };
+    let Some(row_bytes) = width.checked_mul(2) else {
+        out_bgrx.clear();
+        return;
+    };
+    if !plane_has_bounds(y_plane.len(), y_stride, row_bytes, height)
+        || !plane_has_bounds(u_plane.len(), u_stride, row_bytes, height)
+        || !plane_has_bounds(v_plane.len(), v_stride, row_bytes, height)
+    {
+        out_bgrx.clear();
+        return;
+    }
+    out_bgrx.resize(out_len, 0);
+    for row in 0..height {
+        let y_row = &y_plane[row * y_stride..row * y_stride + row_bytes];
+        let u_row = &u_plane[row * u_stride..row * u_stride + row_bytes];
+        let v_row = &v_plane[row * v_stride..row * v_stride + row_bytes];
+        let dst_row = &mut out_bgrx[row * width * 4..(row + 1) * width * 4];
+        for col in 0..width {
+            let i = col * 2;
+            let y10 = u16::from_le_bytes([y_row[i], y_row[i + 1]]);
+            let u10 = u16::from_le_bytes([u_row[i], u_row[i + 1]]);
+            let v10 = u16::from_le_bytes([v_row[i], v_row[i + 1]]);
             let px = if full_range {
                 yuv_full_to_bgrx((y10 >> 2) as u8, (u10 >> 2) as u8, (v10 >> 2) as u8)
             } else {
@@ -1530,6 +1583,54 @@ pub fn is_in_visible_floating_bar_overlay(
         || (show_guide && layout.guide.is_some_and(|g| g.contains(px, py)))
 }
 
+pub fn is_in_visible_multi_display_bar_overlay(
+    width: usize,
+    height: usize,
+    px: i32,
+    py: i32,
+    fullscreen: bool,
+    show_bar: bool,
+    show_guide: bool,
+    displays: &[crate::ipc::DisplayTabInfo],
+    pending_display: Option<i32>,
+) -> bool {
+    if displays.len() < 2 {
+        return is_in_visible_floating_bar_overlay(
+            width,
+            height,
+            px,
+            py,
+            fullscreen,
+            show_bar,
+            show_guide,
+        );
+    }
+    let effective_show_bar = if fullscreen { show_bar } else { true };
+    if !effective_show_bar && !show_guide {
+        return false;
+    }
+    let Some(layout) = compute_multi_display_bar_layout(
+        width,
+        height,
+        fullscreen,
+        show_guide,
+        displays,
+        pending_display,
+    ) else {
+        return is_in_visible_floating_bar_overlay(
+            width,
+            height,
+            px,
+            py,
+            fullscreen,
+            show_bar,
+            show_guide,
+        );
+    };
+    (effective_show_bar && layout.bar.contains(px, py))
+        || (show_guide && layout.guide.is_some_and(|g| g.contains(px, py)))
+}
+
 pub fn hit_test_floating_bar(
     width: usize,
     height: usize,
@@ -1939,7 +2040,11 @@ pub fn compute_multi_display_bar_layout(
 
         let brand_w = if width >= 720 { 92usize } else { 14usize };
         let tabs_end = fullscreen_btn.x.saturating_sub(10);
-        let avail_tabs_w = tabs_end.saturating_sub(brand_w);
+        let tab_gap = 2usize;
+        let total_gaps = visible_count.saturating_sub(1).saturating_mul(tab_gap);
+        let avail_tabs_w = tabs_end
+            .saturating_sub(brand_w)
+            .saturating_sub(total_gaps);
         let per_tab = avail_tabs_w / visible_count.max(1);
         if per_tab < 28 {
             return None;
@@ -1954,7 +2059,7 @@ pub fn compute_multi_display_bar_layout(
         let tab_w = per_tab.min(if tier == 0 { 184 } else if tier == 1 { 122 } else { 56 });
         let mut tabs = Vec::with_capacity(visible_count);
         for (idx, d) in displays.iter().take(visible_count).enumerate() {
-            let tx = brand_w + idx * (tab_w + 2);
+            let tx = brand_w + idx * (tab_w + tab_gap);
             if tx + tab_w > tabs_end {
                 break;
             }

@@ -106,6 +106,7 @@ mod ffi {
             len: usize,
             out_decoded_total: *mut u64,
         ) -> i32;
+        pub fn pl_vt_decoded_frames(dec: *mut c_void) -> u64;
         pub fn pl_vt_flush(dec: *mut c_void);
         pub fn pl_vt_destroy(dec: *mut c_void);
 
@@ -578,6 +579,20 @@ impl VtDecoder {
         {
             let _ = data;
             Ok(0)
+        }
+    }
+
+    pub fn decoded_frames(&self) -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            if self.raw == 0 {
+                return 0;
+            }
+            unsafe { ffi::pl_vt_decoded_frames(self.raw as *mut std::ffi::c_void) }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
         }
     }
 

@@ -23,10 +23,18 @@ final class DisplayInventoryClient {
     static final class StreamActiveException extends IOException {
         final boolean recovering;
         final boolean retrySamePermit;
+        final String shareBlockReason;
         StreamActiveException(boolean recovering, boolean retrySamePermit) {
-            super(recovering ? "display_recovering" : "stream_active");
+            this(recovering, retrySamePermit, "");
+        }
+        StreamActiveException(boolean recovering, boolean retrySamePermit, String shareBlockReason) {
+            super(recovering ? "display_recovering"
+                    : (shareBlockReason == null || shareBlockReason.isEmpty()
+                            ? "stream_active"
+                            : "stream_active (" + shareBlockReason + ")"));
             this.recovering = recovering;
             this.retrySamePermit = retrySamePermit;
+            this.shareBlockReason = shareBlockReason == null ? "" : shareBlockReason;
         }
     }
     private static final int MAX_RESPONSE_BYTES = 128 * 1024;
@@ -481,30 +489,35 @@ final class DisplayInventoryClient {
     }
 
     static void validateSelectionResponse(String json) throws Exception {
-        JSONObject result = new JSONObject(json);
-        if (!"ready".equals(result.optString("status"))) throw new IOException("Host did not confirm display readiness");
-    }
-    static void select(Context context, String host, String deviceId, boolean exclusive,
-                       int width, int height, boolean gatherWindows,
-                       int scalePercent, int fps, String requestId, String permit) throws Exception {
-        select(context, null, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, permit);
+        validateSelectionResponseJoinedShared(json);
     }
 
-    static void select(Context context, String hostUuid, String host, String deviceId, boolean exclusive,
-                       int width, int height, boolean gatherWindows,
-                       int scalePercent, int fps, String requestId, String permit) throws Exception {
+    static boolean validateSelectionResponseJoinedShared(String json) throws Exception {
+        JSONObject result = new JSONObject(json);
+        if (!"ready".equals(result.optString("status"))) throw new IOException("Host did not confirm display readiness");
+        return result.optBoolean("joinedShared", false);
+    }
+    static boolean select(Context context, String host, String deviceId, boolean exclusive,
+                          int width, int height, boolean gatherWindows,
+                          int scalePercent, int fps, String requestId, String permit) throws Exception {
+        return select(context, null, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, permit);
+    }
+
+    static boolean select(Context context, String hostUuid, String host, String deviceId, boolean exclusive,
+                          int width, int height, boolean gatherWindows,
+                          int scalePercent, int fps, String requestId, String permit) throws Exception {
         Network network = NetHelper.getBindableLocalNetworkForAddress(context, NetHelper.stripIpv6Zone(host));
-        try { selectOnce(context, hostUuid, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, permit, network); }
+        try { return selectOnce(context, hostUuid, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, permit, network); }
         catch (Exception failure) {
             if (network == null || !NetHelper.isNetworkBindingDenied(failure)) throw failure;
             NetHelper.noteDirectNetworkBindingDenied(network);
-            selectOnce(context, hostUuid, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, permit, null);
+            return selectOnce(context, hostUuid, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, permit, null);
         }
     }
 
-    private static void selectOnce(Context context, String hostUuid, String host, String deviceId, boolean exclusive,
-                       int width, int height, boolean gatherWindows,
-                       int scalePercent, int fps, String requestId, String permit, Network network) throws Exception {
+    private static boolean selectOnce(Context context, String hostUuid, String host, String deviceId, boolean exclusive,
+                          int width, int height, boolean gatherWindows,
+                          int scalePercent, int fps, String requestId, String permit, Network network) throws Exception {
         if (host == null || host.trim().isEmpty()) throw new IOException("Host address is missing");
         HttpURLConnection connection = openCompanion(context, NetHelper.stripIpv6Zone(host), "/v1/displays/select", network, null, hostUuid);
         connection.setRequestMethod("POST");
@@ -528,6 +541,7 @@ final class DisplayInventoryClient {
             int status = connection.getResponseCode();
             if (status == HttpURLConnection.HTTP_CONFLICT) {
                 String reason = "";
+                String shareBlockReason = "";
                 boolean retrySamePermit = false;
                 try (java.io.InputStream body = connection.getErrorStream()) {
                     if (body != null) {
@@ -538,16 +552,20 @@ final class DisplayInventoryClient {
                             bytes.write(buffer, 0, count);
                         JSONObject detail = new JSONObject(bytes.toString("UTF-8"));
                         reason = detail.optString("error");
+                        shareBlockReason = detail.optString("shareBlockReason", "");
                         retrySamePermit = detail.optBoolean("retrySamePermit", false);
                     }
                 } catch (org.json.JSONException parseError) {
-            com.limelight.LimeLog.warning("DisplayInventoryClient failed to parse JSON error body: " + parseError.getMessage());
-        }
+                    com.limelight.LimeLog.warning("DisplayInventoryClient failed to parse JSON error body: " + parseError.getMessage());
+                }
+                com.limelight.LimeLog.warning("DisplayInventoryClient /v1/displays/select 409: error=" + reason
+                        + " exclusive=" + exclusive + " retrySamePermit=" + retrySamePermit
+                        + (shareBlockReason.isEmpty() ? "" : " shareBlock=" + shareBlockReason));
                 if (reason.equals("display_recovery_failed"))
                     throw new IOException("请在电脑 Host 的显示设置中点击“修复桌面布局”，再重新连接。");
                 if (reason.equals("retained_application"))
                     throw new IOException("电脑仍保留原应用。可用原屏幕恢复，或先结束应用再更换屏幕。");
-                throw new StreamActiveException("display_recovering".equals(reason), retrySamePermit);
+                throw new StreamActiveException("display_recovering".equals(reason), retrySamePermit, shareBlockReason);
             }
             if (status == HttpURLConnection.HTTP_FORBIDDEN || status == HttpURLConnection.HTTP_UNAVAILABLE || status != HttpURLConnection.HTTP_OK) {
                 String serverCode = readServerErrorCode(connection);
@@ -567,7 +585,10 @@ final class DisplayInventoryClient {
                     if (output.size() + count > 4096) throw new IOException("Invalid preparation response");
                     output.write(buffer, 0, count);
                 }
-                validateSelectionResponse(new String(output.toByteArray(), StandardCharsets.UTF_8));
+                boolean joinedShared = validateSelectionResponseJoinedShared(new String(output.toByteArray(), StandardCharsets.UTF_8));
+                com.limelight.LimeLog.info("PiuLink display select ok: exclusive=" + exclusive
+                        + " virtual=" + (width > 0) + " joinedShared=" + joinedShared);
+                return joinedShared;
             }
         } finally {
             connection.disconnect();

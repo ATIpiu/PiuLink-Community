@@ -551,7 +551,13 @@ impl<'a> Lease<'a> {
                     }
                     "retained_application" => return Err(PrepareError::RetainedApplication),
                     "display_mode_unavailable" => {
-                        return Err("Host 屏幕不支持当前分辨率、帧率或显示模式。".into())
+                        let msg = error["message"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or(detail)
+                            .unwrap_or("Host 屏幕不支持当前分辨率、帧率或显示模式。");
+                        return Err(msg.into());
                     }
                     "" | "stream_active" | "display_recovering" | "display_preparing" => {}
                     _ => {

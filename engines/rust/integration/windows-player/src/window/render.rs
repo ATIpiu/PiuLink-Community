@@ -471,9 +471,11 @@ impl State {
             .drop_hover
             .get()
             .and_then(|hover| Some((hover, chrome.as_ref()?.drop_hover_panel(viewport)?)));
+        let existing_toast = crate::stream_bar::peek_hot_apply_toast();
         let mut toast = if drop_hover.is_none() {
-            crate::stream_bar::peek_hot_apply_toast()
-                .and_then(|snap| Some((snap, chrome.as_ref()?.toast_panel(viewport)?)))
+            existing_toast
+                .as_ref()
+                .and_then(|snap| Some((snap.clone(), chrome.as_ref()?.toast_panel(viewport)?)))
         } else {
             None
         };
@@ -518,9 +520,9 @@ impl State {
         {
             const HDR_RECOVERY_TOAST: &str =
                 "显示器或 GPU 呈现暂时受限，正在退避冷却后自动重建渲染管线";
-            let already_showing = toast
+            let already_showing = existing_toast
                 .as_ref()
-                .is_some_and(|(snap, _)| snap.message == HDR_RECOVERY_TOAST);
+                .is_some_and(|snap| snap.message == HDR_RECOVERY_TOAST);
             if !already_showing {
                 crate::stream_bar::push_hot_apply_toast(HDR_RECOVERY_TOAST);
                 if drop_hover.is_none() {

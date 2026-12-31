@@ -18,7 +18,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex,
+    mpsc, Arc, Mutex, OnceLock,
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -1717,53 +1717,7 @@ fn dispatch_api(
             )?;
             Ok(json!({ "ok": true, "command": command }))
         }
-        "shortcuts" => {
-            if method == "GET" || body.is_null() {
-                let shortcuts = crate::load_custom_shortcuts(&state.paths);
-                return Ok(json!({ "shortcuts": shortcuts }));
-            }
-            if let Some(arr) = body.get("shortcuts") {
-                let list: Vec<crate::CustomShortcut> = serde_json::from_value(arr.clone())?;
-                crate::save_custom_shortcuts(&state.paths, &list)?;
-                return Ok(json!({ "shortcuts": list }));
-            }
-            let action = body
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("add");
-            let mut shortcuts = crate::load_custom_shortcuts(&state.paths);
-            match action {
-                "add" => {
-                    let label = body["label"].as_str().unwrap_or("").trim();
-                    let vk = body["vk"].as_u64().unwrap_or(0) as u16;
-                    let modifiers = body["modifiers"].as_u64().unwrap_or(0) as u8;
-                    let key_name = body
-                        .get("keyName")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    if label.is_empty() || vk == 0 {
-                        anyhow::bail!("shortcut label and key (vk) are required");
-                    }
-                    shortcuts.push(crate::CustomShortcut {
-                        id: Uuid::new_v4().to_string(),
-                        label: label.to_string(),
-                        vk,
-                        modifiers,
-                        key_name,
-                    });
-                    crate::save_custom_shortcuts(&state.paths, &shortcuts)?;
-                }
-                "delete" | "remove" => {
-                    let id = body["id"].as_str().unwrap_or("");
-                    shortcuts.retain(|s| s.id != id);
-                    crate::save_custom_shortcuts(&state.paths, &shortcuts)?;
-                }
-                other => anyhow::bail!("unknown shortcuts action: {other}"),
-            }
-            Ok(json!({ "shortcuts": shortcuts }))
-        }
+        "shortcuts" => handle_shortcuts_api(&state.paths, method, body),
         "local-host/status" => Ok(serde_json::to_value(local_host::inspect_local_host())?),
         "local-host/start" => local_host::start_local_host_service(),
         "local-host/stop" => local_host::stop_local_host_service(),
@@ -3030,6 +2984,64 @@ fn persist_stream_control_pref(paths: &ClientPaths, command: &str, body: &Value)
     Ok(())
 }
 
+fn custom_shortcuts_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn handle_shortcuts_api(paths: &ClientPaths, method: &str, body: &Value) -> Result<Value> {
+    let _guard = custom_shortcuts_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if method == "GET" || body.is_null() {
+        let shortcuts = crate::load_custom_shortcuts(paths)?;
+        return Ok(json!({ "shortcuts": shortcuts }));
+    }
+    if let Some(arr) = body.get("shortcuts") {
+        // Verify existing file is readable/valid before overwriting so corrupted/unreadable files are preserved.
+        let _ = crate::load_custom_shortcuts(paths)?;
+        let list: Vec<crate::CustomShortcut> = serde_json::from_value(arr.clone())?;
+        crate::save_custom_shortcuts(paths, &list)?;
+        return Ok(json!({ "shortcuts": list }));
+    }
+    let action = body
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("add");
+    let mut shortcuts = crate::load_custom_shortcuts(paths)?;
+    match action {
+        "add" => {
+            let label = body["label"].as_str().unwrap_or("").trim();
+            let vk = body["vk"].as_u64().unwrap_or(0) as u16;
+            let modifiers = body["modifiers"].as_u64().unwrap_or(0) as u8;
+            let key_name = body
+                .get("keyName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if label.is_empty() || vk == 0 {
+                anyhow::bail!("shortcut label and key (vk) are required");
+            }
+            shortcuts.push(crate::CustomShortcut {
+                id: Uuid::new_v4().to_string(),
+                label: label.to_string(),
+                vk,
+                modifiers,
+                key_name,
+            });
+            crate::save_custom_shortcuts(paths, &shortcuts)?;
+        }
+        "delete" | "remove" => {
+            let id = body["id"].as_str().unwrap_or("");
+            shortcuts.retain(|s| s.id != id);
+            crate::save_custom_shortcuts(paths, &shortcuts)?;
+        }
+        other => anyhow::bail!("unknown shortcuts action: {other}"),
+    }
+    Ok(json!({ "shortcuts": shortcuts }))
+}
+
 /// Ensure `UiPrefs` type is used in serde checks.
 #[allow(dead_code)]
 fn _ui_prefs_marker(_: &UiPrefs, _: &StreamPrefs) {}
@@ -3569,5 +3581,124 @@ mod tests {
         let other = next_display_select_seq(&seqs, "sess-2");
         assert!(is_latest_display_select_seq(&seqs, "sess-1", second));
         assert!(is_latest_display_select_seq(&seqs, "sess-2", other));
+    }
+
+    #[test]
+    fn shortcuts_api_preserves_corrupted_file_and_serializes_concurrent_mutations() {
+        // B491-01: corrupted JSON file must error on GET/add/delete/save and preserve original bytes.
+        let corrupt_paths = test_paths("shortcuts-corrupt");
+        let corrupt_raw = "{not valid json";
+        std::fs::write(corrupt_paths.shortcuts_file(), corrupt_raw).unwrap();
+
+        assert!(handle_shortcuts_api(&corrupt_paths, "GET", &Value::Null).is_err());
+        assert!(handle_shortcuts_api(
+            &corrupt_paths,
+            "POST",
+            &json!({ "action": "add", "label": "Copy", "vk": 67, "modifiers": 2, "keyName": "C" })
+        )
+        .is_err());
+        assert!(handle_shortcuts_api(
+            &corrupt_paths,
+            "POST",
+            &json!({ "action": "delete", "id": "any" })
+        )
+        .is_err());
+        assert!(handle_shortcuts_api(
+            &corrupt_paths,
+            "POST",
+            &json!({ "shortcuts": [] })
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(corrupt_paths.shortcuts_file()).unwrap(),
+            corrupt_raw,
+            "corrupted shortcuts file must not be overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&corrupt_paths.data_dir);
+
+        // B491-01: read error (path is a directory) must also error without clobbering.
+        let dir_err_paths = test_paths("shortcuts-dir-err");
+        std::fs::create_dir_all(dir_err_paths.shortcuts_file()).unwrap();
+        assert!(handle_shortcuts_api(&dir_err_paths, "GET", &Value::Null).is_err());
+        assert!(handle_shortcuts_api(
+            &dir_err_paths,
+            "POST",
+            &json!({ "action": "add", "label": "Copy", "vk": 67, "modifiers": 2 })
+        )
+        .is_err());
+        assert!(dir_err_paths.shortcuts_file().is_dir());
+        let _ = std::fs::remove_dir_all(&dir_err_paths.data_dir);
+
+        // B491-02: concurrent add + delete across 12 worker threads must not lose updates or resurrect deleted items.
+        let conc_paths = test_paths("shortcuts-concurrent");
+        // Seed 6 items to be concurrently deleted while 6 new items are concurrently added.
+        let mut to_delete_ids = Vec::new();
+        for i in 0..6 {
+            let res = handle_shortcuts_api(
+                &conc_paths,
+                "POST",
+                &json!({
+                    "action": "add",
+                    "label": format!("seed-{i}"),
+                    "vk": 65 + i,
+                    "modifiers": 2,
+                    "keyName": "A"
+                }),
+            )
+            .unwrap();
+            let arr = res["shortcuts"].as_array().unwrap();
+            to_delete_ids.push(arr.last().unwrap()["id"].as_str().unwrap().to_string());
+        }
+
+        let barrier = Arc::new(std::sync::Barrier::new(12));
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let p = conc_paths.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                handle_shortcuts_api(
+                    &p,
+                    "POST",
+                    &json!({
+                        "action": "add",
+                        "label": format!("added-{i}"),
+                        "vk": 75 + i,
+                        "modifiers": 2,
+                        "keyName": "K"
+                    }),
+                )
+                .unwrap();
+            }));
+        }
+        for id in to_delete_ids {
+            let p = conc_paths.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                handle_shortcuts_api(&p, "POST", &json!({ "action": "delete", "id": id })).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let final_list = crate::load_custom_shortcuts(&conc_paths).unwrap();
+        let mut labels: Vec<String> = final_list.into_iter().map(|s| s.label).collect();
+        labels.sort();
+        assert_eq!(
+            labels,
+            vec![
+                "added-0", "added-1", "added-2", "added-3", "added-4", "added-5"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&conc_paths.data_dir);
+
+        // B491-03 & B491-04: verify rendered UI JS has sequence guard, non-destructive error handling,
+        // and conditional sc-label clear guard.
+        let html = ui_assets::render_app_html("zh-CN", "dark", Some("tok"), false, false);
+        assert!(html.contains("CUSTOM_SHORTCUTS_REQ_SEQ"));
+        assert!(!html.contains("api('shortcuts').catch(() => ({ shortcuts: [] }))"));
+        assert!(html.contains("if (labelInput && labelInput.value === submittedRawLabel)"));
     }
 }

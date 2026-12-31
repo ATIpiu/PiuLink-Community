@@ -686,8 +686,31 @@ public final class VirtualControlsPresetManager {
                 List<VirtualKeyItem> items = VirtualKeyLayoutStore.parseLayoutSnapshot(data);
                 float density = activity.getResources().getDisplayMetrics().density;
                 float scale = screenRect.width() / screenWidthPx;
+                int savedFill = fillPaint.getColor();
+                int savedStroke = strokePaint.getColor();
+                // Draw camera look pads first so right-side buttons render cleanly on top in previews.
                 for (VirtualKeyItem item : items) {
-                    if (item == null) continue;
+                    if (item == null || !item.isCameraPad()) continue;
+                    float w = item.widthPercent * screenRect.width();
+                    float h = item.heightPercent * screenRect.height();
+                    float cx = screenRect.left + item.xPercent * screenRect.width();
+                    float cy = screenRect.top + item.yPercent * screenRect.height();
+                    float left = Math.max(screenRect.left, Math.min(screenRect.right - w, cx - w * 0.5f));
+                    float top = Math.max(screenRect.top, Math.min(screenRect.bottom - h, cy - h * 0.5f));
+                    rect.set(left, top, left + w, top + h);
+                    fillPaint.setColor(0x2838BDF8);
+                    strokePaint.setColor(0xAA38BDF8);
+                    float corner = dpFloat(6f);
+                    canvas.drawRoundRect(rect, corner, corner, fillPaint);
+                    canvas.drawRoundRect(rect, corner, corner, strokePaint);
+                    RectF labelBox = new RectF(rect.left, rect.top + dpFloat(4f), rect.right, rect.top + dpFloat(18f));
+                    drawCenteredLabel(canvas, item.label == null || item.label.isEmpty() ? "视角区" : item.label,
+                            labelBox, dpFloat(8f));
+                }
+                fillPaint.setColor(savedFill);
+                strokePaint.setColor(savedStroke);
+                for (VirtualKeyItem item : items) {
+                    if (item == null || item.isCameraPad()) continue;
                     float centerX = screenRect.left + item.xPercent * screenRect.width();
                     float centerY = screenRect.top + item.yPercent * screenRect.height();
                     float radius = item.sizeDp * density * 0.5f * scale;

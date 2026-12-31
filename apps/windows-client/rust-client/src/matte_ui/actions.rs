@@ -338,7 +338,7 @@ pub(super) fn spawn_probe_devices_reachability(
     });
 }
 
-pub(super) fn persist_draft_settings(mut state: Signal<MatteUiState>) {
+pub(super) fn persist_draft_settings(mut state: Signal<MatteUiState>) -> bool {
     let (dev_id, stgs, disp, prev_entry) = {
         let mut st = state.write();
         let stgs = st.draft_settings.clone();
@@ -355,21 +355,22 @@ pub(super) fn persist_draft_settings(mut state: Signal<MatteUiState>) {
     };
     if let Err(err) = crate::devices::validate_settings(&stgs) {
         announce(state, err);
-        return;
+        return false;
     }
     let Some(dev_id) = dev_id else {
         let mut defaults = stgs;
         defaults.extras.host_gamepad.clear();
         defaults.extras.microphone_backend.clear();
-        match crate::devices::save_default_stream_settings(&defaults) {
+        return match crate::devices::save_default_stream_settings(&defaults) {
             Ok(()) => {
                 state.write().draft_dirty = false;
+                true
             }
             Err(err) => {
                 announce(state, err);
+                false
             }
-        }
-        return;
+        };
     };
     // Optimistically reflect validated settings, then roll back if persistence fails.
     {
@@ -391,8 +392,9 @@ pub(super) fn persist_draft_settings(mut state: Signal<MatteUiState>) {
                 *entry = device;
             }
             st.draft_dirty = false;
+            true
         }
-        Ok(_) => {}
+        Ok(_) => false,
         Err(err) => {
             if let Some((prev_settings, prev_display)) = prev_entry {
                 let mut st = state.write();
@@ -406,6 +408,7 @@ pub(super) fn persist_draft_settings(mut state: Signal<MatteUiState>) {
                 }
             }
             announce(state, err);
+            false
         }
     }
 }

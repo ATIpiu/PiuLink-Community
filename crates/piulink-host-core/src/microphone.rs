@@ -473,7 +473,9 @@ mod win {
                 recording_device_name,
             });
         }
-        // 2. VB-Cable fallback: pair 2ch-with-2ch (or 16ch-with-16ch) so Pack45 16ch endpoints never mismatch.
+        // 2. VB-Cable fallback: strictly pair same-family endpoints (16ch with 16ch, or
+        // standard with standard) so mismatched Pack45 16ch/standard endpoints are never
+        // falsely reported as a working virtual microphone pair (B461-01).
         if let Some((render_idx, capture_idx)) = vb_renders.iter().enumerate().find_map(|(ri, (_, r16))| {
             vb_captures
                 .iter()
@@ -483,16 +485,6 @@ mod win {
         }) {
             let (render, _) = vb_renders.remove(render_idx);
             let (capture, capture_id, recording_device_name, _) = vb_captures.remove(capture_idx);
-            return Ok(MatchedEndpoints {
-                render,
-                capture,
-                capture_id,
-                recording_device_name,
-            });
-        }
-        if let (Some((render, _)), Some((capture, capture_id, recording_device_name, _))) =
-            (vb_renders.into_iter().next(), vb_captures.into_iter().next())
-        {
             return Ok(MatchedEndpoints {
                 render,
                 capture,

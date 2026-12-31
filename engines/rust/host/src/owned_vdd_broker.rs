@@ -51,21 +51,33 @@ const IO_TIMEOUT_MS: u32 = 1_000;
 const REFUSED: [u8; 2] = [1, 0];
 const BUSY: [u8; 2] = [1, 1];
 
-fn lease_marker_path() -> PathBuf {
+fn program_data_piulink_dir() -> PathBuf {
     let base = env::var_os("ProgramData")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("PiuLink").join("owned-vdd-lease.marker")
+    base.join("PiuLink")
+}
+
+fn lease_marker_path() -> PathBuf {
+    program_data_piulink_dir().join("owned-vdd-lease.marker")
+}
+
+fn idle_disabled_marker_path() -> PathBuf {
+    program_data_piulink_dir().join("owned-vdd-idle-disabled.marker")
+}
+
+fn write_marker(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, b"1");
 }
 
 fn update_lease_marker(path: &Path, request: Command, before: DeviceState, after: DeviceState) {
     match request {
         Command::Enable if before == DeviceState::Disabled => {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::write(path, b"1");
+            write_marker(path);
         }
         Command::Disable => {
             let _ = fs::remove_file(path);
@@ -74,6 +86,18 @@ fn update_lease_marker(path: &Path, request: Command, before: DeviceState, after
     }
     if matches!(after, DeviceState::Absent | DeviceState::Disabled) {
         let _ = fs::remove_file(path);
+    }
+}
+
+fn update_idle_disabled_marker(path: &Path, request: Command, after: DeviceState) {
+    match (request, after) {
+        (Command::Disable, DeviceState::Disabled) => {
+            write_marker(path);
+        }
+        (Command::Enable, DeviceState::Started) | (_, DeviceState::Absent) => {
+            let _ = fs::remove_file(path);
+        }
+        _ => {}
     }
 }
 
@@ -960,6 +984,7 @@ fn is_worker(connected_pid: u32, worker_pid: u32, worker_alive: bool) -> bool {
 enum StartupVddAction {
     NoOp,
     ClearStaleLeaseMarker,
+    DisableIdle,
     HealAndKeepStarted,
     HealAndDisableIdle,
 }
@@ -972,11 +997,19 @@ fn plan_startup_vdd_action(
     problem: Option<u32>,
     has_phantom: bool,
     has_lease_marker: bool,
+    has_idle_disabled_marker: bool,
 ) -> StartupVddAction {
     match problem {
         Some(CM_PROB_DISABLED) => {
             if has_lease_marker {
                 StartupVddAction::ClearStaleLeaseMarker
+            } else {
+                StartupVddAction::NoOp
+            }
+        }
+        Some(0) => {
+            if !has_lease_marker && has_idle_disabled_marker {
+                StartupVddAction::DisableIdle
             } else {
                 StartupVddAction::NoOp
             }
@@ -1000,11 +1033,102 @@ fn plan_startup_vdd_action(
     }
 }
 
-fn disable_healed_idle_vdd(marker: &Path) {
-    if let (Some(healed_dev), DeviceState::Started) = inspect() {
-        let _ = unsafe { CM_Disable_DevNode(healed_dev, CM_DISABLE_UI_NOT_OK) };
+fn is_physical_monitor_instance(instance_id: &str, parent_id: &str) -> bool {
+    let inst = instance_id.trim();
+    let parent = parent_id.trim();
+    if inst.is_empty() || parent.is_empty() {
+        return false;
     }
-    let _ = fs::remove_file(marker);
+    let inst_upper = inst.to_ascii_uppercase();
+    if inst_upper.contains("MTT1337") || inst_upper.starts_with(r"DISPLAY\DEFAULT_MONITOR\") {
+        return false;
+    }
+    let parent_upper = parent.to_ascii_uppercase();
+    !parent_upper.starts_with(r"ROOT\")
+        && !parent_upper.starts_with(r"SWD\")
+        && !parent_upper.starts_with(r"UMB\")
+}
+
+fn has_active_physical_monitor() -> bool {
+    const MONITOR_CLASS_GUID: &str = "{4d36e96e-e325-11ce-bfc1-08002be10318}";
+    let filter = wide(MONITOR_CLASS_GUID);
+    let flags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
+    let mut len = 0u32;
+    if unsafe { CM_Get_Device_ID_List_SizeW(&mut len, filter.as_ptr(), flags) } != CR_SUCCESS
+        || len <= 1
+    {
+        return false;
+    }
+    let mut buf = vec![0u16; len as usize];
+    if unsafe { CM_Get_Device_ID_ListW(filter.as_ptr(), buf.as_mut_ptr(), len, flags) }
+        != CR_SUCCESS
+    {
+        return false;
+    }
+    for slice in buf.split(|&ch| ch == 0) {
+        if slice.is_empty() {
+            break;
+        }
+        let instance_id = String::from_utf16_lossy(slice);
+        let mut dev = 0u32;
+        let mut wide_inst = slice.to_vec();
+        wide_inst.push(0);
+        if unsafe { CM_Locate_DevNodeW(&mut dev, wide_inst.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) }
+            != CR_SUCCESS
+        {
+            continue;
+        }
+        let mut dev_flags = 0u32;
+        let mut problem = 0u32;
+        if unsafe { CM_Get_DevNode_Status(&mut dev_flags, &mut problem, dev, 0) } != CR_SUCCESS {
+            continue;
+        }
+        if (dev_flags & DN_STARTED) == 0 || problem != 0 {
+            continue;
+        }
+        let mut parent = 0u32;
+        if unsafe { CM_Get_Parent(&mut parent, dev, 0) } != CR_SUCCESS {
+            continue;
+        }
+        let mut parent_buf = [0u16; 260];
+        if unsafe {
+            CM_Get_Device_IDW(parent, parent_buf.as_mut_ptr(), parent_buf.len() as u32, 0)
+        } != CR_SUCCESS
+        {
+            continue;
+        }
+        let parent_len = parent_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(parent_buf.len());
+        let parent_id = String::from_utf16_lossy(&parent_buf[..parent_len]);
+        if is_physical_monitor_instance(&instance_id, &parent_id) {
+            return true;
+        }
+    }
+    false
+}
+
+fn wait_for_active_physical_monitor(max_attempts: usize, delay: Duration) -> bool {
+    for attempt in 0..max_attempts {
+        if has_active_physical_monitor() {
+            return true;
+        }
+        if attempt + 1 < max_attempts {
+            thread::sleep(delay);
+        }
+    }
+    false
+}
+
+fn disable_healed_idle_vdd(lease_marker: &Path, idle_marker: &Path) {
+    if let (Some(healed_dev), DeviceState::Started) = inspect() {
+        let rc = unsafe { CM_Disable_DevNode(healed_dev, CM_DISABLE_UI_NOT_OK) };
+        if rc == CR_SUCCESS {
+            write_marker(idle_marker);
+        }
+    }
+    let _ = fs::remove_file(lease_marker);
 }
 
 // Device settings are provisioned from the bundled XML by the installer/UI.
@@ -1014,7 +1138,9 @@ pub(crate) fn heal_failed_mttvdd_on_startup() {
         return;
     };
     let marker = lease_marker_path();
+    let idle_marker = idle_disabled_marker_path();
     let has_marker = marker.is_file();
+    let has_idle_marker = idle_marker.is_file();
     let (device, instance_id, state) = inspect_with_instance();
     if let Some(device) = device {
         let mut flags = 0;
@@ -1022,7 +1148,7 @@ pub(crate) fn heal_failed_mttvdd_on_startup() {
         if unsafe { CM_Get_DevNode_Status(&mut flags, &mut problem, device, 0) } != CR_SUCCESS {
             return;
         }
-        match plan_startup_vdd_action(Some(problem), false, has_marker) {
+        match plan_startup_vdd_action(Some(problem), false, has_marker, has_idle_marker) {
             StartupVddAction::NoOp => return,
             StartupVddAction::ClearStaleLeaseMarker => {
                 eprintln!(
@@ -1030,6 +1156,28 @@ pub(crate) fn heal_failed_mttvdd_on_startup() {
                     instance_id
                 );
                 let _ = fs::remove_file(&marker);
+                return;
+            }
+            StartupVddAction::DisableIdle => {
+                if !wait_for_active_physical_monitor(6, Duration::from_millis(500)) {
+                    eprintln!(
+                        "PiuLink owned_vdd_broker: VDD ({:?}) restarted after reboot with idle-disabled marker, but no active physical monitor is online yet; keeping VDD enabled for safety",
+                        instance_id
+                    );
+                    return;
+                }
+                let rc = unsafe { CM_Disable_DevNode(device, CM_DISABLE_UI_NOT_OK) };
+                if rc == CR_SUCCESS {
+                    eprintln!(
+                        "PiuLink owned_vdd_broker: re-disabled idle VDD ({:?}) after reboot (active physical monitor confirmed)",
+                        instance_id
+                    );
+                } else {
+                    eprintln!(
+                        "PiuLink owned_vdd_broker: failed to re-disable idle VDD ({:?}) after reboot (CR=0x{rc:x})",
+                        instance_id
+                    );
+                }
                 return;
             }
             action @ (StartupVddAction::HealAndKeepStarted
@@ -1056,7 +1204,7 @@ pub(crate) fn heal_failed_mttvdd_on_startup() {
                     }
                 }
                 if action == StartupVddAction::HealAndDisableIdle {
-                    disable_healed_idle_vdd(&marker);
+                    disable_healed_idle_vdd(&marker, &idle_marker);
                 }
                 return;
             }
@@ -1066,12 +1214,17 @@ pub(crate) fn heal_failed_mttvdd_on_startup() {
     // If normal PnP lookup saw Absent, check for a phantom (disconnected) MttVDD
     // node left behind by a prior persisted disable + reboot (error 1167).
     let Some(phantom_id) = locate_phantom_mttvdd() else {
-        if state == DeviceState::Absent && has_marker {
-            let _ = fs::remove_file(&marker);
+        if state == DeviceState::Absent {
+            if has_marker {
+                let _ = fs::remove_file(&marker);
+            }
+            if has_idle_marker {
+                let _ = fs::remove_file(&idle_marker);
+            }
         }
         return;
     };
-    let action = plan_startup_vdd_action(None, true, has_marker);
+    let action = plan_startup_vdd_action(None, true, has_marker, has_idle_marker);
     eprintln!(
         "PiuLink owned_vdd_broker: startup self-check detected phantom VDD ({phantom_id}); attempting automatic recovery"
     );
@@ -1091,7 +1244,7 @@ pub(crate) fn heal_failed_mttvdd_on_startup() {
         let _ = rebuild_vdd_from_driver_store(&phantom_id);
     }
     if action == StartupVddAction::HealAndDisableIdle {
-        disable_healed_idle_vdd(&marker);
+        disable_healed_idle_vdd(&marker, &idle_marker);
     }
 }
 
@@ -1166,6 +1319,7 @@ impl Server {
         }
         let (device, instance_id, state) = inspect_with_instance();
         let marker = lease_marker_path();
+        let idle_marker = idle_disabled_marker_path();
         if request == Command::Status && state == DeviceState::Absent && locate_phantom_mttvdd().is_some() {
             // Report a disconnected phantom MttVDD as Disabled so the worker knows a virtual
             // display is installed and will issue Enable (which runs automatic 1167 recovery).
@@ -1176,6 +1330,7 @@ impl Server {
                 if matches!(state, DeviceState::Absent | DeviceState::Disabled) {
                     let _ = fs::remove_file(&marker);
                 }
+                update_idle_disabled_marker(&idle_marker, request, state);
                 return [0, state as u8];
             }
             Ok(Some(enable)) => {
@@ -1226,6 +1381,7 @@ impl Server {
                         if rebuild_vdd_from_driver_store(&id) {
                             let after = inspect().1;
                             update_lease_marker(&marker, request, DeviceState::Disabled, after);
+                            update_idle_disabled_marker(&idle_marker, request, after);
                             return [0, after as u8];
                         }
                         let after = inspect().1;
@@ -1244,6 +1400,7 @@ impl Server {
         // verifies the final settled state independently.
         let after = inspect().1;
         update_lease_marker(&marker, request, state, after);
+        update_idle_disabled_marker(&idle_marker, request, after);
         [0, after as u8]
     }
 
@@ -1373,34 +1530,92 @@ mod tests {
 
         // Disabled MttVDD with a stale lease marker must clear the stale marker, NEVER re-enable VDD.
         assert_eq!(
-            plan_startup_vdd_action(Some(CM_PROB_DISABLED), false, true),
+            plan_startup_vdd_action(Some(CM_PROB_DISABLED), false, true, false),
             StartupVddAction::ClearStaleLeaseMarker
         );
         assert_eq!(
-            plan_startup_vdd_action(Some(CM_PROB_DISABLED), false, false),
+            plan_startup_vdd_action(Some(CM_PROB_DISABLED), false, false, true),
+            StartupVddAction::NoOp
+        );
+        // Healthy started MttVDD after reboot with an idle-disabled marker and no active lease
+        // must be re-disabled once a physical monitor is present.
+        assert_eq!(
+            plan_startup_vdd_action(Some(0), false, false, true),
+            StartupVddAction::DisableIdle
+        );
+        // Healthy started MttVDD with an active lease or user-enabled (no idle marker) stays on.
+        assert_eq!(
+            plan_startup_vdd_action(Some(0), false, true, true),
             StartupVddAction::NoOp
         );
         assert_eq!(
-            plan_startup_vdd_action(Some(0), false, true),
+            plan_startup_vdd_action(Some(0), false, false, false),
             StartupVddAction::NoOp
         );
         // Post-start failure or phantom 1167 without an active lease heals and returns to Disabled.
         assert_eq!(
-            plan_startup_vdd_action(Some(CM_PROB_FAILED_POST_START), false, false),
+            plan_startup_vdd_action(Some(CM_PROB_FAILED_POST_START), false, false, false),
             StartupVddAction::HealAndDisableIdle
         );
         assert_eq!(
-            plan_startup_vdd_action(None, true, false),
+            plan_startup_vdd_action(None, true, false, false),
             StartupVddAction::HealAndDisableIdle
         );
         assert_eq!(
-            plan_startup_vdd_action(Some(CM_PROB_FAILED_POST_START), false, true),
+            plan_startup_vdd_action(Some(CM_PROB_FAILED_POST_START), false, true, false),
             StartupVddAction::HealAndKeepStarted
         );
         assert_eq!(
-            plan_startup_vdd_action(None, true, true),
+            plan_startup_vdd_action(None, true, true, false),
             StartupVddAction::HealAndKeepStarted
         );
+    }
+
+    #[test]
+    fn idle_disabled_marker_persists_on_disable_and_clears_on_enable_or_absent() {
+        let dir = env::temp_dir().join(format!("piulink-vdd-idle-marker-{}", std::process::id()));
+        let marker = dir.join("owned-vdd-idle-disabled.marker");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Disable -> Disabled records idle-disabled intent across reboots.
+        update_idle_disabled_marker(&marker, Command::Disable, DeviceState::Disabled);
+        assert!(marker.exists());
+
+        // Status while Started (e.g. after reboot) does not clear the marker.
+        update_idle_disabled_marker(&marker, Command::Status, DeviceState::Started);
+        assert!(marker.exists());
+
+        // Enable -> Started clears idle-disabled intent.
+        update_idle_disabled_marker(&marker, Command::Enable, DeviceState::Started);
+        assert!(!marker.exists());
+
+        // Re-disable then uninstall (Absent) clears the marker.
+        update_idle_disabled_marker(&marker, Command::Disable, DeviceState::Disabled);
+        assert!(marker.exists());
+        update_idle_disabled_marker(&marker, Command::Status, DeviceState::Absent);
+        assert!(!marker.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_physical_vs_virtual_monitor_instances() {
+        assert!(is_physical_monitor_instance(
+            r"DISPLAY\HKC2727\7&20DC527C&0&UID2312",
+            r"PCI\VEN_1002&DEV_7550&SUBSYS_00421EFE&REV_C0\6&20C83A6&0&00000008"
+        ));
+        assert!(!is_physical_monitor_instance(
+            r"DISPLAY\MTT1337\1&28A6823A&6&UID256",
+            r"ROOT\DISPLAY\0000"
+        ));
+        assert!(!is_physical_monitor_instance(
+            r"DISPLAY\DEFAULT_MONITOR\1&8713BCA&0&UID0",
+            r"PCI\VEN_1002&DEV_7550\0"
+        ));
+        assert!(!is_physical_monitor_instance(
+            r"DISPLAY\GENERIC\1&1234&0&UID0",
+            r"SWD\XvddEnum\XvddRootDevice_Instance"
+        ));
     }
 
     #[test]

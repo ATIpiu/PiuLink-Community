@@ -149,11 +149,11 @@ impl LiveCapture {
                 && (fps == 0 || (15..=480).contains(&fps)),
             "invalid encoder dimensions or frame rate"
         );
-        let was_held = self.clear_topology_hold();
+        let _was_held = self.clear_topology_hold();
         let _change = self.lock_change(Duration::from_secs(4))?;
         let mut opened = self.current_within(Duration::from_secs(3))?;
         let mode = &mut opened.mode;
-        if was_held || mode.width != width || mode.height != height || (fps != 0 && mode.fps != fps) {
+        if mode.width != width || mode.height != height || (fps != 0 && mode.fps != fps) {
             let (prev_w, prev_h, prev_fps) = (mode.width, mode.height, mode.fps);
             mode.width = width;
             mode.height = height;
@@ -165,7 +165,7 @@ impl LiveCapture {
                 "Video capture mode updated: {prev_w}x{prev_h}@{prev_fps} -> {}x{}@{}",
                 mode.width, mode.height, mode.fps
             );
-            self.replace(opened, Duration::from_secs(5))?;
+            self.replace(opened, Duration::from_secs(10))?;
         }
         self.video_size()
     }
@@ -211,7 +211,7 @@ impl LiveCapture {
                 "Video capture switch: output={output} mode={}x{}@{}",
                 opened.mode.width, opened.mode.height, opened.mode.fps
             );
-            self.replace(opened, Duration::from_secs(6))?;
+            self.replace(opened, Duration::from_secs(10))?;
         }
         self.video_size()
     }
@@ -242,7 +242,7 @@ impl LiveCapture {
         if native {
             *self.opened.lock().unwrap_or_else(|e| e.into_inner()) = Some(opened);
         } else {
-            self.replace(opened, Duration::from_secs(5))?;
+            self.replace(opened, Duration::from_secs(10))?;
         }
         Ok(())
     }

@@ -196,7 +196,11 @@ public final class VirtualKeyOverlayController {
             selectedId = items.get(0).id;
         }
         for (View view : controlViews) {
-            if (view instanceof VirtualCustomWheelView) {
+            if (view instanceof VirtualCameraPadView) {
+                VirtualCameraPadView pad = (VirtualCameraPadView) view;
+                pad.setEditMode(editMode);
+                pad.setSelectedInEdit(editMode && pad.getItem().id.equals(selectedId));
+            } else if (view instanceof VirtualCustomWheelView) {
                 VirtualCustomWheelView wheel = (VirtualCustomWheelView) view;
                 wheel.setEditMode(editMode);
                 wheel.setSelectedInEdit(editMode && wheel.getItem().id.equals(selectedId));
@@ -223,7 +227,9 @@ public final class VirtualKeyOverlayController {
 
     public void releaseAllInputs() {
         for (View view : controlViews) {
-            if (view instanceof VirtualCustomWheelView) {
+            if (view instanceof VirtualCameraPadView) {
+                ((VirtualCameraPadView) view).releaseActiveInput();
+            } else if (view instanceof VirtualCustomWheelView) {
                 ((VirtualCustomWheelView) view).releaseActiveInput();
             } else if (view instanceof VirtualWheelView) {
                 ((VirtualWheelView) view).releaseActiveDirections();
@@ -267,51 +273,70 @@ public final class VirtualKeyOverlayController {
         controlViews.clear();
 
         float alpha = opacity / 100f;
-        for (VirtualKeyItem item : items) {
-            View child;
-            if (item.isCustomWheel()) {
-                VirtualCustomWheelView wheel = new VirtualCustomWheelView(activity, item, dispatcher);
-                wheel.setEditMode(editMode);
-                wheel.setSelectedInEdit(editMode && item.id.equals(selectedId));
-                wheel.setEditListener(new VirtualCustomWheelView.EditListener() {
-                    @Override public void onSelected(VirtualKeyItem target) { selectItem(target); }
-                    @Override public void onDragged(VirtualKeyItem target, float nx, float ny) { moveItem(target, nx, ny); }
-                });
-                child = wheel;
-            } else if (item.isWheel()) {
-                VirtualWheelView wheel = new VirtualWheelView(activity, item, dispatcher);
-                wheel.setEditMode(editMode);
-                wheel.setSelectedInEdit(editMode && item.id.equals(selectedId));
-                wheel.setEditListener(new VirtualWheelView.EditListener() {
-                    @Override public void onSelected(VirtualKeyItem target) { selectItem(target); }
-                    @Override public void onDragged(VirtualKeyItem target, float nx, float ny) { moveItem(target, nx, ny); }
-                    @Override public void onResized(VirtualKeyItem target, float sizeDp) { resizeItem(target, sizeDp); }
-                    @Override public void onEditGestureFinished(VirtualKeyItem target) {
-                        VirtualKeyLayoutStore.saveLayout(activity, items);
-                    }
-                });
-                child = wheel;
-            } else {
-                VirtualKeyButtonView btn = new VirtualKeyButtonView(activity, item, dispatcher);
-                btn.setEditMode(editMode);
-                btn.setSelectedInEdit(editMode && item.id.equals(selectedId));
-                btn.setEditListener(new VirtualKeyButtonView.EditListener() {
-                    @Override public void onSelected(VirtualKeyItem target) { selectItem(target); }
-                    @Override public void onDragged(VirtualKeyItem target, float nx, float ny) { moveItem(target, nx, ny); }
-                    @Override public void onResized(VirtualKeyItem target, float sizeDp) { resizeItem(target, sizeDp); }
-                    @Override public void onEditGestureFinished(VirtualKeyItem target) {
-                        VirtualKeyLayoutStore.saveLayout(activity, items);
-                    }
-                });
-                child = btn;
+        // Two-pass z-order: place camera look pads underneath all buttons/wheels so buttons on the
+        // right half of the screen remain clickable while open space rotates the 3D camera.
+        for (int pass = 0; pass < 2; pass++) {
+            boolean cameraPass = (pass == 0);
+            for (VirtualKeyItem item : items) {
+                if (item.isCameraPad() != cameraPass) continue;
+                View child;
+                if (item.isCameraPad()) {
+                    VirtualCameraPadView pad = new VirtualCameraPadView(activity, item, dispatcher);
+                    pad.setEditMode(editMode);
+                    pad.setSelectedInEdit(editMode && item.id.equals(selectedId));
+                    pad.setEditListener(new VirtualCameraPadView.EditListener() {
+                        @Override public void onSelected(VirtualKeyItem target) { selectItem(target); }
+                        @Override public void onDragged(VirtualKeyItem target, float nx, float ny) { moveItem(target, nx, ny); }
+                        @Override public void onResizedArea(VirtualKeyItem target, float nw, float nh) { resizeAreaItem(target, nw, nh); }
+                        @Override public void onEditGestureFinished(VirtualKeyItem target) {
+                            VirtualKeyLayoutStore.saveLayout(activity, items);
+                        }
+                    });
+                    child = pad;
+                } else if (item.isCustomWheel()) {
+                    VirtualCustomWheelView wheel = new VirtualCustomWheelView(activity, item, dispatcher);
+                    wheel.setEditMode(editMode);
+                    wheel.setSelectedInEdit(editMode && item.id.equals(selectedId));
+                    wheel.setEditListener(new VirtualCustomWheelView.EditListener() {
+                        @Override public void onSelected(VirtualKeyItem target) { selectItem(target); }
+                        @Override public void onDragged(VirtualKeyItem target, float nx, float ny) { moveItem(target, nx, ny); }
+                    });
+                    child = wheel;
+                } else if (item.isWheel()) {
+                    VirtualWheelView wheel = new VirtualWheelView(activity, item, dispatcher);
+                    wheel.setEditMode(editMode);
+                    wheel.setSelectedInEdit(editMode && item.id.equals(selectedId));
+                    wheel.setEditListener(new VirtualWheelView.EditListener() {
+                        @Override public void onSelected(VirtualKeyItem target) { selectItem(target); }
+                        @Override public void onDragged(VirtualKeyItem target, float nx, float ny) { moveItem(target, nx, ny); }
+                        @Override public void onResized(VirtualKeyItem target, float sizeDp) { resizeItem(target, sizeDp); }
+                        @Override public void onEditGestureFinished(VirtualKeyItem target) {
+                            VirtualKeyLayoutStore.saveLayout(activity, items);
+                        }
+                    });
+                    child = wheel;
+                } else {
+                    VirtualKeyButtonView btn = new VirtualKeyButtonView(activity, item, dispatcher);
+                    btn.setEditMode(editMode);
+                    btn.setSelectedInEdit(editMode && item.id.equals(selectedId));
+                    btn.setEditListener(new VirtualKeyButtonView.EditListener() {
+                        @Override public void onSelected(VirtualKeyItem target) { selectItem(target); }
+                        @Override public void onDragged(VirtualKeyItem target, float nx, float ny) { moveItem(target, nx, ny); }
+                        @Override public void onResized(VirtualKeyItem target, float sizeDp) { resizeItem(target, sizeDp); }
+                        @Override public void onEditGestureFinished(VirtualKeyItem target) {
+                            VirtualKeyLayoutStore.saveLayout(activity, items);
+                        }
+                    });
+                    child = btn;
+                }
+                child.setAlpha(alpha);
+                int sizePx = dp(item.sizeDp);
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(sizePx, sizePx);
+                lp.gravity = Gravity.TOP | Gravity.START;
+                child.setVisibility(enabled && !hiddenForSystem ? View.VISIBLE : View.GONE);
+                controlViews.add(child);
+                addManagedView(child, lp);
             }
-            child.setAlpha(alpha);
-            int sizePx = dp(item.sizeDp);
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(sizePx, sizePx);
-            lp.gravity = Gravity.TOP | Gravity.START;
-            child.setVisibility(enabled && !hiddenForSystem ? View.VISIBLE : View.GONE);
-            controlViews.add(child);
-            addManagedView(child, lp);
         }
 
         if (editToolbarWrapper != null) {
@@ -340,16 +365,28 @@ public final class VirtualKeyOverlayController {
             }
             VirtualKeyItem item = itemOf(view);
             if (item == null) continue;
-            int sizePx = dp(item.sizeDp);
-            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) view.getLayoutParams();
-            lp.width = sizePx;
-            lp.height = sizePx;
-            int left = Math.round(item.xPercent * cw - sizePx * 0.5f);
-            int top = Math.round(item.yPercent * ch - sizePx * 0.5f);
-            lp.leftMargin = Math.max(0, Math.min(Math.max(0, cw - sizePx), left));
-            lp.topMargin = Math.max(0, Math.min(Math.max(0, ch - sizePx), top));
-            view.setLayoutParams(lp);
+            applyItemBounds(view, item, cw, ch);
         }
+    }
+
+    private void applyItemBounds(View view, VirtualKeyItem item, int cw, int ch) {
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) view.getLayoutParams();
+        int widthPx;
+        int heightPx;
+        if (item.isCameraPad()) {
+            widthPx = Math.max(dp(80f), Math.round(item.widthPercent * cw));
+            heightPx = Math.max(dp(80f), Math.round(item.heightPercent * ch));
+        } else {
+            widthPx = dp(item.sizeDp);
+            heightPx = widthPx;
+        }
+        lp.width = Math.min(cw, widthPx);
+        lp.height = Math.min(ch, heightPx);
+        int left = Math.round(item.xPercent * cw - lp.width * 0.5f);
+        int top = Math.round(item.yPercent * ch - lp.height * 0.5f);
+        lp.leftMargin = Math.max(0, Math.min(Math.max(0, cw - lp.width), left));
+        lp.topMargin = Math.max(0, Math.min(Math.max(0, ch - lp.height), top));
+        view.setLayoutParams(lp);
     }
 
     private void selectItem(VirtualKeyItem item) {
@@ -357,7 +394,9 @@ public final class VirtualKeyOverlayController {
         for (View view : controlViews) {
             VirtualKeyItem vItem = itemOf(view);
             boolean isSelected = vItem != null && vItem.id.equals(selectedId);
-            if (view instanceof VirtualCustomWheelView) {
+            if (view instanceof VirtualCameraPadView) {
+                ((VirtualCameraPadView) view).setSelectedInEdit(isSelected);
+            } else if (view instanceof VirtualCustomWheelView) {
                 ((VirtualCustomWheelView) view).setSelectedInEdit(isSelected);
             } else if (view instanceof VirtualWheelView) {
                 ((VirtualWheelView) view).setSelectedInEdit(isSelected);
@@ -379,6 +418,12 @@ public final class VirtualKeyOverlayController {
         updateToolbarButtons();
     }
 
+    private void resizeAreaItem(VirtualKeyItem item, float nextWidthPercent, float nextHeightPercent) {
+        item.setAreaPercent(nextWidthPercent, nextHeightPercent);
+        updateItemLayout(item);
+        updateToolbarButtons();
+    }
+
     private void updateItemLayout(VirtualKeyItem item) {
         View view = viewFor(item.id);
         if (view != null) {
@@ -389,15 +434,7 @@ public final class VirtualKeyOverlayController {
             int cw = container.getWidth();
             int ch = container.getHeight();
             if (cw > 0 && ch > 0) {
-                int sizePx = dp(item.sizeDp);
-                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) view.getLayoutParams();
-                lp.width = sizePx;
-                lp.height = sizePx;
-                int left = Math.round(item.xPercent * cw - sizePx * 0.5f);
-                int top = Math.round(item.yPercent * ch - sizePx * 0.5f);
-                lp.leftMargin = Math.max(0, Math.min(Math.max(0, cw - sizePx), left));
-                lp.topMargin = Math.max(0, Math.min(Math.max(0, ch - sizePx), top));
-                view.setLayoutParams(lp);
+                applyItemBounds(view, item, cw, ch);
             }
         }
     }
@@ -423,6 +460,7 @@ public final class VirtualKeyOverlayController {
     }
 
     private static VirtualKeyItem itemOf(View view) {
+        if (view instanceof VirtualCameraPadView) return ((VirtualCameraPadView) view).getItem();
         if (view instanceof VirtualCustomWheelView) return ((VirtualCustomWheelView) view).getItem();
         if (view instanceof VirtualWheelView) return ((VirtualWheelView) view).getItem();
         if (view instanceof VirtualKeyButtonView) return ((VirtualKeyButtonView) view).getItem();
@@ -582,7 +620,15 @@ public final class VirtualKeyOverlayController {
         if (deleteButton != null) deleteButton.setAlpha(alpha);
         if (renameButton != null) renameButton.setAlpha(alpha);
         if (configButton != null) {
-            configButton.setVisibility(selected != null && selected.isCustomWheel() ? View.VISIBLE : View.GONE);
+            if (selected != null && selected.isCameraPad()) {
+                configButton.setText(R.string.vk_toolbar_config_camera);
+                configButton.setVisibility(View.VISIBLE);
+            } else if (selected != null && selected.isCustomWheel()) {
+                configButton.setText(R.string.vk_toolbar_config);
+                configButton.setVisibility(View.VISIBLE);
+            } else {
+                configButton.setVisibility(View.GONE);
+            }
         }
         if (opacityButton != null) {
             opacityButton.setText(activity.getString(R.string.vk_toolbar_opacity, opacity));
@@ -614,7 +660,12 @@ public final class VirtualKeyOverlayController {
             Toast.makeText(activity, R.string.vk_select_key_first, Toast.LENGTH_SHORT).show();
             return;
         }
-        item.setSizeDp(item.sizeDp + deltaDp);
+        if (item.isCameraPad()) {
+            float deltaPct = deltaDp > 0 ? 0.05f : -0.05f;
+            item.setAreaPercent(item.widthPercent + deltaPct, item.heightPercent + deltaPct);
+        } else {
+            item.setSizeDp(item.sizeDp + deltaDp);
+        }
         repositionAll();
         updateToolbarButtons();
         VirtualKeyLayoutStore.saveLayout(activity, items);
@@ -691,10 +742,156 @@ public final class VirtualKeyOverlayController {
             Toast.makeText(activity, R.string.vk_select_key_first, Toast.LENGTH_SHORT).show();
             return;
         }
+        if (item.isCameraPad()) {
+            configureCameraPadDialog(item);
+            return;
+        }
         if (!item.isCustomWheel()) {
             return;
         }
         configureWheelDialog(item);
+    }
+
+    private void configureCameraPadDialog(VirtualKeyItem item) {
+        if (item == null || !item.isCameraPad()) return;
+        int textColor = resolveThemeColor(android.R.attr.textColorPrimary, 0xFFF0F4FA);
+
+        LinearLayout content = new LinearLayout(activity);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(12), dp(20), dp(8));
+
+        TextView modeHeader = new TextView(activity);
+        modeHeader.setText("视角旋转方式");
+        modeHeader.setTextSize(14f);
+        modeHeader.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        modeHeader.setTextColor(textColor);
+        content.addView(modeHeader);
+
+        android.widget.RadioGroup modeGroup = new android.widget.RadioGroup(activity);
+        modeGroup.setOrientation(android.widget.RadioGroup.VERTICAL);
+        String[] modeTitles = {
+                "自由视角（FPS / TPS / 原神 / 黑神话，滑动直接转视角）",
+                "按住右键旋转（魔兽世界 / FF14 等 MMO 网游）",
+                "按住左键旋转（部分 3D 策略/视角拖动游戏）"
+        };
+        byte[] modeButtons = {
+                (byte) 0,
+                com.limelight.nvstream.input.MouseButtonPacket.BUTTON_RIGHT,
+                com.limelight.nvstream.input.MouseButtonPacket.BUTTON_LEFT
+        };
+        for (int i = 0; i < modeTitles.length; i++) {
+            android.widget.RadioButton rb = new android.widget.RadioButton(activity);
+            rb.setId(View.generateViewId());
+            rb.setText(modeTitles[i]);
+            rb.setTextSize(13.5f);
+            rb.setTextColor(textColor);
+            final byte btnVal = modeButtons[i];
+            modeGroup.addView(rb);
+            if (item.cameraHoldButton == btnVal) {
+                modeGroup.check(rb.getId());
+            }
+            rb.setOnClickListener(v -> {
+                item.cameraHoldButton = btnVal;
+                VirtualKeyLayoutStore.saveLayout(activity, items);
+                View padView = viewFor(item.id);
+                if (padView != null) padView.invalidate();
+            });
+        }
+        content.addView(modeGroup);
+
+        TextView sensLabel = new TextView(activity);
+        sensLabel.setText(String.format(java.util.Locale.US, "视角灵敏度：%.1fx", item.cameraSensitivity));
+        sensLabel.setTextSize(14f);
+        sensLabel.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        sensLabel.setTextColor(textColor);
+        LinearLayout.LayoutParams sensLabelLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sensLabelLp.topMargin = dp(12);
+        content.addView(sensLabel, sensLabelLp);
+
+        SeekBar sensBar = new SeekBar(activity);
+        sensBar.setMax(27); // 0.3x .. 3.0x in 0.1x steps
+        sensBar.setProgress(Math.max(0, Math.min(27, Math.round((item.cameraSensitivity - 0.3f) * 10f))));
+        sensBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                float val = 0.3f + (progress * 0.1f);
+                item.setCameraSensitivity(val);
+                sensLabel.setText(String.format(java.util.Locale.US, "视角灵敏度：%.1fx", item.cameraSensitivity));
+                View padView = viewFor(item.id);
+                if (padView != null) padView.invalidate();
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                VirtualKeyLayoutStore.saveLayout(activity, items);
+            }
+        });
+        content.addView(sensBar);
+
+        android.widget.Switch invertY = new android.widget.Switch(activity);
+        invertY.setText("反转 Y 轴（上下视角反转）");
+        invertY.setTextSize(14f);
+        invertY.setTextColor(textColor);
+        invertY.setChecked(item.cameraInvertY);
+        invertY.setPadding(0, dp(8), 0, dp(4));
+        invertY.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            item.cameraInvertY = isChecked;
+            VirtualKeyLayoutStore.saveLayout(activity, items);
+            View padView = viewFor(item.id);
+            if (padView != null) padView.invalidate();
+        });
+        content.addView(invertY);
+
+        android.widget.Switch invertX = new android.widget.Switch(activity);
+        invertX.setText("反转 X 轴（左右视角反转）");
+        invertX.setTextSize(14f);
+        invertX.setTextColor(textColor);
+        invertX.setChecked(item.cameraInvertX);
+        invertX.setPadding(0, dp(4), 0, dp(8));
+        invertX.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            item.cameraInvertX = isChecked;
+            VirtualKeyLayoutStore.saveLayout(activity, items);
+            View padView = viewFor(item.id);
+            if (padView != null) padView.invalidate();
+        });
+        content.addView(invertX);
+
+        TextView quickAreaLabel = new TextView(activity);
+        quickAreaLabel.setText("快捷区域覆盖");
+        quickAreaLabel.setTextSize(14f);
+        quickAreaLabel.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        quickAreaLabel.setTextColor(textColor);
+        content.addView(quickAreaLabel);
+
+        LinearLayout areaRow = new LinearLayout(activity);
+        areaRow.setOrientation(LinearLayout.HORIZONTAL);
+        areaRow.setPadding(0, dp(8), 0, dp(4));
+        areaRow.addView(toolbarBtn("右半屏", false, v -> {
+            item.setPositionPercent(0.75f, 0.50f);
+            item.setAreaPercent(0.50f, 0.86f);
+            updateItemLayout(item);
+            VirtualKeyLayoutStore.saveLayout(activity, items);
+        }));
+        areaRow.addView(toolbarBtn("右侧 2/3", false, v -> {
+            item.setPositionPercent(0.67f, 0.50f);
+            item.setAreaPercent(0.66f, 0.88f);
+            updateItemLayout(item);
+            VirtualKeyLayoutStore.saveLayout(activity, items);
+        }));
+        areaRow.addView(toolbarBtn("全屏背景", false, v -> {
+            item.setPositionPercent(0.50f, 0.50f);
+            item.setAreaPercent(1.00f, 1.00f);
+            updateItemLayout(item);
+            VirtualKeyLayoutStore.saveLayout(activity, items);
+        }));
+        content.addView(areaRow);
+
+        android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
+        scroll.addView(content);
+        new TouchDialog(activity)
+                .setTitle(R.string.vk_config_camera_title)
+                .setView(scroll)
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
     }
 
     private void configureWheelDialog(VirtualKeyItem item) {
@@ -956,21 +1153,24 @@ public final class VirtualKeyOverlayController {
 
     private void showAddCategoryDialog() {
         List<VirtualKeyLayoutStore.PresetCategory> categories = VirtualKeyLayoutStore.catalogCategories();
-        String[] names = new String[categories.size() + 2];
-        names[0] = "自定义组合键…";
-        names[1] = "自定义按键轮盘";
+        String[] names = new String[categories.size() + 3];
+        names[0] = "3D 视角滑动区（右半屏）";
+        names[1] = "自定义组合键…";
+        names[2] = "自定义按键轮盘";
         for (int i = 0; i < categories.size(); i++) {
-            names[i + 2] = categories.get(i).name;
+            names[i + 3] = categories.get(i).name;
         }
         new TouchDialog(activity)
                 .setTitle(R.string.vk_add_category_title)
                 .setItems(names, (d, idx) -> {
                     if (idx == 0) {
-                        showCustomComboModifiersDialog();
+                        addPresetEntry(VirtualKeyLayoutStore.cameraPadPresetEntry());
                     } else if (idx == 1) {
+                        showCustomComboModifiersDialog();
+                    } else if (idx == 2) {
                         addPresetEntry(VirtualKeyLayoutStore.customWheelPresetEntry());
                     } else {
-                        showAddPresetDialog(categories.get(idx - 2));
+                        showAddPresetDialog(categories.get(idx - 3));
                     }
                 })
                 .show();
@@ -1084,14 +1284,24 @@ public final class VirtualKeyOverlayController {
     }
 
     private void addPresetEntry(VirtualKeyLayoutStore.PresetEntry entry) {
-        float offset = (items.size() % 5 - 2) * 0.03f;
-        VirtualKeyItem created = entry.instantiate(0.50f + offset, 0.50f + offset);
+        VirtualKeyItem created;
+        if (VirtualKeyItem.TYPE_CAMERA_PAD.equals(entry.type)) {
+            created = entry.instantiate(0.75f, 0.50f);
+            created.setAreaPercent(
+                    VirtualKeyItem.DEFAULT_CAMERA_WIDTH_PERCENT,
+                    VirtualKeyItem.DEFAULT_CAMERA_HEIGHT_PERCENT);
+        } else {
+            float offset = (items.size() % 5 - 2) * 0.03f;
+            created = entry.instantiate(0.50f + offset, 0.50f + offset);
+        }
         items.add(created);
         selectedId = created.id;
         VirtualKeyLayoutStore.saveLayout(activity, items);
         rebuildViews();
         if (created.isCustomWheel()) {
             configureWheelDialog(created);
+        } else if (created.isCameraPad()) {
+            Toast.makeText(activity, "已添加右半屏 3D 视角区，点「配置视角」可调灵敏度与模式", Toast.LENGTH_SHORT).show();
         }
     }
 

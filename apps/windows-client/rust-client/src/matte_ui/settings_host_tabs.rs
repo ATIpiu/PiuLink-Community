@@ -318,7 +318,13 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                         div { class: "p-inline-actions", style: "margin-top: 0; flex-wrap: wrap;",
                             span {
                                 class: if host.mic_ready { "p-badge" } else { "p-badge p-badge-warn" },
-                                if host.mic_ready { "已就绪" } else { "未安装" }
+                                if host.mic_ready {
+                                    "已就绪"
+                                } else if host.mic_status.contains("已安装") {
+                                    "待确认"
+                                } else {
+                                    "未安装"
+                                }
                             }
                             if !host.mic_ready {
                                 button {
@@ -360,8 +366,9 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                                 "data-act": "host-refresh-mic",
                                 disabled: busy,
                                 onclick: move |_| {
-                                    spawn_refresh_host_all(state);
-                                    announce(state, "正在重新探测虚拟麦克风与 PiuLink 音频设备识别状态…");
+                                    if spawn_refresh_host_all(state) {
+                                        announce(state, "正在重新探测虚拟麦克风与 PiuLink 音频设备识别状态…");
+                                    }
                                 },
                                 "重新检测"
                             }
@@ -429,8 +436,9 @@ pub(super) fn render_host_display_runtime_tab(mut state: Signal<MatteUiState>) -
                                 "data-act": "host-refresh-speaker",
                                 disabled: busy,
                                 onclick: move |_| {
-                                    spawn_refresh_host_all(state);
-                                    announce(state, "正在重新探测虚拟扬声器与音频驱动状态…");
+                                    if spawn_refresh_host_all(state) {
+                                        announce(state, "正在重新探测虚拟扬声器与音频驱动状态…");
+                                    }
                                 },
                                 "重新检测"
                             }

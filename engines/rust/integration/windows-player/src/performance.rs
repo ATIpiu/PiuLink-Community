@@ -46,6 +46,17 @@ impl Performance {
         let host = number(sample.host_ms, " ms");
         let decode = number(sample.decode_ms, " ms");
         let render = number(sample.render_ms, " ms");
+        let decode_stall = sample.received_fps >= 25.0
+            && sample
+                .rendered_fps
+                .is_some_and(|rfps| rfps < sample.received_fps * 0.55);
+        let qos_alert =
+            sample.idr_storm_count >= 3 || sample.wan_relief_kbps > 0 || decode_stall;
+        let line4 = if qos_alert {
+            format!("主机 {host}  ·  解码 {decode}  ·  疑似 UDP QoS 丢包(建议切TCP)")
+        } else {
+            format!("主机 {host}  ·  解码 {decode}  ·  绘制 {render}  ·  日志记录中")
+        };
         [
             heading,
             format!("接收 {:.1} / 显示 {display} FPS", sample.received_fps),
@@ -53,7 +64,7 @@ impl Performance {
                 "{:.2} Mb/s  ·  帧丢失 {loss}  ·  RTT {rtt}",
                 f64::from(sample.received_kbps) / 1000.0
             ),
-            format!("主机 {host}  ·  解码 {decode}  ·  绘制 {render}  ·  日志记录中"),
+            line4,
         ]
     }
 
@@ -111,6 +122,9 @@ impl Performance {
             total_frames: 0,
             route: String::new(),
             extra: String::new(),
+            idr_storm_count: s.idr_storm_count,
+            wan_relief_kbps: s.wan_relief_kbps,
+            udp_qos_suspected: false,
         };
         snap.format_detailed_log_jsonl("windows")
     }

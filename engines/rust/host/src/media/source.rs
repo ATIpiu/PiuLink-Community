@@ -472,6 +472,15 @@ impl Drop for DesktopWorker {
 
 pub(super) const CAPTURE_START_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Hardware encoders (QuickSync `libvpl` on Iris Xe, NVENC/AMF on hybrid dual-GPU laptops)
+/// can take 2-5 s to initialize and emit the first frame; avoid killing them at 2.2 s.
+pub(super) fn capture_start_timeout(encoder: Backend) -> Duration {
+    match encoder {
+        Backend::QuickSync | Backend::Nvenc | Backend::AmdVce => Duration::from_secs(6),
+        _ => CAPTURE_START_TIMEOUT,
+    }
+}
+
 pub(super) struct NativeFeed {
     pub(super) registry: Arc<crate::shared_capture::CaptureFeeds>,
     pub(super) publisher: Arc<crate::shared_capture::Publisher>,

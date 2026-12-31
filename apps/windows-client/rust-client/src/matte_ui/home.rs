@@ -362,8 +362,12 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                             "aria-label": "连接历史",
                                                             disabled: busy,
                                                             onclick: move |_| {
-                                                                let next = !state.read().hero_history_open;
-                                                                state.write().hero_history_open = next;
+                                                                let mut st = state.write();
+                                                                let next = !st.hero_history_open;
+                                                                if next {
+                                                                    st.remote_code_history = load_remote_code_history();
+                                                                }
+                                                                st.hero_history_open = next;
                                                             },
                                                             Icon { kind: IconKind::History, size: 15 }
                                                             Icon { kind: IconKind::ChevronDown, size: 13 }

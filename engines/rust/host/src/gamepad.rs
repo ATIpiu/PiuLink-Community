@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -128,7 +128,7 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feedback {
     Rumble { index: u16, motors: [u8; 2] },
     // The shared protocol defines trigger feedback; Windows ViGEm has no producer.
@@ -299,9 +299,244 @@ impl InputQueue {
     }
 }
 
+const FEEDBACK_MIN_INTERVAL: Duration = Duration::from_millis(12);
+const MAX_IMMEDIATE_FEEDBACK: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AdaptiveTriggerState {
+    event_flags: u8,
+    type_left: u8,
+    type_right: u8,
+    left: [u8; 10],
+    right: [u8; 10],
+}
+
+#[derive(Clone, Copy)]
+struct ThrottledSlot<T> {
+    pending: Option<T>,
+    last_sent: Option<T>,
+    last_sent_at: Option<Instant>,
+}
+
+impl<T> Default for ThrottledSlot<T> {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            last_sent: None,
+            last_sent_at: None,
+        }
+    }
+}
+
+impl<T: Copy + PartialEq> ThrottledSlot<T> {
+    fn push(&mut self, value: T) {
+        self.pending = Some(value);
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn take_ready(
+        &mut self,
+        now: Instant,
+        min_interval: Duration,
+        bypass_throttle: impl FnOnce(T) -> bool,
+    ) -> Option<T> {
+        let value = self.pending?;
+        if bypass_throttle(value) {
+            self.pending = None;
+            self.last_sent = Some(value);
+            self.last_sent_at = Some(now);
+            return Some(value);
+        }
+        let ready = self
+            .last_sent_at
+            .is_none_or(|sent_at| now.saturating_duration_since(sent_at) >= min_interval);
+        if !ready {
+            return None;
+        }
+        self.pending = None;
+        if self.last_sent == Some(value) {
+            return None;
+        }
+        self.last_sent = Some(value);
+        self.last_sent_at = Some(now);
+        Some(value)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SlotFeedback {
+    adaptive_triggers: ThrottledSlot<AdaptiveTriggerState>,
+    rumble: ThrottledSlot<[u8; 2]>,
+    rumble_triggers: ThrottledSlot<(u16, u16)>,
+    light: ThrottledSlot<[u8; 3]>,
+}
+
+impl SlotFeedback {
+    fn clear(&mut self) {
+        self.adaptive_triggers.clear();
+        self.rumble.clear();
+        self.rumble_triggers.clear();
+        self.light.clear();
+    }
+
+    fn pop_ready(&mut self, index: u16, now: Instant, min_interval: Duration) -> Option<Feedback> {
+        if let Some(state) = self
+            .adaptive_triggers
+            .take_ready(now, min_interval, |s| s.type_left == 0 && s.type_right == 0)
+        {
+            return Some(Feedback::AdaptiveTriggers {
+                index,
+                event_flags: state.event_flags,
+                type_left: state.type_left,
+                type_right: state.type_right,
+                left: state.left,
+                right: state.right,
+            });
+        }
+        if let Some(motors) = self
+            .rumble
+            .take_ready(now, min_interval, |motors| motors == [0, 0])
+        {
+            return Some(Feedback::Rumble { index, motors });
+        }
+        if let Some((left, right)) = self
+            .rumble_triggers
+            .take_ready(now, min_interval, |(left, right)| left == 0 && right == 0)
+        {
+            return Some(Feedback::RumbleTriggers { index, left, right });
+        }
+        if let Some(color) = self.light.take_ready(now, min_interval, |_| false) {
+            return Some(Feedback::Light { index, color });
+        }
+        None
+    }
+}
+
+struct FeedbackQueueState {
+    immediate: VecDeque<Feedback>,
+    slots: [SlotFeedback; MAX_PADS],
+    cursor: usize,
+}
+
+impl Default for FeedbackQueueState {
+    fn default() -> Self {
+        Self {
+            immediate: VecDeque::new(),
+            slots: [SlotFeedback::default(); MAX_PADS],
+            cursor: 0,
+        }
+    }
+}
+
+struct FeedbackQueue {
+    min_interval: Duration,
+    state: Mutex<FeedbackQueueState>,
+}
+
+impl Default for FeedbackQueue {
+    fn default() -> Self {
+        Self::with_interval(FEEDBACK_MIN_INTERVAL)
+    }
+}
+
+impl FeedbackQueue {
+    fn with_interval(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            state: Mutex::new(FeedbackQueueState::default()),
+        }
+    }
+
+    fn push(&self, feedback: Feedback) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let push_immediate = |queue: &mut VecDeque<Feedback>, item: Feedback| {
+            if queue.len() >= MAX_IMMEDIATE_FEEDBACK {
+                queue.pop_front();
+            }
+            queue.push_back(item);
+        };
+        match feedback {
+            Feedback::Motion { .. } => push_immediate(&mut state.immediate, feedback),
+            Feedback::Rumble { index, motors } => {
+                if let Some(slot) = state.slots.get_mut(usize::from(index)) {
+                    slot.rumble.push(motors);
+                } else {
+                    push_immediate(&mut state.immediate, feedback);
+                }
+            }
+            Feedback::RumbleTriggers { index, left, right } => {
+                if let Some(slot) = state.slots.get_mut(usize::from(index)) {
+                    slot.rumble_triggers.push((left, right));
+                } else {
+                    push_immediate(&mut state.immediate, feedback);
+                }
+            }
+            Feedback::Light { index, color } => {
+                if let Some(slot) = state.slots.get_mut(usize::from(index)) {
+                    slot.light.push(color);
+                } else {
+                    push_immediate(&mut state.immediate, feedback);
+                }
+            }
+            Feedback::AdaptiveTriggers {
+                index,
+                event_flags,
+                type_left,
+                type_right,
+                left,
+                right,
+            } => {
+                if let Some(slot) = state.slots.get_mut(usize::from(index)) {
+                    slot.adaptive_triggers.push(AdaptiveTriggerState {
+                        event_flags,
+                        type_left,
+                        type_right,
+                        left,
+                        right,
+                    });
+                } else {
+                    push_immediate(&mut state.immediate, feedback);
+                }
+            }
+        }
+    }
+
+    fn reset_slot(&self, index: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = state.slots.get_mut(index) {
+            slot.clear();
+        }
+    }
+
+    fn pop(&self) -> Option<Feedback> {
+        self.pop_at(Instant::now())
+    }
+
+    fn pop_at(&self, now: Instant) -> Option<Feedback> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = state.immediate.pop_front() {
+            return Some(item);
+        }
+        let start = state.cursor;
+        for offset in 0..MAX_PADS {
+            let slot_index = (start + offset) % MAX_PADS;
+            if let Some(item) =
+                state.slots[slot_index].pop_ready(slot_index as u16, now, self.min_interval)
+            {
+                state.cursor = (slot_index + 1) % MAX_PADS;
+                return Some(item);
+            }
+        }
+        None
+    }
+}
+
 struct Worker {
     input: Arc<InputQueue>,
-    feedback: mpsc::Receiver<Feedback>,
+    feedback: Arc<FeedbackQueue>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -332,7 +567,8 @@ impl Gamepads {
             }
             let input = Arc::new(InputQueue::default());
             let pending = input.clone();
-            let (feedback, returned) = mpsc::channel();
+            let feedback = Arc::new(FeedbackQueue::default());
+            let returned = feedback.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = stop.clone();
             let settings = self.settings;
@@ -359,7 +595,7 @@ impl Gamepads {
         }
     }
     pub fn feedback(&self) -> Option<Feedback> {
-        self.worker.as_ref()?.feedback.try_recv().ok()
+        self.worker.as_ref()?.feedback.pop()
     }
 }
 
@@ -564,7 +800,7 @@ impl Pad {
             self.send(settings, now);
         }
     }
-    fn announce_motion(&self, index: u16, output: &mpsc::Sender<Feedback>) {
+    fn announce_motion(&self, index: u16, output: &FeedbackQueue) {
         for (kind, flag) in [(1, 0x10), (2, 0x20)] {
             let enabled = match &self.device {
                 Device::DualShock { .. } => true,
@@ -574,21 +810,21 @@ impl Pad {
                 Device::Xbox { .. } => false,
             };
             if enabled {
-                let _ = output.send(Feedback::Motion { index, kind });
+                output.push(Feedback::Motion { index, kind });
             }
         }
     }
 
-    fn feedback(&mut self, index: u16, output: &mpsc::Sender<Feedback>) {
+    fn feedback(&mut self, index: u16, output: &FeedbackQueue) {
         let native = matches!(self.device, Device::DualSense(_));
         if let Device::DualSense(target) = &self.device {
             if let Some(effects) = target.adaptive_triggers(index) {
                 if self.arrival.dualsense() {
-                    let _ = output.send(effects);
+                    output.push(effects);
                 }
             }
         }
-        for _ in 0..4 {
+        for _ in 0..64 {
             let message = match &self.device {
                 Device::DualSense(target) => target.feedback(),
                 Device::Xbox { notifications, .. } => notifications
@@ -611,14 +847,14 @@ impl Pad {
             if motors != self.motors
                 && (!native || !self.arrival.announced || self.arrival.capabilities & 2 != 0)
             {
-                let _ = output.send(Feedback::Rumble { index, motors });
+                output.push(Feedback::Rumble { index, motors });
                 self.motors = motors;
             }
             if let Some(color) = color.filter(|color| {
                 *color != self.color
                     && (!native || !self.arrival.announced || self.arrival.capabilities & 0x80 != 0)
             }) {
-                let _ = output.send(Feedback::Light { index, color });
+                output.push(Feedback::Light { index, color });
                 self.color = color;
             }
         }
@@ -803,10 +1039,13 @@ mod tests {
                         },
                         settings,
                     );
-                    let (send, recv) = mpsc::channel();
-                    pad.announce_motion(7, &send);
-                    pad.feedback(7, &send);
-                    let messages: Vec<_> = recv.try_iter().map(Feedback::payload).collect();
+                    let feedback = FeedbackQueue::default();
+                    pad.announce_motion(7, &feedback);
+                    pad.feedback(7, &feedback);
+                    let now = Instant::now();
+                    let messages: Vec<_> = std::iter::from_fn(|| feedback.pop_at(now))
+                        .map(Feedback::payload)
+                        .collect();
                     if !enabled {
                         assert!(messages.is_empty());
                         return;
@@ -821,12 +1060,265 @@ mod tests {
                     assert_eq!(&effect[..5], &[7, 0, 12, 0xa0, 0xab]);
                     assert_eq!(&effect[5..15], &(0xa1..=0xaa).collect::<Vec<_>>());
                     assert_eq!(&effect[15..25], &(0xac..=0xb5).collect::<Vec<_>>());
-                    pad.feedback(7, &send);
-                    assert!(recv.try_recv().is_err());
+                    pad.feedback(7, &feedback);
+                    assert!(feedback.pop_at(now + FEEDBACK_MIN_INTERVAL).is_none());
                 },
                 enabled,
             );
         }
+    }
+
+    #[test]
+    fn feedback_queue_coalesces_and_throttles_high_frequency_rumble() {
+        let queue = FeedbackQueue::with_interval(Duration::from_millis(12));
+        let t0 = Instant::now();
+
+        // First non-zero rumble flushes immediately.
+        queue.push(Feedback::Rumble {
+            index: 0,
+            motors: [100, 50],
+        });
+        assert_eq!(
+            queue.pop_at(t0),
+            Some(Feedback::Rumble {
+                index: 0,
+                motors: [100, 50],
+            })
+        );
+        assert_eq!(queue.pop_at(t0), None);
+
+        // 1000Hz flood inside the 12ms window coalesces to the latest sample only.
+        for ms in 1..12u64 {
+            queue.push(Feedback::Rumble {
+                index: 0,
+                motors: [100 + ms as u8, 50 + ms as u8],
+            });
+            assert_eq!(queue.pop_at(t0 + Duration::from_millis(ms)), None);
+        }
+        assert_eq!(
+            queue.pop_at(t0 + Duration::from_millis(12)),
+            Some(Feedback::Rumble {
+                index: 0,
+                motors: [111, 61],
+            })
+        );
+        assert_eq!(queue.pop_at(t0 + Duration::from_millis(12)), None);
+
+        // Oscillating back to the already-sent value within the window emits nothing redundant.
+        queue.push(Feedback::Rumble {
+            index: 0,
+            motors: [200, 120],
+        });
+        queue.push(Feedback::Rumble {
+            index: 0,
+            motors: [111, 61],
+        });
+        assert_eq!(queue.pop_at(t0 + Duration::from_millis(24)), None);
+
+        // Sustained 1000Hz flood over 100ms stays strictly rate-bounded.
+        let flood_start = t0 + Duration::from_millis(40);
+        let mut emitted = 0usize;
+        for ms in 0..100u64 {
+            let now = flood_start + Duration::from_millis(ms);
+            queue.push(Feedback::Rumble {
+                index: 0,
+                motors: [1 + (ms % 250) as u8, 1 + ((ms * 2) % 250) as u8],
+            });
+            while queue.pop_at(now).is_some() {
+                emitted += 1;
+            }
+        }
+        assert!(
+            (8..=10).contains(&emitted),
+            "expected ~8-9 packets in 100ms at 12ms interval, got {emitted}"
+        );
+    }
+
+    #[test]
+    fn feedback_queue_flushes_zero_rumble_and_trigger_stop_immediately() {
+        let queue = FeedbackQueue::with_interval(Duration::from_millis(12));
+        let t0 = Instant::now();
+
+        // Motor rumble stop bypasses throttling and supersedes any pending non-zero update.
+        queue.push(Feedback::Rumble {
+            index: 1,
+            motors: [200, 100],
+        });
+        assert_eq!(
+            queue.pop_at(t0),
+            Some(Feedback::Rumble {
+                index: 1,
+                motors: [200, 100],
+            })
+        );
+        queue.push(Feedback::Rumble {
+            index: 1,
+            motors: [220, 110],
+        });
+        assert_eq!(queue.pop_at(t0 + Duration::from_millis(1)), None);
+        queue.push(Feedback::Rumble {
+            index: 1,
+            motors: [0, 0],
+        });
+        assert_eq!(
+            queue.pop_at(t0 + Duration::from_millis(2)),
+            Some(Feedback::Rumble {
+                index: 1,
+                motors: [0, 0],
+            })
+        );
+        // Stale non-zero update must not leak after the stop packet.
+        assert_eq!(queue.pop_at(t0 + Duration::from_millis(20)), None);
+
+        // A new non-zero rumble immediately after stop is still throttled until min_interval.
+        queue.push(Feedback::Rumble {
+            index: 1,
+            motors: [180, 90],
+        });
+        assert_eq!(queue.pop_at(t0 + Duration::from_millis(3)), None);
+        assert_eq!(
+            queue.pop_at(t0 + Duration::from_millis(14)),
+            Some(Feedback::Rumble {
+                index: 1,
+                motors: [180, 90],
+            })
+        );
+
+        // Explicit zero/stop packet is never dropped even if sent back-to-back.
+        let t_zero = t0 + Duration::from_millis(30);
+        queue.push(Feedback::Rumble {
+            index: 2,
+            motors: [0, 0],
+        });
+        assert_eq!(
+            queue.pop_at(t_zero),
+            Some(Feedback::Rumble {
+                index: 2,
+                motors: [0, 0],
+            })
+        );
+        queue.push(Feedback::Rumble {
+            index: 2,
+            motors: [0, 0],
+        });
+        assert_eq!(
+            queue.pop_at(t_zero + Duration::from_millis(1)),
+            Some(Feedback::Rumble {
+                index: 2,
+                motors: [0, 0],
+            })
+        );
+
+        // Trigger rumble stop (left == 0 && right == 0) also bypasses throttling immediately.
+        let t_trig = t0 + Duration::from_millis(50);
+        queue.push(Feedback::RumbleTriggers {
+            index: 1,
+            left: 30000,
+            right: 15000,
+        });
+        assert_eq!(
+            queue.pop_at(t_trig),
+            Some(Feedback::RumbleTriggers {
+                index: 1,
+                left: 30000,
+                right: 15000,
+            })
+        );
+        queue.push(Feedback::RumbleTriggers {
+            index: 1,
+            left: 45000,
+            right: 25000,
+        });
+        assert_eq!(queue.pop_at(t_trig + Duration::from_millis(1)), None);
+        queue.push(Feedback::RumbleTriggers {
+            index: 1,
+            left: 0,
+            right: 0,
+        });
+        assert_eq!(
+            queue.pop_at(t_trig + Duration::from_millis(2)),
+            Some(Feedback::RumbleTriggers {
+                index: 1,
+                left: 0,
+                right: 0,
+            })
+        );
+        assert_eq!(queue.pop_at(t_trig + Duration::from_millis(20)), None);
+    }
+
+    #[test]
+    fn feedback_queue_isolates_slots_kinds_and_resets_cleanly() {
+        let queue = FeedbackQueue::with_interval(Duration::from_millis(12));
+        let t0 = Instant::now();
+
+        // Throttle slot 0 rumble, verify slot 1 rumble and slot 0 other kinds are unaffected.
+        queue.push(Feedback::Rumble {
+            index: 0,
+            motors: [100, 50],
+        });
+        assert_eq!(
+            queue.pop_at(t0),
+            Some(Feedback::Rumble {
+                index: 0,
+                motors: [100, 50],
+            })
+        );
+        queue.push(Feedback::Rumble {
+            index: 0,
+            motors: [120, 60],
+        });
+        queue.push(Feedback::Rumble {
+            index: 1,
+            motors: [80, 40],
+        });
+        queue.push(Feedback::RumbleTriggers {
+            index: 0,
+            left: 10000,
+            right: 5000,
+        });
+        queue.push(Feedback::Light {
+            index: 0,
+            color: [10, 20, 30],
+        });
+        queue.push(Feedback::Motion { index: 0, kind: 1 });
+        queue.push(Feedback::Motion { index: 0, kind: 2 });
+
+        let t1 = t0 + Duration::from_millis(1);
+        let ready: Vec<_> = std::iter::from_fn(|| queue.pop_at(t1)).collect();
+        assert!(ready.contains(&Feedback::Motion { index: 0, kind: 1 }));
+        assert!(ready.contains(&Feedback::Motion { index: 0, kind: 2 }));
+        assert!(ready.contains(&Feedback::Rumble {
+            index: 1,
+            motors: [80, 40],
+        }));
+        assert!(ready.contains(&Feedback::RumbleTriggers {
+            index: 0,
+            left: 10000,
+            right: 5000,
+        }));
+        assert!(ready.contains(&Feedback::Light {
+            index: 0,
+            color: [10, 20, 30],
+        }));
+        assert!(!ready.contains(&Feedback::Rumble {
+            index: 0,
+            motors: [120, 60],
+        }));
+
+        // Resetting slot 0 clears its pending and throttle state so a newly attached pad emits immediately.
+        queue.reset_slot(0);
+        assert_eq!(queue.pop_at(t0 + Duration::from_millis(12)), None);
+        queue.push(Feedback::Rumble {
+            index: 0,
+            motors: [100, 50],
+        });
+        assert_eq!(
+            queue.pop_at(t0 + Duration::from_millis(13)),
+            Some(Feedback::Rumble {
+                index: 0,
+                motors: [100, 50],
+            })
+        );
     }
 
     #[test]
@@ -1013,7 +1505,7 @@ fn release_vigem(pads: &mut [Option<Pad>]) {
 fn run(
     settings: Settings,
     queue: Arc<InputQueue>,
-    output: mpsc::Sender<Feedback>,
+    output: Arc<FeedbackQueue>,
     stop: Arc<AtomicBool>,
 ) {
     let mut pads: [Option<Pad>; MAX_PADS] = std::array::from_fn(|_| None);
@@ -1026,6 +1518,7 @@ fn run(
                 failed_until[index] = None;
                 pads[index].take();
                 arrivals[index].observe(Event::Remove);
+                output.reset_slot(index);
             }
             Some((index, event)) => {
                 let arrival = &mut arrivals[index];

@@ -664,7 +664,22 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                                     }
                                                     announce(state, "日志已清空");
                                                 }
-                                                Err(e) => announce(state, e),
+                                                Err(e) => {
+                                                    // Partial clear may have removed some files; invalidate stale reads
+                                                    // and refresh from disk so deleted entries are never displayed again (B470-02).
+                                                    let (tx, gen) = {
+                                                        let mut st = state.write();
+                                                        st.logs_generation = st.logs_generation.wrapping_add(1);
+                                                        st.logs_loading = true;
+                                                        (st.tx.clone(), st.logs_generation)
+                                                    };
+                                                    std::thread::spawn(move || {
+                                                        let res = std::panic::catch_unwind(settings::load_logs)
+                                                            .unwrap_or_else(|_| Err("读取日志时发生内部错误。".into()));
+                                                        let _ = tx.send(UiEvent::LogsLoaded(gen, res));
+                                                    });
+                                                    announce(state, format!("部分日志未能清空：{e}"));
+                                                }
                                             },
                                             "清空"
                                         }

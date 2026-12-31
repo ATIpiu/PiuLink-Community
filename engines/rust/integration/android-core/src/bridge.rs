@@ -435,6 +435,7 @@ pub fn build_hud_snapshot(
         total_frames: st.total_frames,
         route,
         extra,
+        ..Default::default()
     }
 }
 

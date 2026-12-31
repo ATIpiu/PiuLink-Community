@@ -485,6 +485,12 @@ def main():
     _customButtonsView.onChordTap = ^(short vk, char mods) {
         [weakDockSelf sendRightDockChordWithKeyCode:vk modifiers:mods];
     };
+    _customButtonsView.onMouseMove = ^(short dx, short dy) {
+        PLSendMouseMoveEvent(dx, dy);
+    };
+    _customButtonsView.onMouseButton = ^(int button, BOOL pressed) {
+        PLSendMouseButtonEvent(pressed ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, button);
+    };
     [self.view insertSubview:_customButtonsView belowSubview:_streamMenuHandle];
 
     _gameLookPanDelegate = [PLGameLookGestureDelegate new];
@@ -1163,10 +1169,19 @@ def main():
         sv_cursor_new = (
             '- (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)interaction styleForRegion:(UIPointerRegion *)region  API_AVAILABLE(ios(13.4)) {\n'
             '    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;\n'
-            '    if ([defaults boolForKey:@"PiuLink.MatteLocalCursor"]) {\n'
-            '        NSInteger rawScale = [defaults objectForKey:@"PiuLink.MatteCursorScale"] != nil\n'
-            '            ? [defaults integerForKey:@"PiuLink.MatteCursorScale"]\n'
-            '            : 100;\n'
+            '    NSString *activeUuid = [defaults stringForKey:@"PiuLink.ActiveStreamHostUUID"];\n'
+            '    NSDictionary *hp = activeUuid.length\n'
+            '        ? [defaults dictionaryForKey:[@"PiuLink.HostStreamPrefs." stringByAppendingString:activeUuid.lowercaseString]]\n'
+            '        : nil;\n'
+            '    BOOL localCursor = [hp[@"localCursor"] isKindOfClass:NSNumber.class]\n'
+            '        ? [hp[@"localCursor"] boolValue]\n'
+            '        : [defaults boolForKey:@"PiuLink.MatteLocalCursor"];\n'
+            '    if (localCursor) {\n'
+            '        NSInteger rawScale = [hp[@"cursorScale"] isKindOfClass:NSNumber.class]\n'
+            '            ? [hp[@"cursorScale"] integerValue]\n'
+            '            : ([defaults objectForKey:@"PiuLink.MatteCursorScale"] != nil\n'
+            '                ? [defaults integerForKey:@"PiuLink.MatteCursorScale"]\n'
+            '                : 100);\n'
             '        NSInteger scalePct = MAX(1, MIN(200, rawScale));\n'
             '        if (scalePct == 100) return nil;\n'
             '        CGFloat diameter = MAX(1.0, 19.0 * ((CGFloat)scalePct / 100.0));\n'
@@ -1273,6 +1288,8 @@ def main():
             kb_vc_text = kb_vc_text.replace(
                 kb_obs_anchor,
                 kb_obs_anchor + """
+    [NSUserDefaults.standardUserDefaults setObject:(self.streamConfig.hostUUID.lowercaseString ?: @"")
+                                            forKey:@"PiuLink.ActiveStreamHostUUID"];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(plHandleKeyboardFrameChange:)
                                                  name:UIKeyboardWillChangeFrameNotification

@@ -447,7 +447,7 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
         self.dragGripView.hidden = collapsed;
         self.scrollView.hidden = collapsed;
         self.moreButton.hidden = collapsed;
-        self.addButton.hidden = collapsed || !self.expandedExtras;
+        self.addButton.hidden = collapsed;
         [self layoutIfNeeded];
     };
     if (animated && !PLMatteReducedMotion()) {
@@ -490,7 +490,9 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
     [sheet addAction:[UIAlertAction actionWithTitle:PLClientText(@"Custom Key Chord…", @"自定义组合键…")
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *a) {
-        [self presentCustomChordPrompt];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self presentCustomChordPromptWithInitialChord:nil initialLabel:nil];
+        });
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:PLClientText(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
     sheet.popoverPresentationController.sourceView = self.addButton;
@@ -499,51 +501,111 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
 }
 
 - (void)presentCustomChordPrompt {
+    [self presentCustomChordPromptWithInitialChord:nil initialLabel:nil];
+}
+
+- (void)presentCustomChordPromptWithInitialChord:(nullable NSString *)initialChord
+                                    initialLabel:(nullable NSString *)initialLabel {
     UIViewController *presenter = self.presenter;
     if (!presenter || presenter.presentedViewController) return;
+    if (self.customShortcuts.count >= kPLBottomMaxCustomShortcuts) {
+        UIAlertController *limitAlert = [UIAlertController
+            alertControllerWithTitle:PLClientText(@"Shortcut limit reached", @"自定义快捷键已达上限")
+            message:[NSString stringWithFormat:PLClientText(@"Up to %ld custom shortcuts can be saved. Remove an existing shortcut first.",
+                                                            @"最多可保存 %ld 个自定义快捷键，请先长按删除现有按键后再添加。"),
+                     (long)kPLBottomMaxCustomShortcuts]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [limitAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"确定") style:UIAlertActionStyleDefault handler:nil]];
+        [presenter presentViewController:limitAlert animated:YES completion:nil];
+        return;
+    }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:PLClientText(@"Custom Chord", @"自定义组合键")
-        message:PLClientText(@"Enter chord like Ctrl+Shift+T or Alt+F4, and optional label.",
-                             @"输入组合键（如 Ctrl+Shift+T、Alt+F4）及可选名称。")
+        message:PLClientText(@"Enter one primary key with optional modifiers (e.g. Ctrl+Shift+T, Alt+F4), and optional label.",
+                             @"输入单个主键及可选修饰键（如 Ctrl+Shift+T、Alt+F4）及可选名称。")
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"Ctrl+Shift+T";
+        tf.text = initialChord ?: @"";
         tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
     }];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = PLClientText(@"Label (optional)", @"显示名称（可选）");
+        tf.text = initialLabel ?: @"";
     }];
     [alert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Add", @"添加") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSString *rawChord = alert.textFields.firstObject.text ?: @"";
+        [alert.view endEditing:YES];
+        NSString *rawChord = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
         NSString *label = [alert.textFields.lastObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
         NSInteger mods = 0;
         NSInteger vk = 0;
-        for (NSString *part in [rawChord componentsSeparatedByString:@"+"]) {
-            NSString *tok = [[part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
-            if (!tok.length) continue;
-            if ([tok isEqualToString:@"ctrl"] || [tok isEqualToString:@"control"]) { mods |= 2; continue; }
-            if ([tok isEqualToString:@"alt"] || [tok isEqualToString:@"opt"]) { mods |= 4; continue; }
-            if ([tok isEqualToString:@"shift"]) { mods |= 1; continue; }
-            if ([tok isEqualToString:@"win"] || [tok isEqualToString:@"cmd"] || [tok isEqualToString:@"meta"]) { mods |= 8; continue; }
-            for (NSDictionary *entry in [PLRightDockConfig availableKeys]) {
-                if ([[entry[@"label"] lowercaseString] isEqualToString:tok]) {
-                    vk = [entry[@"vk"] integerValue];
-                    break;
+        NSInteger primaryKeyCount = 0;
+        BOOL hasEmptyToken = NO;
+        NSMutableArray<NSString *> *unknownTokens = [NSMutableArray array];
+        if (rawChord.length > 0) {
+            for (NSString *part in [rawChord componentsSeparatedByString:@"+"]) {
+                NSString *trimmed = [part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (!trimmed.length) {
+                    hasEmptyToken = YES;
+                    continue;
+                }
+                NSString *tok = [trimmed lowercaseString];
+                if ([tok isEqualToString:@"ctrl"] || [tok isEqualToString:@"control"]) { mods |= 2; continue; }
+                if ([tok isEqualToString:@"alt"] || [tok isEqualToString:@"opt"] || [tok isEqualToString:@"option"]) { mods |= 4; continue; }
+                if ([tok isEqualToString:@"shift"]) { mods |= 1; continue; }
+                if ([tok isEqualToString:@"win"] || [tok isEqualToString:@"cmd"] || [tok isEqualToString:@"meta"]) { mods |= 8; continue; }
+                NSInteger matchedVk = 0;
+                for (NSDictionary *entry in [PLRightDockConfig availableKeys]) {
+                    if ([[entry[@"label"] lowercaseString] isEqualToString:tok]) {
+                        matchedVk = [entry[@"vk"] integerValue];
+                        break;
+                    }
+                }
+                if (matchedVk > 0) {
+                    vk = matchedVk;
+                    primaryKeyCount += 1;
+                } else {
+                    [unknownTokens addObject:trimmed];
                 }
             }
         }
-        if (vk > 0) {
-            NSString *finalLabel = label.length > 0 ? label : [PLRightDockConfig formatChordWithKeyCode:vk modifiers:mods];
-            [self addShortcutWithLabel:finalLabel vk:vk mods:mods];
-        } else {
-            UIAlertController *errAlert = [UIAlertController
-                alertControllerWithTitle:PLClientText(@"Unrecognized key", @"无法识别的按键")
-                message:PLClientText(@"Please enter a valid key name such as Ctrl+Shift+T or F5.", @"请输入有效的按键名称，例如 Ctrl+Shift+T 或 F5。")
-                preferredStyle:UIAlertControllerStyleAlert];
-            [errAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"确定") style:UIAlertActionStyleDefault handler:nil]];
-            [presenter presentViewController:errAlert animated:YES completion:nil];
+        NSString *errorMsg = nil;
+        if (!rawChord.length || hasEmptyToken) {
+            errorMsg = PLClientText(@"Please enter a valid key chord without empty '+' parts (e.g. Ctrl+Shift+T).",
+                                    @"请输入格式正确的组合键，不要包含多余的「+」（例如 Ctrl+Shift+T）。");
+        } else if (unknownTokens.count > 0) {
+            NSString *joined = [unknownTokens componentsJoinedByString:@", "];
+            errorMsg = [NSString stringWithFormat:PLClientText(@"Unrecognized key token: %@. Use modifiers (Ctrl/Alt/Shift/Win) plus one valid key.",
+                                                               @"无法识别按键：%@。请使用修饰键（Ctrl/Alt/Shift/Win）搭配单个有效按键。"),
+                        joined];
+        } else if (primaryKeyCount == 0 || vk <= 0) {
+            errorMsg = PLClientText(@"Please include one primary key such as T, F5, or 1 (modifiers alone are not supported).",
+                                    @"请包含一个普通主键（如 T、F5、1），不支持仅输入修饰键。");
+        } else if (primaryKeyCount > 1) {
+            errorMsg = PLClientText(@"Only one primary key is supported per shortcut chord (combine with Ctrl/Alt/Shift/Win).",
+                                    @"每个自定义组合键仅支持 1 个普通主键（可搭配 Ctrl/Alt/Shift/Win 修饰键）。");
         }
+        if (errorMsg) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UIViewController *errPresenter = self.presenter;
+                if (!errPresenter) return;
+                UIAlertController *errAlert = [UIAlertController
+                    alertControllerWithTitle:PLClientText(@"Invalid key chord", @"组合键格式无效")
+                    message:errorMsg
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [errAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Edit", @"修改") style:UIAlertActionStyleDefault handler:^(UIAlertAction *retry) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [self presentCustomChordPromptWithInitialChord:rawChord initialLabel:label];
+                    });
+                }]];
+                [errAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Cancel", @"取消") style:UIAlertActionStyleCancel handler:nil]];
+                [errPresenter presentViewController:errAlert animated:YES completion:nil];
+            });
+            return;
+        }
+        NSString *finalLabel = label.length > 0 ? label : [PLRightDockConfig formatChordWithKeyCode:vk modifiers:mods];
+        [self addShortcutWithLabel:finalLabel vk:vk mods:mods];
     }]];
     [presenter presentViewController:alert animated:YES completion:nil];
 }

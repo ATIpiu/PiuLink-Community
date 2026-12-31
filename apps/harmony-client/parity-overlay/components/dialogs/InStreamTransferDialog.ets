@@ -74,6 +74,7 @@ export struct InStreamTransferDialog {
   private uploadCancelled: boolean = false;
   private isAlive: boolean = true;
   private browseGeneration: number = 0;
+  private textDraftRevision: number = 0;
 
   aboutToAppear(): void {
     this.isAlive = true;
@@ -105,10 +106,14 @@ export struct InStreamTransferDialog {
       this.statusMessage = '当前会话缺少有效主机地址';
       return;
     }
+    const gen = ++this.browseGeneration;
     this.isLoading = true;
     this.statusMessage = '正在获取电脑目录...';
     try {
       const list = await HostCompanionService.listTransferRoots(this.host, this.companionPort, this.serverCert);
+      if (!this.isAlive || gen !== this.browseGeneration) {
+        return;
+      }
       this.roots = list;
       if (list.length > 0) {
         await this.openDirectory(list[0].path);
@@ -116,9 +121,14 @@ export struct InStreamTransferDialog {
         this.statusMessage = '未获取到电脑共享目录，请确认主机已配对并在线';
       }
     } catch (err) {
+      if (!this.isAlive || gen !== this.browseGeneration) {
+        return;
+      }
       this.statusMessage = `获取目录失败: ${(err as Error).message}`;
     } finally {
-      this.isLoading = false;
+      if (gen === this.browseGeneration) {
+        this.isLoading = false;
+      }
     }
   }
 
@@ -218,13 +228,17 @@ export struct InStreamTransferDialog {
   private async sendText(): Promise<void> {
     const content = this.textToSend.trim();
     if (!content || this.isSendingText || !this.host) return;
-    const privacyFilter = await PreferencesUtil.get<boolean>(SettingsKeys.CLIPBOARD_PRIVACY_FILTER, true);
-    if (privacyFilter && isSensitiveClipboardText(content)) {
-      ToastQueue.show({ message: '已拦截疑似敏感密钥/令牌内容（可在设置中关闭剪贴板隐私过滤）', duration: 2400 });
-      return;
-    }
+    const sendRev = this.textDraftRevision;
     this.isSendingText = true;
     try {
+      const privacyFilter = await PreferencesUtil.get<boolean>(SettingsKeys.CLIPBOARD_PRIVACY_FILTER, true);
+      if (!this.isAlive) {
+        return;
+      }
+      if (privacyFilter && isSensitiveClipboardText(content)) {
+        ToastQueue.show({ message: '已拦截疑似敏感密钥/令牌内容（可在设置中关闭剪贴板隐私过滤）', duration: 2400 });
+        return;
+      }
       const res = await HostCompanionService.syncClipboard(
         this.host,
         this.companionPort,
@@ -233,15 +247,22 @@ export struct InStreamTransferDialog {
         content,
         this.serverCert
       );
-      if (res && res.applied !== false) {
+      if (!this.isAlive) {
+        return;
+      }
+      if (res && res.applied === true) {
         ToastQueue.show({ message: '文本已发送到主机剪贴板', duration: 1800 });
         this.pushResult(`已发送文本: ${content.substring(0, 24)}`);
-        this.textToSend = '';
+        if (this.textDraftRevision === sendRev) {
+          this.textToSend = '';
+        }
       } else {
         ToastQueue.show({ message: '主机未接受剪贴板同步', duration: 2000 });
       }
     } catch (err) {
-      ToastQueue.show({ message: `发送失败: ${(err as Error).message}`, duration: 2200 });
+      if (this.isAlive) {
+        ToastQueue.show({ message: `发送失败: ${(err as Error).message}`, duration: 2200 });
+      }
     } finally {
       this.isSendingText = false;
     }
@@ -522,6 +543,7 @@ export struct InStreamTransferDialog {
             .padding(10)
             .onChange((val: string) => {
               this.textToSend = val;
+              this.textDraftRevision++;
             })
 
           if (this.uploadProgressText) {

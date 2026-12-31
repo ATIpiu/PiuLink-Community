@@ -2,11 +2,12 @@ use super::{
     capture::{Capture, Refresh},
     cursor, rate_control,
     sender::{Sender, VideoTx},
-    source::{secure_desktop_active, DesktopSource},
+    source::{capture_start_timeout, secure_desktop_active, DesktopSource},
     Change, LiveCapture, Mode,
 };
 use crate::{
     control_transport::{Endpoint, Incoming},
+    encoder_policy::Backend,
     video_cipher::VideoCipher,
 };
 use anyhow::{ensure, Context, Result};
@@ -331,7 +332,12 @@ pub fn stream(
         video_socket.try_clone().context("cloning video socket")?,
     )?;
     let feeds = desktop.map(crate::session::DesktopLease::feeds);
-    let mut prewarm_deadline = Instant::now() + Duration::from_secs(9);
+    let prewarm_budget = if matches!(mode.encoder, Backend::QuickSync | Backend::Nvenc | Backend::AmdVce) {
+        Duration::from_secs(12)
+    } else {
+        Duration::from_secs(9)
+    };
+    let mut prewarm_deadline = Instant::now() + prewarm_budget;
     let spawn_prewarm = |gen: u64, prewarm_mode: Mode, deadline: Instant| {
         let prewarm_output = output.map(str::to_owned);
         let prewarm_method = capture_method.map(str::to_owned);
@@ -434,7 +440,11 @@ pub fn stream(
         input.poll_mouse()?;
         input.poll_pointers();
         if connected && first_sent {
-            while let Some(feedback) = input.gamepads.feedback() {
+            const MAX_GAMEPAD_FEEDBACK_PER_TICK: usize = 32;
+            for _ in 0..MAX_GAMEPAD_FEEDBACK_PER_TICK {
+                let Some(feedback) = input.gamepads.feedback() else {
+                    break;
+                };
                 let (kind, bytes, size) = feedback.payload();
                 rates.send(kind, &bytes[..size], &control, key)?;
             }
@@ -509,7 +519,7 @@ pub fn stream(
                                 drop(active_prewarm);
                             }
                         }
-                        prewarm_deadline = Instant::now() + Duration::from_secs(9);
+                        prewarm_deadline = Instant::now() + prewarm_budget;
                         if let Some(respawned) = spawn_prewarm(display_generation, mode, prewarm_deadline) {
                             prewarm = Some(respawned);
                             drop(generation_guard);
@@ -518,7 +528,7 @@ pub fn stream(
                         }
                     }
                 } else {
-                    prewarm_deadline = Instant::now() + Duration::from_secs(9);
+                    prewarm_deadline = Instant::now() + prewarm_budget;
                     if let Some(respawned) = spawn_prewarm(display_generation, mode, prewarm_deadline) {
                         prewarm = Some(respawned);
                         drop(generation_guard);
@@ -526,7 +536,8 @@ pub fn stream(
                         continue;
                     }
                 }
-                let live_deadline = prewarm_deadline.max(Instant::now() + Duration::from_secs(2));
+                let live_deadline =
+                    prewarm_deadline.max(Instant::now() + capture_start_timeout(mode.encoder));
                 let (started, target) = match ready_capture {
                     Some(pair) => pair,
                     None => Capture::start_with_notice(
@@ -780,6 +791,11 @@ pub fn stream(
                             relief_kbps,
                             refresh.idr_storm_count
                         );
+                        let packed_storm = ((refresh.idr_storm_count.min(4095)) << 20)
+                            | (relief_kbps & 0xF_FFFF);
+                        if rates.reply(6, packed_storm, &control, key).is_ok() {
+                            control.flush();
+                        }
                         let (noop_tx, _noop_rx) = mpsc::channel();
                         capture.request_rate(
                             crate::video_control::RateRequest::Manual(relief_kbps),

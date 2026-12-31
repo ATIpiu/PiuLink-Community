@@ -68,6 +68,7 @@
     <string name="stream_takeover_title">Computer is already streaming</string>
     <string name="stream_takeover_message">End the current session and connect here? Other controllers will disconnect and the current streamed app may close.</string>
     <string name="stream_takeover_end">End session and connect</string>
+    <string name="stream_takeover_join_shared">Join shared desktop</string>
     <string name="stream_takeover_wait">Keep waiting</string>
     <string name="stream_takeover_stopping">Ending the previous stream…</string>
     <string name="stream_takeover_failed">The computer could not end the previous stream.</string>

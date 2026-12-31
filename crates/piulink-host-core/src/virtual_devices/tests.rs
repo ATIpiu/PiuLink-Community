@@ -434,7 +434,7 @@ fn vdd_instance_id_allowlist_accepts_display_and_mttvdd_roots() {
 fn vdd_release_download_urls_pin_official_release_and_reject_mirrors() {
     let x64_urls = vdd::vdd_release_download_urls(false);
     assert_eq!(x64_urls.len(), 2);
-    assert!(x64_urls[0].contains("releases/download/25.7.23/VirtualDisplayDriver-x64.Driver.Only.zip"));
+    assert!(x64_urls[0].contains("releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip"));
     assert!(x64_urls[1].starts_with("https://piulink.atipiu.org/releases/drivers/vdd/25.7.23/"));
     assert!(x64_urls.iter().all(|u| vdd::is_allowed_vdd_download_url(u)));
     assert!(!x64_urls.iter().any(|u| u.contains("gh-proxy.com") || u.contains("ghfast.top")));

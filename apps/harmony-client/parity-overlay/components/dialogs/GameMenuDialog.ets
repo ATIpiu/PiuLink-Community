@@ -20,8 +20,13 @@ import { CustomKeyStore } from '../../service/customkey/CustomKeyStore';
 import {
   VirtualControlPresetStore,
   VirtualControlPresetRecord,
-  parseGamepadPresetData
+  parseGamepadPresetData,
+  parseKeysPresetData
 } from '../../service/VirtualControlPresetStore';
+import {
+  CameraLookMode,
+  cameraLookModeLabel
+} from '../RightCameraLookZone';
 import { ShortcutManager, Shortcut } from '../ShortcutManager';
 import { ActionDialog, ActionDialogConfig, ConfirmDialog, ConfirmDialogConfig } from './ConfirmDialog';
 import { DisplayScaleOptions, DisplayScaleResult, SuperCmd } from '../../service/streaming/NvHttp';
@@ -295,6 +300,9 @@ export interface GameMenuCallbacks {
   onToggleGameLook?: (enabled: boolean) => void;
   onToggleVirtualWasd?: (enabled: boolean) => void;
   onEditWasdLayout?: () => void;
+  onToggleCameraLookZone?: (enabled: boolean) => void;
+  onEditCameraLookZone?: () => void;
+  onApplyKeysPreset?: (presetId: string) => void;
   onOpenRightDockEditor?: () => void;
   onToggleBottomShortcutBar?: (visible: boolean) => void;
   // ── 悬浮按钮 / 方向 / 手柄布局 / 串流内文件传输 ──
@@ -379,6 +387,8 @@ export struct GameMenuDialog {
   hostDisplayTitle: string = '';
   gameLookMode: boolean = false;
   showVirtualWasd: boolean = false;
+  showCameraLookZone: boolean = false;
+  cameraLookZoneMode: CameraLookMode = 'free';
   showBottomShortcutBar: boolean = false;
   floatingHandleAutoDim: boolean = true;
   hideLeftFloatingBall: boolean = false;
@@ -430,6 +440,8 @@ export struct GameMenuDialog {
   @State private cursorScaleLocal: number = 100;
   @State private gameLookModeLocal: boolean = false;
   @State private showVirtualWasdLocal: boolean = false;
+  @State private showCameraLookZoneLocal: boolean = false;
+  @State private cameraLookZoneModeLocal: CameraLookMode = 'free';
   @State private showBottomShortcutBarLocal: boolean = false;
   @State private showCustomKeysLocal: boolean = false;
   @State private isSyncingClipboard: boolean = false;
@@ -447,6 +459,8 @@ export struct GameMenuDialog {
   @State private virtualControlMode: 'gamepad' | 'keys' = 'gamepad';
   @State private gamepadPresets: VirtualControlPresetRecord[] = [];
   @State private activeGamepadPresetId: string = 'builtin_gamepad_0';
+  @State private keysPresets: VirtualControlPresetRecord[] = [];
+  @State private activeKeysPresetId: string = 'builtin_keys_3d_general';
   @State private showControllerLocal: boolean = false;
   @State private controllerOpacityLocal: number = 0.75;
   @State private controllerScaleLocal: number = 1.0;
@@ -516,6 +530,8 @@ export struct GameMenuDialog {
     this.cursorScaleLocal = Math.max(1, Math.min(200, Math.round(this.cursorScale || 100)));
     this.gameLookModeLocal = this.gameLookMode;
     this.showVirtualWasdLocal = this.showVirtualWasd;
+    this.showCameraLookZoneLocal = this.showCameraLookZone;
+    this.cameraLookZoneModeLocal = this.cameraLookZoneMode;
     this.showBottomShortcutBarLocal = this.showBottomShortcutBar;
     this.showCustomKeysLocal = this.showCustomKeys;
     this.showControllerLocal = this.viewModel.showController;
@@ -551,6 +567,7 @@ export struct GameMenuDialog {
     this.loadGyroSettings();
     this.loadCustomKeyProfiles();
     this.loadGamepadPresets();
+    this.loadKeysPresets();
     if (this.showCustomKeysLocal && !this.showControllerLocal) {
       this.virtualControlMode = 'keys';
     }
@@ -1350,6 +1367,15 @@ export struct GameMenuDialog {
     try {
       this.gamepadPresets = await VirtualControlPresetStore.list('gamepad');
       this.activeGamepadPresetId = await VirtualControlPresetStore.getActiveId('gamepad');
+    } catch {
+      // ignore
+    }
+  }
+
+  private async loadKeysPresets(): Promise<void> {
+    try {
+      this.keysPresets = await VirtualControlPresetStore.list('keys');
+      this.activeKeysPresetId = await VirtualControlPresetStore.getActiveId('keys');
     } catch {
       // ignore
     }
@@ -2639,6 +2665,42 @@ export struct GameMenuDialog {
         })
       }
       .width('100%')
+
+      // 右半屏 3D 视角滑动区开关 + 编辑
+      Row({ space: 6 }) {
+        this.PositiveChip(
+          this.showCameraLookZoneLocal
+            ? `🎯 视角区·${cameraLookModeLabel(this.cameraLookZoneModeLocal)}`
+            : '🎯 3D 视角区',
+          this.showCameraLookZoneLocal,
+          () => {
+            const next = !this.showCameraLookZoneLocal;
+            this.showCameraLookZoneLocal = next;
+            this.callbacks.onToggleCameraLookZone?.(next);
+          }
+        )
+        Row({ space: 6 }) {
+          Text('✎')
+            .fontSize(13)
+            .fontColor(PG.Glacier)
+          Text('视角区设置')
+            .fontSize(OV_FONT_SM)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.GlacierText)
+        }
+        .layoutWeight(1)
+        .height(34)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(10)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+        .onClick(() => {
+          this.showCameraLookZoneLocal = true;
+          this.callbacks.onEditCameraLookZone?.();
+          this.animateOut();
+        })
+      }
+      .width('100%')
     }
     .width('100%')
     .padding(11)
@@ -3473,6 +3535,40 @@ export struct GameMenuDialog {
 
   @Builder
   CustomKeyControls() {
+    if (this.keysPresets.length > 0) {
+      Column({ space: 4 }) {
+        Text('热门 3D 游戏预设').fontSize(OV_FONT_XS).fontColor(PG.TextMuted)
+        Scroll() {
+          Row({ space: 6 }) {
+            ForEach(this.keysPresets, (preset: VirtualControlPresetRecord) => {
+              Text(preset.name)
+                .fontSize(OV_FONT_XS)
+                .fontWeight(preset.id === this.activeKeysPresetId ? FontWeight.Bold : FontWeight.Medium)
+                .fontColor(preset.id === this.activeKeysPresetId ? PG.GlacierDark : PG.TextMedium)
+                .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                .borderRadius(9)
+                .backgroundColor(preset.id === this.activeKeysPresetId ? PG.Glacier : PG.InsetBg)
+                .onClick(async () => {
+                  const parsed = parseKeysPresetData(preset.data);
+                  if (!parsed) return;
+                  this.activeKeysPresetId = preset.id;
+                  this.showVirtualWasdLocal = parsed.wasdEnabled;
+                  this.showCameraLookZoneLocal = true;
+                  this.cameraLookZoneModeLocal = parsed.cameraLookZone.mode;
+                  await VirtualControlPresetStore.setActiveId('keys', preset.id);
+                  this.callbacks.onApplyKeysPreset?.(preset.id);
+                })
+            }, (preset: VirtualControlPresetRecord) => preset.id)
+          }
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+    }
+
     if (this.customKeyProfileNames.length > 0) {
       Column({ space: 4 }) {
         Text('预设方案').fontSize(OV_FONT_XS).fontColor(PG.TextMuted)

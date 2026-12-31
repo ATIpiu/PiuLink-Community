@@ -19,6 +19,7 @@ public final class VirtualKeyItem {
     public static final String TYPE_MOUSE_SCROLL = "mouse_scroll";
     public static final String TYPE_MOUSE_DRAG = "mouse_drag";
     public static final String TYPE_SCROLL_PAD = "scroll_pad";
+    public static final String TYPE_CAMERA_PAD = "camera_pad";
 
     public static final int WHEEL_SLOT_COUNT = 8;
 
@@ -26,6 +27,13 @@ public final class VirtualKeyItem {
     public static final float MAX_PERCENT = 0.96f;
     public static final float MIN_SIZE_DP = 36f;
     public static final float MAX_SIZE_DP = 220f;
+    public static final float MIN_AREA_PERCENT = 0.16f;
+    public static final float MAX_AREA_PERCENT = 1.00f;
+    public static final float DEFAULT_CAMERA_WIDTH_PERCENT = 0.50f;
+    public static final float DEFAULT_CAMERA_HEIGHT_PERCENT = 0.86f;
+    public static final float MIN_CAMERA_SENSITIVITY = 0.30f;
+    public static final float MAX_CAMERA_SENSITIVITY = 3.00f;
+    public static final float DEFAULT_CAMERA_SENSITIVITY = 1.00f;
 
     public final String id;
     public final String type;
@@ -40,6 +48,13 @@ public final class VirtualKeyItem {
     public float sizeDp;
     public boolean toggle;
     public boolean holdUntilRelease = true;
+    public float widthPercent = DEFAULT_CAMERA_WIDTH_PERCENT;
+    public float heightPercent = DEFAULT_CAMERA_HEIGHT_PERCENT;
+    public float cameraSensitivity = DEFAULT_CAMERA_SENSITIVITY;
+    /** Mouse button auto-held while swiping a camera pad (0 = FPS free look, 1 = LMB drag, 3 = RMB drag). */
+    public byte cameraHoldButton = 0;
+    public boolean cameraInvertX = false;
+    public boolean cameraInvertY = false;
     public final VirtualKeySlot[] wheelSlots;
 
     public VirtualKeyItem(
@@ -119,6 +134,19 @@ public final class VirtualKeyItem {
         return TYPE_CUSTOM_WHEEL.equals(type);
     }
 
+    public boolean isCameraPad() {
+        return TYPE_CAMERA_PAD.equals(type);
+    }
+
+    public void setAreaPercent(float width, float height) {
+        this.widthPercent = clamp(width, MIN_AREA_PERCENT, MAX_AREA_PERCENT);
+        this.heightPercent = clamp(height, MIN_AREA_PERCENT, MAX_AREA_PERCENT);
+    }
+
+    public void setCameraSensitivity(float sensitivity) {
+        this.cameraSensitivity = clamp(sensitivity, MIN_CAMERA_SENSITIVITY, MAX_CAMERA_SENSITIVITY);
+    }
+
     public VirtualKeySlot getWheelSlot(int direction) {
         if (direction < 0 || direction >= wheelSlots.length) {
             return null;
@@ -131,6 +159,12 @@ public final class VirtualKeyItem {
                 xPercent, yPercent, sizeDp, toggle, wheelSlots);
         copy.holdUntilRelease = holdUntilRelease;
         copy.customLabel = customLabel;
+        copy.widthPercent = widthPercent;
+        copy.heightPercent = heightPercent;
+        copy.cameraSensitivity = cameraSensitivity;
+        copy.cameraHoldButton = cameraHoldButton;
+        copy.cameraInvertX = cameraInvertX;
+        copy.cameraInvertY = cameraInvertY;
         return copy;
     }
 
@@ -168,6 +202,14 @@ public final class VirtualKeyItem {
             }
             obj.put("wheelSlots", slotsArray);
             obj.put("holdUntilRelease", holdUntilRelease);
+        }
+        if (isCameraPad()) {
+            obj.put("widthPercent", (double) widthPercent);
+            obj.put("heightPercent", (double) heightPercent);
+            obj.put("cameraSensitivity", (double) cameraSensitivity);
+            if (cameraHoldButton != 0) obj.put("cameraHoldButton", (int) cameraHoldButton);
+            if (cameraInvertX) obj.put("cameraInvertX", true);
+            if (cameraInvertY) obj.put("cameraInvertY", true);
         }
         return obj;
     }
@@ -216,6 +258,17 @@ public final class VirtualKeyItem {
         if (TYPE_CUSTOM_WHEEL.equals(type)) {
             item.holdUntilRelease = obj.optBoolean("holdUntilRelease", true);
         }
+        if (TYPE_CAMERA_PAD.equals(type)) {
+            item.setAreaPercent(
+                    (float) obj.optDouble("widthPercent", DEFAULT_CAMERA_WIDTH_PERCENT),
+                    (float) obj.optDouble("heightPercent", DEFAULT_CAMERA_HEIGHT_PERCENT));
+            item.setCameraSensitivity(
+                    (float) obj.optDouble("cameraSensitivity", DEFAULT_CAMERA_SENSITIVITY));
+            int holdBtn = obj.optInt("cameraHoldButton", 0);
+            item.cameraHoldButton = (holdBtn == 1 || holdBtn == 3) ? (byte) holdBtn : (byte) 0;
+            item.cameraInvertX = obj.optBoolean("cameraInvertX", false);
+            item.cameraInvertY = obj.optBoolean("cameraInvertY", false);
+        }
         return item;
     }
 
@@ -257,6 +310,9 @@ public final class VirtualKeyItem {
         if (TYPE_MOUSE_DRAG.equals(type)) {
             return 84.0f;
         }
+        if (TYPE_CAMERA_PAD.equals(type)) {
+            return 160.0f;
+        }
         return 54.0f;
     }
 
@@ -268,7 +324,8 @@ public final class VirtualKeyItem {
                 || TYPE_MOUSE_BUTTON.equals(type)
                 || TYPE_MOUSE_SCROLL.equals(type)
                 || TYPE_MOUSE_DRAG.equals(type)
-                || TYPE_SCROLL_PAD.equals(type);
+                || TYPE_SCROLL_PAD.equals(type)
+                || TYPE_CAMERA_PAD.equals(type);
     }
 
     public static float clamp(float value, float min, float max) {

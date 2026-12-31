@@ -242,11 +242,15 @@ pub(super) fn render_script_wiring() -> String {
       if (document.getElementById('sc-mod-shift').checked) {{ modifiers |= 1; parts.push('Shift'); }}
       if (document.getElementById('sc-mod-win').checked) {{ modifiers |= 8; parts.push('Win'); }}
       parts.push(keyName);
-      const customLabel = document.getElementById('sc-label').value.trim();
+      const labelInput = document.getElementById('sc-label');
+      const submittedRawLabel = labelInput ? labelInput.value : '';
+      const customLabel = submittedRawLabel.trim();
       const label = customLabel || parts.join('+');
       try {{
         await api('shortcuts', {{ action: 'add', label, vk, modifiers, keyName }});
-        document.getElementById('sc-label').value = '';
+        if (labelInput && labelInput.value === submittedRawLabel) {{
+          labelInput.value = '';
+        }}
         toast((CURRENT_LANG.startsWith('zh') ? '已保存自定义快捷键: ' : 'Saved custom shortcut: ') + label);
         await refreshCustomShortcuts();
       }} catch (e) {{ toast(e.message, true); }}

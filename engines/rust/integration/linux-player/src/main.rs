@@ -452,7 +452,7 @@ impl LocalPointerBarState {
                 });
             }
             let in_visible_overlay = !ctx.pointer_grabbed
-                && is_in_visible_floating_bar_overlay(
+                && yuv::is_in_visible_multi_display_bar_overlay(
                     ctx.win_w,
                     ctx.win_h,
                     x,
@@ -460,6 +460,8 @@ impl LocalPointerBarState {
                     ctx.is_fullscreen,
                     show_bar,
                     ctx.show_guide,
+                    ctx.remote_displays,
+                    ctx.pending_display,
                 );
             if in_docked_strip || in_visible_overlay {
                 self.locally_consumed_buttons.insert(button);
@@ -1548,15 +1550,18 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     }
 
     key_mapping.clear_held();
-    let snap = bridge.snapshot(current_rtt_ms());
+    let final_rtt_ms = current_rtt_ms();
     session::stop_connection();
+    // Capture a single final snapshot after stop_connection() so exit-code evaluation
+    // and JSON stats always observe the exact same frame count (B465-02).
+    let snap = bridge.snapshot(final_rtt_ms);
 
     if exit_code == ExitCode::SUCCESS {
         if let Some(target) = cfg.headless_frames {
-            let decoded = bridge.frames_decoded();
-            if decoded < target {
+            if snap.frames_decoded < target {
                 eprintln!(
-                    "piulink-linux-player: exited early before reaching headless frame target {target} (got {decoded})"
+                    "piulink-linux-player: exited early before reaching headless frame target {target} (got {})",
+                    snap.frames_decoded
                 );
                 exit_code = ExitCode::FAILURE;
             }

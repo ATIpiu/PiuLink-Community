@@ -12,6 +12,50 @@ use super::types::*;
 
 const AUTO_SELECT_SENTINEL: &str = "__auto__";
 const CUSTOM_RES_SENTINEL: &str = "__custom_res__";
+const MIN_BITRATE_KBPS: u32 = 500;
+const MAX_BITRATE_KBPS: u32 = 500_000;
+const DEFAULT_SLIDER_MIN_BITRATE_KBPS: u32 = 5_000;
+const DEFAULT_SLIDER_MAX_BITRATE_KBPS: u32 = 120_000;
+
+fn bitrate_slider_bounds(current_kbps: u32) -> (u32, u32, u32) {
+    let clamped = current_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+    let min = if clamped < DEFAULT_SLIDER_MIN_BITRATE_KBPS {
+        MIN_BITRATE_KBPS
+    } else {
+        DEFAULT_SLIDER_MIN_BITRATE_KBPS
+    };
+    let max = clamped.max(DEFAULT_SLIDER_MAX_BITRATE_KBPS);
+    let step = if clamped % 1000 == 0 && min % 1000 == 0 {
+        1000
+    } else if clamped % 500 == 0 {
+        500
+    } else {
+        1
+    };
+    (min, max, step)
+}
+
+fn format_bitrate_label(bitrate_kbps: u32) -> String {
+    if bitrate_kbps % 1000 == 0 {
+        format!("{} Mbps ({bitrate_kbps} Kbps)", bitrate_kbps / 1000)
+    } else {
+        format!(
+            "{:.1} Mbps ({bitrate_kbps} Kbps)",
+            bitrate_kbps as f64 / 1000.0
+        )
+    }
+}
+
+fn normalize_resolution_select_value(resolution: &str) -> String {
+    let trimmed = resolution.trim();
+    if trimmed.eq_ignore_ascii_case("match_client") {
+        "match_client".to_string()
+    } else if trimmed.eq_ignore_ascii_case("match_host") {
+        "match_host".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -158,6 +202,7 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
     let mut custom_res_w = use_signal(|| String::new());
     let mut custom_res_h = use_signal(|| String::new());
     let mut custom_res_err = use_signal(|| None::<String>);
+    let mut bitrate_err = use_signal(|| None::<String>);
     let auto_decode_hint = use_memo(|| {
         crate::settings::format_auto_decode_hint(
             crate::settings::load_decode_probe_cache().as_ref(),
@@ -185,6 +230,10 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
         stgs.extras.display_scale_percent,
     );
     let loaded_displays_count = target_displays.len();
+    let normalized_resolution = normalize_resolution_select_value(&stgs.resolution);
+    let (bitrate_slider_min, bitrate_slider_max, bitrate_slider_step) =
+        bitrate_slider_bounds(stgs.bitrate_kbps);
+    let bitrate_label = format_bitrate_label(stgs.bitrate_kbps);
     let streaming_selected = !use_global && dev.is_some() && s.is_streaming_selected_device();
     let can_reconfigure = !use_global && dev.is_some() && s.can_reconfigure_active_stream();
     let reconfiguring = s.pending_reconfigure.is_some();
@@ -256,7 +305,7 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
                             span { "分辨率" }
                             select {
                                 class: "p-field",
-                                value: if *custom_res_open.read() { CUSTOM_RES_SENTINEL.to_string() } else { stgs.resolution.clone() },
+                                value: if *custom_res_open.read() { CUSTOM_RES_SENTINEL.to_string() } else { normalized_resolution.clone() },
                                 onchange: move |e| {
                                     let val = e.value();
                                     if val == CUSTOM_RES_SENTINEL {
@@ -274,9 +323,10 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
                                         persist_draft_settings(state);
                                     }
                                 },
-                                option { value: "match_client", selected: !*custom_res_open.read() && stgs.resolution == "match_client", "跟随主控端（填满屏幕）" }
+                                option { value: "match_client", selected: !*custom_res_open.read() && normalized_resolution == "match_client", "跟随主控端（填满屏幕）" }
+                                option { value: "match_host", selected: !*custom_res_open.read() && normalized_resolution == "match_host", "跟随被控端（保持主机分辨率）" }
                                 for res_opt in display_caps.resolutions.iter() {
-                                    option { value: "{res_opt}", selected: !*custom_res_open.read() && stgs.resolution == *res_opt, "{res_opt}" }
+                                    option { value: "{res_opt}", selected: !*custom_res_open.read() && normalized_resolution == *res_opt, "{res_opt}" }
                                 }
                                 option { value: CUSTOM_RES_SENTINEL, selected: *custom_res_open.read(), "自定义…" }
                             }
@@ -330,9 +380,12 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
                                                 {
                                                     let formatted = format!("{w}x{h}");
                                                     state.write().draft_settings.resolution = formatted;
-                                                    persist_draft_settings(state);
-                                                    custom_res_err.set(None);
-                                                    custom_res_open.set(false);
+                                                    if persist_draft_settings(state) {
+                                                        custom_res_err.set(None);
+                                                        custom_res_open.set(false);
+                                                    } else {
+                                                        custom_res_err.set(Some("保存自定义分辨率失败，请重试。".to_string()));
+                                                    }
                                                 }
                                                 _ => {
                                                     custom_res_err.set(Some("请输入偶数宽高（宽 320–8192，高 240–8192），例如 2880 × 1800。".to_string()));
@@ -407,28 +460,66 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                         div { class: "v6-field-block",
-                            label { class: "p-form-field",
-                                "目标码率 "
-                                strong { "{stgs.bitrate_kbps / 1000} Mbps ({stgs.bitrate_kbps} Kbps)" }
+                            div { style: "display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;",
+                                label { class: "p-form-field", style: "margin: 0;",
+                                    "目标码率 "
+                                    strong { "{bitrate_label}" }
+                                }
+                                div { style: "display: flex; align-items: center; gap: 6px;",
+                                    input {
+                                        class: "p-field",
+                                        r#type: "number",
+                                        style: "width: 112px;",
+                                        min: "{MIN_BITRATE_KBPS}",
+                                        max: "{MAX_BITRATE_KBPS}",
+                                        step: "500",
+                                        value: "{stgs.bitrate_kbps}",
+                                        onchange: move |e| {
+                                            let raw = e.value();
+                                            match raw.trim().parse::<u32>() {
+                                                Ok(v) if (MIN_BITRATE_KBPS..=MAX_BITRATE_KBPS).contains(&v) => {
+                                                    state.write().draft_settings.bitrate_kbps = v;
+                                                    if persist_draft_settings(state) {
+                                                        bitrate_err.set(None);
+                                                    } else {
+                                                        bitrate_err.set(Some("保存码率失败，请重试。".to_string()));
+                                                    }
+                                                }
+                                                _ => {
+                                                    bitrate_err.set(Some("码率须为 500–500000 Kbps。".to_string()));
+                                                }
+                                            }
+                                        },
+                                    }
+                                    span { class: "p-note", "Kbps" }
+                                }
                             }
                             input {
                                 class: "p-range",
                                 r#type: "range",
-                                min: "5000",
-                                max: "120000",
-                                step: "1000",
-                                value: "{stgs.bitrate_kbps}",
+                                min: "{bitrate_slider_min}",
+                                max: "{bitrate_slider_max}",
+                                step: "{bitrate_slider_step}",
+                                value: "{stgs.bitrate_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)}",
                                 oninput: move |e| {
                                     if let Ok(v) = e.value().parse::<u32>() {
+                                        bitrate_err.set(None);
                                         state.write().draft_settings.bitrate_kbps = v;
                                     }
                                 },
                                 onchange: move |e| {
                                     if let Ok(v) = e.value().parse::<u32>() {
                                         state.write().draft_settings.bitrate_kbps = v;
-                                        persist_draft_settings(state);
+                                        if persist_draft_settings(state) {
+                                            bitrate_err.set(None);
+                                        } else {
+                                            bitrate_err.set(Some("保存码率失败，请重试。".to_string()));
+                                        }
                                     }
                                 },
+                            }
+                            if let Some(err) = bitrate_err.read().as_ref() {
+                                p { class: "p-note", style: "margin: 0; color: #ef4444; text-align: right;", "{err}" }
                             }
                         }
                     }
@@ -784,8 +875,13 @@ pub(super) fn ClientInputTab(mut state: Signal<MatteUiState>) -> Element {
                                     oninput: move |e| {
                                         if let Ok(v) = e.value().parse::<u16>() {
                                             let clamped = v.clamp(1, 200);
-                                            cursor_scale.set(clamped);
-                                            let _ = crate::settings::save_cursor_scale_percent(clamped);
+                                            let prev = cursor_scale();
+                                            if let Err(err) = crate::settings::save_cursor_scale_percent(clamped) {
+                                                cursor_scale.set(prev);
+                                                announce(state, format!("保存鼠标指针大小失败：{err}"));
+                                            } else {
+                                                cursor_scale.set(clamped);
+                                            }
                                         }
                                     },
                                 }
@@ -1580,5 +1676,34 @@ pub(super) fn render_client_ports_and_rendezvous(mut state: Signal<MatteUiState>
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitrate_slider_bounds_covers_full_valid_range() {
+        assert_eq!(bitrate_slider_bounds(35_000), (5_000, 120_000, 1000));
+        assert_eq!(bitrate_slider_bounds(4_000), (500, 120_000, 500));
+        assert_eq!(bitrate_slider_bounds(500), (500, 120_000, 500));
+        assert_eq!(bitrate_slider_bounds(150_000), (5_000, 150_000, 1000));
+        assert_eq!(bitrate_slider_bounds(500_000), (5_000, 500_000, 1000));
+        assert_eq!(bitrate_slider_bounds(750), (500, 120_000, 1));
+    }
+
+    #[test]
+    fn format_bitrate_label_handles_sub_megabit_and_whole_values() {
+        assert_eq!(format_bitrate_label(500), "0.5 Mbps (500 Kbps)");
+        assert_eq!(format_bitrate_label(35_000), "35 Mbps (35000 Kbps)");
+        assert_eq!(format_bitrate_label(150_000), "150 Mbps (150000 Kbps)");
+    }
+
+    #[test]
+    fn normalize_resolution_select_value_canonicalizes_sentinels() {
+        assert_eq!(normalize_resolution_select_value("MATCH_CLIENT"), "match_client");
+        assert_eq!(normalize_resolution_select_value(" match_host "), "match_host");
+        assert_eq!(normalize_resolution_select_value("1920x1080"), "1920x1080");
     }
 }

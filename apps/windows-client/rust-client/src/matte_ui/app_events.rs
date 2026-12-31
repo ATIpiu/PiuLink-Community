@@ -1198,7 +1198,11 @@ pub(super) fn handle_ui_event(
                             host_name,
                         } => {
                             let mut should_persist = false;
-                            let mut init_configure_job: Option<(String, crate::commands::StreamSettings, Option<String>)> = None;
+                            let mut init_configure_job: Option<(
+                                String,
+                                u64,
+                                crate::devices::AutoConfigureUpdate,
+                            )> = None;
                             let mut rename_job: Option<(String, String, String)> = None;
                             {
                                 let mut s = state.write();
@@ -1275,7 +1279,15 @@ pub(super) fn handle_ui_event(
                                                 entry.stream_settings = Some(stgs.clone());
                                                 entry.display_id = disp.clone();
                                                 if let Some(id) = entry.id.clone() {
-                                                    init_configure_job = Some((id, stgs, disp));
+                                                    let rev = crate::devices::device_settings_revision(&id);
+                                                    init_configure_job = Some((
+                                                        id,
+                                                        rev,
+                                                        crate::devices::AutoConfigureUpdate::Initialize {
+                                                            settings: stgs,
+                                                            display: disp,
+                                                        },
+                                                    ));
                                                 }
                                             }
                                         }
@@ -1296,13 +1308,30 @@ pub(super) fn handle_ui_event(
                                     {
                                         if let Some(ref mut stgs) = entry.stream_settings {
                                             if !allowed.contains(&stgs.video_codec.as_str()) {
+                                                let prev_codec = stgs.video_codec.clone();
                                                 stgs.video_codec = "auto".to_string();
                                                 if let Some(id) = entry.id.clone() {
-                                                    init_configure_job = Some((
-                                                        id,
-                                                        stgs.clone(),
-                                                        entry.display_id.clone(),
-                                                    ));
+                                                    if let Some((
+                                                        _,
+                                                        _,
+                                                        crate::devices::AutoConfigureUpdate::Initialize {
+                                                            settings,
+                                                            ..
+                                                        },
+                                                    )) = init_configure_job.as_mut()
+                                                    {
+                                                        settings.video_codec = "auto".to_string();
+                                                    } else {
+                                                        let rev = crate::devices::device_settings_revision(&id);
+                                                        init_configure_job = Some((
+                                                            id,
+                                                            rev,
+                                                            crate::devices::AutoConfigureUpdate::FallbackVideoCodec {
+                                                                expected_codec: prev_codec,
+                                                                fallback_codec: "auto".to_string(),
+                                                            },
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         }
@@ -1312,13 +1341,19 @@ pub(super) fn handle_ui_event(
                             if should_persist {
                                 persist_draft_settings(state);
                             }
-                            if let Some((id, stgs, disp)) = init_configure_job {
+                            if let Some((id, expected_rev, update)) = init_configure_job {
                                 std::thread::spawn(move || {
                                     let c = std::sync::atomic::AtomicBool::new(false);
-                                    let _ = crate::devices::handle(
-                                        crate::commands::Action::Configure(id, stgs, disp),
+                                    if let Err(err) = crate::devices::auto_configure_device_if_unchanged(
+                                        &id,
+                                        expected_rev,
+                                        update,
                                         &c,
-                                    );
+                                    ) {
+                                        eprintln!(
+                                            "[piulink-client] WARN: background auto-configure failed for {id}: {err}"
+                                        );
+                                    }
                                 });
                             }
                             if let Some((id, expected_old_name, new_name)) = rename_job {

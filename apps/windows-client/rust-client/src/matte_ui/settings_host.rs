@@ -641,11 +641,11 @@ pub(super) fn spawn_set_local_file_inbox(
     });
 }
 
-pub(super) fn spawn_refresh_host_all(mut state: Signal<MatteUiState>) {
+pub(super) fn spawn_refresh_host_all(mut state: Signal<MatteUiState>) -> bool {
     let (exe, tx) = {
         let mut s = state.write();
         if !s.local_host.installed || s.local_host_busy {
-            return;
+            return false;
         }
         s.local_host_busy = true;
         s.auth_devices_loading = true;
@@ -671,6 +671,7 @@ pub(super) fn spawn_refresh_host_all(mut state: Signal<MatteUiState>) {
             notice: None,
         });
     });
+    true
 }
 
 pub(super) fn spawn_load_host_languages(state: Signal<MatteUiState>) {

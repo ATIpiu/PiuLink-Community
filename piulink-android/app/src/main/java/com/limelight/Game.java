@@ -466,6 +466,9 @@ PerformanceOverlayView performanceOverlayView;
                 public void onInputDeviceRemoved(int deviceId) {
                     activeGamepadDeviceIds.remove(deviceId);
                     neutralizedGamepadDeviceIds.remove(deviceId);
+                    if (shortcutRailController != null) {
+                        shortcutRailController.removeOverlayHatStateForDevice(deviceId);
+                    }
                 }
 
                 @Override
@@ -8556,44 +8559,7 @@ private String hudModeKey(int mode) {
         if (controllerHandler == null || !grabbedInput) return;
         if (!neutralizedGamepadDeviceIds.add(deviceId)) return;
         activeGamepadDeviceIds.add(deviceId);
-        long now = SystemClock.uptimeMillis();
-        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[] {
-                new MotionEvent.PointerProperties()
-        };
-        props[0].id = 0;
-        props[0].toolType = MotionEvent.TOOL_TYPE_UNKNOWN;
-        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[] {
-                new MotionEvent.PointerCoords()
-        };
-        InputDevice device = InputDevice.getDevice(deviceId);
-        if (device != null) {
-            int[] triggerAxes = new int[] {
-                    MotionEvent.AXIS_LTRIGGER,
-                    MotionEvent.AXIS_RTRIGGER,
-                    MotionEvent.AXIS_BRAKE,
-                    MotionEvent.AXIS_GAS,
-                    MotionEvent.AXIS_RX,
-                    MotionEvent.AXIS_RY
-            };
-            for (int axis : triggerAxes) {
-                InputDevice.MotionRange range = device.getMotionRange(axis, source);
-                if (range != null && range.getMin() < -0.5f) {
-                    coords[0].setAxisValue(axis, range.getMin());
-                }
-            }
-        }
-        int effectiveSource = (source & InputDevice.SOURCE_CLASS_JOYSTICK) != 0
-                ? source : InputDevice.SOURCE_JOYSTICK;
-        MotionEvent neutral = MotionEvent.obtain(
-                now, now, MotionEvent.ACTION_MOVE,
-                1, props, coords,
-                0, 0, 1f, 1f,
-                deviceId, 0, effectiveSource, 0);
-        try {
-            controllerHandler.handleMotionEvent(neutral);
-        } finally {
-            neutral.recycle();
-        }
+        controllerHandler.neutralizeDevice(deviceId);
     }
 
     void onOverlayFocusChanged() {

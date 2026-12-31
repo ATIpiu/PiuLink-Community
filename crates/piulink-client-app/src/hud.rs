@@ -128,6 +128,15 @@ pub struct HudSnapshot {
     pub total_frames: u64,
     pub route: String,
     pub extra: String,
+    /// Host-side WAN IDR recovery storm count (0 when healthy).
+    #[serde(default)]
+    pub idr_storm_count: u32,
+    /// Host-side WAN IDR relief stepped-down bitrate in kbps (0 when inactive).
+    #[serde(default)]
+    pub wan_relief_kbps: u32,
+    /// Explicit or heuristically detected cross-ISP UDP QoS throttling / packet loss.
+    #[serde(default)]
+    pub udp_qos_suspected: bool,
 }
 
 impl HudSnapshot {
@@ -137,6 +146,18 @@ impl HudSnapshot {
         } else {
             (self.dropped_frames as f32 * 100.0) / (self.total_frames as f32)
         }
+    }
+
+    /// Detects likely cross-ISP UDP QoS throttling from either Host IDR storm telemetry
+    /// or severe client-side receive-vs-decode FPS divergence (receiving packets but
+    /// unable to decode complete GOPs due to lost keyframe shards).
+    pub fn is_udp_qos_suspected(&self) -> bool {
+        let decode_stall = self.received_fps >= 25.0
+            && self.decoded_fps < (self.received_fps * 0.55);
+        self.udp_qos_suspected
+            || self.idr_storm_count >= 3
+            || self.wan_relief_kbps > 0
+            || decode_stall
     }
 
     /// Estimated one-way end-to-end latency (RTT/2 + host encode + client decode + queue/render).
@@ -163,6 +184,9 @@ impl HudSnapshot {
         let drop = self.drop_pct();
         if drop > 0.05 {
             line.push_str(&format!(" · 丢帧 {:.1}%", drop));
+        }
+        if self.is_udp_qos_suspected() {
+            line.push_str(" · 疑似 UDP QoS");
         }
         line
     }
@@ -230,6 +254,20 @@ impl HudSnapshot {
         }
         tail.push("日志: 自动记录中".to_string());
         lines.push(tail.join(" · "));
+        if self.is_udp_qos_suspected() {
+            let mut qos = String::from("告警: 疑似 UDP QoS 丢包/限速");
+            if self.idr_storm_count > 0 {
+                qos.push_str(&format!(" (IDR风暴×{})", self.idr_storm_count));
+            }
+            if self.wan_relief_kbps > 0 {
+                qos.push_str(&format!(
+                    " · 主机降速至 {:.1} Mbps",
+                    self.wan_relief_kbps as f32 / 1000.0
+                ));
+            }
+            qos.push_str(" · 建议切外层 TCP 模式");
+            lines.push(qos);
+        }
         if !self.extra.trim().is_empty() {
             lines.push(self.extra.trim().to_string());
         }
@@ -268,6 +306,9 @@ impl HudSnapshot {
             "total_frames": self.total_frames,
             "drop_pct": (self.drop_pct() * 100.0).round() / 100.0,
             "route": self.route,
+            "idr_storm_count": self.idr_storm_count,
+            "wan_relief_kbps": self.wan_relief_kbps,
+            "udp_qos_suspected": self.is_udp_qos_suspected(),
         })
         .to_string()
     }

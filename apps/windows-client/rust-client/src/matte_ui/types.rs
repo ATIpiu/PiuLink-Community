@@ -475,6 +475,11 @@ pub(super) fn parse_resolution_dims(value: &str) -> Option<(u32, u32)> {
     Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
 }
 
+pub(super) fn is_sentinel_resolution(resolution: &str) -> bool {
+    let trimmed = resolution.trim();
+    trimmed.eq_ignore_ascii_case("match_client") || trimmed.eq_ignore_ascii_case("match_host")
+}
+
 pub(super) fn resolve_display_capabilities(
     displays: &[Display],
     selected_display_id: Option<&str>,
@@ -523,8 +528,12 @@ pub(super) fn resolve_display_capabilities(
         }
         list
     };
-    if !current_resolution.trim().is_empty() && !resolutions.iter().any(|r| r == current_resolution) {
-        resolutions.push(current_resolution.to_string());
+    let current_res = current_resolution.trim();
+    if !current_res.is_empty()
+        && !is_sentinel_resolution(current_res)
+        && !resolutions.iter().any(|r| r == current_res)
+    {
+        resolutions.push(current_res.to_string());
     }
 
     let mut fps_options: Vec<u16> = if let Some(modes) = active_display
@@ -626,4 +635,37 @@ pub(super) fn resolve_display_capabilities(
 
 #[derive(Clone)]
 pub(super) struct SshInputChannel(pub(super) tokio_mpsc::UnboundedSender<Vec<u8>>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_display_capabilities_excludes_sentinel_resolutions() {
+        for sentinel in ["match_client", "match_host", "MATCH_CLIENT", "MATCH_HOST"] {
+            let caps = resolve_display_capabilities(&[], None, false, sentinel, 60, 0);
+            assert!(
+                !caps
+                    .resolutions
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case("match_client")
+                        || r.eq_ignore_ascii_case("match_host")),
+                "sentinel {sentinel} should not appear in display_caps.resolutions: {:?}",
+                caps.resolutions
+            );
+        }
+
+        let custom = resolve_display_capabilities(&[], None, false, "2880x1800", 60, 0);
+        assert_eq!(
+            custom.resolutions.iter().filter(|r| r.as_str() == "2880x1800").count(),
+            1
+        );
+
+        let existing = resolve_display_capabilities(&[], None, false, "1920x1080", 60, 0);
+        assert_eq!(
+            existing.resolutions.iter().filter(|r| r.as_str() == "1920x1080").count(),
+            1
+        );
+    }
+}
 

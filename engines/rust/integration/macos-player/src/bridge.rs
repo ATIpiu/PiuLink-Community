@@ -330,7 +330,9 @@ impl VideoSink for MacVideoSink {
     }
 
     fn decoded_frame_count(&self) -> Option<u64> {
-        Some(self.frames_decoded.load(Ordering::Acquire))
+        let live = self.decoder.decoded_frames();
+        let prev = self.frames_decoded.fetch_max(live, Ordering::AcqRel);
+        Some(prev.max(live))
     }
 }
 

@@ -7,6 +7,9 @@
     <string name="vk_toolbar_smaller">縮小</string>
     <string name="vk_toolbar_rename">改名</string>
     <string name="vk_toolbar_config">設定輪盤</string>
+    <string name="vk_toolbar_config_camera">設定視角</string>
+    <string name="vk_config_camera_title">設定 3D 視角區域</string>
+    <string name="vk_camera_default_label">視角區</string>
     <string name="vk_toolbar_opacity">透明 %d%%</string>
     <string name="vk_toolbar_delete">刪除</string>
     <string name="vk_toolbar_reset">重設</string>

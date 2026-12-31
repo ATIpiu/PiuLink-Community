@@ -91,6 +91,7 @@ pub(crate) fn physical(name: &str) -> bool {
             "wintun",
             "wireguard",
             "zerotier",
+            "sstap",
             "vethernet",
             "vmenet",
             "feth",
@@ -213,6 +214,7 @@ fn windows_description_is_vpn_or_local_virtual(desc: &str) -> bool {
         "anyconnect",
         "fortinet",
         "tunnel",
+        "sstap",
     ]
     .iter()
     .any(|kw| desc.contains(kw))
@@ -1725,6 +1727,7 @@ enp4s0\t0002A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             "Mullvad",
             "Tailscale",
             "ZeroTier One",
+            "SSTAP 1",
             "蓝牙网络连接",
             "Bluetooth Network Connection",
             "EasyTier",
@@ -1739,6 +1742,7 @@ enp4s0\t0002A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         for virtual_desc in [
             "Wintun Userspace Tunnel",
             "TAP-Windows Adapter V9",
+            "SSTap Tunnel Adapter",
             "Microsoft Wi-Fi Direct Virtual Adapter",
             "Hyper-V Virtual Ethernet Adapter",
             "Radmin VPN",

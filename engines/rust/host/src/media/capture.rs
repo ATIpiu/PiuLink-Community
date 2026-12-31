@@ -1,8 +1,9 @@
 use super::{
     cursor, encoder_path, hdr,
     source::{
-        order_capture_sources, secure_desktop_active, spawn_dxgi_sdr_helper, CaptureChild,
-        DesktopSource, DesktopWorker, EncoderInput, NativeFeed, CAPTURE_START_TIMEOUT,
+        capture_start_timeout, order_capture_sources, secure_desktop_active, spawn_dxgi_sdr_helper,
+        CaptureChild, DesktopSource, DesktopWorker, EncoderInput, NativeFeed,
+        CAPTURE_START_TIMEOUT,
     },
     Mode,
 };
@@ -353,9 +354,14 @@ impl Capture {
                 }
                 DesktopSource::Gdi { .. } => None,
             };
+            let start_timeout = capture_start_timeout(m.encoder);
             let has_later_source = source_idx + 1 < sources.len();
+            let is_native_hw = matches!(capture_source, DesktopSource::Native { .. })
+                && matches!(m.encoder, Backend::QuickSync | Backend::Nvenc | Backend::AmdVce);
             let max_attempts = if has_later_source && !matches!(capture_source, DesktopSource::Gdi { .. }) {
-                if secure_desktop || matches!(capture_source, DesktopSource::Native { .. }) {
+                if secure_desktop {
+                    3
+                } else if matches!(capture_source, DesktopSource::Native { .. }) && !is_native_hw {
                     3
                 } else {
                     1
@@ -413,22 +419,29 @@ impl Capture {
                                 continue;
                             }
                         };
-                        let timeout = deadline.map_or(CAPTURE_START_TIMEOUT, |end| {
+                        let timeout = deadline.map_or(start_timeout, |end| {
                             let remaining = end.saturating_duration_since(Instant::now());
                             let per_source = if has_later_source {
+                                let cap = if is_native_hw {
+                                    start_timeout
+                                } else {
+                                    Duration::from_millis(2200)
+                                };
                                 remaining
                                     .saturating_sub(Duration::from_millis(1200))
                                     .max(Duration::from_millis(800))
-                                    .min(Duration::from_millis(2200))
+                                    .min(cap)
                             } else {
-                                CAPTURE_START_TIMEOUT
+                                start_timeout
                             };
-                            // Leave time to open the same source with legacy input if
-                            // this resolution fails despite a successful hardware probe.
-                            per_source.min(if matches!(input, EncoderInput::Hardware(_)) {
-                                remaining / 2
-                            } else {
-                                remaining
+                            // Leave time to open the same source with standard/raw input if
+                            // shared GPU or hardware frames time out on hybrid dual-GPU laptops.
+                            per_source.min(match input {
+                                EncoderInput::Hardware(_) => remaining / 2,
+                                EncoderInput::Shared(_) => {
+                                    (remaining / 2).min(Duration::from_secs(3))
+                                }
+                                EncoderInput::Standard => remaining,
                             })
                         });
                         if let Ok(frame) = capture.frames.recv_timeout(timeout) {
@@ -461,6 +474,12 @@ impl Capture {
                             }
                             return Ok(capture);
                         }
+                        eprintln!(
+                            "Desktop capture timed out waiting for first frame: route={} encoder={} timeout_ms={}",
+                            capture_source.route(),
+                            m.encoder.name(),
+                            timeout.as_millis()
+                        );
                     }
                 }
             }

@@ -42,12 +42,25 @@ pub(crate) struct HealthFinding {
     pub suggested_command: String,
 }
 
+pub(crate) fn detect_direct_tunnel_present() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        return Some(dir.join("piulink-direct.exe").is_file());
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 pub(crate) fn evaluate_health_findings(
     snapshot: &HostSnapshot,
     ports: &DerivedPorts,
     driver_warnings: &[String],
     active_displays: Option<&[DisplaySummary]>,
     local_access_running: Option<bool>,
+    direct_tunnel_present: Option<bool>,
 ) -> (&'static str, Vec<HealthFinding>) {
     let mut findings = Vec::new();
 
@@ -218,6 +231,14 @@ pub(crate) fn evaluate_health_findings(
             suggested_command: "piulink-host service status --json".to_string(),
         });
     }
+    if direct_tunnel_present == Some(false) {
+        findings.push(HealthFinding {
+            code: "DIRECT_TUNNEL_BINARY_MISSING".to_string(),
+            severity: "error",
+            summary: "piulink-direct.exe is missing from the PiuLink Host directory — P2P hole-punching will fail. Check 360/Huorong/Windows Defender quarantine or run the installer with /repair.".to_string(),
+            suggested_command: "piulink-host status --json".to_string(),
+        });
+    }
 
     let overall_status = if findings.iter().any(|f| f.severity == "error") {
         "unhealthy"
@@ -277,6 +298,7 @@ pub(crate) fn build_doctor_report(
         &driver_warnings,
         Some(&displays),
         None,
+        detect_direct_tunnel_present(),
     );
     let mut payload = serde_json::to_value(&snapshot)?;
     if let Some(obj) = payload.as_object_mut() {
@@ -323,6 +345,7 @@ pub(crate) fn build_check_report(
         &driver_warnings,
         Some(&displays),
         Some(local_access_running),
+        detect_direct_tunnel_present(),
     );
     let payload = serde_json::json!({
         "overallStatus": overall_status,
@@ -407,6 +430,7 @@ pub(crate) fn build_summary_report(
         &driver_warnings,
         Some(&displays),
         Some(local_access_running),
+        detect_direct_tunnel_present(),
     );
     let payload = serde_json::json!({
         "overallStatus": overall_status,

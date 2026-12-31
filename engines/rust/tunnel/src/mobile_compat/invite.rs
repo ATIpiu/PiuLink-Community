@@ -917,6 +917,8 @@ pub fn start_invite(
             reverse_file_transfer: false,
             allow_ephemeral_port_fallback: true,
             default_gateway_v4: None,
+            transport_mode: crate::TransportPreference::Auto,
+            tcp_relay_addr: None,
         },
         true,
         0,

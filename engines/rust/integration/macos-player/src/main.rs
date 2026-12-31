@@ -1138,8 +1138,9 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
         thread::sleep(Duration::from_millis(poll_sleep_ms));
     }
 
-    let snap = bridge.snapshot(current_rtt_ms());
-    let control_alive = bridge.terminated_code().is_none() && snap.connection_started;
+    let final_rtt_ms = current_rtt_ms();
+    let pre_stop_snap = bridge.snapshot(final_rtt_ms);
+    let control_alive = bridge.terminated_code().is_none() && pre_stop_snap.connection_started;
     if control_alive {
         // Release any lingering modifier keys on clean disconnect.
         for mod_vk in [0xA2i16, 0xA3, 0xA0, 0xA1, 0xA4, 0xA5, 0x5B, 0x5C] {
@@ -1151,13 +1152,16 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
         }
     }
     session::stop_connection();
+    // Capture a single final snapshot after stop_connection() so exit-code evaluation
+    // and JSON stats always observe the exact same frame count (B465-02).
+    let snap = bridge.snapshot(final_rtt_ms);
 
     if exit_code == ExitCode::SUCCESS {
         if let Some(target) = cfg.headless_frames {
-            let decoded = bridge.frames_decoded();
-            if decoded < target {
+            if snap.frames_decoded < target {
                 eprintln!(
-                    "PiuLinkStream: exited early before reaching headless frame target {target} (got {decoded})"
+                    "PiuLinkStream: exited early before reaching headless frame target {target} (got {})",
+                    snap.frames_decoded
                 );
                 exit_code = ExitCode::FAILURE;
             }

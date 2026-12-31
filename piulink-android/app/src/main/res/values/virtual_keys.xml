@@ -7,6 +7,9 @@
     <string name="vk_toolbar_smaller">Size -</string>
     <string name="vk_toolbar_rename">Rename</string>
     <string name="vk_toolbar_config">Wheel</string>
+    <string name="vk_toolbar_config_camera">Camera</string>
+    <string name="vk_config_camera_title">Configure 3D camera pad</string>
+    <string name="vk_camera_default_label">Camera</string>
     <string name="vk_toolbar_opacity">Opacity %d%%</string>
     <string name="vk_toolbar_delete">Delete</string>
     <string name="vk_toolbar_reset">Reset</string>

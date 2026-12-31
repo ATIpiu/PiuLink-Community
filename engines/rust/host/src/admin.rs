@@ -1022,9 +1022,14 @@ fn handle<R: BufRead>(
             )
                 .into());
         } else {
-            let shared_requested = obj["shared"] == true
-                && obj["output"].as_str().filter(|s| !s.is_empty()).is_none();
-            let joined_shared = shared_requested && host.sessions.can_share_desktop();
+            let share_block_reason = if obj["shared"] != true {
+                Some("shared_not_requested")
+            } else if obj["output"].as_str().filter(|s| !s.is_empty()).is_some() {
+                Some("output_specified")
+            } else {
+                host.sessions.share_desktop_block_reason()
+            };
+            let joined_shared = share_block_reason.is_none();
             if let PrepareOutcome::Conflict(reason) = gate.prepare(&obj, || {
                 if joined_shared {
                     false
@@ -1037,13 +1042,17 @@ fn handle<R: BufRead>(
                 } else {
                     "stream_active"
                 };
-                eprintln!("Host admin /api/piulink/prepared returned 409 ({conflict_kind}): {reason}");
+                eprintln!(
+                    "Host admin /api/piulink/prepared returned 409 ({conflict_kind}, share_block={}): {reason}",
+                    share_block_reason.unwrap_or("none")
+                );
                 return Ok((
                     409,
                     json!({
                         "status": false,
                         "error": "stream_active",
                         "conflictKind": conflict_kind,
+                        "shareBlockReason": share_block_reason,
                         "detail": reason,
                     }),
                 )

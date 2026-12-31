@@ -8,7 +8,7 @@
       "locales": {
         "en": {
           "title": "PiuLink v0.8.4: macOS/Linux Gamepad Rumble, LAN Bitrate Fix, Guided Virtual Mic & P2P Audit Fixes",
-          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.4: adds gamepad rumble for macOS (CoreHaptics handles & triggers) and Linux (evdev FF_RUMBLE) alongside Windows/Android; fixes LAN bitrate drops caused by misclassifying direct private LAN peers below 30 Mbps as WAN links during IDR recovery; includes guided one-click Windows virtual microphone setup with automatic default speaker restore and VB-Cable 4.5 2ch/16ch pairing; and ships all 8 pure P2P dual-pool fixes plus B456/B457/B458 audit fixes. HarmonyOS and macOS x64 source are synced to 0.8.4 (no new binaries)."
+          "body": "Windows (x64), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.4: adds gamepad rumble for macOS (CoreHaptics handles & triggers) and Linux (evdev FF_RUMBLE); fixes LAN bitrate drops when private LAN peers below 30 Mbps were misclassified as WAN during IDR recovery; adds guided one-click Windows virtual mic setup with default speaker restore and VB-Cable 4.5 pairing; and ships pure P2P dual-pool & B456–B458 audit fixes. HarmonyOS and macOS x64 source synced to 0.8.4."
         },
         "zh-TW": {
           "title": "PiuLink v0.8.4 已發布（macOS/Linux 手把震動、區域網路防誤降碼率最佳化、Windows 虛擬麥克風引導與 P2P 審計全量修復）",

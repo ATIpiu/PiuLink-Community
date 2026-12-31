@@ -388,8 +388,9 @@ struct SettingsPageV2 {
   @State textInputTitle: string = '';
   @State textInputPlaceholder: string = '';
   @State textInputValue: string = '';
-  private textInputCallback: ((value: string) => void) | null = null;
+  private textInputCallback: ((value: string) => void | boolean | Promise<void | boolean>) | null = null;
   private textInputDismissCallback: (() => void) | null = null;
+  private textInputClearOnlyInput: boolean = false;
   
   // 自定义分辨率输入弹窗状态
   @State customResWidth: string = '';
@@ -1014,12 +1015,21 @@ struct SettingsPageV2 {
           .backgroundColor(Color.Transparent)
           .layoutWeight(1)
           .height(48)
-          .onClick(() => {
+          .onClick(async () => {
             this.textInputValue = '';
-            if (this.textInputCallback) {
-              this.textInputCallback('');
+            if (this.textInputClearOnlyInput) {
+              return;
             }
-            this.showTextInputDialog = false;
+            let shouldClose = true;
+            if (this.textInputCallback) {
+              const result = await this.textInputCallback('');
+              if (result === false) {
+                shouldClose = false;
+              }
+            }
+            if (shouldClose) {
+              this.showTextInputDialog = false;
+            }
           })
         
         Button('取消')
@@ -1039,11 +1049,17 @@ struct SettingsPageV2 {
           .layoutWeight(1)
           .height(48)
           .borderRadius(AppSizes.RadiusMedium)
-          .onClick(() => {
+          .onClick(async () => {
+            let shouldClose = true;
             if (this.textInputCallback) {
-              this.textInputCallback(this.textInputValue);
+              const result = await this.textInputCallback(this.textInputValue);
+              if (result === false) {
+                shouldClose = false;
+              }
             }
-            this.showTextInputDialog = false;
+            if (shouldClose) {
+              this.showTextInputDialog = false;
+            }
           })
       }
       .width('100%')
@@ -1198,11 +1214,14 @@ struct SettingsPageV2 {
           .layoutWeight(1)
           .height(48)
           .borderRadius(AppSizes.RadiusMedium)
-          .onClick(() => {
+          .onClick(async () => {
             const w = this.customResWidth.trim();
             const h = this.customResHeight.trim();
             if (w.length > 0 && h.length > 0) {
-              this.showTextInputDialog = !this.addCustomResolution(`${w}x${h}`);
+              const added = await this.addCustomResolution(`${w}x${h}`);
+              if (added) {
+                this.showTextInputDialog = false;
+              }
             } else {
               this.showToast('请输入宽度和高度');
             }
@@ -3125,6 +3144,7 @@ struct SettingsPageV2 {
       showClose: false,
       preferType: SheetType.BOTTOM,
       onDisappear: () => {
+        this.textInputClearOnlyInput = false;
         if (this.textInputDismissCallback) {
           this.textInputDismissCallback();
           this.textInputDismissCallback = null;
@@ -3887,13 +3907,8 @@ struct SettingsPageV2 {
       }
     }
     
-    // 添加自定义分辨率
+    // 添加自定义分辨率（固定自定义分辨率与动态“本机分辨率”语义不同，不按像素相等过滤）
     const customOptions: PickerOption[] = this.customResolutions
-      .filter(res => {
-        // 排除与本地分辨率重复的自定义分辨率
-        const nativeValue = `${this.nativeWidth}x${this.nativeHeight}`;
-        return res !== nativeValue;
-      })
       .map(res => {
         const parts = res.split('x');
         return { 
@@ -3921,13 +3936,40 @@ struct SettingsPageV2 {
     const inheritOptions: PickerOption[] = remote ? [
       { title: '跟随全局', subtitle: '当前：' + this.formatResolution(this.resolution), value: '' } as PickerOption
     ] : [];
-    const allOptions = [...inheritOptions, ...presetOptions, ...nativeOptions, ...customOptions,
-      customActionOption, ...manageOptions];
+    const selectedValue = remote ? this.remoteResolution : this.resolution;
+    const selectableOptions: PickerOption[] = [
+      ...inheritOptions,
+      ...presetOptions,
+      ...nativeOptions,
+      ...customOptions
+    ];
+    if (selectedValue.length > 0 && !selectableOptions.some((opt: PickerOption) => opt.value === selectedValue)) {
+      if (selectedValue === 'native') {
+        selectableOptions.push({
+          title: '本机分辨率',
+          subtitle: (this.nativeWidth > 0 && this.nativeHeight > 0)
+            ? `${this.nativeWidth}×${this.nativeHeight}`
+            : '跟随当前设备屏幕',
+          value: 'native'
+        } as PickerOption);
+      } else {
+        const parts = selectedValue.split('x');
+        const subtitle = parts.length === 2
+          ? `当前已选: ${parts[0]}×${parts[1]}`
+          : `当前已选: ${selectedValue}`;
+        selectableOptions.push({
+          title: selectedValue,
+          subtitle: subtitle,
+          value: selectedValue
+        } as PickerOption);
+      }
+    }
+    const allOptions = [...selectableOptions, customActionOption, ...manageOptions];
     
     const config: PickerConfig = {
       title: remote ? '选择外网视频分辨率' : '选择视频分辨率',
       subtitle: '下次连接时使用此视频尺寸，电脑桌面分辨率保持原设置',
-      selectedValue: remote ? this.remoteResolution : this.resolution,
+      selectedValue: selectedValue,
       options: allOptions,
       onSelect: (option: PickerOption) => {
         const value = option.value as string;
@@ -3995,7 +4037,7 @@ struct SettingsPageV2 {
           this.clearAllCustomResolutions();
         } else if (value.startsWith('delete:')) {
           const res = value.substring(7);
-          this.removeCustomResolution(res);
+          void this.removeCustomResolution(res);
         }
       }
     };
@@ -4042,7 +4084,7 @@ struct SettingsPageV2 {
       selectedValue: '',
       options: predefinedResolutions,
       onSelect: (option: PickerOption) => {
-        this.addCustomResolution(option.value as string);
+        void this.addCustomResolution(option.value as string);
       }
     };
     this.showPicker(config);
@@ -4051,7 +4093,7 @@ struct SettingsPageV2 {
   /**
    * 添加自定义分辨率
    */
-  private addCustomResolution(resolution: string): boolean {
+  private async addCustomResolution(resolution: string): Promise<boolean> {
     // 验证格式
     const match = resolution.match(/^(\d+)x(\d+)$/);
     if (!match) {
@@ -4080,16 +4122,42 @@ struct SettingsPageV2 {
       return false;
     }
 
-    if (!this.customResolutions.includes(resolution)) {
-      this.customResolutions = [...this.customResolutions, resolution];
-      this.saveCustomResolutions();
+    const needsAdd = !this.customResolutions.includes(resolution);
+    const prevCustomResolutions = [...this.customResolutions];
+    const nextCustomResolutions = needsAdd ? [...this.customResolutions, resolution] : this.customResolutions;
+
+    if (needsAdd) {
+      const listSaved = await this.saveCustomResolutions(nextCustomResolutions);
+      if (!listSaved) {
+        return false;
+      }
+    }
+
+    if (this.customResolutionTarget === 'remote') {
+      const remoteSaved = await this.saveSetting(SettingsKeys.REMOTE_RESOLUTION, resolution);
+      if (!remoteSaved) {
+        if (needsAdd) {
+          await this.restoreSettingSilently(SettingsKeys.CUSTOM_RESOLUTIONS, prevCustomResolutions.join(','));
+        }
+        return false;
+      }
+    } else if (this.customResolutionTarget === 'global') {
+      const globalSaved = await this.saveSetting(SettingsKeys.RESOLUTION, resolution);
+      if (!globalSaved) {
+        if (needsAdd) {
+          await this.restoreSettingSilently(SettingsKeys.CUSTOM_RESOLUTIONS, prevCustomResolutions.join(','));
+        }
+        return false;
+      }
+    }
+
+    if (needsAdd) {
+      this.customResolutions = nextCustomResolutions;
     }
     if (this.customResolutionTarget === 'remote') {
       this.remoteResolution = resolution;
-      this.saveSetting(SettingsKeys.REMOTE_RESOLUTION, resolution);
     } else if (this.customResolutionTarget === 'global') {
       this.resolution = resolution;
-      this.saveSetting(SettingsKeys.RESOLUTION, resolution);
     }
     this.customResolutionTarget = 'list';
     return true;
@@ -4098,26 +4166,55 @@ struct SettingsPageV2 {
   /**
    * 删除单个自定义分辨率
    */
-  private removeCustomResolution(resolution: string): void {
+  private async removeCustomResolution(resolution: string): Promise<boolean> {
     const idx = this.customResolutions.indexOf(resolution);
     if (idx === -1) {
       this.showToast('该分辨率不存在');
-      return;
+      return false;
     }
-    this.customResolutions = this.customResolutions.filter(r => r !== resolution);
-    this.saveCustomResolutions();
-    if (this.remoteResolution === resolution) {
+
+    const prevCustomResolutions = [...this.customResolutions];
+    const nextCustomResolutions = this.customResolutions.filter(r => r !== resolution);
+    const shouldResetRemote = this.remoteResolution === resolution;
+    const shouldResetGlobal = this.resolution === resolution;
+    const prevRemoteResolution = this.remoteResolution;
+
+    const listSaved = await this.saveCustomResolutions(nextCustomResolutions);
+    if (!listSaved) {
+      return false;
+    }
+
+    if (shouldResetRemote) {
+      const remoteSaved = await this.saveSetting(SettingsKeys.REMOTE_RESOLUTION, '');
+      if (!remoteSaved) {
+        await this.restoreSettingSilently(SettingsKeys.CUSTOM_RESOLUTIONS, prevCustomResolutions.join(','));
+        return false;
+      }
+    }
+
+    if (shouldResetGlobal) {
+      const globalSaved = await this.saveSetting(SettingsKeys.RESOLUTION, '1080p');
+      if (!globalSaved) {
+        await this.restoreSettingSilently(SettingsKeys.CUSTOM_RESOLUTIONS, prevCustomResolutions.join(','));
+        if (shouldResetRemote) {
+          await this.restoreSettingSilently(SettingsKeys.REMOTE_RESOLUTION, prevRemoteResolution);
+        }
+        return false;
+      }
+    }
+
+    this.customResolutions = nextCustomResolutions;
+    if (shouldResetRemote) {
       this.remoteResolution = '';
-      this.saveSetting(SettingsKeys.REMOTE_RESOLUTION, '');
     }
     // 如果当前正在使用被删除的分辨率，回退到 1080p
-    if (this.resolution === resolution) {
+    if (shouldResetGlobal) {
       this.resolution = '1080p';
-      this.saveSetting(SettingsKeys.RESOLUTION, '1080p');
       this.showToast(`已删除 ${resolution}，分辨率已回退为 1080p`);
     } else {
       this.showToast(`已删除: ${resolution}`);
     }
+    return true;
   }
 
   /**
@@ -4138,15 +4235,9 @@ struct SettingsPageV2 {
           { text: '确定', color: AppColors.Error },
           { text: '取消', color: AppColors.TextSecondary }
         ]
-      }).then((result) => {
+      }).then(async (result) => {
         if (result.index === 0) {
-          this.customResolutions = [];
-          this.saveCustomResolutions();
-          if (/^\d+x\d+$/.test(this.remoteResolution)) {
-            this.remoteResolution = '';
-            this.saveSetting(SettingsKeys.REMOTE_RESOLUTION, '');
-          }
-          this.showToast('已清空所有自定义分辨率');
+          await this.performClearAllCustomResolutions();
         }
       }).catch((err: Error) => {
         Logger.warn('SettingsPageV2', `清空自定义分辨率弹窗交互失败: ${err.message}`);
@@ -4155,6 +4246,57 @@ struct SettingsPageV2 {
       // 弹窗唤起失败仅记录日志，不影响页面其它功能
       Logger.warn('SettingsPageV2', `清空自定义分辨率确认弹窗唤起失败: ${e}`);
     }
+  }
+
+  /**
+   * 执行清空所有自定义分辨率（与单项删除语义统一：仅回退命中的全局/远程自定义分辨率）
+   */
+  private async performClearAllCustomResolutions(): Promise<boolean> {
+    if (this.customResolutions.length === 0) {
+      this.showToast('没有自定义分辨率需要清空');
+      return false;
+    }
+
+    const removedResolutions = [...this.customResolutions];
+    const shouldResetRemote = removedResolutions.includes(this.remoteResolution);
+    const shouldResetGlobal = removedResolutions.includes(this.resolution);
+    const prevRemoteResolution = this.remoteResolution;
+
+    const listSaved = await this.saveCustomResolutions([]);
+    if (!listSaved) {
+      return false;
+    }
+
+    if (shouldResetRemote) {
+      const remoteSaved = await this.saveSetting(SettingsKeys.REMOTE_RESOLUTION, '');
+      if (!remoteSaved) {
+        await this.restoreSettingSilently(SettingsKeys.CUSTOM_RESOLUTIONS, removedResolutions.join(','));
+        return false;
+      }
+    }
+
+    if (shouldResetGlobal) {
+      const globalSaved = await this.saveSetting(SettingsKeys.RESOLUTION, '1080p');
+      if (!globalSaved) {
+        await this.restoreSettingSilently(SettingsKeys.CUSTOM_RESOLUTIONS, removedResolutions.join(','));
+        if (shouldResetRemote) {
+          await this.restoreSettingSilently(SettingsKeys.REMOTE_RESOLUTION, prevRemoteResolution);
+        }
+        return false;
+      }
+    }
+
+    this.customResolutions = [];
+    if (shouldResetRemote) {
+      this.remoteResolution = '';
+    }
+    if (shouldResetGlobal) {
+      this.resolution = '1080p';
+      this.showToast('已清空所有自定义分辨率，分辨率已回退为 1080p');
+    } else {
+      this.showToast('已清空所有自定义分辨率');
+    }
+    return true;
   }
 
   /**
@@ -4201,9 +4343,20 @@ struct SettingsPageV2 {
   /**
    * 保存自定义分辨率到存储
    */
-  private saveCustomResolutions(): void {
-    const resStr = this.customResolutions.join(',');
-    this.saveSetting(SettingsKeys.CUSTOM_RESOLUTIONS, resStr);
+  private async saveCustomResolutions(resolutions: string[] = this.customResolutions): Promise<boolean> {
+    const resStr = resolutions.join(',');
+    return await this.saveSetting(SettingsKeys.CUSTOM_RESOLUTIONS, resStr);
+  }
+
+  /**
+   * 静默回滚单条偏好设置（用于多键保存中途失败后的尽力恢复）
+   */
+  private async restoreSettingSilently(key: string, value: string | boolean | number): Promise<void> {
+    try {
+      await PreferencesUtil.put(key, value);
+    } catch (error) {
+      Logger.warn('SettingsPageV2', `回滚设置 ${key} 失败: ${error}`);
+    }
   }
 
   private showFpsPicker(remote: boolean = false): void {
@@ -4341,10 +4494,12 @@ struct SettingsPageV2 {
     this.textInputPlaceholder = '输入帧率值 (如: 144)';
     this.textInputValue = this.customFpsForRemote && this.remoteFps.startsWith('自定义:') ?
       this.remoteFps.split(':')[1] : this.customFps > 0 ? this.customFps.toString() : '';
-    this.textInputCallback = (value: string) => {
-      if (value && value.trim()) {
-        this.setCustomFps(value.trim());
-      }
+    this.textInputClearOnlyInput = true;
+    this.textInputCallback = async (value: string): Promise<boolean> => {
+      return await this.setCustomFps(value);
+    };
+    this.textInputDismissCallback = () => {
+      this.customFpsForRemote = false;
     };
     this.bottomSheetType = 'text';
     this.showTextInputDialog = true;
@@ -4353,33 +4508,47 @@ struct SettingsPageV2 {
   /**
    * 设置自定义帧率
    */
-  private setCustomFps(value: string): void {
-    const fps = parseInt(value);
+  private async setCustomFps(value: string): Promise<boolean> {
+    const trimmed = value.trim();
+    const fps = parseInt(trimmed, 10);
     
     // 验证帧率值
-    if (!/^\d+$/.test(value) || isNaN(fps)) {
+    if (!/^\d+$/.test(trimmed) || isNaN(fps)) {
       this.showToast('请输入有效的整数');
-      return;
+      return false;
     }
     
     if (fps < 10 || fps > 360) {
       this.showToast('帧率必须在 10-360 之间');
-      return;
+      return false;
     }
     
+    const customValue = `自定义:${fps}`;
     // 远程帧率保存在独立设置中，避免覆盖全局的自定义选项。
     if (this.customFpsForRemote) {
-      this.remoteFps = `自定义:${fps}`;
-      this.saveSetting(SettingsKeys.REMOTE_FPS, this.remoteFps);
+      const saved = await this.saveSetting(SettingsKeys.REMOTE_FPS, customValue);
+      if (!saved) {
+        return false;
+      }
+      this.remoteFps = customValue;
       this.customFpsForRemote = false;
     } else {
+      const prevCustomFps = this.customFps;
+      const customSaved = await this.saveSetting(SettingsKeys.CUSTOM_FPS, fps);
+      if (!customSaved) {
+        return false;
+      }
+      const fpsSaved = await this.saveSetting(SettingsKeys.FPS, customValue);
+      if (!fpsSaved) {
+        await this.restoreSettingSilently(SettingsKeys.CUSTOM_FPS, prevCustomFps);
+        return false;
+      }
       this.customFps = fps;
-      this.saveSetting(SettingsKeys.CUSTOM_FPS, fps);
-      this.fps = `自定义:${fps}`;
-      this.saveSetting(SettingsKeys.FPS, this.fps);
+      this.fps = customValue;
     }
     
     this.showToast(`已设置帧率为 ${fps} FPS`);
+    return true;
   }
 
   // 已转换为 Slider，保留空方法以防未来需要
