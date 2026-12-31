@@ -18,7 +18,7 @@ use piulink_linux_player::{
     yuv::{
         docked_top_bar_height, draw_multi_display_bar_overlay, draw_stats_banner_with_top_offset,
         draw_toast_pill, hit_test_multi_display_bar, is_in_multi_display_bar_hot_zone,
-        is_in_visible_floating_bar_overlay, normalize_pointer_to_zoomed_viewport, scale_bgrx_bilinear_with_top_bar_and_zoom,
+        is_in_visible_multi_display_bar_overlay, normalize_pointer_to_zoomed_viewport, scale_bgrx_bilinear_with_top_bar_and_zoom,
         stats_banner_top_offset, FloatingBarAction, ViewportZoom,
     },
 };
@@ -452,7 +452,7 @@ impl LocalPointerBarState {
                 });
             }
             let in_visible_overlay = !ctx.pointer_grabbed
-                && yuv::is_in_visible_multi_display_bar_overlay(
+                && is_in_visible_multi_display_bar_overlay(
                     ctx.win_w,
                     ctx.win_h,
                     x,
