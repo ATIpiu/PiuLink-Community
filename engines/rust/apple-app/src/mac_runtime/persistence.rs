@@ -573,6 +573,19 @@ pub fn load_hosts_json(state: &mut AppleAppState) {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let is_loopback_addr = |addr: &str| {
+            let h = addr
+                .split(':')
+                .next()
+                .unwrap_or(addr)
+                .trim()
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_ascii_lowercase();
+            h == "localhost"
+                || h == "::1"
+                || h.parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.octets()[0] == 127)
+        };
         let mut routes: Vec<RouteEntry> = obj
             .get("routes")
             .and_then(Value::as_array)
@@ -582,7 +595,7 @@ pub fn load_hosts_json(state: &mut AppleAppState) {
                         let r = v.as_object()?;
                         let rid = r.get("id").and_then(Value::as_str)?.trim().to_owned();
                         let raddr = r.get("address").and_then(Value::as_str)?.trim().to_owned();
-                        if rid.is_empty() || raddr.is_empty() {
+                        if rid.is_empty() || raddr.is_empty() || is_loopback_addr(&raddr) {
                             return None;
                         }
                         let label = r

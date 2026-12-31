@@ -60,6 +60,12 @@
                 Program="[INSTALLFOLDER]PiuLink.Client.Rust.exe" Port="48012-48013" Protocol="tcp" Profile="domain" Scope="any" IgnoreFailure="yes" />
             <firewall:FirewallException Id="NativeClientFileTransferTcpPublic" Name="PiuLink native file transfer (Public)"
                 Program="[INSTALLFOLDER]PiuLink.Client.Rust.exe" Port="48012-48013" Protocol="tcp" Profile="public" Scope="any" IgnoreFailure="yes" />
+            <firewall:FirewallException Id="NativeClientP2pUdpPrivate" Name="PiuLink Client P2P UDP (Private)"
+                Program="[INSTALLFOLDER]PiuLink.Client.Rust.exe" Protocol="udp" Profile="private" Scope="any" IgnoreFailure="yes" />
+            <firewall:FirewallException Id="NativeClientP2pUdpDomain" Name="PiuLink Client P2P UDP (Domain)"
+                Program="[INSTALLFOLDER]PiuLink.Client.Rust.exe" Protocol="udp" Profile="domain" Scope="any" IgnoreFailure="yes" />
+            <firewall:FirewallException Id="NativeClientP2pUdpPublic" Name="PiuLink Client P2P UDP (Public)"
+                Program="[INSTALLFOLDER]PiuLink.Client.Rust.exe" Protocol="udp" Profile="public" Scope="any" IgnoreFailure="yes" />
             <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Client"
                            Name="NativeFileTransferFirewall" Type="integer" Value="1" KeyPath="yes" />
           </Component>

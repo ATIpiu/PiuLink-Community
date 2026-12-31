@@ -29,12 +29,24 @@ pub(super) fn desktop_id(id: &str) -> bool {
         .strip_prefix('{')
         .and_then(|id| id.strip_suffix('}'))
         .unwrap_or(id);
-    (canonical.len() == 36 && Uuid::parse_str(canonical).is_ok())
+    if (canonical.len() == 36 && Uuid::parse_str(canonical).is_ok())
         || id.strip_prefix("macos:").is_some_and(|number| {
             number
                 .parse::<u32>()
                 .is_ok_and(|value| value != 0 && value.to_string() == number)
         })
+    {
+        return true;
+    }
+    // Also accept Windows display device paths / instance IDs (e.g. `\\?\display#...`,
+    // `root#display#...`, `\\.\display1`) used by virtual or non-UUID outputs.
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 160
+        && trimmed.bytes().all(|b| b.is_ascii_graphic())
+        && (trimmed.starts_with(r"\\?\")
+            || trimmed.starts_with(r"\\.\")
+            || trimmed.contains('#'))
 }
 
 pub(super) fn decode_display_inventory(body: &[u8]) -> Result<DisplayInventory, String> {
@@ -640,7 +652,7 @@ pub(super) fn windows_super_screen_on_route(
                 return Ok(before);
             }
             let action = if before.uses_virtual_resize { "resize-stream" } else { "resize-display-stream" };
-            let reply = request(action, Some(key), Some(mode), Duration::from_secs(15))?;
+            let reply = request(action, Some(key), Some(mode), Duration::from_secs(25))?;
             let after = decode_windows_super_screen(&reply, exclusive, managed)?;
             let confirmed = after.physical_desktop.as_ref()
                 .is_some_and(|desktop| {
@@ -669,7 +681,7 @@ pub(super) fn windows_super_screen_on_route(
                 height: before.video.height,
                 fps,
             };
-            let reply = request("stream-mode", Some(key), Some(mode), Duration::from_secs(15))?;
+            let reply = request("stream-mode", Some(key), Some(mode), Duration::from_secs(25))?;
             let after = decode_windows_super_screen(&reply, exclusive, managed)?;
             if after.output_key != key || after.video.fps != fps || !after.confirms_video_size(mode) {
                 return Err("Windows Host did not confirm the requested frame rate".into());

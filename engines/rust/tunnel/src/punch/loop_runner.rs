@@ -894,14 +894,22 @@ tokio::task::yield_now().await;
                         let remaining_ms = deadline
                             .saturating_duration_since(now_after_s2)
                             .as_millis() as u64;
-                        let s2_cap = multiwan_zero_rx_stage2_cap_ms(
+                        let s2_cap = if should_enable_stage3_swap(
                             probe.profile.v4_kind,
-                            probe.profile.v4_egress.len(),
                             r_hello.nat.v4_kind,
-                            r_hello.nat.v4_egress.len(),
-                            rx_packets,
-                            factory.is_simulated(),
-                        );
+                            r_hello.stage3_swap,
+                        ) {
+                            None
+                        } else {
+                            multiwan_zero_rx_stage2_cap_ms(
+                                probe.profile.v4_kind,
+                                probe.profile.v4_egress.len(),
+                                r_hello.nat.v4_kind,
+                                r_hello.nat.v4_egress.len(),
+                                rx_packets,
+                                factory.is_simulated(),
+                            )
+                        };
                         stage_timer = match compute_stage2_window_ms(
                             probe.profile.v4_kind,
                             r_hello.nat.v4_kind,
@@ -971,14 +979,22 @@ tokio::task::yield_now().await;
                         let remaining_ms = deadline
                             .saturating_duration_since(now_after_s2)
                             .as_millis() as u64;
-                        let s2_cap = multiwan_zero_rx_stage2_cap_ms(
+                        let s2_cap = if should_enable_stage3_swap(
                             probe.profile.v4_kind,
-                            probe.profile.v4_egress.len(),
                             r_hello.nat.v4_kind,
-                            r_hello.nat.v4_egress.len(),
-                            rx_packets,
-                            factory.is_simulated(),
-                        );
+                            r_hello.stage3_swap,
+                        ) {
+                            None
+                        } else {
+                            multiwan_zero_rx_stage2_cap_ms(
+                                probe.profile.v4_kind,
+                                probe.profile.v4_egress.len(),
+                                r_hello.nat.v4_kind,
+                                r_hello.nat.v4_egress.len(),
+                                rx_packets,
+                                factory.is_simulated(),
+                            )
+                        };
                         stage_timer = match compute_stage2_window_ms(
                             probe.profile.v4_kind,
                             r_hello.nat.v4_kind,
@@ -1105,27 +1121,55 @@ tokio::task::yield_now().await;
                         let remaining_ms = deadline
                             .saturating_duration_since(now_after_s2)
                             .as_millis() as u64;
-                        if let Some(s2_window) = compute_stage2_window_ms(
+                        let s2_cap = if should_enable_stage3_swap(
+                            probe.profile.v4_kind,
+                            r_hello.nat.v4_kind,
+                            r_hello.stage3_swap,
+                        ) {
+                            None
+                        } else {
+                            multiwan_zero_rx_stage2_cap_ms(
+                                probe.profile.v4_kind,
+                                probe.profile.v4_egress.len(),
+                                r_hello.nat.v4_kind,
+                                r_hello.nat.v4_egress.len(),
+                                rx_packets,
+                                factory.is_simulated(),
+                            )
+                        };
+                        stage_timer = match compute_stage2_window_ms(
                             probe.profile.v4_kind,
                             r_hello.nat.v4_kind,
                             r_hello.stage3_swap,
                             remaining_ms,
                         ) {
-                            stage_timer = now_after_s2 + Duration::from_millis(s2_window);
-                        } else {
-                            if !should_enable_stage3_swap(
-                                probe.profile.v4_kind,
-                                r_hello.nat.v4_kind,
-                                r_hello.stage3_swap,
-                            ) {
-                                stage3_done = true;
+                            Some(s2_window) => now_after_s2
+                                + Duration::from_millis(
+                                    s2_cap.map_or(s2_window, |cap| s2_window.min(cap)),
+                                ),
+                            None => {
+                                if !should_enable_stage3_swap(
+                                    probe.profile.v4_kind,
+                                    r_hello.nat.v4_kind,
+                                    r_hello.stage3_swap,
+                                ) {
+                                    stage3_done = true;
+                                }
+                                now_after_s2
+                                    + s2_cap
+                                        .map(Duration::from_millis)
+                                        .unwrap_or(opts.total_timeout)
                             }
-                            stage_timer = now_after_s2 + opts.total_timeout;
-                        }
+                        };
                     }
                 } else if stage == 2
                     && now >= stage_timer
                     && !factory.is_simulated()
+                    && !should_enable_stage3_swap(
+                        probe.profile.v4_kind,
+                        r_hello.nat.v4_kind,
+                        r_hello.stage3_swap,
+                    )
                     && is_multiwan_zero_rx_blocked(
                         probe.profile.v4_kind,
                         probe.profile.v4_egress.len(),
@@ -2381,7 +2425,7 @@ pub(super) fn multiwan_zero_rx_stage2_cap_ms(
     }
     if is_multiwan_zero_rx_blocked(local_kind, local_egress, remote_kind, remote_egress, rx_packets)
     {
-        Some(3500)
+        Some(7000)
     } else {
         None
     }
@@ -2408,10 +2452,10 @@ pub(super) fn compute_stage2_window_ms(
 }
 
 /// Only allow Stage 3 role-swap for ambiguous `MultiWan`/`Unknown` paired with
-/// `Cone`/`Open` when the peer explicitly advertises `stage3_swap` support.
-/// Never swap `SymEasy`/`SymHard` into the multi-port sprayer role (on a symmetric NAT,
-/// spraying thousands of destination ports creates thousands of NAT entries and can
-/// exhaust home ONT / carrier CGNAT session tables).
+/// `Cone`/`Open`/`SymPortPreserve` when the peer explicitly advertises `stage3_swap`
+/// support. Never swap `SymEasy`/`SymHard` into the multi-port sprayer role (on a
+/// symmetric NAT, spraying thousands of destination ports creates thousands of NAT
+/// entries and can exhaust home ONT / carrier CGNAT session tables).
 pub(super) fn should_enable_stage3_swap(
     local_kind: NatKind,
     remote_kind: NatKind,
@@ -2422,8 +2466,14 @@ pub(super) fn should_enable_stage3_swap(
     }
     let local_ambiguous = matches!(local_kind, NatKind::MultiWan | NatKind::Unknown);
     let remote_ambiguous = matches!(remote_kind, NatKind::MultiWan | NatKind::Unknown);
-    let local_stable = matches!(local_kind, NatKind::Cone | NatKind::Open);
-    let remote_stable = matches!(remote_kind, NatKind::Cone | NatKind::Open);
+    let local_stable = matches!(
+        local_kind,
+        NatKind::Cone | NatKind::Open | NatKind::SymPortPreserve
+    );
+    let remote_stable = matches!(
+        remote_kind,
+        NatKind::Cone | NatKind::Open | NatKind::SymPortPreserve
+    );
     (local_ambiguous && remote_stable) || (remote_ambiguous && local_stable)
 }
 
@@ -2452,11 +2502,11 @@ mod tests {
     fn multiwan_zero_rx_breaker_caps_stage2_and_skips_when_rx_positive_or_sim() {
         assert_eq!(
             multiwan_zero_rx_stage2_cap_ms(NatKind::Cone, 1, NatKind::MultiWan, 2, 0, false),
-            Some(3500)
+            Some(7000)
         );
         assert_eq!(
             multiwan_zero_rx_stage2_cap_ms(NatKind::MultiWan, 3, NatKind::SymHard, 1, 0, false),
-            Some(3500)
+            Some(7000)
         );
         // Once any UDP packet arrives, do not cap or trip breaker.
         assert_eq!(

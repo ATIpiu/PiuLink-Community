@@ -176,6 +176,11 @@ impl UdpSocketFactory for OsSocketFactory {
     ) -> io::Result<Arc<dyn UdpSocketLike>> {
         let std_sock = std::net::UdpSocket::bind(SocketAddr::from((ip, port)))?;
         self.apply_binder_or_iface_v4(&std_sock, if_index)?;
+        let sock_ref = socket2::SockRef::from(&std_sock);
+        let _ = sock_ref.set_send_buffer_size(256 * 1024);
+        let _ = sock_ref.set_recv_buffer_size(256 * 1024);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let _ = sock_ref.set_nosigpipe(true);
         disable_udp_connreset(&std_sock);
         std_sock.set_nonblocking(true)?;
         let tokio_sock = tokio::net::UdpSocket::from_std(std_sock)?;
@@ -194,6 +199,10 @@ impl UdpSocketFactory for OsSocketFactory {
             Some(socket2::Protocol::UDP),
         )?;
         let _ = sock.set_only_v6(true);
+        let _ = sock.set_send_buffer_size(256 * 1024);
+        let _ = sock.set_recv_buffer_size(256 * 1024);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let _ = sock.set_nosigpipe(true);
         let bind_addr = SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0));
         sock.bind(&socket2::SockAddr::from(bind_addr))?;
         self.apply_binder_or_iface_v6(&sock, if_index)?;

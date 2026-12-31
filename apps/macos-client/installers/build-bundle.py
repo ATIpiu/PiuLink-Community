@@ -256,6 +256,7 @@ def build_pure_rust_receiver(bundle, version, arch, bundle_id, cargo_output, ide
         version,
         "13.0",
         CFBundleIconFile=ICON_NAME,
+        NSLocalNetworkUsageDescription="PiuLink Stream connects to your paired PiuLink Host over the local network.",
     )
     linked = subprocess.check_output(["otool", "-L", str(executable)], text=True)
     for forbidden in ("Qt", "SDL2", "libssl", "libcrypto", "libavcodec", "libavutil"):

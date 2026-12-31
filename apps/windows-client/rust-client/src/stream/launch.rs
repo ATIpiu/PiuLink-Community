@@ -444,7 +444,7 @@ struct ServerInfo {
 }
 
 fn server_info(host: &PairedHost, cancel: &AtomicBool) -> Result<ServerInfo, String> {
-    server_info_until(host, Instant::now() + Duration::from_secs(8), cancel)
+    server_info_until(host, Instant::now() + Duration::from_secs(15), cancel)
 }
 
 pub(crate) fn gamepad_modes(host: &PairedHost, cancel: &AtomicBool) -> Result<Vec<&'static str>, String> {
@@ -507,7 +507,7 @@ fn published_application(
 ) -> Result<Application, String> {
     let response = host.game_request_cancellable(
         "applist",
-        Instant::now() + Duration::from_secs(8),
+        Instant::now() + Duration::from_secs(15),
         Some(cancel),
     )?;
     let xml = successful_xml(&response)?;

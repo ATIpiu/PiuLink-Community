@@ -206,7 +206,7 @@ fn push_remote_displays_snapshot_async(
     active_index_override: Option<i32>,
 ) {
     thread::spawn(move || {
-        let timeout = Duration::from_secs(6);
+        let timeout = Duration::from_secs(15);
         let inv = companion::fetch_companion_displays_http_mtls(
             &host,
             companion_port,
@@ -737,8 +737,8 @@ fn parse_http_headers(header_text: &str) -> Result<(&str, &str, usize, Option<St
 }
 
 fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];

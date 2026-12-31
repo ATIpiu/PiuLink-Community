@@ -30,8 +30,12 @@ pub(crate) struct PhysicalInterfaces {
 
 pub(crate) fn is_global_ipv6(ip: Ipv6Addr) -> bool {
     let segs = ip.segments();
-    // 2000::/3 global unicast, excluding RFC 5180 benchmarking/Fake-IP 2001:2::/48.
-    (segs[0] >> 13) == 1 && !(segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
+    // 2000::/3 global unicast, excluding RFC 5180 benchmarking/Fake-IP 2001:2::/48,
+    // Teredo 2001:0::/32, and 6to4 2002::/16 transition tunnels.
+    (segs[0] >> 13) == 1
+        && !(segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
+        && !(segs[0] == 0x2001 && segs[1] == 0x0000)
+        && segs[0] != 0x2002
 }
 
 pub(crate) fn usable(ip: IpAddr) -> bool {
@@ -66,6 +70,26 @@ pub(crate) fn physical(name: &str) -> bool {
         || name.contains("sstap")
         || name.contains("bluetooth")
         || name.contains("蓝牙")
+        || name.contains("clash")
+        || name.contains("mihomo")
+        || name.contains("sing-box")
+        || name.contains("singbox")
+        || name.contains("wintun")
+        || name.contains("wireguard")
+        || name.contains("zerotier")
+        || name.contains("tailscale")
+        || name.contains("oray")
+        || name.contains("pgy")
+        || name.contains("lets")
+        || name.contains("sunlogin")
+        || name.contains("todesk")
+        || name.contains("gameviewer")
+        || name.contains("parsec")
+        || name.contains("leigod")
+        || name.contains("qiyou")
+        || name.contains("biubiu")
+        || name.contains("netbird")
+        || name.contains("warp")
         || name.starts_with("local area connection*")
         || name.starts_with("本地连接*")
     {
@@ -225,6 +249,21 @@ fn windows_description_is_vpn_or_local_virtual(desc: &str) -> bool {
         "nekoray",
         "tun2socks",
         "v2ray",
+        "mihomo",
+        "clash",
+        "sing-box",
+        "singbox",
+        "pgy",
+        "lets",
+        "sunlogin",
+        "todesk",
+        "gameviewer",
+        "parsec",
+        "leigod",
+        "qiyou",
+        "biubiu",
+        "netbird",
+        "warp",
     ]
     .iter()
     .any(|kw| desc.contains(kw))
@@ -1083,7 +1122,11 @@ pub(crate) fn default_ipv4_gateway() -> Option<Ipv4Addr> {
                 && entry.IfType != IF_TYPE_TUNNEL
             {
                 let name = unsafe { decode_wide_cstr(entry.FriendlyName) };
-                if !name.is_empty() && physical(&name) {
+                let desc = unsafe { decode_wide_cstr(entry.Description) };
+                if !name.is_empty()
+                    && physical(&name)
+                    && !windows_description_is_vpn_or_local_virtual(&desc)
+                {
                     let mut gw = entry.FirstGatewayAddress;
                     while !gw.is_null() {
                         let g = unsafe { &*gw };

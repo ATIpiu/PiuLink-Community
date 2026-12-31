@@ -419,7 +419,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 &identity,
                 Some(pinned_fp),
                 prepared_id.as_deref(),
-                Duration::from_secs(8),
+                Duration::from_secs(25),
             )
             .map_err(|e| anyhow::anyhow!("negotiate_stream_launch failed for {host}: {e:#}"))?;
             let remote_is_macos = crate::infer_remote_is_macos(&rec.name, cfg.app_version.as_deref());

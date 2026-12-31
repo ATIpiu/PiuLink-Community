@@ -251,15 +251,19 @@ fn get_adapter_device_path(adapter: Luid) -> String {
 
 fn is_mttvdd_path(path: &PathInfo) -> bool {
     let (friendly, dev_path) = get_target_names(path);
+    let adapter_path = get_adapter_device_path(path.target.adapter_id);
     let combined = format!(
-        "{} {}",
+        "{} {} {}",
         friendly.to_ascii_lowercase(),
         dev_path.to_ascii_lowercase(),
+        adapter_path.to_ascii_lowercase(),
     );
     combined.contains("mttvdd")
         || combined.contains("mtt1337")
         || combined.contains("vdd by mtt")
         || combined.contains("piulink virtual display")
+        || combined.contains("root#display#piulink")
+        || combined.contains("piulink")
 }
 
 pub fn has_available_mttvdd_target_impl() -> bool {
@@ -283,10 +287,21 @@ fn is_virtual_path(path: &PathInfo) -> bool {
     combined.contains("mttvdd")
         || combined.contains("mtt1337")
         || combined.contains("vdd by mtt")
+        || combined.contains("piulink")
+        || combined.contains("root#display#")
+        || combined.contains("indirectdsp#")
         || combined.contains("virtual")
         || combined.contains("idd")
         || combined.contains("indirect display")
         || combined.contains("parsec")
+        || combined.contains("orayidd")
+        || combined.contains("gameviewer")
+        || combined.contains("honor")
+        || combined.contains("sunshine")
+        || combined.contains("apollo")
+        || combined.contains("amyuni")
+        || combined.contains("spacedesk")
+        || combined.contains("mumu")
 }
 
 fn is_known_physical_path(path: &PathInfo) -> bool {
@@ -502,9 +517,17 @@ pub fn set_display_scale_impl(windows_name: &str, scale_percent: u32) -> Result<
     let Some(current) = get_display_scale_impl(windows_name) else {
         return Ok(false);
     };
-    if !current.supported_percents.contains(&scale_percent) {
+    let scale_percent = if current.supported_percents.contains(&scale_percent) {
+        scale_percent
+    } else if let Some(&clamped) = current
+        .supported_percents
+        .iter()
+        .min_by_key(|&&p| p.abs_diff(scale_percent))
+    {
+        clamped
+    } else {
         bail!("This display does not support {scale_percent}% scale");
-    }
+    };
     if current.current_percent == scale_percent {
         return Ok(true);
     }

@@ -422,15 +422,36 @@ impl Capture {
             } else {
                 m
             };
-            let preferred = match capture_source {
-                DesktopSource::Native { .. } => (!secure_desktop)
-                    .then_some(feeds)
-                    .flatten()
-                    .map(EncoderInput::Shared),
-                DesktopSource::GraphicsCapture { .. } | DesktopSource::Duplication { .. } => {
-                    vendor.map(EncoderInput::Hardware)
+            let cross_vendor_hybrid = target_ctx.as_ref().is_some_and(|ctx| {
+                let adapter = ctx.adapter_name.to_ascii_lowercase();
+                match m.encoder {
+                    Backend::Nvenc => {
+                        !adapter.is_empty() && !adapter.contains("nvidia")
+                    }
+                    Backend::QuickSync => {
+                        !adapter.is_empty() && !adapter.contains("intel")
+                    }
+                    Backend::AmdVce => {
+                        !adapter.is_empty()
+                            && !adapter.contains("amd")
+                            && !adapter.contains("radeon")
+                    }
+                    _ => false,
                 }
-                DesktopSource::Gdi { .. } => None,
+            });
+            let preferred = if cross_vendor_hybrid {
+                None
+            } else {
+                match capture_source {
+                    DesktopSource::Native { .. } => (!secure_desktop)
+                        .then_some(feeds)
+                        .flatten()
+                        .map(EncoderInput::Shared),
+                    DesktopSource::GraphicsCapture { .. } | DesktopSource::Duplication { .. } => {
+                        vendor.map(EncoderInput::Hardware)
+                    }
+                    DesktopSource::Gdi { .. } => None,
+                }
             };
             let start_timeout = capture_start_timeout(m.encoder);
             let has_later_source = source_idx + 1 < sources.len();

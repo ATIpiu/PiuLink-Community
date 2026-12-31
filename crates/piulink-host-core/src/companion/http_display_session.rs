@@ -538,13 +538,18 @@ pub(super) fn handle_displays_session_route<S: TerminalHttpStream>(
                                 if let Some(g) = hold_guard.as_mut() {
                                     g.release_now();
                                 }
+                                let msg = if rollback_failed {
+                                    format!("切换到 {w}×{h} 时视频编码器未能按时就绪，且原分辨率自动回滚失败（{err}）")
+                                } else {
+                                    format!("切换到 {w}×{h} 时视频编码器未能按时就绪，已恢复原分辨率（{err}）")
+                                };
                                 return write_json_response(
                                     reader.into_inner(),
                                     409,
                                     &serde_json::json!({
                                         "error": "display_mode_unavailable",
                                         "rollbackFailed": rollback_failed,
-                                        "message": format!("切换到 {w}×{h} 时视频编码器未能按时就绪，已恢复原分辨率（{err}）"),
+                                        "message": msg,
                                     }),
                                 );
                             }

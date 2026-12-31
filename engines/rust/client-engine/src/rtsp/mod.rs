@@ -25,7 +25,7 @@ use transport::RtspClient;
 
 pub(crate) use route::{direct_lan_route, is_local_lan_route, verified_lan_route};
 
-const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(25);
 const POLL: Duration = Duration::from_millis(250);
 const MAX_MESSAGE: usize = 128 * 1024;
 const DATE: (&str, &str) = ("If-Modified-Since", "Thu, 01 Jan 1970 00:00:00 GMT");

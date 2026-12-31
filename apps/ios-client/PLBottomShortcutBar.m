@@ -474,6 +474,17 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
 - (void)presentAddShortcutDialog {
     UIViewController *presenter = self.presenter;
     if (!presenter || presenter.presentedViewController) return;
+    if (self.customShortcuts.count >= kPLBottomMaxCustomShortcuts) {
+        UIAlertController *limitAlert = [UIAlertController
+            alertControllerWithTitle:PLClientText(@"Shortcut Limit Reached", @"快捷键数量已达上限")
+                             message:PLClientText(@"You can keep up to 24 custom shortcuts. Long-press an existing shortcut to remove it first.", @"最多可添加 24 个自定义快捷键，请先长按删除已有快捷键后再添加。")
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [limitAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"知道了")
+                                                       style:UIAlertActionStyleDefault
+                                                     handler:nil]];
+        [self presentAlertSerialized:limitAlert retryCount:0];
+        return;
+    }
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:PLClientText(@"Add Custom Shortcut", @"添加自定义快捷键")
         message:PLClientText(@"Pick a preset or create a custom key chord.", @"选择常用组合键或自定义组合键。")
         preferredStyle:UIAlertControllerStyleActionSheet];

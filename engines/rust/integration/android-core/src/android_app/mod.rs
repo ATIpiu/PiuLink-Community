@@ -814,8 +814,14 @@ impl AndroidAppEngine {
                     .and_then(|b64| {
                         base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok()
                     });
+                let io_timeout = params
+                    .get("timeoutMs")
+                    .and_then(|v| v.as_u64())
+                    .map(|ms| Duration::from_millis(ms.clamp(2_000, 130_000)))
+                    .unwrap_or(Duration::from_secs(20));
+
                 let result = if scheme.eq_ignore_ascii_case("https") {
-                    gamestream::https_request(
+                    gamestream::https_request_with_timeout(
                         host,
                         port,
                         "GET",
@@ -824,10 +830,11 @@ impl AndroidAppEngine {
                         None,
                         &self.identity,
                         server_cert.as_deref(),
+                        io_timeout,
                     )
                     .map(|(st, body, _)| (st, body))
                 } else {
-                    gamestream::http_get(host, port, path)
+                    gamestream::http_get_with_timeout(host, port, path, io_timeout)
                 };
                 match result {
                     Ok((status, body)) => Ok(json!({
@@ -860,8 +867,14 @@ impl AndroidAppEngine {
                         base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok()
                     });
 
+                let io_timeout = params
+                    .get("timeoutMs")
+                    .and_then(|v| v.as_u64())
+                    .map(|ms| Duration::from_millis(ms.clamp(2_000, 130_000)))
+                    .unwrap_or(Duration::from_secs(20));
+
                 let result = if scheme.eq_ignore_ascii_case("https") {
-                    gamestream::https_request(
+                    gamestream::https_request_with_timeout(
                         host,
                         port,
                         "GET",
@@ -870,10 +883,11 @@ impl AndroidAppEngine {
                         None,
                         &self.identity,
                         server_cert.as_deref(),
+                        io_timeout,
                     )
                     .map(|(st, body, _)| (st, body))
                 } else {
-                    gamestream::http_get(host, port, path)
+                    gamestream::http_get_with_timeout(host, port, path, io_timeout)
                 };
 
                 match result {
@@ -913,7 +927,12 @@ impl AndroidAppEngine {
                     .and_then(|b64| {
                         base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok()
                     });
-                let (status, resp_body, peer_cert) = gamestream::https_request(
+                let io_timeout = params
+                    .get("timeoutMs")
+                    .and_then(|v| v.as_u64())
+                    .map(|ms| Duration::from_millis(ms.clamp(2_000, 130_000)))
+                    .unwrap_or(Duration::from_secs(25));
+                let (status, resp_body, peer_cert) = gamestream::https_request_with_timeout(
                     host,
                     port,
                     http_method,
@@ -922,6 +941,7 @@ impl AndroidAppEngine {
                     content_type,
                     &self.identity,
                     server_cert.as_deref(),
+                    io_timeout,
                 )?;
                 let body_utf8 = String::from_utf8_lossy(&resp_body).into_owned();
                 let peer_cert_b64 = peer_cert.map(|d| {

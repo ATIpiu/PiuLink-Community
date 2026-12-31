@@ -297,7 +297,7 @@ export class HostCompanionService {
         url,
         'POST',
         JSON.stringify(payload),
-        HostCompanionService.buildMtlsConfig(serverCert, 4000, 15000)
+        HostCompanionService.buildMtlsConfig(serverCert, 4000, 25000)
       );
       let parsed: SelectDisplayWireReply | null = null;
       if (response.body) {
@@ -343,7 +343,7 @@ export class HostCompanionService {
         url,
         'POST',
         JSON.stringify(payload),
-        HostCompanionService.buildMtlsConfig(serverCert, 4000, 15000)
+        HostCompanionService.buildMtlsConfig(serverCert, 4000, 25000)
       );
       if (response.statusCode !== 200 || !response.body) {
         Logger.warn(TAG, `displaySessionAction(${payload.action}) HTTP ${response.statusCode}`);

@@ -779,6 +779,7 @@ final class DisplayInventoryClient {
             rpc.put("path", path);
             rpc.put("body", request.toString());
             rpc.put("contentType", "application/json; charset=utf-8");
+            rpc.put("timeoutMs", Math.max(timeout, 25000));
             if (comp != null && comp.serverCert != null) {
                 rpc.put("serverCertDerB64", android.util.Base64.encodeToString(
                         comp.serverCert.getEncoded(), android.util.Base64.NO_WRAP));
@@ -803,8 +804,14 @@ final class DisplayInventoryClient {
                         return result;
                     }
                 }
+            } else {
+                String rpcErr = resp.optString("error", "");
+                if (rpcErr.toLowerCase(java.util.Locale.US).contains("timed out")
+                        || rpcErr.toLowerCase(java.util.Locale.US).contains("timeout")) {
+                    throw new java.net.SocketTimeoutException(rpcErr);
+                }
             }
-        } catch (PairedTlsRequiredException | SessionError se) {
+        } catch (PairedTlsRequiredException | SessionError | java.net.SocketTimeoutException se) {
             throw se;
         } catch (Exception ignored) {
         }

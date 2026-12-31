@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::android_app::identity::AndroidIdentity;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const IO_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,7 +58,7 @@ pub struct AccessStatus {
     pub error: Option<String>,
 }
 
-fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+fn connect_tcp(host: &str, port: u16, timeout: Duration, io_timeout: Duration) -> Result<TcpStream> {
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .with_context(|| format!("resolve {host}:{port}"))?
@@ -70,8 +70,8 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
     for addr in addrs {
         match TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => {
-                let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                let _ = stream.set_read_timeout(Some(io_timeout));
+                let _ = stream.set_write_timeout(Some(io_timeout));
                 let _ = stream.set_nodelay(true);
                 return Ok(stream);
             }
@@ -137,7 +137,7 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn read_all_bounded<R: Read>(reader: &mut R) -> Vec<u8> {
+fn read_all_bounded<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
     loop {
@@ -150,19 +150,39 @@ fn read_all_bounded<R: Read>(reader: &mut R) -> Vec<u8> {
                     break;
                 }
             }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if buf.is_empty() {
+                    bail!("HTTP response read timed out");
+                }
+                break;
+            }
             Err(_) => break,
         }
     }
-    buf
+    Ok(buf)
 }
 
 pub fn http_get(host: &str, port: u16, path: &str) -> Result<(u16, Vec<u8>)> {
-    let mut stream = connect_tcp(host, port, CONNECT_TIMEOUT)?;
+    http_get_with_timeout(host, port, path, IO_TIMEOUT)
+}
+
+pub fn http_get_with_timeout(
+    host: &str,
+    port: u16,
+    path: &str,
+    io_timeout: Duration,
+) -> Result<(u16, Vec<u8>)> {
+    let mut stream = connect_tcp(host, port, CONNECT_TIMEOUT, io_timeout)?;
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nUser-Agent: PiuLink-Android-Rust\r\n\r\n"
     );
     stream.write_all(req.as_bytes())?;
-    let raw = read_all_bounded(&mut stream);
+    let raw = read_all_bounded(&mut stream)?;
     parse_http_response(&raw)
 }
 
@@ -176,12 +196,37 @@ pub fn https_request(
     identity: &AndroidIdentity,
     expected_server_cert_der: Option<&[u8]>,
 ) -> Result<(u16, Vec<u8>, Option<Vec<u8>>)> {
+    https_request_with_timeout(
+        host,
+        port,
+        method,
+        path,
+        body,
+        content_type,
+        identity,
+        expected_server_cert_der,
+        IO_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn https_request_with_timeout(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    content_type: Option<&str>,
+    identity: &AndroidIdentity,
+    expected_server_cert_der: Option<&[u8]>,
+    io_timeout: Duration,
+) -> Result<(u16, Vec<u8>, Option<Vec<u8>>)> {
     let tls_cfg = identity.build_tls_config(expected_server_cert_der)?;
     let server_name = ServerName::try_from(host.to_string())
         .or_else(|_| ServerName::try_from("piulink.local".to_string()))
         .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
 
-    let tcp = connect_tcp(host, port, CONNECT_TIMEOUT)?;
+    let tcp = connect_tcp(host, port, CONNECT_TIMEOUT, io_timeout)?;
     let conn = rustls::ClientConnection::new(tls_cfg, server_name)
         .context("create rustls client connection")?;
     let mut tls = rustls::StreamOwned::new(conn, tcp);
@@ -209,7 +254,7 @@ pub fn https_request(
         .and_then(|certs| certs.first())
         .map(|c| c.as_ref().to_vec());
 
-    let raw = read_all_bounded(&mut tls);
+    let raw = read_all_bounded(&mut tls)?;
     let (status, resp_body) = parse_http_response(&raw)?;
     Ok((status, resp_body, peer_cert_der))
 }

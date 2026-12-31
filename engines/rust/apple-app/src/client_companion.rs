@@ -1985,7 +1985,7 @@ pub fn fetch_companion_displays(
     host: &str,
     companion_port: u16,
 ) -> Result<Vec<CompanionDisplayItem>, String> {
-    let val = companion_mtls_json("GET", host, companion_port, "/v1/displays", None, 4)?;
+    let val = companion_mtls_json("GET", host, companion_port, "/v1/displays", None, 10)?;
     let arr_opt = val
         .get("displays")
         .or_else(|| val.get("outputs"))
@@ -2078,7 +2078,7 @@ pub fn request_companion_lease(
         companion_port,
         "/v1/displays/select",
         Some(&payload),
-        4,
+        25,
     ) {
         Ok(val) => val,
         Err(err) => {
@@ -2117,7 +2117,7 @@ pub fn call_companion_session_display(
         companion_port,
         "/v1/displays/session",
         Some(&action_payload),
-        6,
+        25,
     )
 }
 
@@ -2390,7 +2390,7 @@ pub fn query_companion_display_tabs(
     session_id: Option<&str>,
     preferred_display_id: Option<&str>,
 ) -> Result<Vec<CompanionDisplayTabItem>, String> {
-    let inv = companion_mtls_json("GET", host, companion_port, "/v1/displays", None, 4)?;
+    let inv = companion_mtls_json("GET", host, companion_port, "/v1/displays", None, 10)?;
     let sess = session_id
         .map(str::trim)
         .filter(|s| !s.is_empty())

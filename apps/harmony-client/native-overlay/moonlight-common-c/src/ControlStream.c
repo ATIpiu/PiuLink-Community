@@ -1209,7 +1209,11 @@ static bool sendMessageTcp(short ptype, int paylen, const void* payload) {
     packet->payloadLength = LE16((unsigned short)paylen);
     memcpy(&packet[1], payload, paylen);
 
+#ifdef MSG_NOSIGNAL
+    err = send(ctlSock, (char*) packet, sizeof(*packet) + paylen, MSG_NOSIGNAL);
+#else
     err = send(ctlSock, (char*) packet, sizeof(*packet) + paylen, 0);
+#endif
     free(packet);
 
     if (err != (SOCK_RET)(sizeof(*packet) + paylen)) {

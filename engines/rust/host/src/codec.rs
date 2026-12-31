@@ -802,11 +802,13 @@ fn probe_backend(
             native(&["--probe-encoder", id])
         };
         let mut saw_transient = native_outcome.is_transient();
-        // QuickSync's native oneVPL encoder uses shared GPU textures directly and already
-        // covers H.264/HEVC/AV1 without spawning ffmpeg-vendor.exe (which takes ~4 s per
-        // codec on Iris Xe and blows the 12 s probe budget). Skip the redundant vendor
-        // FFmpeg probe once the native QSV probe succeeds.
-        if backend == Backend::QuickSync && native_outcome.is_supported() {
+        // Native GPU encoders (QuickSync oneVPL, NVENC, AMF) use shared GPU textures
+        // directly without spawning ffmpeg-vendor.exe (which takes ~4 s per codec and
+        // blows the 12 s probe budget). Skip the redundant vendor FFmpeg probe once
+        // the native hardware probe succeeds.
+        if matches!(backend, Backend::QuickSync | Backend::Nvenc | Backend::AmdVce)
+            && native_outcome.is_supported()
+        {
             return (ProbeOutcome::Supported, false);
         }
         if let Some(input) = vendor.filter(|_| !chroma444) {
@@ -863,14 +865,20 @@ fn probe_backend(
         budget_deadline,
         hardware_420,
     );
-    if mode_transient && Instant::now() >= budget_deadline {
+    let budget_exceeded = mode_transient && Instant::now() >= budget_deadline;
+    if budget_exceeded {
         eprintln!(
             "Encoder probe ({:?}): overall budget ({}s) exceeded; deferring remaining optional codec probes",
             backend,
             PROBE_BACKEND_BUDGET.as_secs()
         );
     }
-    (profile, transient_failure || mode_transient)
+    // If AVC already succeeded and we only hit the overall budget on slower optional
+    // codecs (e.g. AV1 / YUV444 on Intel Iris Xe), do not mark the cache entry as
+    // transiently failed — otherwise every 60s backoff would re-run a blocking 12s
+    // probe on /serverinfo and make port 48989 appear unresponsive.
+    let retryable_mode_transient = mode_transient && !(profile.avc && budget_exceeded);
+    (profile, transient_failure || retryable_mode_transient)
 }
 
 fn probe_modes_with_budget(

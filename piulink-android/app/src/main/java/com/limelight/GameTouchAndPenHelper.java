@@ -110,7 +110,11 @@ final class GameTouchAndPenHelper {
                 return 0.0f;
 
             default:
-                return event.getPressure(pointerIndex);
+                float pressure = event.getPressure(pointerIndex);
+                if (Float.isNaN(pressure) || Float.isInfinite(pressure)) {
+                    return 0.0f;
+                }
+                return Math.max(0.0f, Math.min(1.0f, pressure));
         }
     }
 

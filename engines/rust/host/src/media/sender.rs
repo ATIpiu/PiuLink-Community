@@ -283,7 +283,9 @@ impl std::error::Error for OversizedEncodedFrame {}
 impl VideoTx {
     pub(super) fn spawn(mut sender: Sender, sock: UdpSocket) -> Result<Self> {
         let initial_frame = sender.frame;
-        let (tx, rx) = mpsc::sync_channel::<VideoTxJob>(4);
+        // Keep the transmit queue tight (1 frame) so transient pacing slowdowns
+        // never accumulate 4+ frames of silent FIFO latency ahead of the wire.
+        let (tx, rx) = mpsc::sync_channel::<VideoTxJob>(1);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let error = Arc::new(std::sync::Mutex::new(None));

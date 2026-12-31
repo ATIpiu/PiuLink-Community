@@ -102,7 +102,7 @@ fn is_lan_address(addr: &str) -> bool {
     }
     matches!(
         crate::devices::routes::classify_endpoint_network(addr),
-        "lan_ipv4" | "loopback"
+        "lan_ipv4"
     )
 }
 

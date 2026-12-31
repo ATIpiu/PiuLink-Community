@@ -141,11 +141,11 @@ impl LiveCapture {
     }
 
     pub fn resize(&self, width: u32, height: u32, fps: u32) -> Result<(u32, u32, u32)> {
+        let width = width & !1;
+        let height = height & !1;
         ensure!(
             (320..=8192).contains(&width)
-                && width % 2 == 0
                 && (240..=8192).contains(&height)
-                && height % 2 == 0
                 && (fps == 0 || (15..=480).contains(&fps)),
             "invalid encoder dimensions or frame rate"
         );
@@ -181,12 +181,11 @@ impl LiveCapture {
         height: u32,
         fps: u32,
     ) -> Result<(u32, u32, u32)> {
+        let width = width & !1;
+        let height = height & !1;
         ensure!(
             (width == 0 && height == 0)
-                || ((320..=8192).contains(&width)
-                    && width % 2 == 0
-                    && (240..=8192).contains(&height)
-                    && height % 2 == 0),
+                || ((320..=8192).contains(&width) && (240..=8192).contains(&height)),
             "invalid encoder dimensions"
         );
         ensure!(fps == 0 || (15..=480).contains(&fps), "invalid encoder frame rate");
@@ -266,6 +265,25 @@ impl LiveCapture {
             Ok(()) => return Ok(()),
             Err(err) => err,
         };
+        if !secure_desktop
+            && opened.output.is_some()
+            && crate::display::capture_target(opened.output.as_deref(), opened.adapter.as_deref())
+                .ok()
+                .flatten()
+                .is_none()
+        {
+            // The previously pinned output (e.g. a virtual display that reset or was
+            // torn down mid-session) is no longer active. Fall back to the active
+            // primary display instead of retrying a missing output until session death.
+            let fallback = Opened {
+                output: None,
+                ..opened.clone()
+            };
+            match self.replace_before(fallback, deadline) {
+                Ok(()) => return Ok(()),
+                Err(err) => last_err = err,
+            }
+        }
         if secure_desktop {
             const MAX_SECURE_DESKTOP_RETRIES: u32 = 8;
             let fallback = Opened {

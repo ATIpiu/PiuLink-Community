@@ -57,10 +57,27 @@ impl LinkPacing {
         is_keyframe: bool,
         storm_active: bool,
     ) -> Self {
-        if !is_keyframe || kbps >= 30_000 || (!storm_active && kbps > 12_000) {
+        let frame_period_ns = 1_000_000_000 / u64::from(fps.max(1));
+        if !is_keyframe {
+            if kbps >= 30_000 {
+                return Self::new(wire_bytes, shards, kbps, fps);
+            }
+            // Ordinary P-frames at WAN bitrates (< 30 Mbps) must never spread past
+            // one frame period; otherwise `next_frame_start` snowballs and fills
+            // the VideoTx FIFO queue, inflating host latency by 6-8 frames.
+            let paced_kbps = (u64::from(kbps.max(1)) * 2).max(1);
+            let wire_ns = wire_bytes as u64 * 8_000_000 / paced_kbps;
+            let interval_ns = wire_ns
+                .min(frame_period_ns / u64::from(shards.max(1)))
+                .max(1);
+            return Self {
+                batch_size: (500_000 / interval_ns).clamp(1, 4) as usize,
+                interval: Duration::from_nanos(interval_ns),
+            };
+        }
+        if kbps >= 30_000 || (!storm_active && kbps > 12_000) {
             return Self::new(wire_bytes, shards, kbps, fps);
         }
-        let frame_period_ns = 1_000_000_000 / u64::from(fps.max(1));
         let paced_kbps = if storm_active {
             u64::from(kbps.max(1))
         } else {
@@ -126,6 +143,19 @@ mod pacing_tests {
         assert_eq!(storm_idr.batch_size, 1);
         assert!(storm_idr.interval * 63 >= Duration::from_millis(75));
         assert!(storm_idr.interval * 63 <= Duration::from_millis(80));
+
+        // Low-bitrate WAN ordinary P-frames must stay bounded within one frame period
+        // so `next_frame_start` cannot snowball into a multi-frame FIFO backlog.
+        for (kbps, fps, shards) in [(6_000, 144, 15), (10_000, 144, 25), (15_000, 90, 40)] {
+            let p_frame = LinkPacing::for_frame(1072, shards, kbps, fps, false, false);
+            let frame_period = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+            assert!(
+                p_frame.interval * shards <= frame_period,
+                "P-frame pacing exceeded 1 frame period for kbps={kbps} fps={fps}: {:?}",
+                p_frame.interval * shards
+            );
+            assert!(p_frame.batch_size <= 4);
+        }
     }
 
     #[test]

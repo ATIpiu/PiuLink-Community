@@ -986,11 +986,22 @@ pub(super) fn launch_birthday_side_with_opts(
                                 send_ts_ms: started.elapsed().as_millis() as u32,
                             };
                             tx += 1;
-                            let _ = sock.send_to(&real.encode(&crypto), dst).await;
+                            if let Err(err) = sock.send_to(&real.encode(&crypto), dst).await {
+                                if matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::OutOfMemory
+                                ) {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                    let _ = sock.send_to(&real.encode(&crypto), dst).await;
+                                }
+                            }
                             real_paced_pkts += 1;
                             if real_paced_pkts % 4 == 0 {
-                                let target_t =
-                                    real_pace_start + Duration::from_millis(real_paced_pkts / 2);
+                                // Cap burst rate (~400 pps) so Windows 15.6ms timer ticks do not
+                                // overflow TCPIP/WFP transmit queues (WSAENOBUFS).
+                                let target_t = real_pace_start
+                                    + Duration::from_millis(real_paced_pkts * 5 / 2);
                                 let now = tokio::time::Instant::now();
                                 if target_t > now {
                                     tokio::time::sleep_until(target_t).await;
@@ -1012,11 +1023,22 @@ pub(super) fn launch_birthday_side_with_opts(
                                 send_ts_ms: started.elapsed().as_millis() as u32,
                             };
                             tx += 1;
-                            let _ = sock.send_to(&real.encode(&crypto), dst).await;
+                            if let Err(err) = sock.send_to(&real.encode(&crypto), dst).await {
+                                if matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::OutOfMemory
+                                ) {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                    let _ = sock.send_to(&real.encode(&crypto), dst).await;
+                                }
+                            }
                             real_paced_pkts += 1;
                             if real_paced_pkts % 4 == 0 {
-                                let target_t =
-                                    real_pace_start + Duration::from_millis(real_paced_pkts / 2);
+                                // Cap burst rate (~400 pps) so Windows 15.6ms timer ticks do not
+                                // overflow TCPIP/WFP transmit queues (WSAENOBUFS).
+                                let target_t = real_pace_start
+                                    + Duration::from_millis(real_paced_pkts * 5 / 2);
                                 let now = tokio::time::Instant::now();
                                 if target_t > now {
                                     tokio::time::sleep_until(target_t).await;
@@ -1047,10 +1069,20 @@ pub(super) fn launch_birthday_side_with_opts(
                                 send_ts_ms: started.elapsed().as_millis() as u32,
                             };
                             tx += 1;
-                            let _ = sock.send_to(&frame.encode(&crypto), dst).await;
+                            if let Err(err) = sock.send_to(&frame.encode(&crypto), dst).await {
+                                if matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::OutOfMemory
+                                ) {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                    let _ = sock.send_to(&frame.encode(&crypto), dst).await;
+                                }
+                            }
                             round_pkts += 1;
                             if round_pkts % 4 == 0 {
-                                let target_t = round_start + Duration::from_millis(round_pkts / 2);
+                                let target_t =
+                                    round_start + Duration::from_millis(round_pkts * 5 / 2);
                                 let now = tokio::time::Instant::now();
                                 if target_t > now {
                                     tokio::time::sleep_until(target_t).await;

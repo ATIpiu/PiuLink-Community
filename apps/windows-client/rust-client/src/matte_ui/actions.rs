@@ -319,14 +319,14 @@ pub(super) fn spawn_probe_devices_reachability(
             let tx_item = tx.clone();
             let addr_owned = trimmed.to_owned();
             std::thread::spawn(move || {
-                // P2P virtual tunnel addresses (127.x.y.z != 127.0.0.1) would otherwise
-                // connect to the local Host bound on 0.0.0.0:48989 and falsely report online.
-                let is_p2p_virtual_loopback = addr_owned
+                // Loopback addresses (127.0.0.0/8) would otherwise connect to the local
+                // Host bound on 0.0.0.0:48989 and falsely report a remote card online.
+                let is_loopback = addr_owned
                     .split(':')
                     .next()
                     .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok())
-                    .is_some_and(|ip| ip.octets()[0] == 127 && ip != std::net::Ipv4Addr::LOCALHOST);
-                let online = if is_p2p_virtual_loopback {
+                    .is_some_and(|ip| ip.octets()[0] == 127);
+                let online = if is_loopback {
                     false
                 } else {
                     crate::native_session::probe_port(&addr_owned, Duration::from_millis(800))
