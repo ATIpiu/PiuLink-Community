@@ -2,17 +2,17 @@
   "version": 1,
   "items": [
     {
-      "id": "release-0.8.5",
-      "title": "PiuLink v0.8.5 已发布（全端稳定性加固、Android 输入法与崩溃修复、Linux 内置直连工具、VDD 国内镜像与 P2P 容错升级）",
-      "body": "Windows（x64 整合版 + 远程诊断助手）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.5：Windows Host 修复登录交接 401、旧版配置迁移与 Public 防火墙规则，新增 Job Object 子进程托管、WAN IDR 平滑与 VDD 国内镜像/刷新率降帧兜底；Android 完成 R8 合规加固，修复 PiP 与触控/手写笔 NPE 崩溃，完善豆包等输入法 replaceText/Ctrl+CV 与 403 重配引导；Linux DEB 补齐内置 piulink-direct 并增强剪贴板超时回退与编解码兜底；优化 macOS TCC 权限引导、iOS 弹窗竞争与 403 提示；P2P 新增 MultiWan 熔断、SSTAP 过滤与 QUIC 时钟容忍，Windows 远程诊断助手同步升级至 0.8.5。HarmonyOS 与 macOS x64 源码已同步至 0.8.5，本次暂未重打二进制。",
+      "id": "release-0.8.6",
+      "title": "PiuLink v0.8.6 已发布（P2P 打洞与发包节流增强、六端超时预算统一、混合 GPU 采集修复与更新签名恢复）",
+      "body": "Windows（x64 整合版）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.6：P2P 打洞放行 SymPortPreserve 场景 Stage 3 角色互换，增加 256 KiB Socket 缓冲、SO_NOSIGPIPE 与 400 pps 节流并扩展国内加速器/虚拟网卡过滤；Windows 整合版补齐客户端 UDP 防火墙规则、修复跨厂商混合 GPU 采集、缺失虚拟屏自动回退主屏、奇数分辨率偶数对齐、WAN 低码率 P 帧 pacing 与 1 帧紧队列及 DPI 自动钳制；统一将 RTSP 与六端伴随服务显示准备超时提升至 25s，修复 Android 5s 超时误报 EOF 与重复 POST、触控笔压力值钳制，修复 Windows/macOS/Android 回环地址误显局域网，补齐 macOS 串流子进程局域网权限声明与 iOS 快捷栏 24 上限提示及非 UUID 显示器路径兼容，并重新离线签署更新目录（含远程诊断助手 0.2.2）。HarmonyOS 与 macOS x64 源码已同步至 0.8.6，本次暂未重打二进制。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.8.5: Cross-Platform Stability, Android IME/Crash Fixes, Linux piulink-direct, VDD Mirrors & P2P Hardening",
-          "body": "Windows (x64 Suite & Remote Assist), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.5: fixes Windows Host sign-in 401, legacy uniqueid migration, and Public firewall rules, adds Job Object process supervision, WAN IDR pacing, and VDD mirrors with refresh-rate fallback; adds Android R8 compliance, PiP/touch NPE guards, third-party IME replaceText/Ctrl+CV, and 403 re-pair flow; bundles piulink-direct in Linux DEB with clipboard/codec fallbacks; refines macOS TCC prompts and iOS alert races; adds P2P MultiWan circuit breaker, SSTAP filtering, QUIC clock skew tolerance, and Remote Assist 0.8.5 fixes. HarmonyOS and macOS x64 source synced to 0.8.5."
+          "title": "PiuLink v0.8.6: P2P Punch & Pacing Hardening, Unified 25s Timeout Budgets, Hybrid GPU Capture & Signed Update Catalog",
+          "body": "Windows (x64 Suite), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.6: enables Stage 3 role-swap for SymPortPreserve NATs, adds 256 KiB punch socket buffers, SO_NOSIGPIPE, 400 pps spray pacing, and broader VPN/accelerator interface filtering; adds Windows Client UDP firewall rules, fixes cross-vendor hybrid GPU capture, missing virtual display fallback, odd-dimension even alignment, WAN P-frame pacing with a 1-frame transmit queue, and DPI scale clamping; aligns RTSP and companion display timeouts to 25s across all clients, fixes Android 5s EOF timeout and duplicate POST retries, clamps stylus pressure to [0, 1], prevents 127.0.0.0/8 loopback LAN probes, adds macOS PiuLinkStream Local Network usage description, fixes iOS 24-shortcut limit alert and non-UUID display paths, and re-signs the update catalog (including Remote Assist 0.2.2). HarmonyOS and macOS x64 source synced to 0.8.6."
         },
         "zh-TW": {
-          "title": "PiuLink v0.8.5 已發布（全端穩定性加固、Android 輸入法與崩潰修復、Linux 內建直連工具、VDD 鏡像與 P2P 容錯升級）",
-          "body": "Windows（x64 整合版 + 遠端診斷助手）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.8.5：Windows Host 修復登入交接 401、舊版設定遷移與 Public 防火牆規則，新增 Job Object 子程序託管、WAN IDR 平滑與 VDD 鏡像/更新率降幀兜底；Android 完成 R8 合規加固，修復 PiP 與觸控/手寫筆 NPE 崩潰，完善豆包等輸入法 replaceText/Ctrl+CV 與 403 重新配對引導；Linux DEB 補齊內建 piulink-direct 並強化剪貼簿逾時回退與編解碼兜底；最佳化 macOS TCC 權限引導、iOS 彈窗競爭與 403 提示；P2P 新增 MultiWan 熔斷、SSTAP 過濾與 QUIC 時鐘容忍，Windows 遠端診斷助手同步升級至 0.8.5。HarmonyOS 與 macOS x64 原始碼已同步至 0.8.5，本次暫未重打二進位檔。"
+          "title": "PiuLink v0.8.6 已發布（P2P 打洞與發包節流強化、六端逾時預算統一、混合 GPU 擷取修復與更新簽章恢復）",
+          "body": "Windows（x64 整合版）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.8.6：P2P 打洞放行 SymPortPreserve 場景 Stage 3 角色互換，增加 256 KiB Socket 緩衝、SO_NOSIGPIPE 與 400 pps 節流並擴展加速器/虛擬網卡過濾；Windows 整合版補齊用戶端 UDP 防火牆規則、修復跨廠商混合 GPU 擷取、缺失虛擬螢幕自動回退主螢幕、奇數解析度偶數對齊、WAN 低碼率 P 幀 pacing 與 1 幀緊佇列及 DPI 自動鉗制；統一將 RTSP 與六端伴隨服務顯示準備逾時提升至 25s，修復 Android 5s 逾時誤報 EOF 與重複 POST、觸控筆壓力值鉗制，修復 Windows/macOS/Android 迴環位址誤顯區域網路，補齊 macOS 串流子程序區域網路權限宣告與 iOS 快捷列 24 上限提示及非 UUID 顯示器路徑相容，並重新離線簽署更新目錄（含遠端診斷助手 0.2.2）。HarmonyOS 與 macOS x64 原始碼已同步至 0.8.6，本次暫未重打二進位檔。"
         }
       }
     }
