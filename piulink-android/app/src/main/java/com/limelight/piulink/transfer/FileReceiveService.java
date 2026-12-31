@@ -312,8 +312,23 @@ public final class FileReceiveService extends Service {
             connection.setTcpNoDelay(true);
             connection.setSoTimeout(AUTH_HEADER_TIMEOUT_MS); // Short unauthenticated handshake timeout.
             final long headerStarted = SystemClock.elapsedRealtime();
+            int firstByte = socket.getInputStream().read();
+            if (firstByte == -1) {
+                LimeLog.debugEvent("transfer.android.receive_probe_ignored", "file-transfer",
+                        "ignored empty TCP probe on file receiver", operationId,
+                        LimeLog.fields("remote_loopback", socket.getInetAddress() != null && socket.getInetAddress().isLoopbackAddress()));
+                return;
+            }
+            if (!isTlsHandshakeRecordByte(firstByte)) {
+                LimeLog.debugEvent("transfer.android.receive_probe_ignored", "file-transfer",
+                        "ignored non-TLS probe on file receiver", operationId,
+                        LimeLog.fields("first_byte", firstByte,
+                                "remote_loopback", socket.getInetAddress() != null && socket.getInetAddress().isLoopbackAddress()));
+                return;
+            }
+            java.io.ByteArrayInputStream consumed = new java.io.ByteArrayInputStream(new byte[] { (byte) firstByte });
             java.util.List<com.limelight.nvstream.http.ComputerDetails> computers = FileTransferTls.pairedComputers(this);
-            javax.net.ssl.SSLSocket tls = FileTransferTls.handshake(this, socket, computers, false);
+            javax.net.ssl.SSLSocket tls = FileTransferTls.handshake(this, socket, consumed, computers, false);
             connection = tls;
             com.limelight.nvstream.http.ComputerDetails sender = FileTransferTls.peer(computers,
                     (java.security.cert.X509Certificate)tls.getSession().getPeerCertificates()[0]);
@@ -410,6 +425,13 @@ public final class FileReceiveService extends Service {
             acknowledged = true;
             LimeLog.infoEvent("transfer.android.receive_completed", "file-transfer", "file transfer completed and acknowledged", operationId, LimeLog.fields("size_bytes", size, "elapsed_ms", android.os.SystemClock.elapsedRealtime() - started));
         } catch (Exception e) {
+            if (!authorized && "header".equals(stage) && isBenignTlsProbeFailure(e)) {
+                LimeLog.debugEvent("transfer.android.receive_probe_ignored", "file-transfer",
+                        "ignored empty or non-TLS probe during handshake", operationId,
+                        LimeLog.fields("error", e.getClass().getSimpleName(),
+                                "remote_loopback", socket.getInetAddress() != null && socket.getInetAddress().isLoopbackAddress()));
+                return;
+            }
             LimeLog.errEvent("transfer.android.receive_failed", "file-transfer", "file receive failed", e, operationId, LimeLog.fields("stage", stage, "expected_bytes", expectedBytes, "committed", committed, "elapsed_ms", android.os.SystemClock.elapsedRealtime() - started));
             if (authorized && !committed) {
                 // Once committed, never claim a storage failure. A lost ACK means an unknown outcome to the sender.
@@ -440,6 +462,33 @@ public final class FileReceiveService extends Service {
             }
         }
     }
+    static boolean isTlsHandshakeRecordByte(int firstByte) {
+        return firstByte == 0x16;
+    }
+
+    static boolean isBenignTlsProbeFailure(Throwable error) {
+        Throwable cursor = error;
+        int depth = 0;
+        while (cursor != null && depth < 6) {
+            if (cursor instanceof java.io.EOFException) {
+                return true;
+            }
+            String msg = cursor.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(java.util.Locale.ROOT);
+                if (lower.contains("unable to parse tls packet header")
+                        || lower.contains("connection closed by peer")
+                        || lower.contains("unexpected end of file")
+                        || lower.contains("remote host terminated the handshake")) {
+                    return true;
+                }
+            }
+            cursor = cursor.getCause();
+            depth++;
+        }
+        return false;
+    }
+
     private void ensureEnoughFreeSpace(long fileBytes) throws IOException {
         File targetDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
         if (targetDir == null || !targetDir.exists()) {

@@ -262,6 +262,10 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                 activity.runOnUiThread(() -> {
                     loading.dismiss();
                     if (!activity.isFinishing() && !activity.isDestroyed() && isCurrent(activity, selected)) {
+                        if (isPairedTlsRequired(error)) {
+                            showRepairRequiredNotice(activity, error);
+                            return;
+                        }
                         ReminderPreferences.retryNotice(activity, R.string.monitor_unavailable, R.string.screen_connecting,
                                 unavailableError(activity, error), R.string.monitor_refresh,
                                 () -> connectDefaultRequest(activity, host, address, virtualApp, selected), () -> cancelReconnect(activity));
@@ -1815,6 +1819,10 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
 
     private static void showUnavailable(Activity activity, String hostId, String hostAddress,
                                         boolean beforeConnection, Selected selected, Exception error) {
+        if (isPairedTlsRequired(error)) {
+            showRepairRequiredNotice(activity, error);
+            return;
+        }
         ReminderPreferences.retryNotice(activity, R.string.monitor_unavailable, R.string.monitor_select_title,
                 unavailableError(activity, error), R.string.monitor_refresh,
                 () -> chooseRequest(activity, hostId, hostAddress, beforeConnection, selected),
@@ -2030,6 +2038,8 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                                 .setOnCancelListener(d -> cancelReconnect(activity))
                                 .show();
                     }
+                } else if (isPairedTlsRequired(result)) {
+                    showRepairRequiredNotice(activity, result);
                 } else {
                     LimeLog.warning("Unable to prepare display: " + result.getMessage());
                     com.limelight.DiagnosticReport.connection(activity, "host", "display", 0,
@@ -2334,6 +2344,49 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
             sb.append("\n").append(detail);
         }
         return sb.toString();
+    }
+
+    static boolean isPairedTlsRequired(Throwable error) {
+        Throwable cursor = error;
+        int depth = 0;
+        while (cursor != null && depth < 8) {
+            if (cursor instanceof DisplayInventoryClient.PairedTlsRequiredException) {
+                return true;
+            }
+            String msg = cursor.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(java.util.Locale.ROOT);
+                if (lower.contains("paired_tls_required")) {
+                    return true;
+                }
+            }
+            cursor = cursor.getCause();
+            depth++;
+        }
+        return false;
+    }
+
+    private static void showRepairRequiredNotice(Activity activity, Exception error) {
+        LimeLog.warning("Host rejected pairing certificate (403 paired_tls_required): "
+                + (error == null ? "" : error.getMessage()));
+        com.limelight.DiagnosticReport.connection(activity, "auth", "unpaired_or_revoked", 0,
+                error == null ? "PairedTlsRequired" : error.getClass().getSimpleName(),
+                error == null ? "HTTP_403 / paired_tls_required" : error.getMessage());
+        String detail = activity.getString(R.string.stream_launch_rejected_403_unauthenticated)
+                + "\n\n错误码：" + errorCodeFor(error);
+        Runnable goToRepair = () -> {
+            cancel(activity);
+            if (activity instanceof com.limelight.Game || activity instanceof com.limelight.AppView) {
+                activity.finish();
+            }
+        };
+        new TouchDialog(activity)
+                .setTitle(R.string.pair_cert_rejected)
+                .setMessage(detail)
+                .setPositiveButton(R.string.re_pair_computer, (d, which) -> goToRepair.run())
+                .setNegativeButton(android.R.string.cancel, (d, which) -> cancelReconnect(activity))
+                .setOnCancelListener(d -> cancelReconnect(activity))
+                .show();
     }
 
     private static String errorCodeFor(Throwable error) {

@@ -2,6 +2,7 @@ package com.limelight.ui;
 
 import android.annotation.TargetApi;
 import android.content.Context;
+import android.os.Build;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.Selection;
@@ -14,6 +15,8 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
+import android.view.inputmethod.TextAttribute;
 
 public class StreamView extends SurfaceView {
     private static final int MAX_BUFFERED_CHARS = 512;
@@ -111,8 +114,7 @@ public class StreamView extends SurfaceView {
             return null;
         }
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT |
-                InputType.TYPE_TEXT_FLAG_MULTI_LINE |
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE;
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI |
                 EditorInfo.IME_FLAG_NO_FULLSCREEN;
 
@@ -127,6 +129,16 @@ public class StreamView extends SurfaceView {
             @Override
             public Editable getEditable() {
                 return editable;
+            }
+
+            private void syncSelectionToImm() {
+                InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm == null) return;
+                int selStart = Math.max(0, Selection.getSelectionStart(editable));
+                int selEnd = Math.max(0, Selection.getSelectionEnd(editable));
+                int compStart = getComposingSpanStart(editable);
+                int compEnd = getComposingSpanEnd(editable);
+                imm.updateSelection(StreamView.this, selStart, selEnd, compStart, compEnd);
             }
 
             private void trimEditableIfNeeded() {
@@ -170,6 +182,30 @@ public class StreamView extends SurfaceView {
             }
 
             @Override
+            public boolean setComposingText(CharSequence text, int newCursorPosition) {
+                if (!current()) return false;
+                boolean updated = super.setComposingText(text, newCursorPosition);
+                syncSelectionToImm();
+                return updated;
+            }
+
+            @Override
+            public boolean setComposingRegion(int start, int end) {
+                if (!current()) return false;
+                boolean updated = super.setComposingRegion(start, end);
+                syncSelectionToImm();
+                return updated;
+            }
+
+            @Override
+            public boolean setSelection(int start, int end) {
+                if (!current()) return false;
+                boolean updated = super.setSelection(start, end);
+                syncSelectionToImm();
+                return updated;
+            }
+
+            @Override
             public boolean commitText(CharSequence text, int newCursorPosition) {
                 if (!current()) return false;
                 boolean committed = super.commitText(text, newCursorPosition);
@@ -177,6 +213,7 @@ public class StreamView extends SurfaceView {
                     inputCallbacks.handleTextInput(text);
                 }
                 trimEditableIfNeeded();
+                syncSelectionToImm();
                 return committed;
             }
 
@@ -193,7 +230,64 @@ public class StreamView extends SurfaceView {
                     inputCallbacks.handleTextInput(pending);
                 }
                 trimEditableIfNeeded();
+                syncSelectionToImm();
                 return finished;
+            }
+
+            @TargetApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+            @Override
+            public boolean replaceText(int start, int end, CharSequence text,
+                                       int newCursorPosition, TextAttribute textAttribute) {
+                if (!current()) return false;
+                CharSequence replacement = text == null ? "" : text;
+                beginBatchEdit();
+                int len = editable.length();
+                int a = Math.max(0, Math.min(len, start));
+                int b = Math.max(0, Math.min(len, end));
+                if (a > b) {
+                    int tmp = a;
+                    a = b;
+                    b = tmp;
+                }
+                int selStart = Selection.getSelectionStart(editable);
+                int selEnd = Selection.getSelectionEnd(editable);
+                int compStart = getComposingSpanStart(editable);
+                int compEnd = getComposingSpanEnd(editable);
+                ReplaceDiff diff = computeReplaceDiff(editable, selStart, selEnd, compStart, compEnd, a, b);
+
+                removeComposingSpans(editable);
+                editable.replace(a, b, replacement);
+                int newPos = newCursorPosition > 0
+                        ? a + replacement.length() + newCursorPosition - 1
+                        : a + newCursorPosition;
+                newPos = Math.max(0, Math.min(editable.length(), newPos));
+                Selection.setSelection(editable, newPos);
+                endBatchEdit();
+
+                if (diff.backspaces > 0) {
+                    sendKeyCount(KeyEvent.KEYCODE_DEL, diff.backspaces);
+                }
+                if (diff.forwardDeletes > 0) {
+                    sendKeyCount(KeyEvent.KEYCODE_FORWARD_DEL, diff.forwardDeletes);
+                }
+                if (inputCallbacks != null && replacement.length() > 0) {
+                    inputCallbacks.handleTextInput(replacement);
+                }
+                trimEditableIfNeeded();
+                syncSelectionToImm();
+                return true;
+            }
+
+            @Override
+            public boolean performContextMenuAction(int id) {
+                if (!current()) return false;
+                int keyCode = contextMenuActionToKeyCode(id);
+                if (keyCode != KeyEvent.KEYCODE_UNKNOWN && inputCallbacks != null) {
+                    if (inputCallbacks.handleRemoteCtrlShortcut(keyCode)) {
+                        return true;
+                    }
+                }
+                return super.performContextMenuAction(id);
             }
 
             private boolean handleSurroundingDelete(int beforeLength, int afterLength, boolean inCodePoints) {
@@ -214,6 +308,7 @@ public class StreamView extends SurfaceView {
                 if (remoteForwardDeletes > 0) {
                     sendKeyCount(KeyEvent.KEYCODE_FORWARD_DEL, remoteForwardDeletes);
                 }
+                syncSelectionToImm();
                 return deleted || remoteBackspaces > 0 || remoteForwardDeletes > 0;
             }
 
@@ -294,9 +389,84 @@ public class StreamView extends SurfaceView {
         return localCodePoints + beyondBuffer;
     }
 
+    static final class ReplaceDiff {
+        final int backspaces;
+        final int forwardDeletes;
+
+        ReplaceDiff(int backspaces, int forwardDeletes) {
+            this.backspaces = backspaces;
+            this.forwardDeletes = forwardDeletes;
+        }
+    }
+
+    /**
+     * Computes how many committed Unicode code points in {@code [replaceStart, replaceEnd)}
+     * need to be deleted on the remote host before sending replacement text.
+     * Characters inside the active composing span {@code [compStart, compEnd)} were never
+     * transmitted to the remote host, so they are excluded from remote deletions.
+     */
+    static ReplaceDiff computeReplaceDiff(CharSequence text, int selStart, int selEnd,
+                                          int compStart, int compEnd,
+                                          int replaceStart, int replaceEnd) {
+        if (text == null || text.length() == 0) {
+            return new ReplaceDiff(0, 0);
+        }
+        int len = text.length();
+        int a = Math.max(0, Math.min(len, replaceStart));
+        int b = Math.max(0, Math.min(len, replaceEnd));
+        if (a > b) {
+            int tmp = a;
+            a = b;
+            b = tmp;
+        }
+        if (a == b) {
+            return new ReplaceDiff(0, 0);
+        }
+        int cursor = Math.max(0, Math.min(len, Math.max(selStart, selEnd)));
+        int ca = -1;
+        int cb = -1;
+        if (compStart >= 0 && compEnd >= 0) {
+            ca = Math.max(0, Math.min(len, Math.min(compStart, compEnd)));
+            cb = Math.max(0, Math.min(len, Math.max(compStart, compEnd)));
+        }
+        int beforeEnd = Math.min(b, cursor);
+        int backspaces = countCommittedCodePoints(text, a, beforeEnd, ca, cb);
+        int afterStart = Math.max(a, cursor);
+        int forwardDeletes = countCommittedCodePoints(text, afterStart, b, ca, cb);
+        return new ReplaceDiff(backspaces, forwardDeletes);
+    }
+
+    private static int countCommittedCodePoints(CharSequence text, int start, int end, int compStart, int compEnd) {
+        if (start >= end) return 0;
+        if (compStart < 0 || compEnd <= compStart || end <= compStart || start >= compEnd) {
+            return Character.codePointCount(text, start, end);
+        }
+        int count = 0;
+        if (start < compStart) {
+            count += Character.codePointCount(text, start, compStart);
+        }
+        if (end > compEnd) {
+            count += Character.codePointCount(text, compEnd, end);
+        }
+        return count;
+    }
+
+    static int contextMenuActionToKeyCode(int actionId) {
+        if (actionId == android.R.id.copy) return KeyEvent.KEYCODE_C;
+        if (actionId == android.R.id.paste || actionId == android.R.id.pasteAsPlainText) {
+            return KeyEvent.KEYCODE_V;
+        }
+        if (actionId == android.R.id.cut) return KeyEvent.KEYCODE_X;
+        if (actionId == android.R.id.selectAll) return KeyEvent.KEYCODE_A;
+        if (actionId == android.R.id.undo) return KeyEvent.KEYCODE_Z;
+        if (actionId == android.R.id.redo) return KeyEvent.KEYCODE_Y;
+        return KeyEvent.KEYCODE_UNKNOWN;
+    }
+
     public interface InputCallbacks {
         boolean handleKeyUp(KeyEvent event);
         boolean handleKeyDown(KeyEvent event);
         void handleTextInput(CharSequence text);
+        default boolean handleRemoteCtrlShortcut(int keyCode) { return false; }
     }
 }

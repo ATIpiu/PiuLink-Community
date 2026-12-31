@@ -49,6 +49,49 @@ public class FileTransferTlsTest {
                 FileTransferTls.peer(Collections.singletonList(host.computer), phone.computer.serverCert));
     }
 
+    @Test public void peekedTlsFirstByteHandshakeSucceedsAndProbeClassificationWorks() throws Exception {
+        assertTrue(FileReceiveService.isTlsHandshakeRecordByte(0x16));
+        assertFalse(FileReceiveService.isTlsHandshakeRecordByte(-1));
+        assertFalse(FileReceiveService.isTlsHandshakeRecordByte('G'));
+        assertTrue(FileReceiveService.isBenignTlsProbeFailure(new java.io.EOFException("eof")));
+        assertTrue(FileReceiveService.isBenignTlsProbeFailure(
+                new javax.net.ssl.SSLProtocolException("Unable to parse TLS packet header")));
+        assertFalse(FileReceiveService.isBenignTlsProbeFailure(new java.io.IOException("disk full")));
+
+        Identity sender = new Identity("host"), receiver = new Identity("phone");
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            listener.setSoTimeout(5000);
+            Future<Integer> received = worker.submit(() -> {
+                try (Socket accepted = listener.accept()) {
+                    accepted.setSoTimeout(5000);
+                    int firstByte = accepted.getInputStream().read();
+                    assertEquals(0x16, firstByte);
+                    java.io.ByteArrayInputStream consumed = new java.io.ByteArrayInputStream(new byte[] { (byte) firstByte });
+                    try (SSLSocket secure = FileTransferTls.handshake(accepted, consumed,
+                            Collections.singletonList(sender.computer), false,
+                            receiver.computer.serverCert, receiver.key.getPrivate())) {
+                        assertEquals(sender.computer.serverCert, secure.getSession().getPeerCertificates()[0]);
+                        int data = secure.getInputStream().read();
+                        secure.getOutputStream().write(1);
+                        secure.getOutputStream().flush();
+                        return data;
+                    }
+                }
+            });
+            try (Socket socket = new Socket(listener.getInetAddress(), listener.getLocalPort())) {
+                socket.setSoTimeout(5000);
+                try (SSLSocket secure = FileTransferTls.handshake(socket, Collections.singletonList(receiver.computer),
+                        true, sender.computer.serverCert, sender.key.getPrivate())) {
+                    secure.getOutputStream().write(77);
+                    secure.getOutputStream().flush();
+                    assertEquals(1, secure.getInputStream().read());
+                }
+            }
+            assertEquals(77, received.get(5, TimeUnit.SECONDS).intValue());
+        } finally { worker.shutdownNow(); }
+    }
+
     private void roundTrip(Identity sender, Identity receiver) throws Exception {
         ExecutorService worker = Executors.newSingleThreadExecutor();
         try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {

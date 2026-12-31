@@ -1,5 +1,6 @@
 package com.limelight.ui;
 
+import android.view.KeyEvent;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
@@ -51,5 +52,40 @@ public class StreamViewImeTest {
 
         // Composing starts at 2 -> trim capped at 2.
         assertEquals(2, StreamView.computeTrimLength(text, 4, 1, 2));
+    }
+
+    @Test
+    public void replaceDiffCountsCommittedSuffixAndExcludesComposingSpan() {
+        // Committed "今天天气", cursor at 4, IME replaces [2, 4) ("天气") with "真好".
+        StreamView.ReplaceDiff diff = StreamView.computeReplaceDiff("今天天气", 4, 4, -1, -1, 2, 4);
+        assertEquals(2, diff.backspaces);
+        assertEquals(0, diff.forwardDeletes);
+
+        // Committed "ab" + composing "ni" at [2, 4), cursor at 4; replace [1, 4) deletes only committed 'b'.
+        StreamView.ReplaceDiff composingDiff = StreamView.computeReplaceDiff("abni", 4, 4, 2, 4, 1, 4);
+        assertEquals(1, composingDiff.backspaces);
+        assertEquals(0, composingDiff.forwardDeletes);
+
+        // Pure insertion at cursor sends zero deletes.
+        StreamView.ReplaceDiff insertDiff = StreamView.computeReplaceDiff("hello", 5, 5, -1, -1, 5, 5);
+        assertEquals(0, insertDiff.backspaces);
+        assertEquals(0, insertDiff.forwardDeletes);
+
+        // Surrogate pair counts as a single backspace, and text after cursor counts as forward deletes.
+        StreamView.ReplaceDiff mixedDiff = StreamView.computeReplaceDiff("a\uD83D\uDE00cd", 3, 3, -1, -1, 1, 5);
+        assertEquals(1, mixedDiff.backspaces);
+        assertEquals(2, mixedDiff.forwardDeletes);
+    }
+
+    @Test
+    public void contextMenuActionsMapToRemoteCtrlShortcuts() {
+        assertEquals(KeyEvent.KEYCODE_C, StreamView.contextMenuActionToKeyCode(android.R.id.copy));
+        assertEquals(KeyEvent.KEYCODE_V, StreamView.contextMenuActionToKeyCode(android.R.id.paste));
+        assertEquals(KeyEvent.KEYCODE_V, StreamView.contextMenuActionToKeyCode(android.R.id.pasteAsPlainText));
+        assertEquals(KeyEvent.KEYCODE_X, StreamView.contextMenuActionToKeyCode(android.R.id.cut));
+        assertEquals(KeyEvent.KEYCODE_A, StreamView.contextMenuActionToKeyCode(android.R.id.selectAll));
+        assertEquals(KeyEvent.KEYCODE_Z, StreamView.contextMenuActionToKeyCode(android.R.id.undo));
+        assertEquals(KeyEvent.KEYCODE_Y, StreamView.contextMenuActionToKeyCode(android.R.id.redo));
+        assertEquals(KeyEvent.KEYCODE_UNKNOWN, StreamView.contextMenuActionToKeyCode(0));
     }
 }

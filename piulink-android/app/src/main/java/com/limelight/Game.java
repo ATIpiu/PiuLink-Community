@@ -2895,6 +2895,17 @@ PerformanceOverlayView performanceOverlayView;
         }
     }
 
+    @Override
+    public boolean handleRemoteCtrlShortcut(int keyCode) {
+        if (!canSendRemoteText() || keyCode == KeyEvent.KEYCODE_UNKNOWN) return false;
+        byte mods = (byte) (KeyboardPacket.MODIFIER_CTRL | bottomStickyModifiers);
+        if (bottomStickyModifiers != 0) {
+            clearBottomStickyModifiers();
+        }
+        sendTouchChord(keyCode, mods);
+        return true;
+    }
+
     private static int mapAsciiCharToKeyCode(char ch) {
         if (ch >= 'a' && ch <= 'z') return KeyEvent.KEYCODE_A + (ch - 'a');
         if (ch >= 'A' && ch <= 'Z') return KeyEvent.KEYCODE_A + (ch - 'A');

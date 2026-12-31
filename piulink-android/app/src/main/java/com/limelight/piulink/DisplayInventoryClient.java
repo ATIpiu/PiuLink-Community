@@ -20,6 +20,21 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
 final class DisplayInventoryClient {
+    static final class PairedTlsRequiredException extends IOException {
+        final String serverCode;
+
+        PairedTlsRequiredException(String serverCode, String message) {
+            super(message);
+            this.serverCode = serverCode == null ? "" : serverCode;
+        }
+    }
+
+    static boolean isPairedTlsRequiredResponse(int status, String serverCode) {
+        if (status != HttpURLConnection.HTTP_FORBIDDEN) return false;
+        if (serverCode == null) return false;
+        return serverCode.toLowerCase(java.util.Locale.ROOT).contains("paired_tls_required");
+    }
+
     static final class StreamActiveException extends IOException {
         final boolean recovering;
         final boolean retrySamePermit;
@@ -296,7 +311,11 @@ final class DisplayInventoryClient {
                         ? "HTTP_" + status
                         : "HTTP_" + status + " / " + serverCode;
                 if (status == HttpURLConnection.HTTP_FORBIDDEN) {
-                    throw new IOException("[" + codeTag + "] Host 拒绝了设备身份，请检查配对记录。");
+                    String message = "[" + codeTag + "] Host 拒绝了设备身份，请检查配对记录。";
+                    if (isPairedTlsRequiredResponse(status, serverCode)) {
+                        throw new PairedTlsRequiredException(serverCode, message);
+                    }
+                    throw new IOException(message);
                 }
                 if (status == HttpURLConnection.HTTP_UNAVAILABLE) {
                     throw new IOException("[" + codeTag + "] Host 串流服务暂不可用，请在电脑上检查引擎状态。");
@@ -572,8 +591,13 @@ final class DisplayInventoryClient {
                 String codeTag = serverCode.isEmpty()
                         ? "HTTP_" + status
                         : "HTTP_" + status + " / " + serverCode;
-                if (status == HttpURLConnection.HTTP_FORBIDDEN)
-                    throw new IOException("[" + codeTag + "] Host 拒绝了设备身份，请检查配对记录。");
+                if (status == HttpURLConnection.HTTP_FORBIDDEN) {
+                    String message = "[" + codeTag + "] Host 拒绝了设备身份，请检查配对记录。";
+                    if (isPairedTlsRequiredResponse(status, serverCode)) {
+                        throw new PairedTlsRequiredException(serverCode, message);
+                    }
+                    throw new IOException(message);
+                }
                 if (status == HttpURLConnection.HTTP_UNAVAILABLE)
                     throw new IOException("[" + codeTag + "] Host 串流服务暂不可用，请在电脑上检查引擎状态。");
                 throw new IOException("[" + codeTag + "] Host 请求失败（HTTP " + status + "）。");
@@ -768,12 +792,19 @@ final class DisplayInventoryClient {
                     if (status == 404) throw new SessionError("unsupported");
                     if (status > 0) {
                         JSONObject result = new JSONObject(data.optString("body", "{}"));
-                        if (status != 200) throw new SessionError(result.optString("error"));
+                        if (status != 200) {
+                            String err = result.optString("error");
+                            if (isPairedTlsRequiredResponse(status, err)) {
+                                throw new PairedTlsRequiredException(err,
+                                        "[HTTP_403 / " + err + "] Host 拒绝了设备身份，请检查配对记录。");
+                            }
+                            throw new SessionError(err);
+                        }
                         return result;
                     }
                 }
             }
-        } catch (SessionError se) {
+        } catch (PairedTlsRequiredException | SessionError se) {
             throw se;
         } catch (Exception ignored) {
         }
@@ -805,7 +836,14 @@ final class DisplayInventoryClient {
                         bytes.write(buffer, 0, count);
                     }
                     JSONObject result = new JSONObject(bytes.toString("UTF-8"));
-                    if (status != 200) throw new SessionError(result.optString("error"));
+                    if (status != 200) {
+                        String err = result.optString("error");
+                        if (isPairedTlsRequiredResponse(status, err)) {
+                            throw new PairedTlsRequiredException(err,
+                                    "[HTTP_403 / " + err + "] Host 拒绝了设备身份，请检查配对记录。");
+                        }
+                        throw new SessionError(err);
+                    }
                     return result;
                 }
             } catch (Exception error) {

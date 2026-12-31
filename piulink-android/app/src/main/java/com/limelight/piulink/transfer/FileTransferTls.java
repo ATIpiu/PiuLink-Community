@@ -6,6 +6,7 @@ import com.limelight.computers.ComputerDatabaseManager;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.piulink.PairedSocketTls;
+import java.io.InputStream;
 import java.net.Socket;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
@@ -34,16 +35,26 @@ final class FileTransferTls {
 
     static SSLSocket handshake(Context context, Socket socket, Collection<ComputerDetails> trusted,
                                boolean client) throws Exception {
+        return handshake(context, socket, null, trusted, client);
+    }
+
+    static SSLSocket handshake(Context context, Socket socket, InputStream consumed,
+                               Collection<ComputerDetails> trusted, boolean client) throws Exception {
         LimelightCryptoProvider keys = PlatformBinding.getCryptoProvider(context);
-        return handshake(socket, trusted, client, keys.getClientCertificate(), keys.getClientPrivateKey());
+        return handshake(socket, consumed, trusted, client, keys.getClientCertificate(), keys.getClientPrivateKey());
     }
 
     static SSLSocket handshake(Socket socket, Collection<ComputerDetails> trusted, boolean client,
                                X509Certificate identity, java.security.PrivateKey privateKey) throws Exception {
+        return handshake(socket, null, trusted, client, identity, privateKey);
+    }
+
+    static SSLSocket handshake(Socket socket, InputStream consumed, Collection<ComputerDetails> trusted,
+                               boolean client, X509Certificate identity, java.security.PrivateKey privateKey) throws Exception {
         List<X509Certificate> certificates = new ArrayList<>();
         for (ComputerDetails computer : trusted) {
             if (computer.serverCert != null) certificates.add(computer.serverCert);
         }
-        return PairedSocketTls.handshake(socket, certificates, client, identity, privateKey);
+        return PairedSocketTls.handshake(socket, consumed, certificates, client, identity, privateKey);
     }
 }
