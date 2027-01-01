@@ -112,6 +112,35 @@
             android:summary="@string/summary_checkbox_local_cursor"
             android:defaultValue="false" />
         <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_gyro_mouse"
+            android:title="@string/title_checkbox_gyro_mouse"
+            android:summary="@string/summary_checkbox_gyro_mouse"
+            android:defaultValue="false" />
+        <com.limelight.preferences.SeekBarPreference
+            android:key="seekbar_gyro_mouse_sensitivity"
+            android:dependency="checkbox_gyro_mouse"
+            android:defaultValue="150"
+            seekbar:min="20"
+            android:max="500"
+            seekbar:step="10"
+            seekbar:divisor="100"
+            android:text="x"
+            android:title="@string/title_gyro_mouse_sensitivity"
+            android:summary="@string/summary_gyro_mouse_sensitivity"
+            android:dialogMessage="@string/summary_gyro_mouse_sensitivity" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_gyro_mouse_invert_x"
+            android:dependency="checkbox_gyro_mouse"
+            android:title="@string/title_checkbox_gyro_mouse_invert_x"
+            android:summary="@string/summary_checkbox_gyro_mouse_invert_x"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_gyro_mouse_invert_y"
+            android:dependency="checkbox_gyro_mouse"
+            android:title="@string/title_checkbox_gyro_mouse_invert_y"
+            android:summary="@string/summary_checkbox_gyro_mouse_invert_y"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_auto_text_keyboard"
             android:title="@string/auto_input_title"
             android:summary="@string/auto_input_summary"

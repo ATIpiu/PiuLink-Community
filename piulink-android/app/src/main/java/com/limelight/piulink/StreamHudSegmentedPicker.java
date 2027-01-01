@@ -131,6 +131,15 @@ public final class StreamHudSegmentedPicker {
         container.addView(cardRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        TextView hint = new TextView(context);
+        hint.setText("关闭：远端画面零遮挡（排查卡顿时可切到「详细」）");
+        hint.setTextColor(Color.parseColor("#8EA7AB"));
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hintLp.topMargin = dp(7);
+        container.addView(hint, hintLp);
+
         parentCard.addView(container, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 

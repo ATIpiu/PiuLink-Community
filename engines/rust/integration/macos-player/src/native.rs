@@ -33,6 +33,7 @@ pub const TOOLBAR_SHORTCUT_CAD: i32 = 7;
 pub const TOOLBAR_SHORTCUT_WIN_D: i32 = 8;
 pub const TOOLBAR_SHORTCUT_ALT_TAB: i32 = 9;
 pub const TOOLBAR_SHORTCUT_TASKMGR: i32 = 10;
+pub const TOOLBAR_MIC: i32 = 11;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -139,6 +140,11 @@ mod ffi {
             out_buf: *mut RawWindowEvent,
             max_count: i32,
         ) -> i32;
+        pub fn pl_window_poll_text(
+            win: *mut c_void,
+            out_buf: *mut u8,
+            cap: i32,
+        ) -> i32;
         pub fn pl_window_set_hud(win: *mut c_void, text_utf8: *const c_char);
         pub fn pl_window_set_cursor_shape(win: *mut c_void, shape: i32);
         pub fn pl_window_is_mouse_captured(win: *mut c_void) -> bool;
@@ -147,6 +153,7 @@ mod ffi {
         pub fn pl_window_toggle_fullscreen(win: *mut c_void);
         pub fn pl_window_toggle_mouse_capture(win: *mut c_void);
         pub fn pl_window_set_view_only(win: *mut c_void, view_only: bool);
+        pub fn pl_window_set_mic_state(win: *mut c_void, state: i32, available: bool);
         pub fn pl_window_set_zoom_percent(win: *mut c_void, percent: i32);
         pub fn pl_window_show_toast(win: *mut c_void, text_utf8: *const c_char, duration_secs: f64);
         pub fn pl_window_set_status(win: *mut c_void, text_utf8: *const c_char);
@@ -260,6 +267,37 @@ impl NativeWindow {
         }
     }
 
+    pub fn poll_text(&self) -> Vec<String> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 1024];
+            for _ in 0..64 {
+                let n = unsafe {
+                    ffi::pl_window_poll_text(
+                        self.raw as *mut std::ffi::c_void,
+                        buf.as_mut_ptr(),
+                        buf.len() as i32,
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                let len = (n as usize).min(buf.len());
+                if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+                    if !s.is_empty() {
+                        out.push(s.to_owned());
+                    }
+                }
+            }
+            out
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Vec::new()
+        }
+    }
+
     pub fn set_hud(&self, text: Option<&str>) {
         #[cfg(target_os = "macos")]
         {
@@ -345,6 +383,17 @@ impl NativeWindow {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = view_only;
+        }
+    }
+
+    pub fn set_mic_state(&self, state: i32, available: bool) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::pl_window_set_mic_state(self.raw as *mut std::ffi::c_void, state, available);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (state, available);
         }
     }
 

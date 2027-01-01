@@ -1413,7 +1413,10 @@ use super::tests_helpers::*;
         assert!(collector.has_text("本机远控码"));
         assert!(collector.has_text("482 917 305"));
         assert!(collector.has_text("临时密码"));
-        assert!(collector.has_text("ab34cd"));
+        // Temporary password is masked by default and revealed only via the eye toggle.
+        assert!(!collector.has_text("ab34cd"));
+        assert!(collector.has_text("••••••"));
+        assert!(collector.has_data_act("home-toggle-temp-password"));
         assert!(collector.has_data_act("home-copy-remote-code"));
         assert!(collector.has_data_act("home-copy-temp-password"));
         assert!(collector.has_data_act("home-rotate-temp-password"));

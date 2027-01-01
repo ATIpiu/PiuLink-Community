@@ -8,7 +8,7 @@
     <color name="piulink_surface_pressed">#EDF1F9</color>
     <color name="piulink_text_primary">#182238</color>
     <color name="piulink_text_secondary">#5D6C82</color>
-    <color name="piulink_blue">#315FDF</color>
+    <color name="piulink_blue">#3261E7</color>
     <color name="piulink_blue_pressed">#244ECE</color>
     <color name="piulink_blue_soft">#EDF3FF</color>
     <color name="piulink_purple">#3261E7</color>
@@ -18,7 +18,7 @@
     <color name="piulink_danger_fill">#FFF0EF</color>
     <color name="piulink_danger_rim">#45C7424B</color>
     <color name="piulink_divider">#E5EAF1</color>
-    <color name="piulink_focus">#315FDF</color>
+    <color name="piulink_focus">#3261E7</color>
     <color name="piulink_on_accent">#FFFFFF</color>
     <color name="home_device_start">#FFFFFF</color>
     <color name="home_device_end">#FFFFFF</color>
@@ -42,7 +42,7 @@
     <color name="airbuddy_inner_divider">@color/piulink_divider</color>
     <color name="airbuddy_switch_off">#C6CFDE</color>
     <color name="airbuddy_switch_off_disabled">#80C6CFDE</color>
-    <color name="airbuddy_switch_on_disabled">#66315FDF</color>
+    <color name="airbuddy_switch_on_disabled">#663261E7</color>
     <color name="airbuddy_mode_track">#F1F4F9</color>
     <color name="airbuddy_online_badge_bg">#E2F6ED</color>
     <color name="airbuddy_online_badge_rim">#33087F60</color>

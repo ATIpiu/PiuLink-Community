@@ -106,7 +106,7 @@ struct AddPcPageV2 {
   private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
   private cMute(): string { return this.isDarkMode ? '#96A7BF' : '#718096'; }
   private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
-  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#3261E7'; }
   private cRed(): string { return this.isDarkMode ? '#FF949A' : '#C7424B'; }
   private cRose(): string { return this.isDarkMode ? '#47212C' : '#FFF0EF'; }
   private cLive(): string { return this.isDarkMode ? '#63DFB6' : '#087F60'; }
@@ -170,14 +170,15 @@ struct AddPcPageV2 {
   @Builder
   HeaderSection() {
     Column({ space: 6 }) {
-      Text('添加电脑或导入邀请')
+      Text('连接到另一台电脑')
         .fontSize(22)
         .fontWeight(FontWeight.Bold)
         .fontColor(this.cText())
         .width('100%')
 
-      Text('支持 9 位远程代码、PiuLink 邀请链接、远程演示链接、IPv4/IPv6 地址或主机名')
+      Text('在对方电脑的 PiuLink 首页找到「本机远控码」和「临时密码」，填入下方即可连接；也支持邀请链接或 IP。')
         .fontSize(12.5)
+        .lineHeight(18)
         .fontColor(this.cSub())
         .width('100%')
     }
@@ -264,7 +265,7 @@ struct AddPcPageV2 {
             .fillColor(this.inputFocused || this.ipAddress ? this.cBlue() : this.cMute())
             .margin({ right: 10 })
 
-          TextInput({ placeholder: '9 位远程代码、邀请链接、IP 或主机名', text: this.ipAddress })
+          TextInput({ placeholder: '对方的 9 位远控码，如 123 456 789（也可粘贴邀请链接 / IP）', text: this.ipAddress })
             .layoutWeight(1)
             .height(44)
             .fontSize(14)
@@ -354,8 +355,9 @@ struct AddPcPageV2 {
             .fillColor(this.passwordFocused || this.connectionPassword ? this.cBlue() : this.cMute())
             .margin({ right: 10 })
 
-          TextInput({ placeholder: '连接密码（可选，免主机弹窗审批）', text: this.connectionPassword })
+          TextInput({ placeholder: '对方的临时密码或固定密码（已信任的设备可不填）', text: this.connectionPassword })
             .type(InputType.Password)
+            .showPasswordIcon(true)
             .maxLength(128)
             .layoutWeight(1)
             .height(44)
@@ -476,7 +478,15 @@ struct AddPcPageV2 {
       .width('100%')
       .height(46)
       .borderRadius(13)
-      .backgroundColor(this.showSuccess ? this.cLive() : '#3261E7')
+      .linearGradient(this.showSuccess
+        ? { angle: 135, colors: [[this.cLive(), 0.0], [this.cLive(), 1.0]] }
+        : { angle: 135, colors: [['#4473F2', 0.0], ['#3261E7', 1.0]] })
+      .shadow({
+        radius: 10,
+        color: this.isDarkMode ? '#4A1B45B5' : '#2B3261E7',
+        offsetX: 0,
+        offsetY: 3
+      })
       .opacity(this.isValidInput && !this.isAdding || this.showSuccess ? 1.0 : 0.43)
       .onClick(() => {
         if (this.isValidInput && !this.isAdding) {

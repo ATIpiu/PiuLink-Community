@@ -62,7 +62,7 @@ export struct PcListTitleBar {
   private cText(): string { return this.isDarkMode ? '#F0F4FF' : '#182238'; }
   private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
   private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
-  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#3261E7'; }
   private cLive(): string { return this.isDarkMode ? '#63DFB6' : '#087F60'; }
   private cMint(): string { return this.isDarkMode ? '#13392F' : '#E2F6ED'; }
 
@@ -158,12 +158,20 @@ export struct PcListTitleBar {
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
         .borderRadius(10)
-        .backgroundColor('#3261E7')
-        .shadow(this.isDarkMode ? undefined : {
-          radius: 6,
-          color: '#221B45B5',
+        .linearGradient({
+          angle: 135,
+          colors: [['#4473F2', 0.0], ['#3261E7', 1.0]]
+        })
+        .shadow(this.isDarkMode ? {
+          radius: 10,
+          color: '#441B45B5',
           offsetX: 0,
-          offsetY: 2
+          offsetY: 3
+        } : {
+          radius: 8,
+          color: '#2B3261E7',
+          offsetX: 0,
+          offsetY: 3
         })
         .flexShrink(0)
         .onClick(() => {

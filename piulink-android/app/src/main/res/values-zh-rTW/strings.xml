@@ -370,4 +370,17 @@
     <string name="key_interceptor_enable_failed">系統快捷鍵攔截未能啟用，請在無障礙設定中重新開啟 PiuLink 權限</string>
     <string name="keyboard_custom_shortcuts_corrupt">自訂快捷鍵設定已損毀，已重設為預設值</string>
     <string name="display_targets_load_failed">載入電腦顯示器清單失敗：%1$s</string>
+    <string name="title_checkbox_gyro_mouse">陀螺儀控鼠</string>
+    <string name="summary_checkbox_gyro_mouse">利用手機陀螺儀體感移動電腦滑鼠游標或控制視角</string>
+    <string name="title_gyro_mouse_sensitivity">陀螺儀控鼠靈敏度</string>
+    <string name="summary_gyro_mouse_sensitivity">調整晃動手機時電腦滑鼠的移動速度（0.2x – 5.0x）</string>
+    <string name="title_checkbox_gyro_mouse_invert_x">反轉陀螺儀 X 軸</string>
+    <string name="summary_checkbox_gyro_mouse_invert_x">反轉左右體感移動方向</string>
+    <string name="title_checkbox_gyro_mouse_invert_y">反轉陀螺儀 Y 軸</string>
+    <string name="summary_checkbox_gyro_mouse_invert_y">反轉上下體感移動方向</string>
+    <string name="stream_tool_gyro_mouse">陀螺儀控鼠</string>
+    <string name="stream_tool_gyro_mouse_summary">晃動手機體感移動電腦滑鼠</string>
+    <string name="stream_toast_gyro_mouse_on">陀螺儀控鼠 · 已開啟</string>
+    <string name="stream_toast_gyro_mouse_off">陀螺儀控鼠 · 已關閉</string>
+    <string name="stream_toast_gyro_mouse_unavailable">目前裝置不支援陀螺儀感測器</string>
 </resources>

@@ -384,29 +384,51 @@ struct PcListPageV2 {
   @Builder
   QuickCodeConnectCard() {
     Column() {
-      Column({ space: 10 }) {
-        Row() {
-          Text('远程代码快速连接')
-            .fontSize(13.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.cText())
-          Blank()
-          Button({ type: ButtonType.Normal }) {
-            Text(this.remoteCodeHistory.length > 0
-              ? `连接历史 (${this.remoteCodeHistory.length}) ${this.showRemoteCodeHistory ? '▴' : '▾'}`
-              : `连接历史 ${this.showRemoteCodeHistory ? '▴' : '▾'}`)
-              .fontSize(11.5)
-              .fontColor(this.cBlue())
-          }
-          .height(26)
-          .padding({ left: 8, right: 8 })
-          .borderRadius(8)
-          .backgroundColor(this.cSoft())
-          .onClick(() => {
-            this.showRemoteCodeHistory = !this.showRemoteCodeHistory;
-          })
+      Column() {
+        if (this.isDarkMode) {
+          Row()
+            .width('100%')
+            .height(1)
+            .backgroundColor('#1FFFFFFF')
         }
-        .width('100%')
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            Row()
+              .width(3.5)
+              .height(15)
+              .borderRadius(2)
+              .linearGradient({
+                angle: 180,
+                colors: [['#5B88F8', 0.0], ['#3261E7', 1.0]]
+              })
+            Text('连接到另一台电脑')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.cText())
+            Blank()
+            Button({ type: ButtonType.Normal }) {
+              Text(this.remoteCodeHistory.length > 0
+                ? `连接历史 (${this.remoteCodeHistory.length}) ${this.showRemoteCodeHistory ? '▴' : '▾'}`
+                : `连接历史 ${this.showRemoteCodeHistory ? '▴' : '▾'}`)
+                .fontSize(11.5)
+                .fontColor(this.cBlue())
+            }
+            .height(26)
+            .padding({ left: 8, right: 8 })
+            .borderRadius(8)
+            .backgroundColor(this.cTint())
+            .onClick(() => {
+              this.showRemoteCodeHistory = !this.showRemoteCodeHistory;
+            })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Text('在对方电脑的 PiuLink 首页找到「本机远控码」和「临时密码」，填入下方即可连接。')
+            .fontSize(12)
+            .lineHeight(17)
+            .fontColor(this.cSub())
+            .width('100%')
 
         if (this.showRemoteCodeHistory) {
           Column({ space: 6 }) {
@@ -503,14 +525,14 @@ struct PcListPageV2 {
         }
 
         Row({ space: 8 }) {
-          TextInput({ placeholder: '9 位远程代码（如 123 456 789）', text: this.quickRemoteCode })
+          TextInput({ placeholder: '对方的 9 位远控码，如 123 456 789（也可粘贴邀请链接 / IP）', text: this.quickRemoteCode })
             .layoutWeight(1)
             .height(40)
             .fontSize(13.5)
             .fontColor(this.cText())
             .caretColor(this.cBlue())
             .placeholderColor(this.cMute())
-            .placeholderFont({ size: 13 })
+            .placeholderFont({ size: 12.5 })
             .backgroundColor(this.cSoft())
             .borderRadius(10)
             .border({ width: 1, color: this.quickConnectError.length > 0 ? '#C7424B' : this.cLine() })
@@ -544,17 +566,27 @@ struct PcListPageV2 {
           .height(40)
           .padding({ left: 16, right: 16 })
           .borderRadius(10)
-          .backgroundColor('#3261E7')
-          .opacity(InviteService.normalizeRemoteCode(this.quickRemoteCode) !== null && !this.isQuickConnecting ? 1.0 : 0.45)
-          .enabled(InviteService.normalizeRemoteCode(this.quickRemoteCode) !== null && !this.isQuickConnecting)
+          .linearGradient({
+            angle: 135,
+            colors: [['#4473F2', 0.0], ['#3261E7', 1.0]]
+          })
+          .shadow({
+            radius: 8,
+            color: this.isDarkMode ? '#441B45B5' : '#2B3261E7',
+            offsetX: 0,
+            offsetY: 3
+          })
+          .opacity(this.quickRemoteCode.trim().length > 0 && !this.isQuickConnecting ? 1.0 : 0.45)
+          .enabled(this.quickRemoteCode.trim().length > 0 && !this.isQuickConnecting)
           .onClick(() => {
             this.connectByQuickRemoteCode();
           })
         }
         .width('100%')
 
-        TextInput({ placeholder: '连接密码（可选，免主机弹窗审批）', text: this.quickRemotePassword })
+        TextInput({ placeholder: '对方的临时密码或固定密码（已信任的设备可不填）', text: this.quickRemotePassword })
           .type(InputType.Password)
+          .showPasswordIcon(true)
           .maxLength(128)
           .width('100%')
           .height(38)
@@ -572,7 +604,7 @@ struct PcListPageV2 {
             this.quickRemotePassword = value;
           })
           .onSubmit(() => {
-            if (InviteService.normalizeRemoteCode(this.quickRemoteCode) !== null) {
+            if (this.quickRemoteCode.trim().length > 0) {
               this.connectByQuickRemoteCode();
             }
           })
@@ -583,12 +615,18 @@ struct PcListPageV2 {
             .fontColor(this.isDarkMode ? '#FF949A' : '#C7424B')
             .width('100%')
         }
+        }
+        .width('100%')
+        .padding(14)
       }
       .width('100%')
-      .padding(14)
+      .clip(true)
       .backgroundColor(this.cPaper())
-      .borderRadius(14)
+      .borderRadius(16)
       .border({ width: 1, color: this.cLine() })
+      .shadow(this.isDarkMode
+        ? { radius: 14, color: '#52040812', offsetX: 0, offsetY: 5 }
+        : { radius: 10, color: '#0B162C53', offsetX: 0, offsetY: 3 })
     }
     .width('100%')
     .padding({ left: 19, right: 19, bottom: 10 })
@@ -633,9 +671,18 @@ struct PcListPageV2 {
     if (this.isQuickConnecting) {
       return;
     }
-    const normalized = InviteService.normalizeRemoteCode(this.quickRemoteCode);
+    const rawTrimmed = this.quickRemoteCode.trim();
+    const normalized = InviteService.normalizeRemoteCode(rawTrimmed);
     if (!normalized) {
-      this.quickConnectError = '请输入有效的 9 位远程代码';
+      if (rawTrimmed.length > 0) {
+        const enteredPwd = this.quickRemotePassword.trim();
+        if (enteredPwd.length > 0) {
+          setPendingAccessPassword(enteredPwd);
+        }
+        AppNav.push('AddPcPageV2', { initialInput: rawTrimmed } as AddPcPageParams);
+        return;
+      }
+      this.quickConnectError = '请输入对方的 9 位远控码、邀请链接或 IP';
       return;
     }
     this.showRemoteCodeHistory = false;
@@ -1193,7 +1240,7 @@ struct PcListPageV2 {
   private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
   private cMute(): string { return this.isDarkMode ? '#96A7BF' : '#718096'; }
   private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
-  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#3261E7'; }
   private cTint(): string { return this.isDarkMode ? '#20365A' : '#EDF3FF'; }
   private cVeil(): string { return this.isDarkMode ? '#88050913' : '#47162544'; }
 
@@ -1202,6 +1249,20 @@ struct PcListPageV2 {
     Stack() {
       // 背景图层
       BackgroundImage({ imageUrl: this.backgroundImageUrl, imageOpacity: 0.7 })
+
+      // 顶部柔和蓝/青环境光
+      Column()
+        .width('100%')
+        .height(220)
+        .position({ x: 0, y: 0 })
+        .radialGradient({
+          center: ['50%', '0%'],
+          radius: '92%',
+          colors: this.isDarkMode
+            ? [['#243261E7', 0.0], ['#102CA5C8', 0.5], ['#000E1420', 1.0]]
+            : [['#1A3261E7', 0.0], ['#0C2CA5C8', 0.5], ['#00F5F7FB', 1.0]]
+        })
+        .hitTestBehavior(HitTestMode.None)
 
       // 主内容
       Column() {
@@ -1235,20 +1296,47 @@ struct PcListPageV2 {
           .width('100%')
           .layoutWeight(1)
         } else {
-          // V6.6 我的设备分区头
-          Row() {
-            Text('我的设备')
-              .fontSize(24)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(this.cText())
-            Blank()
-            Text(`${this.viewModel.onlineCount} / ${this.viewModel.computerCount} 在线`)
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.cSub())
+          // V6.7 我的设备分区头（蓝色竖条 + 数量小胶囊 + 操作提示）
+          Column({ space: 4 }) {
+            Row({ space: 8 }) {
+              Row()
+                .width(3.5)
+                .height(17)
+                .borderRadius(2)
+                .linearGradient({
+                  angle: 180,
+                  colors: [['#5B88F8', 0.0], ['#3261E7', 1.0]]
+                })
+              Text('我的设备')
+                .fontSize(20)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.cText())
+              Text(`${this.viewModel.computerCount}`)
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.cBlue())
+                .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+                .borderRadius(99)
+                .backgroundColor(this.cTint())
+              Blank()
+              Text(`${this.viewModel.onlineCount} / ${this.viewModel.computerCount} 在线`)
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.cSub())
+                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                .borderRadius(99)
+                .backgroundColor(this.cSoft())
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            Text('点卡片或右侧播放开始远控 · 长按可改名、传文件')
+              .fontSize(11.5)
+              .fontColor(this.cMute())
+              .width('100%')
           }
           .width('100%')
-          .padding({ left: 19, right: 19, top: 4, bottom: 12 })
+          .padding({ left: 19, right: 19, top: 4, bottom: 10 })
 
           this.ComputerList()
         }
@@ -1348,98 +1436,139 @@ struct PcListPageV2 {
   @Builder
   EmptyState() {
     Column() {
-      // 3D 雾面玻璃显示器插画
-      GlassMonitorArt()
-        .margin({ bottom: AppSpacing.XLarge })
-
-      Text('开始连接')
-        .fontSize(24)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(this.cText())
-        .margin({ bottom: 8 })
-
-      Text('查找同一局域网内运行 PiuLink Host 的电脑')
-        .fontSize(14)
-        .fontColor(this.cSub())
-        .textAlign(TextAlign.Center)
-        .padding({ left: AppSpacing.XXLarge, right: AppSpacing.XXLarge })
-
-      Text('支持扫描 PiuLink 邀请二维码，或手动输入局域网 IP / 连接密码')
-        .fontSize(12.5)
-        .fontColor(this.cMute())
-        .textAlign(TextAlign.Center)
-        .margin({ top: 6 })
-        .padding({ left: AppSpacing.Large, right: AppSpacing.Large })
-
-      // 快速操作按钮：首屏直接突出「扫码连接」主按钮 + 「输入邀请链接或 IP」次按钮
-      Row({ space: 12 }) {
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: 8 }) {
-            Image($r('app.media.ic_scan'))
-              .width(18)
-              .height(18)
-              .fillColor('#FFFFFF')
-            Text('扫码连接')
-              .fontSize(14.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#FFFFFF')
-          }
+      Column() {
+        if (this.isDarkMode) {
+          Row()
+            .width('100%')
+            .height(1)
+            .backgroundColor('#1FFFFFFF')
         }
-        .height(44)
-        .padding({ left: 22, right: 22 })
-        .borderRadius(12)
-        .backgroundColor('#3261E7')
-        .onClick(() => this.scanAndImportKeys())
+        Column() {
+          // 3D 雾面玻璃显示器插画
+          GlassMonitorArt()
+            .margin({ bottom: AppSpacing.Large })
 
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: 8 }) {
-            Image($r('app.media.ic_add'))
-              .width(18)
-              .height(18)
-              .fillColor(this.cBlue())
-            Text('输入邀请/IP')
-              .fontSize(14.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.cBlue())
+          Text('还没有保存的设备')
+            .fontSize(20)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.cText())
+            .margin({ bottom: 8 })
+
+          Text('搜索同一局域网内运行 PiuLink 的电脑，或在上方输入对方远控码直接连接')
+            .fontSize(13.5)
+            .lineHeight(20)
+            .fontColor(this.cSub())
+            .textAlign(TextAlign.Center)
+            .padding({ left: AppSpacing.Medium, right: AppSpacing.Medium })
+
+          // 主按钮：搜索附近电脑
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 8 }) {
+              if (this.isScanning) {
+                LoadingProgress()
+                  .width(18)
+                  .height(18)
+                  .color('#FFFFFF')
+              } else {
+                Image($r('app.media.ic_refresh'))
+                  .width(18)
+                  .height(18)
+                  .fillColor('#FFFFFF')
+              }
+              Text(this.isScanning ? '正在搜索附近电脑...' : '搜索附近电脑')
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+            }
+            .justifyContent(FlexAlign.Center)
           }
-        }
-        .height(44)
-        .padding({ left: 20, right: 20 })
-        .borderRadius(12)
-        .backgroundColor(this.cPaper())
-        .borderWidth(1)
-        .borderColor(this.cLine())
-        .onClick(() => AppNav.push('AddPcPageV2'))
-      }
-      .margin({ top: AppSpacing.XXLarge })
-
-      // 底部轻量化文字链入口：刷新局域网 & 从备份文件恢复设置（替代冷启动阻断弹窗）
-      Row({ space: 18 }) {
-        Text(this.isScanning ? '正在刷新局域网...' : '刷新局域网')
-          .fontSize(13)
-          .fontColor(this.cBlue())
-          .opacity(this.isScanning ? 0.5 : 1)
+          .width('100%')
+          .height(44)
+          .borderRadius(12)
+          .linearGradient({
+            angle: 135,
+            colors: [['#4473F2', 0.0], ['#3261E7', 1.0]]
+          })
+          .shadow({
+            radius: 10,
+            color: this.isDarkMode ? '#4A1B45B5' : '#2E3261E7',
+            offsetX: 0,
+            offsetY: 4
+          })
+          .margin({ top: AppSpacing.XLarge })
+          .enabled(!this.isScanning)
           .onClick(() => {
             if (!this.isScanning) {
               this.refreshKnownHosts();
             }
           })
 
-        Text('·')
-          .fontSize(13)
-          .fontColor(this.cMute())
+          // 次操作按钮：扫码连接 + 输入邀请/IP
+          Row({ space: 10 }) {
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 6 }) {
+                Image($r('app.media.ic_scan'))
+                  .width(16)
+                  .height(16)
+                  .fillColor(this.cBlue())
+                Text('扫码连接')
+                  .fontSize(13.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.cBlue())
+              }
+            }
+            .layoutWeight(1)
+            .height(40)
+            .borderRadius(11)
+            .backgroundColor(this.cTint())
+            .onClick(() => this.scanAndImportKeys())
 
-        Text('从备份文件恢复设置')
-          .fontSize(13)
-          .fontColor(this.cSub())
-          .onClick(async () => {
-            await SettingsBackupService.importFromFile();
-          })
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 6 }) {
+                Image($r('app.media.ic_add'))
+                  .width(16)
+                  .height(16)
+                  .fillColor(this.cText())
+                Text('输入邀请/IP')
+                  .fontSize(13.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.cText())
+              }
+            }
+            .layoutWeight(1)
+            .height(40)
+            .borderRadius(11)
+            .backgroundColor(this.cSoft())
+            .border({ width: 1, color: this.cLine() })
+            .onClick(() => AppNav.push('AddPcPageV2'))
+          }
+          .width('100%')
+          .margin({ top: 10 })
+
+          // 底部轻量化文字链入口：从备份文件恢复设置
+          Text('从备份文件恢复设置')
+            .fontSize(12.5)
+            .fontColor(this.cMute())
+            .margin({ top: 16 })
+            .onClick(async () => {
+              await SettingsBackupService.importFromFile();
+            })
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20, top: 24, bottom: 22 })
+        .alignItems(HorizontalAlign.Center)
       }
-      .margin({ top: 18 })
+      .width('100%')
+      .clip(true)
+      .backgroundColor(this.cPaper())
+      .borderRadius(18)
+      .border({ width: 1, color: this.cLine() })
+      .shadow(this.isDarkMode
+        ? { radius: 16, color: '#55040812', offsetX: 0, offsetY: 6 }
+        : { radius: 12, color: '#0C162C53', offsetX: 0, offsetY: 4 })
     }
     .width('100%')
-    .padding({ top: AppSpacing.Large, bottom: AppSpacing.Large })
+    .padding({ left: 19, right: 19, top: 4, bottom: AppSpacing.Large })
     .justifyContent(FlexAlign.Center)
   }
 
@@ -1565,12 +1694,15 @@ struct PcListPageV2 {
       .layoutWeight(1)
       .height(46)
       .borderRadius(13)
-      .backgroundColor('#3261E7')
-      .shadow(this.isDarkMode ? undefined : {
-        radius: 8,
-        color: '#221B45B5',
+      .linearGradient({
+        angle: 135,
+        colors: [['#4473F2', 0.0], ['#3261E7', 1.0]]
+      })
+      .shadow({
+        radius: 10,
+        color: this.isDarkMode ? '#4A1B45B5' : '#2B3261E7',
         offsetX: 0,
-        offsetY: 2
+        offsetY: 3
       })
       .onClick(() => AppNav.push('AddPcPageV2'))
 
@@ -2165,6 +2297,7 @@ struct PcListPageV2 {
           text: this.autoUnlockCredential
         })
           .type(InputType.Password)
+          .showPasswordIcon(true)
           .maxLength(128)
           .height(44)
           .backgroundColor(this.cSoft())

@@ -6,4 +6,12 @@
     <string name="home_apps">Apps</string>
     <string name="home_apps_named">Apps on %1$s</string>
     <string name="home_tap_to_pair">%1$s · Tap to pair</string>
+    <string name="settings_scope_hint_display">Display controls resolution, frame rate, bitrate, and virtual screen defaults when controlling remote PCs. Changes save automatically.</string>
+    <string name="settings_scope_hint_input">Input controls touchpad/direct touch, local cursor, shortcut bar, and gamepads. You can also fine-tune these in-stream.</string>
+    <string name="settings_scope_hint_audio">Audio controls surround channels and host speaker playback. Changes save automatically and take effect on next connection.</string>
+    <string name="settings_scope_hint_appearance">Appearance controls theme, language, and Picture-in-Picture background keep-alive. Theme changes apply immediately.</string>
+    <string name="settings_scope_hint_connect">Connection includes auto-unlock, rendezvous servers, diagnostic logs, and app updates. Check logs here when troubleshooting.</string>
+    <string name="settings_advanced_picture_toggle_title">Advanced video options (Codec / HDR / Performance HUD)</string>
+    <string name="settings_advanced_picture_toggle_sub">Configured for best compatibility by default · Expand only when needed</string>
+    <string name="settings_autosave_footer_note">Changes save automatically and apply on next connection (per-PC display &amp; input can be adjusted in-stream)</string>
 </resources>

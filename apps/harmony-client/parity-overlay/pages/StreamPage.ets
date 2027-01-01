@@ -48,7 +48,11 @@ import { ShortcutManager, Shortcut } from '../components/ShortcutManager';
 import { pickRandomConnectingTip } from '../components/StreamConnectingTips';
 import { ShortcutEditorDialog, ShortcutEditData } from '../components/dialogs/ShortcutEditorDialog';
 import { GamepadManager, GamepadState, MoonlightControllerType, MouseEmulationCallback } from '../service/input/GamepadManager';
-import { GyroAssistService } from '../service/input/GyroAssistService';
+import {
+  GyroAssistService,
+  GYRO_TARGET_PREF_KEY,
+  GYRO_TARGET_RIGHT_STICK
+} from '../service/input/GyroAssistService';
 import {
   MoonBridge,
   BUTTON_ACTION_PRESS,
@@ -1033,9 +1037,25 @@ struct StreamPage {
       }
     });
 
-    if (settings.gyroAssistEnabled) {
-      gyroAssist.setEnabled(true);
-    }
+    // 设置电脑鼠标模式相对移动回调
+    gyroAssist.setMouseMoveCallback((deltaX: number, deltaY: number) => {
+      if (this.viewModel.isConnected) {
+        MoonBridge.sendMouseMove(deltaX, deltaY);
+      }
+    });
+
+    PreferencesUtil.get<string>(GYRO_TARGET_PREF_KEY, GYRO_TARGET_RIGHT_STICK)
+      .then((mode: string) => {
+        gyroAssist.setTargetMode(mode);
+      })
+      .catch(() => {
+        gyroAssist.setTargetMode(GYRO_TARGET_RIGHT_STICK);
+      })
+      .finally(() => {
+        if (settings.gyroAssistEnabled) {
+          gyroAssist.setEnabled(true);
+        }
+      });
   }
   
   /**

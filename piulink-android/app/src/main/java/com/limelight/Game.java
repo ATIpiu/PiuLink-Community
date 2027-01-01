@@ -8,6 +8,7 @@ import com.limelight.utils.TouchDialog;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.binding.audio.AndroidAudioRenderer;
 import com.limelight.binding.input.ControllerHandler;
+import com.limelight.binding.input.GyroMouseController;
 import com.limelight.binding.input.KeyboardTranslator;
 import com.limelight.binding.input.capture.InputCaptureManager;
 import com.limelight.binding.input.capture.InputCaptureProvider;
@@ -352,8 +353,8 @@ PerformanceOverlayView performanceOverlayView;
     enum StreamMenuTab {
         SCREEN(R.string.stream_tab_screen, R.id.streamMenuScreenPage),
         INPUT(R.string.stream_tab_input, R.id.streamMenuInputPage),
-        CONNECTION(R.string.stream_tab_connection, R.id.streamMenuConnectionPage),
-        SESSION(R.string.stream_tab_session, R.id.streamMenuSessionPage);
+        SESSION(R.string.stream_tab_session, R.id.streamMenuSessionPage),
+        CONNECTION(R.string.stream_tab_connection, R.id.streamMenuConnectionPage);
 
         final int label;
         final int page;
@@ -444,6 +445,8 @@ PerformanceOverlayView performanceOverlayView;
     private GameStreamBentoUiHelper.BentoFeatureTile lockOnDisconnectTile;
     private GameStreamBentoUiHelper.BentoFeatureTile localCursorTile;
     private GameStreamBentoUiHelper.BentoFeatureTile gameLookTile;
+    private GameStreamBentoUiHelper.BentoFeatureTile gyroMouseTile;
+    private GyroMouseController gyroMouseController;
     private GameStreamBentoUiHelper.BentoFeatureTile pipTile;
     private final TextView[] codecPills = new TextView[4];
     private TextView codecTagView;
@@ -1160,6 +1163,12 @@ PerformanceOverlayView performanceOverlayView;
                     });
         }
         initializeTouchContexts();
+        gyroMouseController = new GyroMouseController(this, (dx, dy) -> {
+            if (conn != null && connected && !streamMenuOpen && !shortcutRailOpen && !leavingStream && !inPictureInPicture()) {
+                conn.sendMouseMove(dx, dy);
+            }
+        });
+        applyGyroMousePreferences();
 
         if (prefConfig.onscreenController) {
             // create virtual onscreen controller
@@ -1320,6 +1329,7 @@ PerformanceOverlayView performanceOverlayView;
                 if (controllerHandler != null) {
                     controllerHandler.disableSensors();
                 }
+                syncGyroMouseState();
 
                 // Update GameManager state to indicate we're in PiP (still gaming, but interruptible)
                 UiHelper.notifyStreamEnteringPiP(this);
@@ -1357,6 +1367,7 @@ PerformanceOverlayView performanceOverlayView;
                 if (controllerHandler != null) {
                     controllerHandler.enableSensors();
                 }
+                syncGyroMouseState();
 
                 // Update GameManager state to indicate we're out of PiP (gaming, non-interruptible)
                 UiHelper.notifyStreamExitingPiP(this);
@@ -1824,6 +1835,7 @@ PerformanceOverlayView performanceOverlayView;
                                               android.content.res.Configuration newConfig) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
         updateInputHints();
+        syncGyroMouseState();
         if (isInPictureInPictureMode) {
             pipExited = false;
             stopRemoteMicrophone();
@@ -1892,6 +1904,7 @@ PerformanceOverlayView performanceOverlayView;
         panFrameTime = 0;
         if (inputHints != null) { inputHints.close(); inputHints = null; }
         if (virtualKeyOverlay != null) virtualKeyOverlay.releaseAllInputs();
+        if (gyroMouseController != null) gyroMouseController.stop();
         stopRemoteMicrophone();
         com.limelight.piulink.MonitorSelection.cancel(this);
         String remainingPrep = getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION);
@@ -1971,10 +1984,13 @@ PerformanceOverlayView performanceOverlayView;
         requestStreamAudioFocus();
         if (connected) {
             boolean previousTrackpad = prefConfig.touchscreenTrackpad;
-            prefConfig.reloadTouchPreferences(this);
+            prefConfig.reloadTouchPreferences(this, currentHostUuid());
             if (previousTrackpad != prefConfig.touchscreenTrackpad) {
                 applyTouchMode(prefConfig.touchscreenTrackpad);
             }
+            applyGyroMousePreferences();
+            syncGyroMouseState();
+            updateStreamMenuSettingStates();
         }
         updateInputHints();
         startGrantedMicrophone();
@@ -2068,6 +2084,7 @@ PerformanceOverlayView performanceOverlayView;
         else updateMicControls();
         releaseForwardedKeys();
         if (virtualKeyOverlay != null) virtualKeyOverlay.releaseAllInputs();
+        if (gyroMouseController != null) gyroMouseController.stop();
         syncKeyboardOwner();
         if (streamView != null) streamView.invalidateInputSession();
         if (isFinishing()) {
@@ -6012,7 +6029,7 @@ PerformanceOverlayView performanceOverlayView;
         localCursorMenuButton = null;
         if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
             gameLookTile = new GameStreamBentoUiHelper.BentoFeatureTile(
-                    this, "3D 视角", "相对锁鼠转视角", gameLookMode, true,
+                    this, "游戏模式（锁鼠）", "相对锁鼠转视角，适合 3D 游戏", gameLookMode, true,
                     com.limelight.piulink.StreamHelpPopover.GAME_LOOK,
                     v -> setGameLookMode(!gameLookMode));
             gameLookMenuButton = null;
@@ -6027,6 +6044,18 @@ PerformanceOverlayView performanceOverlayView;
         } else {
             GameStreamBentoUiHelper.addFeatureTilePair(this, streamPointerBentoCard,
                     localCursorTile, null, 12, 8, 8);
+        }
+        if (!television) {
+            gyroMouseTile = new GameStreamBentoUiHelper.BentoFeatureTile(
+                    this,
+                    getString(R.string.stream_tool_gyro_mouse),
+                    getString(R.string.stream_tool_gyro_mouse_summary),
+                    prefConfig.enableGyroMouse && gyroMouseController != null && gyroMouseController.hasGyroscope(),
+                    true,
+                    null,
+                    v -> setGyroMouseEnabled(!prefConfig.enableGyroMouse));
+            GameStreamBentoUiHelper.addFeatureTilePair(this, streamPointerBentoCard,
+                    gyroMouseTile, null, 12, 2, 8);
         }
         if (!television) {
             virtualControlsCard = GameStreamBentoUiHelper.createSectionWithHelp(
@@ -6144,16 +6173,10 @@ PerformanceOverlayView performanceOverlayView;
         }
 
         LinearLayout connection = streamMenuPage(StreamMenuTab.CONNECTION);
-        LinearLayout networkCard = createStreamBentoSection(connection, R.string.stream_section_network);
-        hudSegmentedPicker = new com.limelight.piulink.StreamHudSegmentedPicker(
-                this, networkCard, hudMode, this::setHudMode);
-        performanceMenuButton = null;
-        String peer = getIntent().getStringExtra(EXTRA_HOST);
-        if (NetHelper.isActiveNetworkVpn(this) && com.limelight.computers.DirectInviteTunnel.isEndpoint(peer)) {
-            addStreamBentoRow(networkCard, R.drawable.ic_private_network, R.string.invite_vpn_choice_title, true,
-                    v -> com.limelight.piulink.InviteVpnChoice.chooseInStream(this, () ->
-                            Toast.makeText(this, R.string.invite_vpn_next_session, Toast.LENGTH_LONG).show()));
-        }
+        LinearLayout bitrateCard = GameStreamBentoUiHelper.createSectionWithHelp(
+                this, connection, R.string.stream_section_bitrate,
+                com.limelight.piulink.StreamHelpPopover.BITRATE);
+        setupAdvancedStreamSettings(bitrateCard);
 
         // 2-column Bento Feature Tiles: 弱网提醒 + 丢包保画质
         final GameStreamBentoUiHelper.BentoFeatureTile[] connTiles = new GameStreamBentoUiHelper.BentoFeatureTile[2];
@@ -6180,24 +6203,20 @@ PerformanceOverlayView performanceOverlayView;
         });
         GameStreamBentoUiHelper.addFeatureTilePair(this, connection, connTiles[0], connTiles[1], 0, 0, 10);
 
-        LinearLayout bitrateCard = GameStreamBentoUiHelper.createSectionWithHelp(
-                this, connection, R.string.stream_section_bitrate,
-                com.limelight.piulink.StreamHelpPopover.BITRATE);
-        setupAdvancedStreamSettings(bitrateCard);
+        // 性能浮层放最后（按 V6.7 分组顺序）
+        LinearLayout networkCard = createStreamBentoSection(connection, R.string.stream_section_network);
+        hudSegmentedPicker = new com.limelight.piulink.StreamHudSegmentedPicker(
+                this, networkCard, hudMode, this::setHudMode);
+        performanceMenuButton = null;
+        String peer = getIntent().getStringExtra(EXTRA_HOST);
+        if (NetHelper.isActiveNetworkVpn(this) && com.limelight.computers.DirectInviteTunnel.isEndpoint(peer)) {
+            addStreamBentoRow(networkCard, R.drawable.ic_private_network, R.string.invite_vpn_choice_title, true,
+                    v -> com.limelight.piulink.InviteVpnChoice.chooseInStream(this, () ->
+                            Toast.makeText(this, R.string.invite_vpn_next_session, Toast.LENGTH_LONG).show()));
+        }
 
+        // 会话工具：文件传输与会话操作在前，其余开关在后
         LinearLayout session = streamMenuPage(StreamMenuTab.SESSION);
-        pipTile = new GameStreamBentoUiHelper.BentoFeatureTile(
-                this, "自动画中画", "切后台自动缩成小窗", prefConfig.enablePip, false,
-                com.limelight.piulink.StreamHelpPopover.PIP,
-                v -> setPipEnabled(!prefConfig.enablePip));
-        pipMenuButton = null;
-        lockOnDisconnectTile = new GameStreamBentoUiHelper.BentoFeatureTile(
-                this, "断连锁主机", "退出时自动 Win+L", lockOnDisconnectEnabled, false,
-                com.limelight.piulink.StreamHelpPopover.LOCK_DISCONNECT,
-                v -> setLockOnDisconnectEnabled(!lockOnDisconnectEnabled));
-        lockOnDisconnectMenuButton = null;
-        GameStreamBentoUiHelper.addFeatureTilePair(this, session, pipTile, lockOnDisconnectTile, 0, 4, 10);
-
         LinearLayout sessionCard = createStreamBentoSection(session, R.string.stream_section_session_pip);
         if (!television) {
             addStreamBentoRow(sessionCard, R.drawable.ic_computer, R.string.stream_file_transfer_title, true, view -> {
@@ -6214,6 +6233,17 @@ PerformanceOverlayView performanceOverlayView;
             setStreamMenuOpen(false, false);
             enterBackgroundFromMenu();
         });
+        pipTile = new GameStreamBentoUiHelper.BentoFeatureTile(
+                this, "自动画中画", "切后台自动缩成小窗", prefConfig.enablePip, false,
+                com.limelight.piulink.StreamHelpPopover.PIP,
+                v -> setPipEnabled(!prefConfig.enablePip));
+        pipMenuButton = null;
+        lockOnDisconnectTile = new GameStreamBentoUiHelper.BentoFeatureTile(
+                this, "断连锁主机", "退出时自动 Win+L", lockOnDisconnectEnabled, false,
+                com.limelight.piulink.StreamHelpPopover.LOCK_DISCONNECT,
+                v -> setLockOnDisconnectEnabled(!lockOnDisconnectEnabled));
+        lockOnDisconnectMenuButton = null;
+        GameStreamBentoUiHelper.addFeatureTilePair(this, session, pipTile, lockOnDisconnectTile, 0, 2, 10);
         View.OnClickListener exitListener = view -> {
             setStreamMenuOpen(false, false);
             if (television) confirmTvLeave();
@@ -6333,6 +6363,30 @@ PerformanceOverlayView performanceOverlayView;
         if (grid == null) return;
         grid.removeAllViews();
         int gap = dpToPixels(7);
+
+        // V6.7 "常用" group header (accent bar + label)
+        LinearLayout quickHeader = new LinearLayout(this);
+        quickHeader.setOrientation(LinearLayout.HORIZONTAL);
+        quickHeader.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        quickHeader.setPaddingRelative(dpToPixels(2), 0, dpToPixels(2), dpToPixels(6));
+        View accentBar = new View(this);
+        android.graphics.drawable.GradientDrawable barBg = new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xFF9AD8CA, 0xFF8EC5D0});
+        barBg.setCornerRadius(dpToPixels(3));
+        accentBar.setBackground(barBg);
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(dpToPixels(3), dpToPixels(12));
+        barLp.setMarginEnd(dpToPixels(6));
+        quickHeader.addView(accentBar, barLp);
+        TextView quickLabel = new TextView(this);
+        quickLabel.setText("常用");
+        quickLabel.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary));
+        quickLabel.setTextSize(11.5f);
+        quickLabel.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD));
+        quickHeader.addView(quickLabel, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        grid.addView(quickHeader, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         LinearLayout dockRow = new LinearLayout(this);
         dockRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -7359,6 +7413,50 @@ PerformanceOverlayView performanceOverlayView;
         showStreamToast(getString(enabled ? R.string.stream_toast_cursor_on : R.string.stream_toast_cursor_off));
     }
 
+    private void applyGyroMousePreferences() {
+        if (gyroMouseController == null || prefConfig == null) return;
+        gyroMouseController.setSensitivity(prefConfig.getGyroMouseSensitivityMultiplier());
+        gyroMouseController.setInvertX(prefConfig.gyroMouseInvertX);
+        gyroMouseController.setInvertY(prefConfig.gyroMouseInvertY);
+        gyroMouseController.setEnabled(prefConfig.enableGyroMouse && gyroMouseController.hasGyroscope());
+    }
+
+    private void syncGyroMouseState() {
+        if (gyroMouseController == null || prefConfig == null) return;
+        if (connected && activityResumed && !leavingStream && !inPictureInPicture()
+                && prefConfig.enableGyroMouse && gyroMouseController.hasGyroscope()) {
+            gyroMouseController.setEnabled(true);
+            gyroMouseController.start();
+        } else {
+            gyroMouseController.stop();
+        }
+    }
+
+    void resetGyroMouse() {
+        if (gyroMouseController != null) {
+            gyroMouseController.reset();
+        }
+    }
+
+    private void setGyroMouseEnabled(boolean enabled) {
+        if (enabled && (gyroMouseController == null || !gyroMouseController.hasGyroscope())) {
+            prefConfig.enableGyroMouse = false;
+            updateStreamMenuSettingStates();
+            showStreamToast(getString(R.string.stream_toast_gyro_mouse_unavailable));
+            return;
+        }
+        prefConfig.enableGyroMouse = enabled;
+        android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
+                .putBoolean(PreferenceConfiguration.GYRO_MOUSE_PREF_STRING, enabled)
+                .apply();
+        com.limelight.preferences.HostStreamPreferences.putBoolean(
+                this, currentHostUuid(), PreferenceConfiguration.GYRO_MOUSE_PREF_STRING, enabled);
+        applyGyroMousePreferences();
+        syncGyroMouseState();
+        updateStreamMenuSettingStates();
+        showStreamToast(getString(enabled ? R.string.stream_toast_gyro_mouse_on : R.string.stream_toast_gyro_mouse_off));
+    }
+
 private String hudModeKey(int mode) {
         return GameHudController.modeKey(mode);
     }
@@ -7448,6 +7546,10 @@ private String hudModeKey(int mode) {
             ((android.widget.Switch)gameLookMenuButton).setChecked(gameLookMode);
         else updateBooleanMenuButton(gameLookMenuButton,
                 R.string.stream_tool_game_look, gameLookMode);
+        if (gyroMouseTile != null) {
+            gyroMouseTile.setActive(prefConfig.enableGyroMouse
+                    && gyroMouseController != null && gyroMouseController.hasGyroscope());
+        }
         refreshVirtualGamepadMenuLabel();
         refreshVirtualKeysMenuLabel();
         refreshVirtualControlsUi();
@@ -7515,6 +7617,7 @@ private String hudModeKey(int mode) {
         if (isHidingOverlays || streamMenuPanel == null || streamMenuHandle == null || open == streamMenuOpen) return;
         streamMenuPanel.animate().cancel();
         streamMenuOpen = open;
+        resetGyroMouse();
         if (open) { hidePcKeyboard(); refreshStreamBitrateLabel(); }
         if (open) {
             releaseForwardedKeys();
@@ -8951,6 +9054,7 @@ private String hudModeKey(int mode) {
             connecting = connected = false;
             runOnUiThread(() -> {
                 if (virtualKeyOverlay != null) virtualKeyOverlay.releaseAllInputs();
+                if (gyroMouseController != null) gyroMouseController.stop();
                 syncKeyboardOwner();
                 updateInputHints();
             });
@@ -9325,6 +9429,7 @@ private String hudModeKey(int mode) {
                     return;
                 }
                 connected = true; syncKeyboardOwner();
+                syncGyroMouseState();
                 attachStreamDisplayControls();
                 final int syncGeneration = displaySwitchGeneration;
                 MonitorSelection.syncSavedSessionDisplay(Game.this,

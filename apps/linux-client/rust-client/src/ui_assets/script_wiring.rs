@@ -5,6 +5,41 @@ pub(super) fn render_script_wiring() -> String {
     document.getElementById('btn-open-add-host').addEventListener('click', () => {{
       document.getElementById('modal-add-host').style.display = 'flex';
     }});
+    const btnEmptyAddHost = document.getElementById('btn-empty-add-host');
+    if (btnEmptyAddHost) {{
+      btnEmptyAddHost.addEventListener('click', () => {{
+        document.getElementById('modal-add-host').style.display = 'flex';
+      }});
+    }}
+    const btnHeroPwdEye = document.getElementById('btn-hero-pwd-eye');
+    if (btnHeroPwdEye) {{
+      btnHeroPwdEye.addEventListener('click', () => {{
+        const inp = document.getElementById('hero-remote-password');
+        if (!inp) return;
+        const show = inp.type === 'password';
+        inp.type = show ? 'text' : 'password';
+        btnHeroPwdEye.innerHTML = show ? ICON_EYE_OFF_SVG : ICON_EYE_SVG;
+      }});
+    }}
+    const btnLhTempPwEye = document.getElementById('btn-lh-temp-pw-eye');
+    if (btnLhTempPwEye) {{
+      btnLhTempPwEye.addEventListener('click', () => {{
+        const inp = document.getElementById('lh-temp-password');
+        if (!inp) return;
+        const show = inp.type === 'password';
+        inp.type = show ? 'text' : 'password';
+        btnLhTempPwEye.innerHTML = show ? ICON_EYE_OFF_SVG : ICON_EYE_SVG;
+      }});
+    }}
+    const btnPrefAdvToggle = document.getElementById('btn-pref-advanced-toggle');
+    const prefAdvBody = document.getElementById('pref-advanced-body');
+    if (btnPrefAdvToggle && prefAdvBody) {{
+      btnPrefAdvToggle.addEventListener('click', () => {{
+        const expanded = btnPrefAdvToggle.getAttribute('aria-expanded') === 'true';
+        btnPrefAdvToggle.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+        prefAdvBody.hidden = expanded;
+      }});
+    }}
     document.getElementById('btn-cancel-add-host').addEventListener('click', () => {{
       document.getElementById('modal-add-host').style.display = 'none';
     }});
@@ -106,6 +141,7 @@ pub(super) fn render_script_wiring() -> String {
     }}
     document.getElementById('ctrl-privacy-screen').addEventListener('change', async (e) => {{
       const enabled = !!e.target.checked;
+      const tile = e.target.closest('.v6-ctrl-tile');
       const targetSid = activeControlSessionId();
       const ok = await sendStreamControl(
         {{ command: 'setPrivacyScreen', enabled }},
@@ -116,8 +152,10 @@ pub(super) fn render_script_wiring() -> String {
       );
       if (!ok) {{
         e.target.checked = !enabled;
+        if (tile) tile.classList.toggle('is-on', e.target.checked);
         return;
       }}
+      if (tile) tile.classList.toggle('is-on', enabled);
       const sess = ACTIVE_SESSIONS.find(s => s.sessionId === targetSid);
       if (sess) sess.privacyScreen = enabled;
     }});
@@ -342,6 +380,123 @@ pub(super) fn render_script_wiring() -> String {
           isZh ? '暂无远控码可复制' : 'No remote code to copy',
           isZh ? '已复制本机远控码' : 'Remote code copied'
         );
+      }});
+    }}
+    async function copyPlainText(text, emptyMsg, okMsg) {{
+      const v = String(text || '').trim();
+      if (!v) {{ toast(emptyMsg, true); return; }}
+      try {{
+        await api('clipboard/write', {{ text: v }});
+        toast(okMsg);
+      }} catch (_e) {{
+        try {{
+          if (navigator.clipboard && navigator.clipboard.writeText) {{
+            await navigator.clipboard.writeText(v);
+            toast(okMsg);
+            return;
+          }}
+        }} catch (_e2) {{}}
+        toast(v);
+      }}
+    }}
+    const btnHomeCodeCopy = document.getElementById('btn-home-lh-code-copy');
+    if (btnHomeCodeCopy) {{
+      btnHomeCodeCopy.addEventListener('click', () => {{
+        const isZh = CURRENT_LANG.startsWith('zh');
+        const el = document.getElementById('home-lh-remote-code');
+        const code = el ? el.textContent.replace(/[^\d\s]/g, '').trim() : '';
+        copyPlainText(
+          code,
+          isZh ? '暂无远控码可复制' : 'No remote code to copy',
+          isZh ? '已复制本机远控码' : 'Remote code copied'
+        );
+      }});
+    }}
+    const btnHomeTempPwEye = document.getElementById('btn-home-lh-temp-pw-eye');
+    if (btnHomeTempPwEye) {{
+      btnHomeTempPwEye.addEventListener('click', () => {{
+        HOME_TEMP_PW_REVEALED = !HOME_TEMP_PW_REVEALED;
+        renderHomeTempPassword();
+      }});
+    }}
+    const btnHomeTempPwCopy = document.getElementById('btn-home-lh-temp-pw-copy');
+    if (btnHomeTempPwCopy) {{
+      btnHomeTempPwCopy.addEventListener('click', () => {{
+        const isZh = CURRENT_LANG.startsWith('zh');
+        const disp = document.getElementById('home-lh-temp-pw-display');
+        const raw = HOME_TEMP_PW_RAW || (disp && disp.dataset && disp.dataset.raw) || '';
+        copyPlainText(
+          raw,
+          isZh ? '暂无临时密码可复制' : 'No temporary password to copy',
+          isZh ? '已复制临时密码' : 'Temporary password copied'
+        );
+      }});
+    }}
+    const btnHomeTempPwRotate = document.getElementById('btn-home-lh-temp-pw-rotate');
+    if (btnHomeTempPwRotate) {{
+      btnHomeTempPwRotate.addEventListener('click', async () => {{
+        const isZh = CURRENT_LANG.startsWith('zh');
+        btnHomeTempPwRotate.disabled = true;
+        try {{
+          const res = await api('local-host/rotate-temp-password', {{}});
+          if (res && res.tempPassword) {{
+            HOME_TEMP_PW_RAW = res.tempPassword;
+            renderHomeTempPassword();
+          }}
+          toast(isZh ? '临时密码已刷新' : 'Temporary password rotated');
+          await refreshLocalHost();
+        }} catch (e) {{ toast(e.message, true); }}
+        finally {{ btnHomeTempPwRotate.disabled = false; }}
+      }});
+    }}
+    const selHomeTempPwRot = document.getElementById('home-lh-temp-pw-rotation');
+    if (selHomeTempPwRot) {{
+      selHomeTempPwRot.addEventListener('change', async () => {{
+        const isZh = CURRENT_LANG.startsWith('zh');
+        const mode = selHomeTempPwRot.value;
+        try {{
+          const payload = mode === 'customMinutes' ? {{ mode, minutes: 30 }} : {{ mode }};
+          await api('local-host/set-temp-password-rotation', payload);
+          toast(isZh ? '已更新临时密码切换策略' : 'Temporary password rotation policy updated');
+          await refreshLocalHost();
+        }} catch (e) {{ toast(e.message, true); }}
+      }});
+    }}
+    const btnHomeGotoPw = document.getElementById('btn-home-lh-goto-pw');
+    if (btnHomeGotoPw) {{
+      btnHomeGotoPw.addEventListener('click', () => switchTab('local-host'));
+    }}
+    const btnHomeCenter = document.getElementById('btn-home-lh-center');
+    if (btnHomeCenter) {{
+      btnHomeCenter.addEventListener('click', () => switchTab('local-host'));
+    }}
+    const btnHomeInviteCopy = document.getElementById('btn-home-lh-invite-copy');
+    if (btnHomeInviteCopy) {{
+      btnHomeInviteCopy.addEventListener('click', async () => {{
+        const isZh = CURRENT_LANG.startsWith('zh');
+        if (HOME_INVITE_URL_RAW) {{
+          await copyPlainText(
+            HOME_INVITE_URL_RAW,
+            isZh ? '暂无邀请链接可复制' : 'No invite link to copy',
+            isZh ? '已复制邀请链接' : 'Invite link copied'
+          );
+          return;
+        }}
+        btnHomeInviteCopy.disabled = true;
+        try {{
+          await api('local-host/invite', {{ action: 'enable' }});
+          await refreshLocalHost();
+          if (HOME_INVITE_URL_RAW) {{
+            await copyPlainText(
+              HOME_INVITE_URL_RAW,
+              isZh ? '暂无邀请链接可复制' : 'No invite link to copy',
+              isZh ? '已生成并复制邀请链接' : 'Invite link generated and copied'
+            );
+          }} else {{
+            toast(isZh ? '请先在「本机被控中心」设置固定密码后开启邀请' : 'Set an access password in Local Host Center first', true);
+          }}
+        }} catch (e) {{ toast(e.message, true); }}
+        finally {{ btnHomeInviteCopy.disabled = false; }}
       }});
     }}
     const heroCodeInp = document.getElementById('hero-remote-code');
@@ -1181,6 +1336,7 @@ pub(super) fn render_script_wiring() -> String {
     applyI18n();
     if (TOKEN) {{
       refreshHosts().catch(() => {{}});
+      refreshLocalHost().catch(() => {{}});
       if (!SMOKE && !VERIFY_ALL_BUTTONS) {{
         api('onboarding/status').then(r => {{
           if (r && r.firstInstallPending) openHostOnboarding();

@@ -222,11 +222,28 @@ fn every_macos_html_button_and_cmd_is_handled_and_succeeds() {
             assert!(
                 !res.ok
                     && ctrl.state.live_stream.mic_state == "off"
-                    && res.message.contains("暂不支持"),
-                "expected toggle-mic rejection while macOS mic uplink is unimplemented, got ok={} state={} msg={}",
+                    && res.message.contains("连接远程主机"),
+                "expected toggle-mic to require an active stream, got ok={} state={} msg={}",
                 res.ok,
                 ctrl.state.live_stream.mic_state,
                 res.message
+            );
+            ctrl.state.live_stream.active = true;
+            let on_res = ctrl.dispatch_live_or_host_cmd(cmd, &payload);
+            assert!(
+                on_res.ok && ctrl.state.live_stream.mic_state == "on",
+                "expected toggle-mic to turn on when stream is active, got ok={} state={} msg={}",
+                on_res.ok,
+                ctrl.state.live_stream.mic_state,
+                on_res.message
+            );
+            let off_res = ctrl.dispatch_live_or_host_cmd(cmd, &payload);
+            assert!(
+                off_res.ok && ctrl.state.live_stream.mic_state == "off",
+                "expected toggle-mic to turn off cleanly, got ok={} state={} msg={}",
+                off_res.ok,
+                ctrl.state.live_stream.mic_state,
+                off_res.message
             );
             continue;
         }

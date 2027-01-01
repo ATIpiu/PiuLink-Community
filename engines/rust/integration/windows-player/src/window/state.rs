@@ -90,6 +90,15 @@ const CLIENT_SETTINGS_KEY: *const u16 =
     windows_sys::core::w!(r"Software\ATIPiu Labs\PiuLink Client");
 const HOST_SCREEN_OFF_VALUE: *const u16 = windows_sys::core::w!("HostScreenOff");
 const LOCK_ON_DISCONNECT_VALUE: *const u16 = windows_sys::core::w!("LockOnDisconnect");
+const AUTO_FIT_DISPLAY_VALUE: *const u16 = windows_sys::core::w!("AutoFitDisplay");
+
+pub(super) fn load_auto_fit_display() -> bool {
+    load_bool_setting_at(CLIENT_SETTINGS_KEY, AUTO_FIT_DISPLAY_VALUE)
+}
+
+pub(super) fn save_auto_fit_display(enabled: bool) {
+    save_bool_setting_at(CLIENT_SETTINGS_KEY, AUTO_FIT_DISPLAY_VALUE, enabled);
+}
 
 pub(super) fn load_host_screen_off() -> bool {
     load_bool_setting_at(CLIENT_SETTINGS_KEY, HOST_SCREEN_OFF_VALUE)
@@ -636,6 +645,7 @@ pub(super) struct Controls {
     pub(super) rate_supported: AtomicBool,
     pub(super) host_screen_off: AtomicBool,
     pub(super) lock_on_disconnect: AtomicBool,
+    pub(super) auto_fit_display: AtomicBool,
     pub(super) can_restore_auto: bool,
     pub(super) auto_active: AtomicBool,
     pub(super) painting: AtomicBool,
@@ -877,6 +887,7 @@ pub(super) fn new_state(
         rate_supported: AtomicBool::new(false),
         host_screen_off: AtomicBool::new(load_host_screen_off()),
         lock_on_disconnect: AtomicBool::new(load_lock_on_disconnect()),
+        auto_fit_display: AtomicBool::new(load_auto_fit_display()),
         can_restore_auto: config.auto_bitrate,
         auto_active: AtomicBool::new(config.auto_bitrate),
         painting: AtomicBool::new(true),

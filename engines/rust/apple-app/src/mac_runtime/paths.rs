@@ -14,6 +14,7 @@ pub struct HelperPaths {
     pub capture_bin: PathBuf,
     pub virtual_display_bin: PathBuf,
     pub microphone_bin: PathBuf,
+    pub mic_capture_bin: PathBuf,
     pub stream_bin: PathBuf,
     pub directory_transfer_bin: PathBuf,
     pub signer_bin: PathBuf,
@@ -76,11 +77,21 @@ impl HelperPaths {
             }
         };
 
+        let mic_capture_bin = {
+            let local = helpers_root.join("PiuLinkMicrophoneCapture");
+            if local.exists() {
+                local
+            } else {
+                PathBuf::from("/Applications/PiuLink.app/Contents/Helpers/PiuLinkMicrophoneCapture")
+            }
+        };
+
         Self {
             host_bin: host_dir.join("PiuLinkHost"),
             capture_bin: host_dir.join("PiuLinkCapture"),
             virtual_display_bin: host_dir.join("PiuLinkVirtualDisplay"),
             microphone_bin: host_dir.join("PiuLinkMicrophone"),
+            mic_capture_bin,
             directory_transfer_bin: host_dir.join("PiuLinkDirectoryTransfer"),
             signer_bin,
             direct_bin,

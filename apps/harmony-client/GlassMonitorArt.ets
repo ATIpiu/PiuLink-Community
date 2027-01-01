@@ -97,7 +97,7 @@ export struct GlassMonitorArt {
         // Vector link symbol floating on the glass
         SymbolGlyph($r('sys.symbol.link'))
           .fontSize(30)
-          .fontColor([this.isDarkMode ? '#94B7FF' : '#315FDF'])
+          .fontColor([this.isDarkMode ? '#94B7FF' : '#3261E7'])
       }
       .width(184)
       .height(117)

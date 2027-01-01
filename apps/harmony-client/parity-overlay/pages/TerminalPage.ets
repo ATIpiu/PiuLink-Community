@@ -273,7 +273,7 @@ struct TerminalPage {
   private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
   private cMute(): string { return this.isDarkMode ? '#96A7BF' : '#718096'; }
   private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
-  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#3261E7'; }
   private cTint(): string { return this.isDarkMode ? '#20365A' : '#EDF3FF'; }
   private cLive(): string { return this.isDarkMode ? '#63DFB6' : '#087F60'; }
   private cMint(): string { return this.isDarkMode ? '#13392F' : '#E2F6ED'; }

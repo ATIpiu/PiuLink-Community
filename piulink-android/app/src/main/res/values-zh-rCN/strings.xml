@@ -697,4 +697,17 @@
     <string name="alt_switch_accessibility_title">避免 Alt 组合键切出手机桌面</string>
     <string name="alt_switch_accessibility_message">刚才按 Alt 组合键把手机切出去了？开启「系统快捷键拦截（无障碍）」后，Alt+Tab / Alt+K 等组合键就会直接发给电脑，不会再切走页面。\n\n1. 点「去开启无障碍」→ 在系统无障碍中进入「已下载的应用 / 已安装的服务」→ 找到 PiuLink 并开启。\n\n2. 若 Android 13+ 提示「受限设置」无法勾选：点「打开应用信息」→ 点击右上角 ⋮ → 选择「允许受限设置」，再返回无障碍开启。</string>
     <string name="compact_ime_hide_keyboard">收起键盘</string>
+    <string name="title_checkbox_gyro_mouse">陀螺仪控鼠</string>
+    <string name="summary_checkbox_gyro_mouse">利用手机陀螺仪体感移动电脑鼠标指针或控制视角</string>
+    <string name="title_gyro_mouse_sensitivity">陀螺仪控鼠灵敏度</string>
+    <string name="summary_gyro_mouse_sensitivity">调节晃动手机时电脑鼠标的移动速度（0.2x – 5.0x）</string>
+    <string name="title_checkbox_gyro_mouse_invert_x">反转陀螺仪 X 轴</string>
+    <string name="summary_checkbox_gyro_mouse_invert_x">反转左右体感移动方向</string>
+    <string name="title_checkbox_gyro_mouse_invert_y">反转陀螺仪 Y 轴</string>
+    <string name="summary_checkbox_gyro_mouse_invert_y">反转上下体感移动方向</string>
+    <string name="stream_tool_gyro_mouse">陀螺仪控鼠</string>
+    <string name="stream_tool_gyro_mouse_summary">晃动手机体感移动电脑鼠标</string>
+    <string name="stream_toast_gyro_mouse_on">陀螺仪控鼠 · 已开启</string>
+    <string name="stream_toast_gyro_mouse_off">陀螺仪控鼠 · 已关闭</string>
+    <string name="stream_toast_gyro_mouse_unavailable">当前设备不支持陀螺仪传感器</string>
 </resources>

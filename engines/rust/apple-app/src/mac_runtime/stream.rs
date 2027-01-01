@@ -161,6 +161,9 @@ impl MacRuntime {
         let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         g.live_session_id = None;
         g.live_telemetry = None;
+        g.live_mic_available = None;
+        g.live_mic_state = None;
+        g.live_mic_detail = None;
         g.active_stream_host = None;
         g.active_stream_app = None;
     }
@@ -471,6 +474,9 @@ impl MacRuntime {
                     let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                     g.live_session_id = None;
                     g.live_telemetry = None;
+                    g.live_mic_available = None;
+                    g.live_mic_state = None;
+                    g.live_mic_detail = None;
                     g.active_stream_host = None;
                     g.active_stream_app = None;
                 }
@@ -699,6 +705,24 @@ impl MacRuntime {
                         });
                         g.dirty = true;
                     }
+                    if let Some(avail) = val.get("micAvailable").and_then(Value::as_bool) {
+                        if g.live_mic_available != Some(avail) {
+                            g.live_mic_available = Some(avail);
+                            g.dirty = true;
+                        }
+                    }
+                    if let Some(st) = val.get("micState").and_then(Value::as_str) {
+                        if g.live_mic_state.as_deref() != Some(st) {
+                            g.live_mic_state = Some(st.to_owned());
+                            g.dirty = true;
+                        }
+                    }
+                    if let Some(detail) = val.get("micDetail").and_then(Value::as_str) {
+                        if g.live_mic_detail.as_deref() != Some(detail) {
+                            g.live_mic_detail = Some(detail.to_owned());
+                            g.dirty = true;
+                        }
+                    }
                     if let Some(sel) = val.get("selectDisplay") {
                         let disp_idx = sel
                             .get("displayIndex")
@@ -849,6 +873,7 @@ impl MacRuntime {
             .env("PIULINK_CONTENT_ADAPTIVE", if stream.content_adaptive { "1" } else { "0" })
             .env("PIULINK_GATHER_WINDOWS", if stream.gather_windows { "1" } else { "0" })
             .env("PIULINK_HOST_MIC", &stream.host_microphone)
+            .env("PIULINK_COMPANION_PORT", companion_port.to_string())
             .env(
                 "PIULINK_AUTO_MIC_ON_DEMAND",
                 if stream.auto_microphone_on_demand { "1" } else { "0" },
@@ -880,6 +905,9 @@ impl MacRuntime {
         if let Some(ref sock) = ipc_path {
             cmd.env("PIULINK_STREAM_IPC", sock);
         }
+        if self.paths.mic_capture_bin.exists() {
+            cmd.env("PIULINK_MIC_CAPTURE_BIN", &self.paths.mic_capture_bin);
+        }
         if !key_map_spec.is_empty() {
             cmd.env("PIULINK_KEY_MAP", &key_map_spec);
         }
@@ -906,6 +934,9 @@ impl MacRuntime {
             g.stream_last_error = None;
             g.live_session_id = lease.clone();
             g.live_telemetry = None;
+            g.live_mic_available = Some(self.paths.mic_capture_bin.exists());
+            g.live_mic_state = Some("off".into());
+            g.live_mic_detail = Some(String::new());
             g.active_stream_host = Some(host_only.clone());
             g.active_stream_app = Some(app.to_owned());
         }
@@ -1003,6 +1034,13 @@ impl MacRuntime {
             return Err("当前没有活跃的串流 IPC 通道。".into());
         };
         ipc.send_command(&payload)
+    }
+
+    pub fn toggle_live_mic(&self) -> Result<(), String> {
+        self.send_live_ipc_command(json!({
+            "protocolVersion": 1,
+            "command": "toggleMic",
+        }))
     }
 
     pub fn active_stream_host(&self) -> Option<String> {

@@ -269,6 +269,16 @@ fn resolve_host_pin_from(
     ))
 }
 
+pub fn resolve_host_pin_for_target(host: &str, explicit_pin: Option<&str>) -> Result<String> {
+    let store_key = pinned_host_store_key(host, None);
+    resolve_host_pin_from(
+        &pinned_hosts_path(),
+        host,
+        store_key.as_deref(),
+        explicit_pin,
+    )
+}
+
 pub fn pair_and_pin_host(target: &str, pin_arg: Option<&str>, timeout: Duration) -> Result<String> {
     let (host, _) = parse_target(target)?;
     let _ = ClientIdentity::load_or_create()?;
@@ -837,7 +847,11 @@ pub fn negotiate_stream_session(cfg: &mut PlayerConfig, timeout: Duration) -> Re
             format!("&piulinkprepared={id}")
         }
         None => {
-            let companion_port = 48011u16;
+            let companion_port = std::env::var("PIULINK_COMPANION_PORT")
+                .ok()
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(48011u16);
             let permit = std::env::var("PIULINK_LAUNCH_PERMIT")
                 .ok()
                 .map(|s| s.trim().to_owned())
@@ -924,6 +938,8 @@ pub fn negotiate_stream_session(cfg: &mut PlayerConfig, timeout: Duration) -> Re
         .unwrap_or_else(|| format!("rtsp://{host}:48010"));
 
     cfg.peer_address = Some(host);
+    cfg.host_pin = Some(host_pin);
+    cfg.https_port = Some(https_port);
     cfg.rtsp_url = Some(rtsp_url);
     cfg.ri_key = *ri_key;
     cfg.ri_key_id = ri_key_id;

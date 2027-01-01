@@ -593,8 +593,21 @@ pub fn restore_primary_scales_and_windows_verified(entry: &DisplayRecoveryEntry)
             scales_restored = apply_scales();
         }
 
-        let all_expected_online = expected_paths.is_empty()
-            || expected_paths
+        let available_phys = win32_dc::available_physical_monitor_paths_impl();
+        let required_expected_paths: Vec<&str> = {
+            let attached: Vec<&str> = expected_paths
+                .iter()
+                .copied()
+                .filter(|p| available_phys.iter().any(|a| a.eq_ignore_ascii_case(p)))
+                .collect();
+            if attached.is_empty() {
+                expected_paths.clone()
+            } else {
+                attached
+            }
+        };
+        let all_expected_online = required_expected_paths.is_empty()
+            || required_expected_paths
                 .iter()
                 .all(|p| win32_dc::windows_name_for_monitor_path_impl(p).is_some());
         let ready_for_windows = all_expected_online && modes_restored && scales_restored;
@@ -738,13 +751,26 @@ pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> JournalRestor
             physical_restored || primary_restored
         };
         let expected = expected_restore_monitor_paths(entry);
+        let available_phys = win32_dc::available_physical_monitor_paths_impl();
+        let required_expected: Vec<&str> = {
+            let attached: Vec<&str> = expected
+                .iter()
+                .copied()
+                .filter(|p| available_phys.iter().any(|a| a.eq_ignore_ascii_case(p)))
+                .collect();
+            if attached.is_empty() {
+                expected.clone()
+            } else {
+                attached
+            }
+        };
         let actual_physical_restored = actual_physical_restored && (entry.virtual_was_preexisting
-            || expected.is_empty() || {
+            || required_expected.is_empty() || {
                 let actual_primary = enumerate_displays().iter()
                     .find(|d| d.is_primary && !d.is_virtual)
                     .and_then(|d| win32_dc::monitor_path_for_windows_name_impl(&d.windows_name));
                 baseline_matches(
-                    &expected,
+                    &required_expected,
                     &win32_dc::active_physical_monitor_paths_impl(),
                     entry.primary_monitor_path.as_deref(),
                     actual_primary.as_deref(),

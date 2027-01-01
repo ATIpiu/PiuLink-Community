@@ -787,15 +787,24 @@ fn connect(deadline: Instant, stop: &AtomicBool) -> Result<File, String> {
 }
 
 fn verify_host(pipe: &File, expected: &Path) -> Result<(), String> {
-    let invalid = || "无法验证本机接收服务的 Windows 用户和程序路径。".to_owned();
+    let invalid = |reason: &str| {
+        crate::settings::record_event_detail("host.local_access.verify_failed", reason);
+        "无法验证本机接收服务的 Windows 用户和程序路径。".to_owned()
+    };
     unsafe {
         let mut id = 0;
         if GetNamedPipeServerProcessId(pipe.as_raw_handle().cast(), &mut id) == 0 || id == 0 {
-            return Err(invalid());
+            return Err(invalid(&format!(
+                "GetNamedPipeServerProcessId failed: err={} pid={id}",
+                GetLastError()
+            )));
         }
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
         if process.is_null() {
-            return Err(invalid());
+            return Err(invalid(&format!(
+                "OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, pid={id}) failed: err={}",
+                GetLastError()
+            )));
         }
         let process = OwnedHandle::from_raw_handle(process.cast());
         let mut our_session = 0;
@@ -804,7 +813,9 @@ fn verify_host(pipe: &File, expected: &Path) -> Result<(), String> {
             || ProcessIdToSessionId(id, &mut theirs) == 0
             || our_session != theirs
         {
-            return Err(invalid());
+            return Err(invalid(&format!(
+                "session mismatch: client_si={our_session} host_si={theirs} pid={id}"
+            )));
         }
         let mut path = vec![0u16; 32768];
         let mut length = path.len() as u32;
@@ -815,14 +826,24 @@ fn verify_host(pipe: &File, expected: &Path) -> Result<(), String> {
             &mut length,
         ) == 0
         {
-            return Err(invalid());
+            return Err(invalid(&format!(
+                "QueryFullProcessImageNameW(pid={id}) failed: err={}",
+                GetLastError()
+            )));
         }
         let actual = PathBuf::from(std::ffi::OsString::from_wide(&path[..length as usize]));
         if !same_path(&actual, expected) {
-            return Err(invalid());
+            return Err(invalid(&format!(
+                "path mismatch: actual={} expected={}",
+                actual.display(),
+                expected.display()
+            )));
         }
         if !same_user_or_elevated(process.as_raw_handle().cast(), GetCurrentProcess()) {
-            return Err(invalid());
+            return Err(invalid(&format!(
+                "user mismatch: pid={id} err={}",
+                GetLastError()
+            )));
         }
     }
     Ok(())

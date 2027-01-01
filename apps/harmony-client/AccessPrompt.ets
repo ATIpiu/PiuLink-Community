@@ -67,8 +67,9 @@ function AccessPromptView(fields: PromptFields) {
       .fontColor(AppColors.TextSecondary)
       .width('100%')
 
-    TextInput({ placeholder: '连接密码（免主机弹窗审批）' })
+    TextInput({ placeholder: '对方的临时密码或固定密码（已信任的设备可不填）' })
       .type(InputType.Password)
+      .showPasswordIcon(true)
       .maxLength(128)
       .height(44)
       .backgroundColor(AppColors.Background)

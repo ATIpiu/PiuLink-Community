@@ -31,7 +31,7 @@ html, body {
   --ink: #182238;
   --muted: #5d6c82;
   --line: #e5eaf1;
-  --accent: #315fdf;
+  --accent: #3261e7;
   --piu-primary: #3261e7;
   --piu-primary-hover: #244ece;
   --piu-on-primary: #ffffff;
@@ -49,7 +49,7 @@ html, body {
   --piu-error: #c7424b;
   --piu-error-bg: #fff0ef;
   --piu-error-border: rgba(199, 66, 75, 0.28);
-  --piu-focus: #315fdf;
+  --piu-focus: #3261e7;
   --piu-disabled-bg: #e5eaf1;
   --piu-disabled-text: #718096;
   --piu-shadow: 0 3px 9px rgba(22, 44, 83, 0.04), 0 1px 3px rgba(22, 44, 83, 0.025);
@@ -214,9 +214,17 @@ html, body {
 #piulink-app[data-piu-theme="dark"] .p-switch { background: #46546b; }
 #piulink-app[data-piu-theme="dark"] .p-switch:checked { background: #396af1; }
 #piulink-app[data-piu-theme="dark"] #p-modal,
-#piulink-app[data-piu-theme="dark"] .p-modal-group { background: var(--piu-surface); border-color: var(--piu-glass-edge); }
+#piulink-app[data-piu-theme="dark"] .p-modal-group {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0) 42%), var(--piu-surface);
+  border-color: var(--piu-glass-edge);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 14px 34px rgba(2, 6, 16, 0.34);
+}
 #piulink-app[data-piu-theme="dark"] .p-hero-card-mobile,
-#piulink-app[data-piu-theme="dark"] .p-device-group { background: var(--piu-glass); border-color: var(--piu-glass-edge); }
+#piulink-app[data-piu-theme="dark"] .p-device-group {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0) 42%), var(--piu-glass);
+  border-color: var(--piu-glass-edge);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 12px 30px rgba(2, 6, 16, 0.28);
+}
 #piulink-app[data-piu-theme="dark"] .p-field,
 #piulink-app[data-piu-theme="dark"] .p-setting-row select { background: var(--piu-input-bg); border-color: var(--piu-input-border); color: var(--ink); }
 #piulink-app[data-piu-theme="dark"] .p-brand-btn,
@@ -247,9 +255,17 @@ html, body {
   #piulink-app[data-piu-theme="system"] .p-switch { background: #46546b; }
   #piulink-app[data-piu-theme="system"] .p-switch:checked { background: #396af1; }
   #piulink-app[data-piu-theme="system"] #p-modal,
-  #piulink-app[data-piu-theme="system"] .p-modal-group { background: var(--piu-surface); border-color: var(--piu-glass-edge); }
+  #piulink-app[data-piu-theme="system"] .p-modal-group {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0) 42%), var(--piu-surface);
+    border-color: var(--piu-glass-edge);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 14px 34px rgba(2, 6, 16, 0.34);
+  }
   #piulink-app[data-piu-theme="system"] .p-hero-card-mobile,
-  #piulink-app[data-piu-theme="system"] .p-device-group { background: var(--piu-glass); border-color: var(--piu-glass-edge); }
+  #piulink-app[data-piu-theme="system"] .p-device-group {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0) 42%), var(--piu-glass);
+    border-color: var(--piu-glass-edge);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 12px 30px rgba(2, 6, 16, 0.28);
+  }
   #piulink-app[data-piu-theme="system"] .p-field,
   #piulink-app[data-piu-theme="system"] .p-setting-row select { background: var(--piu-input-bg); border-color: var(--piu-input-border); color: var(--ink); }
   #piulink-app[data-piu-theme="system"] .p-brand-btn,
@@ -283,9 +299,26 @@ html, body {
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  background: var(--piu-window-wash);
+  background:
+    radial-gradient(640px 320px at 14% -8%, rgba(50, 97, 231, 0.09), transparent 62%),
+    radial-gradient(520px 280px at 104% -4%, rgba(8, 127, 96, 0.05), transparent 60%),
+    var(--piu-window-wash);
   -webkit-backdrop-filter: blur(var(--piu-blur)) saturate(114%);
   backdrop-filter: blur(var(--piu-blur)) saturate(114%);
+}
+#piulink-app[data-piu-theme="dark"] #p-window::before {
+  background:
+    radial-gradient(680px 360px at 12% -10%, rgba(64, 112, 255, 0.20), transparent 62%),
+    radial-gradient(540px 300px at 104% -4%, rgba(99, 223, 182, 0.07), transparent 60%),
+    var(--piu-window-wash);
+}
+@media (prefers-color-scheme: dark) {
+  #piulink-app[data-piu-theme="system"] #p-window::before {
+    background:
+      radial-gradient(680px 360px at 12% -10%, rgba(64, 112, 255, 0.20), transparent 62%),
+      radial-gradient(540px 300px at 104% -4%, rgba(99, 223, 182, 0.07), transparent 60%),
+      var(--piu-window-wash);
+  }
 }
 #piulink-app.p-solid #p-window::before { background: var(--piu-solid-window); -webkit-backdrop-filter: none; backdrop-filter: none; }
 #piulink-app.p-solid .p-hero-card-mobile,
@@ -527,8 +560,14 @@ html, body {
   display: inline-flex; align-items: center; justify-content: center; gap: 8px;
   min-height: 38px; border-radius: 12px; padding: 9px 16px; font-weight: 500;
 }
-#piulink-app .p-primary { background: var(--piu-primary); color: var(--piu-on-primary); }
-#piulink-app .p-primary:hover { background: var(--piu-primary-hover); }
+#piulink-app .p-primary {
+  background: linear-gradient(135deg, #4272f2 0%, #2f59d9 100%);
+  color: var(--piu-on-primary);
+  box-shadow: 0 5px 14px rgba(50, 97, 231, 0.26);
+}
+#piulink-app .p-primary:hover {
+  background: linear-gradient(135deg, #5080ff 0%, #244ece 100%);
+}
 .p-mobile-bottom-bar {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -580,8 +619,8 @@ html, body {
   background:
     radial-gradient(circle at 82% 24%, rgba(255, 224, 178, 0.24) 0%, rgba(255, 224, 178, 0.04) 26%, transparent 52%),
     linear-gradient(150deg, #1b3670 0%, #14254f 52%, #0e1936 100%);
-  border: 1px solid rgba(148, 183, 255, 0.22);
-  box-shadow: 0 14px 36px rgba(10, 18, 40, 0.28);
+  border: 1px solid rgba(148, 183, 255, 0.26);
+  box-shadow: 0 18px 42px rgba(10, 18, 40, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.14);
   color: #f4f7ff;
 }
 .p-hero-alpine-bg {
@@ -603,11 +642,26 @@ html, body {
 .p-hero-alpine-eyebrow {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
+  gap: 8px;
+  font-size: 12.5px;
   font-weight: 600;
-  color: rgba(214, 228, 255, 0.86);
+  color: rgba(232, 241, 255, 0.92);
   letter-spacing: 0.02em;
+}
+.p-step-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.36);
+  flex: none;
 }
 .p-hero-alpine-title {
   margin: 0;
@@ -663,8 +717,9 @@ html, body {
   font-weight: 400;
 }
 .p-hero-input:focus {
-  border-color: rgba(148, 183, 255, 0.78);
-  background: rgba(10, 19, 42, 0.64);
+  border-color: rgba(148, 183, 255, 0.82);
+  background: rgba(10, 19, 42, 0.66);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.14);
 }
 .p-hero-code-input {
   font-size: 18px;
@@ -672,6 +727,13 @@ html, body {
   letter-spacing: 0.08em;
   font-variant-numeric: tabular-nums;
   padding-right: 56px;
+}
+.p-hero-code-input::placeholder {
+  font-size: 13px;
+  letter-spacing: 0;
+}
+.p-hero-pwd-input::placeholder {
+  font-size: 13px;
 }
 .p-hero-history-toggle {
   position: absolute;
@@ -898,14 +960,110 @@ html, body {
   min-height: 32px;
   padding: 0 12px;
   border-radius: 9px;
-  border: 1px solid var(--piu-glass-edge);
-  background: var(--tint, var(--piu-btn-secondary-bg));
-  color: var(--blue, var(--accent));
+  border: 1px solid rgba(50, 97, 231, 0.22);
+  background: rgba(50, 97, 231, 0.09);
+  color: var(--accent);
   font-size: 13px;
   font-weight: 600;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  transition: background .16s ease, color .16s ease, border-color .16s ease;
+}
+#piulink-app .p-device-connect-pill:hover:not(:disabled) {
+  background: var(--piu-primary);
+  border-color: transparent;
+  color: #ffffff;
+}
+#piulink-app[data-piu-theme="dark"] .p-device-connect-pill {
+  background: rgba(148, 183, 255, 0.14);
+  border-color: rgba(148, 183, 255, 0.28);
+}
+.p-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 7px;
+  margin-left: 7px;
+  border-radius: 999px;
+  background: var(--piu-glass-soft);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 620;
+  font-variant-numeric: tabular-nums;
+}
+.p-section-tip {
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 450;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-left: 10px;
+}
+@media (max-width: 390px) {
+  .p-section-tip { display: none; }
+}
+.p-dev-thumb {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  background: linear-gradient(140deg, #3d6cf0 0%, #7aa5ff 100%);
+  box-shadow: 0 4px 12px rgba(50, 97, 231, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+.p-dev-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 20px 16px;
+  border-radius: 16px;
+  border: 1px dashed var(--line);
+  background: var(--piu-card-bg);
+  box-shadow: var(--piu-shadow-soft);
+}
+#piulink-app[data-piu-theme="dark"] .p-dev-empty {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.025), rgba(255, 255, 255, 0)), var(--piu-card-bg);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+.p-dev-empty-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: rgba(50, 97, 231, 0.12);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+#piulink-app[data-piu-theme="dark"] .p-dev-empty-icon {
+  background: rgba(148, 183, 255, 0.14);
+}
+.p-dev-empty-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 320px;
+}
+.p-dev-empty-copy strong {
+  font-size: 14px;
+  font-weight: 620;
+  color: var(--ink);
+}
+.p-dev-empty-copy small {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
 }
 @media (max-width: 400px) {
   .p-device-row { gap: 6px; }
@@ -993,12 +1151,12 @@ html, body {
 .p-launcher-running {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 12px 14px; border-radius: 16px; margin-bottom: 12px;
-  background: rgba(15, 118, 110, 0.1);
-  border: 1px solid rgba(15, 118, 110, 0.24);
+  background: rgba(50, 97, 231, 0.10);
+  border: 1px solid rgba(50, 97, 231, 0.24);
 }
 #piulink-app[data-piu-theme="dark"] .p-launcher-running {
-  background: rgba(20, 184, 166, 0.14);
-  border-color: rgba(45, 212, 191, 0.28);
+  background: rgba(148, 183, 255, 0.14);
+  border-color: rgba(148, 183, 255, 0.30);
 }
 .p-launcher-running-meta { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
 .p-launcher-running-meta strong { display: block; font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1010,11 +1168,11 @@ html, body {
 }
 .p-launcher-tag {
   flex: none; padding: 3px 8px; border-radius: 999px;
-  background: rgba(15, 118, 110, 0.11); color: var(--piu-primary);
+  background: rgba(50, 97, 231, 0.11); color: var(--piu-primary);
   font-size: 11px; font-weight: 600;
 }
 #piulink-app[data-piu-theme="dark"] .p-launcher-tag {
-  background: rgba(20, 184, 166, 0.18); color: #5eead4;
+  background: rgba(148, 183, 255, 0.18); color: #94b7ff;
 }
 .p-app-section-label {
   margin: 14px 2px 8px; font-size: 12px; font-weight: 600; color: var(--muted);
@@ -1034,23 +1192,23 @@ html, body {
 }
 #piulink-app .p-app-chip:hover { background: var(--piu-card-hover); }
 #piulink-app .p-app-chip.is-running {
-  background: rgba(15, 118, 110, 0.1);
-  border-color: rgba(15, 118, 110, 0.34);
+  background: rgba(50, 97, 231, 0.10);
+  border-color: rgba(50, 97, 231, 0.34);
 }
 #piulink-app[data-piu-theme="dark"] .p-app-chip.is-running {
-  background: rgba(20, 184, 166, 0.16);
-  border-color: rgba(45, 212, 191, 0.35);
+  background: rgba(148, 183, 255, 0.16);
+  border-color: rgba(148, 183, 255, 0.36);
 }
 @media (prefers-color-scheme: dark) {
   #piulink-app[data-piu-theme="system"] .p-target-pill.is-running {
-    background: rgba(20, 184, 166, 0.16);
-    border-color: rgba(45, 212, 191, 0.36);
-    color: #5eead4;
+    background: rgba(148, 183, 255, 0.16);
+    border-color: rgba(148, 183, 255, 0.36);
+    color: #94b7ff;
   }
   #piulink-app[data-piu-theme="system"] .p-target-count { background: rgba(255, 255, 255, 0.12); color: var(--muted); }
-  #piulink-app[data-piu-theme="system"] .p-launcher-running { background: rgba(20, 184, 166, 0.14); border-color: rgba(45, 212, 191, 0.28); }
-  #piulink-app[data-piu-theme="system"] .p-launcher-tag { background: rgba(20, 184, 166, 0.18); color: #5eead4; }
-  #piulink-app[data-piu-theme="system"] .p-app-chip.is-running { background: rgba(20, 184, 166, 0.16); border-color: rgba(45, 212, 191, 0.35); }
+  #piulink-app[data-piu-theme="system"] .p-launcher-running { background: rgba(148, 183, 255, 0.14); border-color: rgba(148, 183, 255, 0.30); }
+  #piulink-app[data-piu-theme="system"] .p-launcher-tag { background: rgba(148, 183, 255, 0.18); color: #94b7ff; }
+  #piulink-app[data-piu-theme="system"] .p-app-chip.is-running { background: rgba(148, 183, 255, 0.16); border-color: rgba(148, 183, 255, 0.36); }
   #piulink-app[data-piu-theme="system"] .p-app-chip-ico { background: rgba(255, 255, 255, 0.1); }
 }
 #piulink-app.p-solid .p-app-chip { background: var(--piu-solid-card); border-color: var(--line); box-shadow: none; }
@@ -1081,7 +1239,7 @@ html, body {
 }
 .p-progress > span {
   display: block; height: 100%; width: 52%;
-  background: #3d5964; border-radius: inherit;
+  background: var(--piu-primary); border-radius: inherit;
   animation: p-indeterminate 1.25s ease-in-out infinite;
 }
 
@@ -1108,14 +1266,15 @@ html, body {
 }
 .p-device-row {
   display: flex; align-items: center; gap: 10px;
-  border-bottom: 1px solid var(--line); padding: 6px 0;
+  border-bottom: 1px solid var(--line); padding: 7px 0;
+  transition: transform .16s ease, background-color .16s ease;
 }
 .p-device-row:last-child { border-bottom: 0; }
 #piulink-app .p-device-main {
   display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0;
-  text-align: left; background: transparent; border-radius: 12px; padding: 10px 6px;
+  text-align: left; background: transparent; border-radius: 12px; padding: 8px 6px;
 }
-#piulink-app .p-device-main:hover { background: var(--piu-hover-subtle); }
+#piulink-app .p-device-main:hover { background: var(--piu-hover-subtle); transform: translateY(-1px); }
 .p-device-name {
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-weight: 550; font-size: 14.5px;
@@ -1384,7 +1543,7 @@ html, body {
   content: ""; position: absolute; top: 3px; left: 3px;
   width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform .18s;
 }
-.p-switch:checked { background: #3d5964; }
+.p-switch:checked { background: var(--piu-primary); }
 .p-switch:checked::after { transform: translateX(16px); }
 .p-range { width: 100%; accent-color: var(--accent); margin-top: 6px; }
 
@@ -1412,19 +1571,19 @@ html, body {
 .p-waiting-pill {
   display: flex; align-items: center; gap: 10px;
   padding: 12px 14px; border-radius: 14px; margin: 6px 0 2px;
-  background: rgba(35, 75, 83, 0.09);
-  border: 1px solid rgba(35, 75, 83, 0.18);
+  background: rgba(50, 97, 231, 0.09);
+  border: 1px solid rgba(50, 97, 231, 0.22);
   color: var(--ink); font-size: 13.5px; font-weight: 540;
 }
 .p-waiting-pill svg { color: var(--accent); flex: none; }
 #piulink-app[data-piu-theme="dark"] .p-waiting-pill {
-  background: rgba(142, 197, 208, 0.12);
-  border-color: rgba(142, 197, 208, 0.24);
+  background: rgba(148, 183, 255, 0.12);
+  border-color: rgba(148, 183, 255, 0.26);
 }
 @media (prefers-color-scheme: dark) {
   #piulink-app[data-piu-theme="system"] .p-waiting-pill {
-    background: rgba(142, 197, 208, 0.12);
-    border-color: rgba(142, 197, 208, 0.24);
+    background: rgba(148, 183, 255, 0.12);
+    border-color: rgba(148, 183, 255, 0.26);
   }
 }
 .p-pwd-wrap {
@@ -1463,11 +1622,11 @@ html, body {
   max-width: calc(100% - 32px);
   padding: 10px 16px;
   border-radius: 13px;
-  background: #2c434de8;
-  border: 1px solid #ffffff38;
-  color: #f5f8f9;
+  background: rgba(20, 30, 52, 0.92);
+  border: 1px solid rgba(148, 183, 255, 0.24);
+  color: #f5f8ff;
   font-size: 13px;
-  box-shadow: 0 10px 26px #1d2f2b33;
+  box-shadow: 0 10px 26px rgba(8, 14, 30, 0.34);
   animation: pl-toast-in var(--pl-dur-modal) var(--pl-ease-spring) both;
 }
 .p-spinner { animation: p-spin .85s linear infinite; }
@@ -1887,6 +2046,11 @@ const state = {
     trackpad: true,
     absMouse: false,
     localCursor: true,
+    hasGyroscope: false,
+    gyroMouse: false,
+    gyroMouseSensitivity: 150,
+    gyroMouseInvertX: false,
+    gyroMouseInvertY: false,
     hostAudio: false,
     videoFormat: 'auto',
     hdr: false,
@@ -2512,7 +2676,10 @@ function renderHome() {
 
   const devicesHtml = state.devices.length ? `
     <div class="p-other-section" id="home-devices-section">
-      <div class="p-section-head"><span>我的设备 (${state.devices.length})</span></div>
+      <div class="p-section-head">
+        <span>我的设备<span class="p-count-pill">${state.devices.length}</span></span>
+        <span class="p-section-tip">点「连接」开始远控 · 点「…」可改名、传文件</span>
+      </div>
       <div class="p-device-group">
         ${state.devices.map(d => {
           const os = statusMeta(d);
@@ -2522,7 +2689,7 @@ function renderHome() {
           return `
             <div class="p-device-row">
               <button class="p-device-main" type="button" data-act="select-connect" data-uuid="${esc(d.uuid)}">
-                ${ico('monitor', 19)}
+                <span class="p-dev-thumb" aria-hidden="true">${ico('monitor', 17)}</span>
                 <span class="p-device-name">${esc(oname)}</span>
                 <span class="p-device-meta"><span class="p-dot ${os.dot}${os.dot === 'online' ? ' pl-status-dot-live' : ''}"></span><span>${esc(os.text)}</span></span>
               </button>
@@ -2533,8 +2700,17 @@ function renderHome() {
       </div>
     </div>` : `
     <div class="p-other-section" id="home-devices-section">
-      <div class="p-section-head"><span>我的设备</span></div>
-      <div class="p-empty-devices-note">暂无已保存电脑。在上方输入 9 位远程代码，或点击「扫码」「附近」即可添加并连接。</div>
+      <div class="p-section-head">
+        <span>我的设备<span class="p-count-pill">0</span></span>
+      </div>
+      <div class="p-dev-empty">
+        <div class="p-dev-empty-icon" aria-hidden="true">${ico('monitor', 20)}</div>
+        <div class="p-dev-empty-copy">
+          <strong>还没有保存的设备</strong>
+          <small>在上方输入对方的 9 位远控码即可连接，也可以直接搜索同一局域网下的电脑。</small>
+        </div>
+        <button class="p-btn p-secondary pl-interactive" type="button" onclick="openModal('discovering'); if(native()) native().refreshDiscovery();">${ico('radar', 16)}<span>搜索附近电脑</span></button>
+      </div>
     </div>`;
 
   if (editingHero) {
@@ -2569,18 +2745,18 @@ function renderHome() {
         <path d="M0 206 L170 152 L318 190 L470 148 L640 184 L640 260 L0 260 Z" fill="url(#pl-mtn-b)"/>
       </svg>
       <div class="p-hero-alpine-body">
-        <div class="p-hero-alpine-eyebrow">${ico('radar', 14)}<span>控制远程电脑</span></div>
-        <h1 class="p-hero-alpine-title">输入 9 位远程代码</h1>
-        <p class="p-hero-alpine-sub">支持 9 位远程代码直连、IP 地址或邀请链接，输入临时密码或固定密码即可自动授权进入桌面。</p>
+        <div class="p-hero-alpine-eyebrow"><span class="p-step-badge" aria-hidden="true">1</span><span>控制别人的电脑</span></div>
+        <h1 class="p-hero-alpine-title">连接到另一台电脑</h1>
+        <p class="p-hero-alpine-sub">在对方电脑的 PiuLink 首页找到「本机远控码」和「临时密码」，填入下方即可连接。</p>
         <div class="p-hero-form">
           <div class="p-hero-input-row">
             <div class="p-hero-input-wrap">
-              <input id="hero-remote-code" class="p-hero-input p-hero-code-input" type="text" inputmode="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="例如 123 456 789" value="${esc(state.heroCode)}" oninput="onHeroCodeInput(this)" onkeydown="if(event.key==='Enter')submitHeroRemoteCode()">
+              <input id="hero-remote-code" class="p-hero-input p-hero-code-input" type="text" inputmode="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="对方的 9 位远控码，如 123 456 789（也可粘贴邀请链接 / IP）" value="${esc(state.heroCode)}" oninput="onHeroCodeInput(this)" onkeydown="if(event.key==='Enter')submitHeroRemoteCode()">
               <button class="p-hero-history-toggle ${state.heroHistoryOpen ? 'is-open' : ''}" type="button" aria-label="连接历史" onclick="toggleHeroHistoryDropdown()">${ico('clock', 15)}<span style="font-size:11px;">▾</span></button>
               ${renderHeroHistoryDropdownHtml()}
             </div>
             <div class="p-hero-input-wrap">
-              <input id="hero-remote-pwd" class="p-hero-input p-hero-pwd-input" type="${state.heroShowPwd ? 'text' : 'password'}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="临时密码 / 固定密码（可选）" value="${esc(state.heroPassword)}" oninput="onHeroPwdInput(this)" onkeydown="if(event.key==='Enter')submitHeroRemoteCode()">
+              <input id="hero-remote-pwd" class="p-hero-input p-hero-pwd-input" type="${state.heroShowPwd ? 'text' : 'password'}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="对方的临时密码或固定密码（已信任的设备可不填）" value="${esc(state.heroPassword)}" oninput="onHeroPwdInput(this)" onkeydown="if(event.key==='Enter')submitHeroRemoteCode()">
               <button class="p-hero-pwd-toggle" type="button" aria-label="${state.heroShowPwd ? '隐藏密码' : '显示密码'}" onclick="toggleHeroPwdVisible()">${ico(state.heroShowPwd ? 'eyeOff' : 'eye', 17)}</button>
             </div>
           </div>
@@ -3449,7 +3625,7 @@ function renderModal() {
           </button>
           <button class="p-list-item" type="button" onclick="openModal('input')">
             ${ico('mouse', 19)}
-            <span><strong>输入与光标</strong><small>${s.trackpad ? '触控板相对指针' : '直接触屏'} · ${s.localCursor ? '本地光标开' : '本地光标关'}</small></span>
+            <span><strong>输入与光标</strong><small>${s.trackpad ? '触控板相对指针' : '直接触屏'} · ${s.localCursor ? '本地光标开' : '本地光标关'}${s.hasGyroscope && s.gyroMouse ? ' · 陀螺仪控鼠开' : ''}</small></span>
             ${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="openModal('audio')">
@@ -3674,6 +3850,7 @@ function renderModal() {
 
   if (state.modal === 'input') {
     const s = state.settings;
+    const gyroSens = Math.max(20, Math.min(500, Number(s.gyroMouseSensitivity || 150)));
     modal.innerHTML = `
       <div class="p-modal-head">
         <h2>输入与光标</h2>
@@ -3693,6 +3870,26 @@ function renderModal() {
             <div><div>本地硬件光标叠加</div><small>减少弱网环境下的指针拖影感</small></div>
             <input class="p-switch" type="checkbox" ${s.localCursor ? 'checked' : ''} onchange="setPref('checkbox_local_cursor', this.checked)">
           </div>
+          ${s.hasGyroscope ? `
+          <div class="p-setting-row">
+            <div><div>陀螺仪控鼠</div><small>利用手机陀螺仪体感移动电脑鼠标指针或控制视角</small></div>
+            <input class="p-switch" type="checkbox" ${s.gyroMouse ? 'checked' : ''} onchange="setPref('checkbox_gyro_mouse', this.checked)">
+          </div>
+          ${s.gyroMouse ? `
+          <div style="padding:12px 0;border-bottom:1px solid var(--line);">
+            <div style="display:flex;justify-content:space-between;"><span>陀螺仪灵敏度</span><strong id="gyro-sens-val">${(gyroSens / 100).toFixed(1)}x</strong></div>
+            <input class="p-range" type="range" min="20" max="500" step="10" value="${gyroSens}" oninput="var el=document.getElementById('gyro-sens-val');if(el)el.textContent=(Number(this.value)/100).toFixed(1)+'x';" onchange="setPref('seekbar_gyro_mouse_sensitivity', Number(this.value))">
+          </div>
+          <div class="p-setting-row">
+            <div><div>反转陀螺仪 X 轴</div><small>反转左右体感移动方向</small></div>
+            <input class="p-switch" type="checkbox" ${s.gyroMouseInvertX ? 'checked' : ''} onchange="setPref('checkbox_gyro_mouse_invert_x', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div><div>反转陀螺仪 Y 轴</div><small>反转上下体感移动方向</small></div>
+            <input class="p-switch" type="checkbox" ${s.gyroMouseInvertY ? 'checked' : ''} onchange="setPref('checkbox_gyro_mouse_invert_y', this.checked)">
+          </div>
+          ` : ''}
+          ` : ''}
         </div>
       </div>
       <div class="p-modal-foot">

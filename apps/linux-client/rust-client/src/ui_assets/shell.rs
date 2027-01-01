@@ -1,17 +1,45 @@
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ShellIcons<'a> {
+    pub mark_svg: &'a str,
+    pub devices: &'a str,
+    pub host: &'a str,
+    pub ssh: &'a str,
+    pub files: &'a str,
+    pub settings: &'a str,
+    pub diag: &'a str,
+    pub eye: &'a str,
+    pub copy: &'a str,
+    pub refresh: &'a str,
+    pub sparkles: &'a str,
+    pub chevron_down: &'a str,
+    pub chevron_right: &'a str,
+    pub check: &'a str,
+    pub power: &'a str,
+    pub qr: &'a str,
+}
+
 pub(super) fn render_shell_html(
     lang: &str,
     theme_mode: &str,
     css_link: &str,
-    mark_svg: &str,
-    icon_devices: &str,
-    icon_host: &str,
-    icon_ssh: &str,
-    icon_files: &str,
-    icon_settings: &str,
-    icon_diag: &str,
+    icons: &ShellIcons<'_>,
     auth_connect_label: &str,
 ) -> String {
+    let mark_svg = icons.mark_svg;
+    let icon_devices = icons.devices;
+    let icon_host = icons.host;
+    let icon_ssh = icons.ssh;
+    let icon_files = icons.files;
+    let icon_settings = icons.settings;
+    let icon_diag = icons.diag;
+    let icon_eye = icons.eye;
+    let icon_copy = icons.copy;
+    let icon_refresh = icons.refresh;
+    let icon_sparkles = icons.sparkles;
+    let icon_chevron_down = icons.chevron_down;
+    let icon_chevron_right = icons.chevron_right;
+    let icon_check = icons.check;
+    let icon_power = icons.power;
+    let icon_qr = icons.qr;
     format!(
         r#"<!doctype html>
 <html lang="{lang}" data-theme="{theme_mode}">
@@ -54,11 +82,11 @@ pub(super) fn render_shell_html(
         <div class="pl-container">
           <header class="pl-header">
             <div>
-              <h1 data-i18n="devicesTitle">我的设备</h1>
+              <h1 data-i18n="remoteControlTitle">远程控制</h1>
               <p class="pl-muted" data-i18n="devicesSub">管理远程 PiuLink 主机、邀请链接 P2P 直连、屏幕与多窗口串流</p>
             </div>
             <div class="pl-actions">
-              <button id="btn-open-history" class="p-btn" type="button">连接历史</button>
+              <button id="btn-open-history" class="p-btn" type="button" data-i18n="connHistoryBtn">连接历史</button>
               <button id="btn-open-invite" class="p-btn" type="button" data-i18n="pasteInvite">粘贴邀请链接</button>
               <button id="btn-open-add-host" class="p-btn p-primary" type="button" data-i18n="addHost">+ 添加主机</button>
             </div>
@@ -66,142 +94,298 @@ pub(super) fn render_shell_html(
 
           <div id="pl-notices-stack" class="p-notice-stack" style="display:none;"></div>
 
-          <section id="hero-remote-control" class="pl-card" style="position:relative;overflow:visible;background:linear-gradient(120deg,#102a5c 0%,#1d4696 52%,#295fd1 100%);border:none;color:#ffffff;padding:20px 24px;margin-bottom:18px;border-radius:18px;box-shadow:0 8px 24px rgba(18,54,121,.22);">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;flex-wrap:wrap;">
-              <span style="font-size:13px;font-weight:560;color:rgba(240,246,255,.92);">控制远程设备 · 九位识别码直连</span>
-              <span style="font-size:11.5px;color:rgba(235,244,255,.90);background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);border-radius:999px;padding:2px 10px;">支持临时密码 / 固定密码</span>
-            </div>
-            <h2 style="margin:2px 0 12px;font-size:26px;font-weight:680;color:#ffffff;letter-spacing:-0.4px;">控制远程电脑</h2>
-            <div style="display:flex;flex-direction:column;gap:10px;">
-              <div class="v6-hero-code-wrap">
-                <input id="hero-remote-code" class="pl-input" type="text" autocomplete="off" placeholder="输入对方 9 位远控码（或邀请链接 / 局域网 IP）" style="width:100%;height:46px;font-size:18px;font-weight:640;font-family:Consolas,monospace;letter-spacing:1.2px;background:rgba(8,22,54,.36);color:#ffffff;border:1px solid rgba(255,255,255,.28);border-radius:12px;padding:0 56px 0 16px;" />
-                <button id="btn-hero-history-toggle" class="v6-hero-history-btn" type="button" title="历史 9 位远控码与连接记录" aria-label="连接历史">🕒 ▾</button>
-                <div id="hero-history-dropdown" class="v6-hero-history-dropdown" style="display:none;" role="listbox" aria-label="9 位远控码连接历史"></div>
-              </div>
-              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-                <input id="hero-remote-password" class="pl-input" type="password" autocomplete="off" placeholder="临时密码或固定密码（已授权设备可留空）" style="flex:1;min-width:200px;height:40px;background:rgba(8,22,54,.28);color:#ffffff;border:1px solid rgba(255,255,255,.24);border-radius:11px;padding:0 14px;" />
-                <button id="btn-hero-connect-code" class="p-btn p-primary" type="button" style="height:40px;padding:0 20px;background:#ffffff;color:#17305a;border:0;border-radius:11px;font-weight:640;">连接桌面 ↗</button>
-              </div>
-              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:rgba(235,244,255,.88);cursor:pointer;user-select:none;">
-                <input id="hero-remember-password" type="checkbox" />
-                <span>记住此设备连接密码（本地保存，下次自动验证）</span>
-              </label>
-            </div>
-          </section>
-
-          <section id="first-time-access" class="pl-card pl-banner" style="display:none;">
-            <div>
-              <strong data-i18n="firstTimeTitle">首次连接设备</strong>
-              <div class="pl-muted" data-i18n="firstTimeHint">未授权主机需先完成设备指纹验证与授权，再拉取远程应用列表。</div>
-            </div>
-            <button type="button" data-act="authorize-and-connect" class="p-btn p-primary">{auth_connect_label}</button>
-          </section>
-          <p id="piulink-auth-status" role="status" aria-live="polite" class="pl-muted" style="margin:6px 0 14px;"></p>
-
-          <div id="active-sessions-bar" class="pl-card pl-livebar" style="display:none;">
-            <div class="pl-row-between">
-              <strong data-i18n="activeStreams">运行中的串流窗口</strong>
-              <div class="pl-actions">
-                <select id="ctrl-session-select" class="pl-input" style="max-width:220px;padding:4px 8px;font-size:12px;"></select>
-                <button id="btn-refresh-sessions" class="p-btn pl-mini-btn" type="button" data-i18n="refresh">刷新</button>
-              </div>
-            </div>
-            <div id="active-sessions-list" class="pl-chips" style="margin-top:8px;"></div>
-
-            <div id="stream-control-panel" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line);display:none;">
-              <div class="pl-row-between" style="flex-wrap:wrap;gap:10px;margin-bottom:10px;">
-                <div class="pl-actions" style="flex-wrap:wrap;gap:12px;align-items:center;">
-                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
-                    <input id="ctrl-privacy-screen" type="checkbox" />
-                    <span data-i18n="ctrlPrivacyScreen">隐私屏（隐藏被控端）</span>
-                  </label>
-                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
-                    <input id="ctrl-lock-disconnect" type="checkbox" />
-                    <span data-i18n="ctrlLockDisconnect">断开后锁定主机</span>
+          <div class="pl-home-top">
+            <!-- LEFT COLUMN: Role ① Control another computer + My Devices -->
+            <div class="pl-home-left">
+              <section id="hero-remote-control" class="pl-card v6-hero-card">
+                <div class="v6-hero-head">
+                  <span class="v6-hero-eyebrow">
+                    <span class="v6-step-badge">1</span>
+                    <span data-i18n="roleStepControl">控制别人的电脑</span>
+                  </span>
+                  <span class="v6-hero-pill" data-i18n="heroCodePill">九位远控码 · 临时/固定密码</span>
+                </div>
+                <h2 class="v6-hero-title" data-i18n="heroConnectTitle">连接到另一台电脑</h2>
+                <p class="v6-hero-guide" data-i18n="heroConnectGuide">在对方电脑的 PiuLink 首页找到「本机远控码」和「临时密码」，填入下方即可连接。</p>
+                <div class="v6-hero-form">
+                  <div class="v6-hero-code-wrap">
+                    <input id="hero-remote-code" class="pl-input v6-hero-code-input" type="text" autocomplete="off" placeholder="对方的 9 位远控码，如 123 456 789（也可粘贴邀请链接 / IP）" />
+                    <button id="btn-hero-history-toggle" class="v6-hero-history-btn" type="button" title="历史 9 位远控码与连接记录" aria-label="连接历史">🕒 ▾</button>
+                    <div id="hero-history-dropdown" class="v6-hero-history-dropdown" style="display:none;" role="listbox" aria-label="9 位远控码连接历史"></div>
+                  </div>
+                  <div class="v6-hero-pwd-row">
+                    <div class="v6-hero-pwd-wrap">
+                      <input id="hero-remote-password" class="pl-input v6-hero-pwd-input" type="password" autocomplete="off" placeholder="对方的临时密码或固定密码（已信任的设备可不填）" />
+                      <button id="btn-hero-pwd-eye" class="v6-hero-eye-btn" type="button" aria-label="显示或隐藏密码" title="显示或隐藏密码">{icon_eye}</button>
+                    </div>
+                    <button id="btn-hero-connect-code" class="p-btn p-primary v6-hero-connect-btn" type="button" data-i18n="heroConnectBtn">连接桌面 ↗</button>
+                  </div>
+                  <label class="v6-hero-remember">
+                    <input id="hero-remember-password" type="checkbox" />
+                    <span data-i18n="heroRememberPwd">记住此设备连接密码（本地保存，下次自动验证）</span>
                   </label>
                 </div>
-                <div class="pl-actions" style="flex-wrap:wrap;gap:6px;align-items:center;">
-                  <select id="ctrl-bitrate-select" class="pl-input" style="width:120px;padding:4px 8px;font-size:12px;" aria-label="Live Bitrate">
-                    <option value="5000">5 Mbps</option>
-                    <option value="10000">10 Mbps</option>
-                    <option value="15000">15 Mbps</option>
-                    <option value="20000" selected>20 Mbps</option>
-                    <option value="35000">35 Mbps</option>
-                    <option value="50000">50 Mbps</option>
-                    <option value="80000">80 Mbps</option>
+              </section>
+
+              <section id="first-time-access" class="pl-card pl-banner" style="display:none;">
+                <div>
+                  <strong data-i18n="firstTimeTitle">首次连接设备</strong>
+                  <div class="pl-muted" data-i18n="firstTimeHint">未授权主机需先完成设备指纹验证与授权，再拉取远程应用列表。</div>
+                </div>
+                <button type="button" data-act="authorize-and-connect" class="p-btn p-primary">{auth_connect_label}</button>
+              </section>
+              <p id="piulink-auth-status" role="status" aria-live="polite" class="pl-muted" style="margin:4px 0 10px;"></p>
+
+              <div id="active-sessions-bar" class="pl-card pl-livebar" style="display:none;">
+                <div class="pl-row-between">
+                  <strong data-i18n="activeStreams">运行中的串流窗口</strong>
+                  <div class="pl-actions">
+                    <select id="ctrl-session-select" class="pl-input" style="max-width:220px;padding:4px 8px;font-size:12px;"></select>
+                    <button id="btn-refresh-sessions" class="p-btn pl-mini-btn" type="button" data-i18n="refresh">刷新</button>
+                  </div>
+                </div>
+                <div id="active-sessions-list" class="pl-chips" style="margin-top:8px;"></div>
+
+                <div id="stream-control-panel" class="v6-stream-panel" style="display:none;">
+                  <!-- 1. 常用 -->
+                  <div class="v6-ctrl-group">
+                    <div class="v6-ctrl-group-head">
+                      <span class="v6-ctrl-group-title" data-i18n="ctrlGroupCommon">常用</span>
+                    </div>
+                    <div class="v6-ctrl-tiles">
+                      <button id="btn-ctrl-fullscreen" class="v6-ctrl-tile" type="button">
+                        <span class="v6-ctrl-tile-ico">⛶</span>
+                        <span data-i18n="ctrlFullscreen">全屏</span>
+                      </button>
+                      <button id="btn-ctrl-mute" class="v6-ctrl-tile" type="button">
+                        <span class="v6-ctrl-tile-ico">🔇</span>
+                        <span data-i18n="ctrlMute">静音</span>
+                      </button>
+                      <label class="v6-ctrl-tile v6-ctrl-tile-check" for="ctrl-privacy-screen">
+                        <input id="ctrl-privacy-screen" type="checkbox" class="v6-sr-check" />
+                        <span class="v6-ctrl-tile-ico">🛡</span>
+                        <span data-i18n="ctrlPrivacyScreenShort">隐私屏</span>
+                      </label>
+                      <button id="btn-ctrl-view-only" class="v6-ctrl-tile" type="button">
+                        <span class="v6-ctrl-tile-ico">👁</span>
+                        <span data-i18n="ctrlViewOnly">仅观看</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- 2. 画面与画质 -->
+                  <div class="v6-ctrl-group">
+                    <div class="v6-ctrl-group-head">
+                      <span class="v6-ctrl-group-title" data-i18n="ctrlGroupVideo">画面与画质</span>
+                    </div>
+                    <div class="v6-ctrl-row">
+                      <span class="v6-ctrl-row-label" data-i18n="ctrlBitrateCap">码率上限</span>
+                      <div class="pl-actions" style="gap:6px;">
+                        <select id="ctrl-bitrate-select" class="pl-input" style="width:120px;padding:4px 8px;font-size:12px;" aria-label="Live Bitrate">
+                          <option value="5000">5 Mbps</option>
+                          <option value="10000">10 Mbps</option>
+                          <option value="15000">15 Mbps</option>
+                          <option value="20000" selected>20 Mbps</option>
+                          <option value="35000">35 Mbps</option>
+                          <option value="50000">50 Mbps</option>
+                          <option value="80000">80 Mbps</option>
+                        </select>
+                        <button id="btn-ctrl-bitrate" class="p-btn pl-mini-btn" type="button" data-i18n="ctrlApplyBitrate">应用码率</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- 3. 鼠标与键盘 -->
+                  <div class="v6-ctrl-group">
+                    <div class="v6-ctrl-group-head">
+                      <span class="v6-ctrl-group-title" data-i18n="ctrlGroupInput">鼠标与键盘</span>
+                    </div>
+                    <div class="pl-muted" style="font-size:12px;margin-bottom:6px;" data-i18n="ctrlBuiltInShortcuts">快捷组合键</div>
+                    <div class="pl-actions" style="flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+                      <button class="p-btn pl-mini-btn" type="button" data-chord-cad="1">Ctrl+Alt+Del</button>
+                      <button class="p-btn pl-mini-btn" type="button" data-chord-vk="76" data-chord-mod="8">Win+L</button>
+                      <button class="p-btn pl-mini-btn" type="button" data-chord-vk="9" data-chord-mod="4">Alt+Tab</button>
+                      <button class="p-btn pl-mini-btn" type="button" data-chord-vk="27" data-chord-mod="3">Ctrl+Shift+Esc</button>
+                      <button class="p-btn pl-mini-btn" type="button" data-chord-vk="68" data-chord-mod="8">Win+D</button>
+                    </div>
+                    <div class="pl-muted" style="font-size:12px;margin-bottom:6px;" data-i18n="ctrlCustomShortcuts">自定义快捷键</div>
+                    <div id="custom-shortcuts-list" class="pl-chips" style="margin-bottom:8px;"></div>
+                    <div class="pl-actions" style="flex-wrap:wrap;gap:6px;align-items:center;">
+                      <label style="font-size:12px;"><input id="sc-mod-ctrl" type="checkbox" /> Ctrl</label>
+                      <label style="font-size:12px;"><input id="sc-mod-alt" type="checkbox" /> Alt</label>
+                      <label style="font-size:12px;"><input id="sc-mod-shift" type="checkbox" /> Shift</label>
+                      <label style="font-size:12px;"><input id="sc-mod-win" type="checkbox" /> Win</label>
+                      <select id="sc-key-vk" class="pl-input" style="width:110px;padding:4px 8px;font-size:12px;" aria-label="Shortcut Key">
+                        <option value="65">A</option><option value="66">B</option><option value="67" selected>C</option><option value="68">D</option>
+                        <option value="69">E</option><option value="70">F</option><option value="71">G</option><option value="72">H</option>
+                        <option value="73">I</option><option value="74">J</option><option value="75">K</option><option value="76">L</option>
+                        <option value="77">M</option><option value="78">N</option><option value="79">O</option><option value="80">P</option>
+                        <option value="81">Q</option><option value="82">R</option><option value="83">S</option><option value="84">T</option>
+                        <option value="85">U</option><option value="86">V</option><option value="87">W</option><option value="88">X</option>
+                        <option value="89">Y</option><option value="90">Z</option>
+                        <option value="48">0</option><option value="49">1</option><option value="50">2</option><option value="51">3</option>
+                        <option value="52">4</option><option value="53">5</option><option value="54">6</option><option value="55">7</option>
+                        <option value="56">8</option><option value="57">9</option>
+                        <option value="112">F1</option><option value="113">F2</option><option value="114">F3</option><option value="115">F4</option>
+                        <option value="116">F5</option><option value="117">F6</option><option value="118">F7</option><option value="119">F8</option>
+                        <option value="120">F9</option><option value="121">F10</option><option value="122">F11</option><option value="123">F12</option>
+                        <option value="9">Tab</option><option value="27">Esc</option><option value="46">Delete</option>
+                        <option value="13">Enter</option><option value="32">Space</option><option value="8">Backspace</option>
+                        <option value="36">Home</option><option value="35">End</option><option value="33">PgUp</option><option value="34">PgDn</option>
+                        <option value="37">Left</option><option value="38">Up</option><option value="39">Right</option><option value="40">Down</option>
+                      </select>
+                      <input id="sc-label" class="pl-input" style="max-width:160px;padding:4px 8px;font-size:12px;" placeholder="自定义名称 (如 复制)" />
+                      <button id="btn-sc-add" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="ctrlAddShortcut">+ 添加快捷键</button>
+                    </div>
+                  </div>
+
+                  <!-- 4. 会话工具 -->
+                  <div class="v6-ctrl-group">
+                    <div class="v6-ctrl-group-head">
+                      <span class="v6-ctrl-group-title" data-i18n="ctrlGroupTools">会话工具</span>
+                    </div>
+                    <div class="v6-ctrl-row">
+                      <div class="pl-actions" style="flex-wrap:wrap;gap:10px;align-items:center;">
+                        <button id="btn-ctrl-files" class="p-btn p-tint pl-mini-btn" type="button" data-i18n="ctrlInStreamFiles">文件传输</button>
+                        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;color:var(--text);">
+                          <input id="ctrl-lock-disconnect" type="checkbox" />
+                          <span data-i18n="ctrlLockDisconnect">断开后锁定主机</span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- 5. 性能浮层 -->
+                  <div class="v6-ctrl-group">
+                    <div class="v6-ctrl-group-head">
+                      <span class="v6-ctrl-group-title" data-i18n="ctrlGroupPerf">性能浮层</span>
+                      <button id="btn-ctrl-stats" class="p-btn pl-mini-btn" type="button" data-i18n="ctrlStats">切换 HUD</button>
+                    </div>
+                    <div class="pl-muted" style="font-size:11.5px;" data-i18n="ctrlPerfHint">关闭：远端画面零遮挡（排查卡顿时可开启 HUD 查看帧率与延迟）</div>
+                  </div>
+
+                  <!-- 6. 底部：断开串流 -->
+                  <div class="v6-ctrl-foot">
+                    <button id="btn-ctrl-disconnect" class="p-btn p-danger pl-mini-btn" type="button">{icon_power}<span data-i18n="ctrlDisconnect">断开串流</span></button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pl-section-head">
+                <div class="pl-section-title">
+                  <h3 data-i18n="devicesTitle">我的设备</h3>
+                  <span id="hosts-count-pill" class="v6-count">0</span>
+                </div>
+                <span class="v6-section-tip" data-i18n="devicesSectionTip">点「连接」开始远控 · 可在卡片中管理应用、唤醒或移除</span>
+              </div>
+
+              <div id="hosts-grid" class="pl-grid">
+                <div class="v6-dev-empty">
+                  <span class="v6-dev-empty-icon">{icon_devices}</span>
+                  <div class="v6-dev-empty-copy">
+                    <strong data-i18n="emptyHostsTitle">还没有保存的设备</strong>
+                    <small data-i18n="emptyHostsDesc">可在上方输入对方 9 位远控码直连，或点击右侧按钮手动添加局域网主机。</small>
+                  </div>
+                  <button id="btn-empty-add-host" class="p-btn p-tint pl-mini-btn" type="button" data-i18n="addHost">+ 添加主机</button>
+                </div>
+              </div>
+
+              <div id="host-detail-panel" class="pl-card" style="display:none;margin-top:18px;">
+                <div class="pl-row-between">
+                  <h2 id="detail-host-title">Host</h2>
+                  <button id="btn-close-detail" class="p-btn pl-mini-btn" type="button">×</button>
+                </div>
+                <div class="pl-detail-cols">
+                  <div>
+                    <h3 data-i18n="remoteApps" style="margin-bottom:10px;">远程应用</h3>
+                    <div id="detail-apps-list" class="pl-list"></div>
+                  </div>
+                  <div>
+                    <h3 data-i18n="remoteDisplays" style="margin-bottom:10px;">可用屏幕</h3>
+                    <div id="detail-displays-list" class="pl-list"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- RIGHT COLUMN: Role ② Let others control this computer -->
+            <aside id="home-local-host-card" class="pl-card v6-host-home-card" aria-label="让别人控制本机">
+              <div class="v6-host-home-head">
+                <h2>
+                  <span class="v6-step-badge is-soft">2</span>
+                  <span data-i18n="roleStepHost">让别人控制本机</span>
+                </h2>
+                <span id="home-lh-status-pill" class="pl-badge ok" data-i18n="hostStatusReady">已就绪</span>
+              </div>
+              <p class="v6-host-hint" data-i18n="homeHostHint">把远控码和临时密码告诉对方，即可连接本机。</p>
+
+              <div class="v6-host-cred-stack">
+                <div class="v6-cred-tile">
+                  <span class="v6-cred-label" data-i18n="homeRemoteCodeLabel">本机远控码</span>
+                  <div class="v6-cred-main">
+                    <span id="home-lh-remote-code" class="v6-cred-val is-primary">--- --- ---</span>
+                    <div class="v6-cred-acts">
+                      <button id="btn-home-lh-code-copy" class="v6-icon-btn" type="button" title="复制本机远控码" aria-label="复制本机远控码">{icon_copy}</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="v6-cred-tile">
+                  <span class="v6-cred-label" data-i18n="tempPasswordLabel">临时密码</span>
+                  <div class="v6-cred-main">
+                    <span id="home-lh-temp-pw-display" class="v6-cred-val is-masked" data-raw="">••••••</span>
+                    <div class="v6-cred-acts">
+                      <button id="btn-home-lh-temp-pw-eye" class="v6-icon-btn" type="button" title="显示或隐藏临时密码" aria-label="显示或隐藏临时密码">{icon_eye}</button>
+                      <button id="btn-home-lh-temp-pw-copy" class="v6-icon-btn" type="button" title="复制临时密码" aria-label="复制临时密码">{icon_copy}</button>
+                      <button id="btn-home-lh-temp-pw-rotate" class="v6-icon-btn" type="button" title="刷新临时密码" aria-label="刷新临时密码">{icon_refresh}</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="v6-host-meta-rows">
+                <div class="v6-host-meta-row">
+                  <span class="pl-muted" data-i18n="rotationPolicyLabel">切换策略</span>
+                  <select id="home-lh-temp-pw-rotation" class="pl-input v6-host-mini-select" aria-label="临时密码切换策略">
+                    <option value="afterUse">用一次切换</option>
+                    <option value="every5Min">5 分钟切换</option>
+                    <option value="every10Min">10 分钟切换</option>
+                    <option value="customMinutes">指定时间切换</option>
+                    <option value="never">不切换</option>
                   </select>
-                  <button id="btn-ctrl-bitrate" class="p-btn pl-mini-btn" type="button" data-i18n="ctrlApplyBitrate">应用码率</button>
-                  <button id="btn-ctrl-mute" class="p-btn pl-mini-btn" type="button" data-i18n="ctrlMute">静音</button>
-                  <button id="btn-ctrl-view-only" class="p-btn pl-mini-btn" type="button" data-i18n="ctrlViewOnly">仅观看</button>
-                  <button id="btn-ctrl-stats" class="p-btn pl-mini-btn" type="button" data-i18n="ctrlStats">HUD</button>
-                  <button id="btn-ctrl-fullscreen" class="p-btn pl-mini-btn" type="button" data-i18n="ctrlFullscreen">全屏</button>
-                  <button id="btn-ctrl-files" class="p-btn p-tint pl-mini-btn" type="button" data-i18n="ctrlInStreamFiles">串流内文件传输</button>
-                  <button id="btn-ctrl-disconnect" class="p-btn pl-mini-btn" type="button" data-i18n="ctrlDisconnect">断开</button>
+                </div>
+                <div class="v6-host-meta-row">
+                  <span class="pl-muted" data-i18n="fixedPwdLabel">固定密码</span>
+                  <div class="pl-actions" style="gap:8px;">
+                    <span id="home-lh-fixed-pw-state" class="pl-muted" style="font-size:12.5px;">未设置</span>
+                    <button id="btn-home-lh-goto-pw" class="p-btn p-soft pl-mini-btn" type="button" style="height:26px;padding:0 10px;font-size:12px;" data-i18n="editBtn">修改</button>
+                  </div>
                 </div>
               </div>
 
-              <div style="margin-bottom:8px;">
-                <div class="pl-muted" style="font-size:12px;margin-bottom:6px;" data-i18n="ctrlBuiltInShortcuts">快捷组合键</div>
-                <div class="pl-actions" style="flex-wrap:wrap;gap:6px;">
-                  <button class="p-btn pl-mini-btn" type="button" data-chord-cad="1">Ctrl+Alt+Del</button>
-                  <button class="p-btn pl-mini-btn" type="button" data-chord-vk="76" data-chord-mod="8">Win+L</button>
-                  <button class="p-btn pl-mini-btn" type="button" data-chord-vk="9" data-chord-mod="4">Alt+Tab</button>
-                  <button class="p-btn pl-mini-btn" type="button" data-chord-vk="27" data-chord-mod="3">Ctrl+Shift+Esc</button>
-                  <button class="p-btn pl-mini-btn" type="button" data-chord-vk="68" data-chord-mod="8">Win+D</button>
+              <div class="v6-host-center">
+                <div class="v6-host-art-box" aria-hidden="true">
+                  {icon_qr}
+                </div>
+                <div class="v6-host-center-copy">
+                  <strong id="home-lh-hostname">本机 Linux</strong>
+                  <div id="home-lh-service-line" class="v6-host-status-line">
+                    <span class="v6-dot is-ok"></span>
+                    <span id="home-lh-service-text">服务就绪</span>
+                  </div>
+                  <div class="v6-host-scan-tip" data-i18n="homeHostShareTip">手机扫码或复制邀请链接也能跨网连接</div>
                 </div>
               </div>
 
-              <div>
-                <div class="pl-muted" style="font-size:12px;margin-bottom:6px;" data-i18n="ctrlCustomShortcuts">自定义快捷键</div>
-                <div id="custom-shortcuts-list" class="pl-chips" style="margin-bottom:8px;"></div>
-                <div class="pl-actions" style="flex-wrap:wrap;gap:6px;align-items:center;">
-                  <label style="font-size:12px;"><input id="sc-mod-ctrl" type="checkbox" /> Ctrl</label>
-                  <label style="font-size:12px;"><input id="sc-mod-alt" type="checkbox" /> Alt</label>
-                  <label style="font-size:12px;"><input id="sc-mod-shift" type="checkbox" /> Shift</label>
-                  <label style="font-size:12px;"><input id="sc-mod-win" type="checkbox" /> Win</label>
-                  <select id="sc-key-vk" class="pl-input" style="width:120px;padding:4px 8px;font-size:12px;" aria-label="Shortcut Key">
-                    <option value="65">A</option><option value="66">B</option><option value="67" selected>C</option><option value="68">D</option>
-                    <option value="69">E</option><option value="70">F</option><option value="71">G</option><option value="72">H</option>
-                    <option value="73">I</option><option value="74">J</option><option value="75">K</option><option value="76">L</option>
-                    <option value="77">M</option><option value="78">N</option><option value="79">O</option><option value="80">P</option>
-                    <option value="81">Q</option><option value="82">R</option><option value="83">S</option><option value="84">T</option>
-                    <option value="85">U</option><option value="86">V</option><option value="87">W</option><option value="88">X</option>
-                    <option value="89">Y</option><option value="90">Z</option>
-                    <option value="48">0</option><option value="49">1</option><option value="50">2</option><option value="51">3</option>
-                    <option value="52">4</option><option value="53">5</option><option value="54">6</option><option value="55">7</option>
-                    <option value="56">8</option><option value="57">9</option>
-                    <option value="112">F1</option><option value="113">F2</option><option value="114">F3</option><option value="115">F4</option>
-                    <option value="116">F5</option><option value="117">F6</option><option value="118">F7</option><option value="119">F8</option>
-                    <option value="120">F9</option><option value="121">F10</option><option value="122">F11</option><option value="123">F12</option>
-                    <option value="9">Tab</option><option value="27">Esc</option><option value="46">Delete</option>
-                    <option value="13">Enter</option><option value="32">Space</option><option value="8">Backspace</option>
-                    <option value="36">Home</option><option value="35">End</option><option value="33">PgUp</option><option value="34">PgDn</option>
-                    <option value="37">Left</option><option value="38">Up</option><option value="39">Right</option><option value="40">Down</option>
-                  </select>
-                  <input id="sc-label" class="pl-input" style="max-width:180px;padding:4px 8px;font-size:12px;" placeholder="自定义名称 (如 复制)" />
-                  <button id="btn-sc-add" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="ctrlAddShortcut">+ 添加快捷键</button>
-                </div>
+              <div class="v6-host-actions">
+                <button id="btn-home-lh-invite-copy" class="p-btn p-primary v6-host-copy-btn" type="button">{icon_copy}<span data-i18n="copyInviteLink">复制邀请链接</span></button>
               </div>
-            </div>
-          </div>
 
-          <div id="hosts-grid" class="pl-grid"></div>
-
-          <div id="host-detail-panel" class="pl-card" style="display:none;margin-top:18px;">
-            <div class="pl-row-between">
-              <h2 id="detail-host-title">Host</h2>
-              <button id="btn-close-detail" class="p-btn pl-mini-btn" type="button">×</button>
-            </div>
-            <div class="pl-detail-cols">
-              <div>
-                <h3 data-i18n="remoteApps" style="margin-bottom:10px;">远程应用</h3>
-                <div id="detail-apps-list" class="pl-list"></div>
-              </div>
-              <div>
-                <h3 data-i18n="remoteDisplays" style="margin-bottom:10px;">可用屏幕</h3>
-                <div id="detail-displays-list" class="pl-list"></div>
-              </div>
-            </div>
+              <button id="btn-home-lh-center" class="v6-host-center-link" type="button">
+                <span class="v6-host-center-link-left">{icon_host}<span data-i18n="hostCenterLink">本机被控中心</span></span>
+                <span class="v6-host-center-link-right"><span id="home-lh-trusted-count">0 台已信任</span>{icon_chevron_right}</span>
+              </button>
+            </aside>
           </div>
         </div>
       </section>
@@ -275,6 +459,10 @@ pub(super) fn render_shell_html(
                 <button type="button" class="on" data-role-switch="diagnostics" data-i18n="navDiag">诊断与更新</button>
               </nav>
             </div>
+          </div>
+          <div id="pl-settings-scope-hint" class="v6-scope-hint" role="note">
+            {icon_sparkles}
+            <span id="pl-settings-scope-hint-text">「控制远端」决定你用本机连接其他电脑时的画面、声音与键鼠体验；修改后点底部保存即可生效。</span>
           </div>
         </div>
       </div>
@@ -358,42 +546,50 @@ pub(super) fn render_shell_html(
                       </select>
                     </div>
                   </div>
-                  <div class="pl-srow">
-                    <div class="pl-srow-label">
-                      <span data-i18n="prefPacing">帧同步策略 (Pacing)</span>
-                      <small data-i18n="prefPacingHint">在最低延迟与画面平滑度之间平衡</small>
-                    </div>
-                    <div class="pl-srow-widget">
-                      <select id="pref-pacing" class="pl-input" aria-label="Pacing">
-                        <option value="balanced">Balanced</option>
-                        <option value="lowest_latency">Lowest Latency</option>
-                        <option value="smoothest_video">Smoothest Video</option>
-                      </select>
-                    </div>
+                  <div class="pl-srow v6-collapse-wrap">
+                    <button id="btn-pref-advanced-toggle" class="v6-collapse-row" type="button" aria-expanded="false" aria-controls="pref-advanced-body">
+                      <div class="pl-srow-label">
+                        <span data-i18n="prefAdvancedTitle">进阶画质选项（帧同步 / HDR / 鼠标指针）</span>
+                        <small data-i18n="prefAdvancedHint">默认已按最佳兼容性配置 · 仅在有特殊需求时展开调整</small>
+                      </div>
+                      <span class="v6-collapse-chev">{icon_chevron_down}</span>
+                    </button>
                   </div>
-                  <div class="pl-srow">
-                    <div class="pl-srow-label">
-                      <span>HDR</span>
-                      <small data-i18n="prefHdrHint">在支持的显示器与编码器上启用 HDR 10-bit 串流</small>
+                  <div id="pref-advanced-body" class="v6-collapse-body" hidden>
+                    <div class="pl-srow">
+                      <div class="pl-srow-label">
+                        <span data-i18n="prefPacing">帧同步策略 (Pacing)</span>
+                        <small data-i18n="prefPacingHint">在最低延迟与画面平滑度之间平衡</small>
+                      </div>
+                      <div class="pl-srow-widget">
+                        <select id="pref-pacing" class="pl-input" aria-label="Pacing">
+                          <option value="balanced">Balanced</option>
+                          <option value="lowest_latency">Lowest Latency</option>
+                          <option value="smoothest_video">Smoothest Video</option>
+                        </select>
+                      </div>
                     </div>
-                    <div class="pl-srow-widget">
-                      <label class="pl-switch" aria-label="HDR">
-                        <input id="pref-hdr" type="checkbox" />
-                      </label>
+                    <div class="pl-srow">
+                      <div class="pl-srow-label">
+                        <span>HDR</span>
+                        <small data-i18n="prefHdrHint">在支持的显示器与编码器上启用 HDR 10-bit 串流</small>
+                      </div>
+                      <div class="pl-srow-widget">
+                        <label class="pl-switch" aria-label="HDR">
+                          <input id="pref-hdr" type="checkbox" />
+                        </label>
+                      </div>
                     </div>
-                  </div>
-                  <div class="pl-srow">
-                    <div class="pl-srow-label">
-                      <span data-i18n="prefCursorScale">鼠标指针大小</span>
-                      <small data-i18n="prefCursorScaleHint">调整串流窗口内本地鼠标指针缩放比例（1%–200%，默认 100%）</small>
+                    <div class="pl-srow">
+                      <div class="pl-srow-label">
+                        <span data-i18n="prefCursorScale">鼠标指针大小</span>
+                        <small data-i18n="prefCursorScaleHint">调整串流窗口内本地鼠标指针缩放比例（1%–200%，默认 100%）</small>
+                      </div>
+                      <div class="pl-srow-widget" style="display:flex;align-items:center;gap:10px;">
+                        <input id="pref-cursor-scale" type="range" min="1" max="200" step="1" value="100" aria-label="鼠标指针大小" style="width:150px;" />
+                        <span id="pref-cursor-scale-val" style="min-width:44px;text-align:right;font-variant-numeric:tabular-nums;">100%</span>
+                      </div>
                     </div>
-                    <div class="pl-srow-widget" style="display:flex;align-items:center;gap:10px;">
-                      <input id="pref-cursor-scale" type="range" min="1" max="200" step="1" value="100" aria-label="鼠标指针大小" style="width:150px;" />
-                      <span id="pref-cursor-scale-val" style="min-width:44px;text-align:right;font-variant-numeric:tabular-nums;">100%</span>
-                    </div>
-                  </div>
-                  <div class="pl-srow-foot">
-                    <button id="btn-prefs-save" class="p-btn p-primary" type="button" data-i18n="saveSettings">保存串流设置</button>
                   </div>
                 </div>
               </div>
@@ -469,6 +665,10 @@ pub(super) fn render_shell_html(
                 </div>
               </div>
             </section>
+          </div>
+          <div class="v6-sticky-foot">
+            <span class="v6-foot-note">{icon_check}<span id="prefs-sticky-note" data-i18n="prefsStickyNote">修改后点击保存，下次连接时生效（运行中会话的码率会实时同步）</span></span>
+            <button id="btn-prefs-save" class="p-btn p-primary" type="button" data-i18n="saveSettings">保存串流设置</button>
           </div>
         </div>
       </section>
@@ -612,7 +812,10 @@ pub(super) fn render_shell_html(
                       <small data-i18n="tempPasswordSubHint">6 位随机临时密码，可随时刷新；也可在下方设置永久访问密码</small>
                     </div>
                     <div class="pl-srow-widget">
-                      <input id="lh-temp-password" class="pl-input" type="text" placeholder="4-32 位临时密码" maxlength="32" style="max-width:140px;font-family:Consolas,monospace;font-weight:600;letter-spacing:1px;text-align:center;" />
+                      <div class="v6-inline-pwd-wrap">
+                        <input id="lh-temp-password" class="pl-input" type="password" placeholder="4-32 位临时密码" maxlength="32" style="max-width:150px;font-family:Consolas,monospace;font-weight:600;letter-spacing:1px;text-align:center;padding-right:34px;" />
+                        <button id="btn-lh-temp-pw-eye" class="v6-inline-eye-btn" type="button" title="显示或隐藏临时密码" aria-label="显示或隐藏临时密码">{icon_eye}</button>
+                      </div>
                       <button id="btn-lh-temp-pw-save" class="p-btn p-primary pl-mini-btn" type="button">保存</button>
                       <button id="btn-lh-temp-pw-copy" class="p-btn p-tint pl-mini-btn" type="button" data-i18n="copy">复制</button>
                       <button id="btn-lh-temp-pw-rotate" class="p-btn pl-mini-btn" type="button" data-i18n="rotateTempPassword">刷新</button>
@@ -868,6 +1071,15 @@ pub(super) fn render_shell_html(
         icon_files = icon_files,
         icon_settings = icon_settings,
         icon_diag = icon_diag,
+        icon_eye = icon_eye,
+        icon_copy = icon_copy,
+        icon_refresh = icon_refresh,
+        icon_sparkles = icon_sparkles,
+        icon_chevron_down = icon_chevron_down,
+        icon_chevron_right = icon_chevron_right,
+        icon_check = icon_check,
+        icon_power = icon_power,
+        icon_qr = icon_qr,
         auth_connect_label = auth_connect_label,
     )
 }

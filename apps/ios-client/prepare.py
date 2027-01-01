@@ -148,6 +148,7 @@ def main():
                      "PLStreamFileTransfer.h", "PLStreamFileTransfer.m",
                      "PLCustomButtons.h", "PLCustomButtons.m",
                      "PLGamepadLayout.h", "PLGamepadLayout.m",
+                     "PLGyroMouseController.h", "PLGyroMouseController.m",
                      "PLGesturesGuide.h", "PLGesturesGuide.m",
                      "PLShortcutBar.h", "PLShortcutBar.m",
                      "PrivacyInfo.xcprivacy"):
@@ -183,6 +184,7 @@ def main():
                    line.replace("PLUpdate.m", "PLStreamFileTransfer.m").replace("504C55504454", "504C4654524E"),
                    line.replace("PLUpdate.m", "PLCustomButtons.m").replace("504C55504454", "504C4342544E"),
                    line.replace("PLUpdate.m", "PLGamepadLayout.m").replace("504C55504454", "504C474D504C"),
+                   line.replace("PLUpdate.m", "PLGyroMouseController.m").replace("504C55504454", "504C4759524F"),
                    line.replace("PLUpdate.m", "PLGesturesGuide.m").replace("504C55504454", "504C47455354"),
                    line.replace("PLUpdate.m", "PLShortcutBar.m").replace("504C55504454", "504C53484F52")]
                   if "PLUpdate.m" in line else [line])]
@@ -262,14 +264,93 @@ def main():
         if args.app_store:
             matte_cmd.append("--app-store")
         subprocess.run(matte_cmd, check=True)
+        settings_vc = checkout / "Limelight/ViewControllers/SettingsViewController.m"
+        settings_text = settings_vc.read_text(encoding="utf-8")
         if args.app_store:
-            settings_vc = checkout / "Limelight/ViewControllers/SettingsViewController.m"
-            settings_text = settings_vc.read_text(encoding="utf-8")
             settings_text = settings_text.replace(
                 "@[appearance, clientHeading, updates, diagnostics, guide,",
                 "@[appearance, clientHeading, diagnostics, guide,",
             )
-            settings_vc.write_text(settings_text, encoding="utf-8")
+        if "PLGyroMouseController.h" not in settings_text:
+            settings_text = '#import "../PLGyroMouseController.h"\n' + settings_text
+            input_page_anchor = "    UIStackView *inputPage = [[UIStackView alloc] initWithArrangedSubviews:@[touch, deviceHeading, devices]];"
+            if input_page_anchor not in settings_text:
+                raise ValueError("Missing inputPage anchor in SettingsViewController.m for PLGyroMouseController")
+            gyro_settings_card = """    NSMutableArray<UIView *> *inputItems = [NSMutableArray arrayWithObjects:touch, nil];
+    if ([PLGyroMouseController isGyroAvailable]) {
+        UIStackView *gyroCard = PLSettingsCard(PLClientText(@"Gyro Mouse", @"陀螺仪控鼠"));
+        UISwitch *gyroToggle = [UISwitch new];
+        gyroToggle.on = [PLGyroMouseController savedEnabled];
+        gyroToggle.accessibilityLabel = PLClientText(@"Gyro Mouse", @"陀螺仪控鼠");
+        gyroToggle.accessibilityIdentifier = @"piulink.settings.gyroMouse";
+        UILabel *gyroLabel = PLSettingsLabel(PLClientText(@"Control PC mouse with phone gyroscope", @"用手机陀螺仪控制电脑鼠标"), UIFontTextStyleSubheadline, PLClientInk());
+        UIStackView *gyroToggleRow = [[UIStackView alloc] initWithArrangedSubviews:@[gyroLabel, gyroToggle]];
+        gyroToggleRow.alignment = UIStackViewAlignmentCenter;
+        gyroToggleRow.spacing = 8;
+        [gyroLabel setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+        [gyroToggle setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [gyroCard addArrangedSubview:gyroToggleRow];
+
+        double initialSens = [PLGyroMouseController savedSensitivity];
+        UILabel *sensTitle = PLSettingsLabel(PLClientText(@"Sensitivity", @"灵敏度"), UIFontTextStyleSubheadline, PLClientInk());
+        UILabel *sensValue = PLSettingsLabel([NSString stringWithFormat:@"%.1fx", initialSens], UIFontTextStyleSubheadline, PLClientAccent());
+        sensValue.textAlignment = NSTextAlignmentRight;
+        UIStackView *sensHeader = [[UIStackView alloc] initWithArrangedSubviews:@[sensTitle, sensValue]];
+        sensHeader.alignment = UIStackViewAlignmentCenter;
+        UISlider *sensSlider = [UISlider new];
+        sensSlider.minimumValue = (float)PLGyroMouseSensitivityMin;
+        sensSlider.maximumValue = (float)PLGyroMouseSensitivityMax;
+        sensSlider.value = (float)initialSens;
+        sensSlider.accessibilityIdentifier = @"piulink.settings.gyroSensitivity";
+        __weak UILabel *weakSensValue = sensValue;
+        [sensSlider addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            UISlider *slider = (UISlider *)action.sender;
+            double rounded = round((double)slider.value * 10.0) / 10.0;
+            [PLGyroMouseController setSavedSensitivity:rounded];
+            weakSensValue.text = [NSString stringWithFormat:@"%.1fx", rounded];
+        }] forControlEvents:UIControlEventValueChanged];
+
+        UISwitch *invXToggle = [UISwitch new];
+        invXToggle.on = [PLGyroMouseController savedInvertX];
+        invXToggle.accessibilityIdentifier = @"piulink.settings.gyroInvertX";
+        [invXToggle addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            [PLGyroMouseController setSavedInvertX:((UISwitch *)action.sender).on];
+        }] forControlEvents:UIControlEventValueChanged];
+        UILabel *invXLabel = PLSettingsLabel(PLClientText(@"Invert X axis", @"X 轴反转"), UIFontTextStyleSubheadline, PLClientInk());
+        UIStackView *invXRow = [[UIStackView alloc] initWithArrangedSubviews:@[invXLabel, invXToggle]];
+        invXRow.alignment = UIStackViewAlignmentCenter;
+        invXRow.spacing = 8;
+
+        UISwitch *invYToggle = [UISwitch new];
+        invYToggle.on = [PLGyroMouseController savedInvertY];
+        invYToggle.accessibilityIdentifier = @"piulink.settings.gyroInvertY";
+        [invYToggle addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            [PLGyroMouseController setSavedInvertY:((UISwitch *)action.sender).on];
+        }] forControlEvents:UIControlEventValueChanged];
+        UILabel *invYLabel = PLSettingsLabel(PLClientText(@"Invert Y axis", @"Y 轴反转"), UIFontTextStyleSubheadline, PLClientInk());
+        UIStackView *invYRow = [[UIStackView alloc] initWithArrangedSubviews:@[invYLabel, invYToggle]];
+        invYRow.alignment = UIStackViewAlignmentCenter;
+        invYRow.spacing = 8;
+
+        UIStackView *gyroDetails = [[UIStackView alloc] initWithArrangedSubviews:@[sensHeader, sensSlider, invXRow, invYRow]];
+        gyroDetails.axis = UILayoutConstraintAxisVertical;
+        gyroDetails.spacing = 8;
+        gyroDetails.hidden = !gyroToggle.on;
+        [gyroCard addArrangedSubview:gyroDetails];
+
+        __weak UIStackView *weakGyroDetails = gyroDetails;
+        [gyroToggle addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            BOOL on = ((UISwitch *)action.sender).on;
+            [PLGyroMouseController setSavedEnabled:on];
+            weakGyroDetails.hidden = !on;
+        }] forControlEvents:UIControlEventValueChanged];
+
+        [inputItems addObject:gyroCard];
+    }
+    [inputItems addObjectsFromArray:@[deviceHeading, devices]];
+    UIStackView *inputPage = [[UIStackView alloc] initWithArrangedSubviews:inputItems];"""
+            settings_text = settings_text.replace(input_page_anchor, gyro_settings_card, 1)
+        settings_vc.write_text(settings_text, encoding="utf-8")
         stream_vc = checkout / "Limelight/ViewControllers/StreamFrameViewController.m"
         vc_text = stream_vc.read_text(encoding="utf-8")
         vc_text = vc_text.replace(
@@ -340,6 +421,7 @@ def main():
                 '#import "../PLStreamFileTransfer.h"\n'
                 '#import "../PLCustomButtons.h"\n'
                 '#import "../PLGamepadLayout.h"\n'
+                '#import "../PLGyroMouseController.h"\n'
             )
             if "PLStreamEngine.h" not in vc_text:
                 imports += '#import "../PLStreamEngine.h"\n'
@@ -401,6 +483,8 @@ def main():
     PLVirtualWasdView *_virtualWasdView;
     PLCustomButtonsOverlayView *_customButtonsView;
     PLGamepadLayoutOverlayView *_gamepadLayoutView;
+    PLGyroMouseController *_gyroMouseController;
+    UILabel *_gyroSensitivityValueLabel;
     NSUInteger _rightDockChordGen;
     UIView *_gameLookOverlay;
     UIPanGestureRecognizer *_gameLookPan;
@@ -460,7 +544,9 @@ def main():
     UIPanGestureRecognizer *rightDockPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleRightDockPan:)];
     [_rightDockView addGestureRecognizer:rightDockPan];
     [self.view addSubview:_rightDockView];
+    _gyroMouseController = [[PLGyroMouseController alloc] init];
     [_rightDockView setAction:@"virtual_wasd" active:_virtualWasdView.config.visible];
+    [_rightDockView setAction:@"gyro_mouse" active:([PLGyroMouseController isGyroAvailable] && [PLGyroMouseController savedEnabled])];
 
     _bottomShortcutBar = [[PLBottomShortcutBarView alloc] initWithFrame:CGRectZero];
     _bottomShortcutBar.hidden = YES;
@@ -541,32 +627,44 @@ def main():
             vc_text = replace_checked(
                 vc_text,
                 "    _streamMenuHandle.hidden = YES;\n",
-                "    _streamMenuHandle.hidden = YES;\n    [_streamHandleDimTimer invalidate];\n    _streamHandleDimTimer = nil;\n    _rightDockView.hidden = YES;\n    _bottomShortcutBar.hidden = YES;\n    _gameLookOverlay.hidden = YES;\n    [_virtualWasdView releaseAllKeys];\n    _virtualWasdView.hidden = YES;\n    [_customButtonsView releaseAllKeys];\n    _customButtonsView.hidden = YES;\n    [self syncGamepadBottomReservedHeight];\n",
+                "    _streamMenuHandle.hidden = YES;\n    [_streamHandleDimTimer invalidate];\n    _streamHandleDimTimer = nil;\n    _rightDockView.hidden = YES;\n    _bottomShortcutBar.hidden = YES;\n    _gameLookOverlay.hidden = YES;\n    [_gyroMouseController pause];\n    [_virtualWasdView releaseAllKeys];\n    _virtualWasdView.hidden = YES;\n    [_customButtonsView releaseAllKeys];\n    _customButtonsView.hidden = YES;\n    [self syncGamepadBottomReservedHeight];\n",
                 "hide _streamMenuHandle",
             )
             vc_text = replace_checked(
                 vc_text,
                 "    _streamMenuHandle.hidden = !_streamMenuReady;",
-                "    _streamMenuHandle.hidden = !_streamMenuReady || [self isLeftHandleHidden];\n    _rightDockView.hidden = !_streamMenuReady || ![self isRightDockVisible];\n    _bottomShortcutBar.hidden = !_streamMenuReady || ![self isStreamBottomBarEnabled];\n    _gameLookOverlay.hidden = !_streamMenuReady || !_gameLookActive;\n    _virtualWasdView.hidden = !_streamMenuReady || (!_virtualWasdView.config.visible && !_virtualWasdView.editing);\n    _customButtonsView.hidden = !_streamMenuReady || (!_customButtonsView.buttonsVisible && !_customButtonsView.editing);\n    [self syncGamepadBottomReservedHeight];\n    if (_streamMenuReady) { [_gamepadLayoutView reapplyLayout]; [self wakeStreamHandleAndScheduleDim]; }",
+                "    _streamMenuHandle.hidden = !_streamMenuReady || [self isLeftHandleHidden];\n    _rightDockView.hidden = !_streamMenuReady || ![self isRightDockVisible];\n    _bottomShortcutBar.hidden = !_streamMenuReady || ![self isStreamBottomBarEnabled];\n    _gameLookOverlay.hidden = !_streamMenuReady || !_gameLookActive;\n    _virtualWasdView.hidden = !_streamMenuReady || (!_virtualWasdView.config.visible && !_virtualWasdView.editing);\n    _customButtonsView.hidden = !_streamMenuReady || (!_customButtonsView.buttonsVisible && !_customButtonsView.editing);\n    [self syncGamepadBottomReservedHeight];\n    [self syncGyroMouseState];\n    if (_streamMenuReady) { [_gamepadLayoutView reapplyLayout]; [self wakeStreamHandleAndScheduleDim]; }",
                 "sync _streamMenuHandle with _streamMenuReady",
             )
             vc_text = replace_checked(
                 vc_text,
                 "        strongSelf->_streamMenuHandle.hidden = NO;",
-                "        strongSelf->_streamMenuHandle.hidden = [strongSelf isLeftHandleHidden];\n        strongSelf->_rightDockView.hidden = ![strongSelf isRightDockVisible];\n        strongSelf->_bottomShortcutBar.hidden = ![strongSelf isStreamBottomBarEnabled];\n        strongSelf->_gameLookOverlay.hidden = !strongSelf->_gameLookActive;\n        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);\n        strongSelf->_customButtonsView.hidden = (!strongSelf->_customButtonsView.buttonsVisible && !strongSelf->_customButtonsView.editing);\n        [strongSelf syncGamepadBottomReservedHeight];\n        [strongSelf->_gamepadLayoutView reapplyLayout];\n        [strongSelf wakeStreamHandleAndScheduleDim];",
+                "        strongSelf->_streamMenuHandle.hidden = [strongSelf isLeftHandleHidden];\n        strongSelf->_rightDockView.hidden = ![strongSelf isRightDockVisible];\n        strongSelf->_bottomShortcutBar.hidden = ![strongSelf isStreamBottomBarEnabled];\n        strongSelf->_gameLookOverlay.hidden = !strongSelf->_gameLookActive;\n        strongSelf->_virtualWasdView.hidden = (!strongSelf->_virtualWasdView.config.visible && !strongSelf->_virtualWasdView.editing);\n        strongSelf->_customButtonsView.hidden = (!strongSelf->_customButtonsView.buttonsVisible && !strongSelf->_customButtonsView.editing);\n        [strongSelf syncGamepadBottomReservedHeight];\n        [strongSelf syncGyroMouseState];\n        [strongSelf->_gamepadLayoutView reapplyLayout];\n        [strongSelf wakeStreamHandleAndScheduleDim];",
                 "show strongSelf->_streamMenuHandle",
             )
             vc_text = replace_checked(
                 vc_text,
                 "[_streamView releaseAllStreamInput];",
-                "++_rightDockChordGen; [_streamView releaseAllStreamInput]; [_virtualWasdView releaseAllKeys]; [_customButtonsView releaseAllKeys];",
+                "++_rightDockChordGen; [_gyroMouseController pause]; [_streamView releaseAllStreamInput]; [_virtualWasdView releaseAllKeys]; [_customButtonsView releaseAllKeys];",
                 "releaseAllStreamInput",
             )
             vc_text = replace_checked(
                 vc_text,
                 "[self->_streamView releaseAllStreamInput];",
-                "++self->_rightDockChordGen; [self->_streamView releaseAllStreamInput]; [self->_virtualWasdView releaseAllKeys]; [self->_customButtonsView releaseAllKeys];",
+                "++self->_rightDockChordGen; [self->_gyroMouseController pause]; [self->_streamView releaseAllStreamInput]; [self->_virtualWasdView releaseAllKeys]; [self->_customButtonsView releaseAllKeys];",
                 "self->_streamView releaseAllStreamInput",
+            )
+            vc_text = replace_checked(
+                vc_text,
+                "    [_streamMan.sessionMicrophone stop];",
+                "    [_gyroMouseController stop];\n    [_streamMan.sessionMicrophone stop];",
+                "stop gyroMouseController on returnToMainFrame",
+            )
+            vc_text = replace_checked(
+                vc_text,
+                "    if (!_pictureInPicture.isPictureInPictureActive) [self restoreStreamKeyboardFocus];",
+                "    if (!_pictureInPicture.isPictureInPictureActive) [self restoreStreamKeyboardFocus];\n    [self syncGyroMouseState];",
+                "resume gyroMouseController on applicationDidBecomeActive",
             )
             helper_anchor = "- (void)openStreamMenu {"
             if helper_anchor not in vc_text:
@@ -607,6 +705,71 @@ def main():
             }
         }
     });
+}
+
+- (void)updateGyroMouseOrientation {
+    if (!_gyroMouseController) return;
+    UIInterfaceOrientation orientation = UIInterfaceOrientationUnknown;
+    if (@available(iOS 13.0, *)) {
+        orientation = self.view.window.windowScene.interfaceOrientation;
+    }
+    if (orientation == UIInterfaceOrientationUnknown) {
+        orientation = CGRectGetWidth(self.view.bounds) >= CGRectGetHeight(self.view.bounds)
+            ? UIInterfaceOrientationLandscapeRight
+            : UIInterfaceOrientationPortrait;
+    }
+    [_gyroMouseController updateInterfaceOrientation:orientation];
+}
+
+- (void)syncGyroMouseState {
+    if (!_gyroMouseController) return;
+    BOOL available = [PLGyroMouseController isGyroAvailable];
+    BOOL enabled = available && [PLGyroMouseController savedEnabled];
+    [_gyroMouseController reloadSettingsFromDefaults];
+    [self updateGyroMouseOrientation];
+    if (enabled && _streamMenuReady && !_stopped && !_streamMenuOpen &&
+        UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+        if (_gyroMouseController.isRunning) {
+            [_gyroMouseController resume];
+        } else {
+            [_gyroMouseController start];
+        }
+    } else if (enabled && _streamMenuReady && !_stopped) {
+        [_gyroMouseController pause];
+    } else {
+        [_gyroMouseController stop];
+    }
+    [_rightDockView setAction:@"gyro_mouse" active:enabled];
+}
+
+- (void)toggleGyroMouseFromDock {
+    if (![PLGyroMouseController isGyroAvailable]) return;
+    BOOL next = ![PLGyroMouseController savedEnabled];
+    [PLGyroMouseController setSavedEnabled:next];
+    [self syncGyroMouseState];
+}
+
+- (void)changeGyroMouseEnabled:(UISwitch *)sender {
+    [PLGyroMouseController setSavedEnabled:sender.isOn];
+    [self syncGyroMouseState];
+    if (_streamMenuOpen && _streamMenuTab == 1) [self updateStreamMenuPage];
+}
+
+- (void)changeGyroMouseSensitivity:(UISlider *)sender {
+    double rounded = round((double)sender.value * 10.0) / 10.0;
+    [PLGyroMouseController setSavedSensitivity:rounded];
+    _gyroMouseController.sensitivity = rounded;
+    _gyroSensitivityValueLabel.text = [NSString stringWithFormat:@"%.1fx", rounded];
+}
+
+- (void)changeGyroMouseInvertX:(UISwitch *)sender {
+    [PLGyroMouseController setSavedInvertX:sender.isOn];
+    _gyroMouseController.invertX = sender.isOn;
+}
+
+- (void)changeGyroMouseInvertY:(UISwitch *)sender {
+    [PLGyroMouseController setSavedInvertY:sender.isOn];
+    _gyroMouseController.invertY = sender.isOn;
 }
 
 - (void)toggleGameLookMode {
@@ -709,6 +872,8 @@ def main():
         [self changeStreamMenuStats:toggle];
     } else if ([action isEqualToString:@"game_look"]) {
         [self toggleGameLookMode];
+    } else if ([action isEqualToString:@"gyro_mouse"]) {
+        [self toggleGyroMouseFromDock];
     } else if ([action isEqualToString:@"virtual_wasd"]) {
         [self toggleVirtualWasd];
     } else if ([action isEqualToString:@"edit_wasd"]) {
@@ -1012,6 +1177,7 @@ def main():
         [strongSelf->_rightDockView reloadButtons];
         strongSelf->_rightDockView.hidden = !strongSelf->_streamMenuReady || strongSelf->_streamMenuOpen || ![strongSelf isRightDockVisible];
         [strongSelf->_rightDockView setAction:@"game_look" active:strongSelf->_gameLookActive];
+        [strongSelf->_rightDockView setAction:@"gyro_mouse" active:([PLGyroMouseController isGyroAvailable] && [PLGyroMouseController savedEnabled])];
         [strongSelf->_rightDockView setAction:@"virtual_wasd" active:strongSelf->_virtualWasdView.config.visible];
         [strongSelf->_rightDockView setAction:@"edit_wasd" active:strongSelf->_virtualWasdView.editing];
         [strongSelf wakeStreamHandleAndScheduleDim];
@@ -1068,6 +1234,7 @@ def main():
                 "        StreamFrameViewController *owner = weakSelf;\n"
                 "        if (!owner) return;\n"
                 "        ++owner->_rightDockChordGen;\n"
+                "        [owner->_gyroMouseController stop];\n"
                 "        [owner->_streamView releaseAllStreamInput];\n"
                 "        [owner->_virtualWasdView releaseAllKeys];\n"
                 "        [owner->_customButtonsView releaseAllKeys];\n"
@@ -1082,6 +1249,7 @@ def main():
                 vc_text,
                 "    _streamMenuBackground.frame = _streamMenuPanel.bounds;",
                 "    _streamMenuBackground.frame = _streamMenuPanel.bounds;\n"
+                "    [self updateGyroMouseOrientation];\n"
                 "    [self clampStreamEdgeOverlayOffsets];\n"
                 "    [self syncGamepadBottomReservedHeight];\n"
                 "    [_gamepadLayoutView reapplyLayout];\n"
@@ -1126,7 +1294,56 @@ def main():
                 "            [leftCol addArrangedSubview:leftHandleRow];\n"
                 "            UIButton *dockEditorBtn = [self streamMenuButton:PLClientText(@\"Right Dock Buttons\", @\"右侧按钮自定义\") symbol:@\"slider.horizontal.3\" action:@selector(openRightDockEditor)];\n"
                 "            dockEditorBtn.accessibilityIdentifier = @\"piulink.stream.right-dock-editor\";\n"
-                "            [rightCol addArrangedSubview:dockEditorBtn];",
+                "            [rightCol addArrangedSubview:dockEditorBtn];\n"
+                "            if ([PLGyroMouseController isGyroAvailable]) {\n"
+                "                BOOL gyroOn = [PLGyroMouseController savedEnabled];\n"
+                "                UISwitch *gyroSwitch = [UISwitch new];\n"
+                "                gyroSwitch.onTintColor = PLStreamColor(0x3261e7, 1);\n"
+                "                gyroSwitch.on = gyroOn;\n"
+                "                gyroSwitch.accessibilityIdentifier = @\"piulink.stream.gyro-mouse\";\n"
+                "                [gyroSwitch addTarget:self action:@selector(changeGyroMouseEnabled:) forControlEvents:UIControlEventValueChanged];\n"
+                "                UIStackView *gyroRow = [[UIStackView alloc] initWithArrangedSubviews:@[[self streamMenuLabel:PLClientText(@\"Gyro Mouse\", @\"陀螺仪控鼠\")], gyroSwitch]];\n"
+                "                gyroRow.alignment = UIStackViewAlignmentCenter;\n"
+                "                gyroRow.spacing = 8;\n"
+                "                [rightCol addArrangedSubview:gyroRow];\n"
+                "                if (gyroOn) {\n"
+                "                    double sens = [PLGyroMouseController savedSensitivity];\n"
+                "                    UILabel *sensTitle = [self streamMenuLabel:PLClientText(@\"Gyro Sensitivity\", @\"陀螺仪灵敏度\")];\n"
+                "                    UILabel *sensVal = [self streamMenuLabel:[NSString stringWithFormat:@\"%.1fx\", sens]];\n"
+                "                    sensVal.textAlignment = NSTextAlignmentRight;\n"
+                "                    sensVal.textColor = PLStreamColor(0x8ec5d0, 1);\n"
+                "                    _gyroSensitivityValueLabel = sensVal;\n"
+                "                    UIStackView *sensHeader = [[UIStackView alloc] initWithArrangedSubviews:@[sensTitle, sensVal]];\n"
+                "                    sensHeader.alignment = UIStackViewAlignmentCenter;\n"
+                "                    UISlider *sensSlider = [UISlider new];\n"
+                "                    sensSlider.minimumValue = (float)PLGyroMouseSensitivityMin;\n"
+                "                    sensSlider.maximumValue = (float)PLGyroMouseSensitivityMax;\n"
+                "                    sensSlider.value = (float)sens;\n"
+                "                    sensSlider.minimumTrackTintColor = PLStreamColor(0x3261e7, 1);\n"
+                "                    sensSlider.accessibilityIdentifier = @\"piulink.stream.gyro-sensitivity\";\n"
+                "                    [sensSlider addTarget:self action:@selector(changeGyroMouseSensitivity:) forControlEvents:UIControlEventValueChanged];\n"
+                "                    [rightCol addArrangedSubview:sensHeader];\n"
+                "                    [rightCol addArrangedSubview:sensSlider];\n"
+                "                    UISwitch *invXSwitch = [UISwitch new];\n"
+                "                    invXSwitch.onTintColor = PLStreamColor(0x3261e7, 1);\n"
+                "                    invXSwitch.on = [PLGyroMouseController savedInvertX];\n"
+                "                    invXSwitch.accessibilityIdentifier = @\"piulink.stream.gyro-invert-x\";\n"
+                "                    [invXSwitch addTarget:self action:@selector(changeGyroMouseInvertX:) forControlEvents:UIControlEventValueChanged];\n"
+                "                    UIStackView *invXRow = [[UIStackView alloc] initWithArrangedSubviews:@[[self streamMenuLabel:PLClientText(@\"Invert Gyro X\", @\"陀螺仪 X 轴反转\")], invXSwitch]];\n"
+                "                    invXRow.alignment = UIStackViewAlignmentCenter;\n"
+                "                    invXRow.spacing = 8;\n"
+                "                    [rightCol addArrangedSubview:invXRow];\n"
+                "                    UISwitch *invYSwitch = [UISwitch new];\n"
+                "                    invYSwitch.onTintColor = PLStreamColor(0x3261e7, 1);\n"
+                "                    invYSwitch.on = [PLGyroMouseController savedInvertY];\n"
+                "                    invYSwitch.accessibilityIdentifier = @\"piulink.stream.gyro-invert-y\";\n"
+                "                    [invYSwitch addTarget:self action:@selector(changeGyroMouseInvertY:) forControlEvents:UIControlEventValueChanged];\n"
+                "                    UIStackView *invYRow = [[UIStackView alloc] initWithArrangedSubviews:@[[self streamMenuLabel:PLClientText(@\"Invert Gyro Y\", @\"陀螺仪 Y 轴反转\")], invYSwitch]];\n"
+                "                    invYRow.alignment = UIStackViewAlignmentCenter;\n"
+                "                    invYRow.spacing = 8;\n"
+                "                    [rightCol addArrangedSubview:invYRow];\n"
+                "                }\n"
+                "            }",
                 1,
             )
             # Add File Transfer to Tools/Session tab (case 3)
@@ -1155,6 +1372,38 @@ def main():
             )
             for old_c, new_c in v66_color_swaps:
                 vc_text = vc_text.replace(old_c, new_c)
+            # Align iOS in-stream menu grouping, naming & disconnect icon with V6.7 spec
+            vc_text = vc_text.replace(
+                'NSArray<NSString *> *labels = @[PLClientText(@"Screen", @"屏幕"), PLClientText(@"Input", @"输入"),\n'
+                '        PLClientText(@"Network", @"连接"), PLClientText(@"Session", @"会话")];',
+                'NSArray<NSString *> *labels = @[PLClientText(@"Video", @"画面与画质"), PLClientText(@"Input", @"鼠标与键盘"),\n'
+                '        PLClientText(@"HUD", @"性能浮层"), PLClientText(@"Tools", @"会话工具")];',
+                1,
+            ).replace(
+                'UIButton *exit = [self streamMenuButton:PLClientText(@"Disconnect", @"退出串流") symbol:@"rectangle.portrait.and.arrow.right"',
+                'UIButton *exit = [self streamMenuButton:PLClientText(@"Disconnect", @"断开串流") symbol:@"power"',
+                1,
+            ).replace(
+                'PLClientText(@"Disconnect Stream?", @"退出串流？")',
+                'PLClientText(@"Disconnect Stream?", @"断开串流？")',
+            ).replace(
+                'PLClientText(@"Disconnect", @"退出串流")',
+                'PLClientText(@"Disconnect", @"断开串流")',
+            ).replace(
+                'PLClientText(@"Turn off host screen", @"被控端息屏")',
+                'PLClientText(@"Privacy screen (host screen off)", @"隐私屏（被控端息屏）")',
+            ).replace(
+                '[self addStreamMenuToggle:@"性能统计" identifier:@"piulink.stream.stats"',
+                '[self addStreamMenuToggle:PLClientText(@"Performance overlay (HUD)", @"性能浮层 (HUD)") identifier:@"piulink.stream.stats"',
+            ).replace(
+                'value:_streamMenuWarnings action:@selector(changeStreamMenuWarnings:)];',
+                'value:_streamMenuWarnings action:@selector(changeStreamMenuWarnings:)];\n'
+                '            UILabel *hudTip = [self streamMenuLabel:PLClientText(@"Off: unobstructed remote screen (turn on when diagnosing stutter)", @"关闭：远端画面零遮挡（排查卡顿时可开启）")];\n'
+                '            hudTip.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];\n'
+                '            hudTip.textColor = PLStreamColor(0x96a7bf, 1);\n'
+                '            [_streamMenuContent addArrangedSubview:hudTip];',
+                1,
+            )
             stream_vc.write_bytes(vc_text.encode("utf-8"))
         apply_patch("matte-settings-wiring")
         # Apply custom scaled UIPointerShape when local cursor is enabled and cursorScale != 100%.

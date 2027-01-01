@@ -203,6 +203,7 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
     let mut custom_res_h = use_signal(|| String::new());
     let mut custom_res_err = use_signal(|| None::<String>);
     let mut bitrate_err = use_signal(|| None::<String>);
+    let mut adv_quality_open = use_signal(|| false);
     let auto_decode_hint = use_memo(|| {
         crate::settings::format_auto_decode_hint(
             crate::settings::load_decode_probe_cache().as_ref(),
@@ -667,6 +668,30 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
                 }
                 div { class: "sec-card",
                     div { class: "v6-card-rows",
+                        button {
+                            r#type: "button",
+                            class: "p-setting-row v6-collapse-row",
+                            "aria-expanded": *adv_quality_open.read(),
+                            "data-act": "toggle-advanced-quality",
+                            onclick: move |_| {
+                                let next = !*adv_quality_open.read();
+                                adv_quality_open.set(next);
+                            },
+                            span {
+                                "进阶画质选项（HDR / 4:4:4 / 垂直同步 / 性能浮层）"
+                                small {
+                                    if *adv_quality_open.read() {
+                                        "点击收起进阶画质选项"
+                                    } else {
+                                        "默认已按最佳兼容性配置 · 仅在有特殊需求时展开调整"
+                                    }
+                                }
+                            }
+                            span { class: "p-badge", if *adv_quality_open.read() { "收起" } else { "展开" } }
+                        }
+                    }
+                    if *adv_quality_open.read() {
+                    div { class: "v6-card-rows",
                         {
                             let h264_selected = stgs.video_codec.eq_ignore_ascii_case("h.264")
                                 || stgs.video_codec.eq_ignore_ascii_case("h264");
@@ -798,6 +823,7 @@ pub(super) fn ClientStreamTab(mut state: Signal<MatteUiState>) -> Element {
                                 },
                             }
                         }
+                    }
                     }
                 }
             }

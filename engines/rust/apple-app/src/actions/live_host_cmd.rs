@@ -347,8 +347,40 @@ impl AppleAppController {
                 DispatchResult::ok(cmd, "已切换静音状态。")
             }
             "toggle-mic" => {
-                self.state.live_stream.mic_state = "off".into();
-                DispatchResult::err(cmd, "macOS 客户端暂不支持麦克风回传。")
+                if !self.state.live_stream.active {
+                    self.state.live_stream.mic_state = "off".into();
+                    return DispatchResult::err(cmd, "请先连接远程主机后再开启麦克风回传。");
+                }
+                let turning_off = matches!(
+                    self.state.live_stream.mic_state.as_str(),
+                    "on" | "starting"
+                );
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    if let Err(err) = rt.toggle_live_mic() {
+                        self.state.live_stream.mic_state = "off".into();
+                        return DispatchResult::err(cmd, err);
+                    }
+                    self.state.live_stream.mic_state =
+                        if turning_off { "stopping" } else { "starting" }.into();
+                    return DispatchResult::ok(
+                        cmd,
+                        if turning_off {
+                            "正在关闭麦克风回传…"
+                        } else {
+                            "正在开启麦克风回传…"
+                        },
+                    );
+                }
+                self.state.live_stream.mic_state = if turning_off { "off" } else { "on" }.into();
+                DispatchResult::ok(
+                    cmd,
+                    if turning_off {
+                        "已关闭麦克风回传。"
+                    } else {
+                        "已开启麦克风回传。"
+                    },
+                )
             }
             "toggle-cursor" => {
                 self.state.live_stream.local_cursor = !self.state.live_stream.local_cursor;
@@ -735,6 +767,8 @@ impl AppleAppController {
                 }
                 self.state.live_stream.active = false;
                 self.state.live_stream.available = false;
+                self.state.live_stream.mic_state = "off".into();
+                self.state.live_stream.mic_detail.clear();
                 if self.state.modal.as_deref() == Some("live-stream") {
                     self.state.modal = None;
                 }

@@ -16,11 +16,12 @@ use piulink_macos_player::{
         DisplayTabItem, IpcBridge, IpcCommand, TelemetryMessage,
     },
     keymap::{translate_and_remap_key, HotkeyKeyDecision, LocalHotkeyTracker, PlayerHotkey},
+    microphone::MicrophoneController,
     native::{
         poll_gamepads, probe_native_capabilities, NativeWindow, EV_CLOSE, EV_FOCUS_LOST, EV_KEY,
         EV_MOUSE_ABS, EV_MOUSE_BUTTON, EV_MOUSE_REL, EV_RESIZED, EV_SCROLL, EV_SELECT_DISPLAY,
         EV_SET_ZOOM, EV_TOOLBAR, TOOLBAR_DISCONNECT, TOOLBAR_FULLSCREEN, TOOLBAR_HUD, TOOLBAR_IDR,
-        TOOLBAR_MOUSE_CAPTURE, TOOLBAR_SHORTCUT_ALT_TAB, TOOLBAR_SHORTCUT_CAD,
+        TOOLBAR_MIC, TOOLBAR_MOUSE_CAPTURE, TOOLBAR_SHORTCUT_ALT_TAB, TOOLBAR_SHORTCUT_CAD,
         TOOLBAR_SHORTCUT_TASKMGR, TOOLBAR_SHORTCUT_WIN_D, TOOLBAR_VIEW_ONLY,
     },
     zoom::ViewportZoom,
@@ -314,6 +315,13 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let mut mic = MicrophoneController::from_env(
+        cfg.target_host(),
+        cfg.session_id.clone(),
+        cfg.host_pin.clone(),
+    );
+    let mut last_mic_snapshot = mic.snapshot();
+
     if let Some(ref mut ipc_bridge) = ipc {
         ipc_bridge.send_telemetry(&TelemetryMessage {
             protocol_version: 1,
@@ -327,6 +335,9 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
             session_id: cfg.session_id.clone(),
             auto_fit_stream: None,
             select_display: None,
+            mic_available: Some(last_mic_snapshot.available),
+            mic_state: Some(last_mic_snapshot.state.clone()),
+            mic_detail: Some(last_mic_snapshot.detail.clone()),
         });
     }
 
@@ -409,6 +420,10 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
         win.set_toolbar_status(&format_toolbar_status(
             cfg.width, cfg.height, cfg.fps, view_only,
         ));
+        win.set_mic_state(
+            last_mic_snapshot.toolbar_state_code(),
+            last_mic_snapshot.available,
+        );
         if win.is_desktop_mouse_mode() {
             let _ = session::send_piulink_control(2, 1);
             host_cursor_hidden_sent = true;
@@ -571,6 +586,12 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                                 cfg.width, cfg.height, cfg.fps, view_only,
                             ));
                         }
+                    }
+                    IpcCommand::ToggleMic => {
+                        mic.toggle();
+                    }
+                    IpcCommand::SetMic(enable) => {
+                        mic.set_enabled(enable);
                     }
                     IpcCommand::SendShortcut { modifiers, keycode } => {
                         if !view_only {
@@ -920,6 +941,9 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                                 send_shortcut_chord(0x02 | 0x01, 0x1B); // Ctrl+Shift+Esc
                             }
                         }
+                        TOOLBAR_MIC => {
+                            mic.toggle();
+                        }
                         _ => {}
                     },
                     EV_SELECT_DISPLAY => {
@@ -936,6 +960,13 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
             }
             if quit {
                 break;
+            }
+
+            // Forward committed macOS Dictation / voice IME text via NSTextInputClient.
+            for text in win.poll_text() {
+                if !view_only && !text.is_empty() {
+                    session::send_utf8_text(text.as_bytes());
+                }
             }
 
             if let Some(target_idx) = requested_display_index {
@@ -1094,6 +1125,23 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
             }
         }
 
+        let cur_mic_snapshot = mic.snapshot();
+        let mic_changed = cur_mic_snapshot != last_mic_snapshot;
+        if mic_changed {
+            if let Some(ref win) = window {
+                win.set_mic_state(
+                    cur_mic_snapshot.toolbar_state_code(),
+                    cur_mic_snapshot.available,
+                );
+            }
+            last_mic_snapshot = cur_mic_snapshot;
+        }
+        if let Some(toast) = mic.take_toast() {
+            if let Some(ref win) = window {
+                win.show_toast(&toast, 2.4);
+            }
+        }
+
         if let Some(ref mut ipc_bridge) = ipc {
             let decoded = bridge.frames_decoded();
             let send_first = !first_frame_sent && decoded > 0;
@@ -1104,6 +1152,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                 .flatten()
                 .filter(|req| last_sent_auto_fit.as_ref() != Some(req));
             if send_first
+                || mic_changed
                 || ready_auto_fit.is_some()
                 || now.duration_since(last_ipc_tick) >= Duration::from_millis(500)
             {
@@ -1130,6 +1179,9 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                     session_id: cfg.session_id.clone(),
                     auto_fit_stream: ready_auto_fit,
                     select_display: None,
+                    mic_available: Some(last_mic_snapshot.available),
+                    mic_state: Some(last_mic_snapshot.state.clone()),
+                    mic_detail: Some(last_mic_snapshot.detail.clone()),
                 });
             }
         }
@@ -1138,6 +1190,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
         thread::sleep(Duration::from_millis(poll_sleep_ms));
     }
 
+    mic.stop();
     let final_rtt_ms = current_rtt_ms();
     let pre_stop_snap = bridge.snapshot(final_rtt_ms);
     let control_alive = bridge.terminated_code().is_none() && pre_stop_snap.connection_started;

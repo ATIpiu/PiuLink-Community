@@ -84,6 +84,7 @@ pub struct PanelSnapshot {
     pub view_only: bool,
     pub host_screen_off: bool,
     pub lock_on_disconnect: bool,
+    pub auto_fit_display: bool,
     pub capture_system_keys: bool,
     pub mic_available: bool,
     pub mic_enabled: bool,
@@ -138,6 +139,7 @@ pub enum PanelItem {
     CustomShortcutPage(i32),
     ViewOnly,
     LockOnDisconnect,
+    AutoFitDisplay,
     SystemKeys,
     Microphone,
     FileTransfer,
@@ -215,6 +217,10 @@ impl PanelItem {
                 kind: stream_bar::TOGGLE_LOCK_ON_DISCONNECT,
                 value: 0,
             },
+            Self::AutoFitDisplay => MenuAction {
+                kind: stream_bar::TOGGLE_AUTO_FIT_DISPLAY,
+                value: 0,
+            },
             Self::SystemKeys => MenuAction {
                 kind: stream_bar::TOGGLE_SYSTEM_KEYS,
                 value: 0,
@@ -290,8 +296,47 @@ pub struct PanelLayout {
     mouse_hint_rect: RECT,
     shortcut_label_rect: RECT,
     section_labels: Vec<(RECT, String)>,
+    /// Bold group headings (画面与画质 / 鼠标与键盘 / 会话工具 / 性能浮层) in `PanelView::Main`.
+    group_labels: Vec<(RECT, String)>,
     page_indicators: Vec<(RECT, String)>,
     slots: Vec<HitSlot>,
+}
+
+/// Label-left chip row geometry used by the grouped main panel (`分辨率  [720p][1080p]…`).
+#[derive(Clone, Copy)]
+struct ChipRowMetrics {
+    pad: i32,
+    inner_w: i32,
+    label_w: i32,
+    gap: i32,
+    height: i32,
+}
+
+impl ChipRowMetrics {
+    fn push(
+        &self,
+        slots: &mut Vec<HitSlot>,
+        labels: &mut Vec<(RECT, String)>,
+        y: i32,
+        label: &str,
+        items: &[PanelItem],
+    ) -> i32 {
+        if items.is_empty() {
+            return y;
+        }
+        labels.push((rect(self.pad, y, self.label_w, self.height), label.to_string()));
+        let x0 = self.pad + self.label_w;
+        let avail = self.inner_w - self.label_w;
+        let n = items.len() as i32;
+        let w = (avail - self.gap * (n - 1)) / n;
+        for (idx, item) in items.iter().enumerate() {
+            slots.push(HitSlot {
+                item: *item,
+                bounds: rect(x0 + idx as i32 * (w + self.gap), y, w, self.height),
+            });
+        }
+        y + self.height + self.height / 4
+    }
 }
 
 impl PanelLayout {
@@ -337,17 +382,27 @@ impl PanelLayout {
         let width = s(388);
         let inner_w = width - pad * 2;
         let mut y = s(10);
-        let mut slots = Vec::with_capacity(24);
+        let mut slots = Vec::with_capacity(40);
         let mut page_indicators = Vec::new();
+        let mut section_labels = Vec::new();
+        let mut group_labels = Vec::new();
+        let group_h = s(18);
+        let row = ChipRowMetrics {
+            pad,
+            inner_w,
+            label_w: s(58),
+            gap: s(5),
+            height: s(24),
+        };
 
         // Header
         let header_rect = rect(pad, y, inner_w, s(24));
         y += s(30);
 
-        // Row 1: 4 quick action tiles
+        // Everyday actions: 4 quick tiles (always at the top, one click away)
         let q_gap = s(8);
         let q_w = (inner_w - q_gap * 3) / 4;
-        let q_h = s(38);
+        let q_h = s(46);
         for (idx, item) in [
             PanelItem::Fullscreen,
             PanelItem::Mute,
@@ -363,29 +418,72 @@ impl PanelLayout {
                 bounds: rect(x, y, q_w, q_h),
             });
         }
-        y += q_h + s(10);
+        y += q_h + s(12);
 
-        // Row 2: Creative 3-Card Visual Mini-Preview HUD Picker
-        let hud_label_rect = rect(pad, y, inner_w, s(16));
-        y += s(18);
-        let h_gap = s(8);
-        let h_w = (inner_w - h_gap * 2) / 3;
-        let h_h = s(74);
-        for (idx, item) in [PanelItem::HudOff, PanelItem::HudSimple, PanelItem::HudDetailed]
-            .into_iter()
-            .enumerate()
-        {
-            let x = pad + (idx as i32) * (h_w + h_gap);
+        // Group 1: 画面与画质 (label-left chip rows, most frequently tuned first)
+        group_labels.push((rect(pad, y, inner_w, group_h), "画面与画质".to_string()));
+        if snap.has_quality_submenu {
+            let more_w = s(112);
             slots.push(HitSlot {
-                item,
-                bounds: rect(x, y, h_w, h_h),
+                item: PanelItem::QualityMenu,
+                bounds: rect(pad + inner_w - more_w, y - s(2), more_w, group_h + s(4)),
             });
         }
-        y += h_h + s(4);
-        let hud_hint_rect = rect(pad, y, inner_w, s(16));
-        y += s(20);
+        y += group_h + s(6);
+        if snap.has_quality_submenu && snap.live_display {
+            const QUICK_EDGES: [i32; 5] = [1280, 1920, 2560, 3840, 5120];
+            let items: Vec<PanelItem> = QUICK_EDGES
+                .iter()
+                .map(|edge| {
+                    let prefix = format!("{edge} ");
+                    snap.display_items
+                        .iter()
+                        .find(|d| d.desktop && d.title.starts_with(&prefix))
+                        .map(|d| PanelItem::DisplayToken(d.token))
+                        .unwrap_or(PanelItem::SizeEdge(*edge))
+                })
+                .collect();
+            y = row.push(&mut slots, &mut section_labels, y, "分辨率", &items);
+            const QUICK_FPS: [i32; 6] = [30, 60, 90, 120, 144, 165];
+            let items: Vec<PanelItem> = QUICK_FPS.iter().map(|f| PanelItem::FrameRate(*f)).collect();
+            y = row.push(&mut slots, &mut section_labels, y, "帧率", &items);
+        }
+        if snap.has_quality_submenu && snap.ceiling_kbps > 0 {
+            let mut items = vec![PanelItem::BitrateChoice(0)];
+            for &r in &[15000, 35000, 50000, 100000] {
+                if r <= snap.ceiling_kbps {
+                    items.push(PanelItem::BitrateChoice(r));
+                }
+            }
+            y = row.push(&mut slots, &mut section_labels, y, "码率上限", &items);
+        }
+        if snap.can_switch_codec {
+            let items = [
+                PanelItem::VideoCodec(CODEC_H264),
+                PanelItem::VideoCodec(CODEC_HEVC),
+                PanelItem::VideoCodec(CODEC_AV1),
+            ];
+            y = row.push(&mut slots, &mut section_labels, y, "编码", &items);
+        }
+        if snap.is_macos_host && snap.live_display {
+            let items: Vec<PanelItem> = stream_bar::REMOTE_SCALE_LEVELS
+                .iter()
+                .map(|pct| PanelItem::RemoteScale(*pct))
+                .collect();
+            y = row.push(&mut slots, &mut section_labels, y, "Mac 缩放", &items);
+        }
+        {
+            let items: Vec<PanelItem> = stream_bar::VIEWPORT_ZOOM_LEVELS
+                .iter()
+                .map(|pct| PanelItem::ViewportZoom(*pct))
+                .collect();
+            y = row.push(&mut slots, &mut section_labels, y, "本地放大", &items);
+        }
+        y += s(8);
 
-        // Row 3: Mouse Mode Segmented Pill
+        // Group 2: 鼠标与键盘 (mouse mode + shortcut keycaps)
+        group_labels.push((rect(pad, y, inner_w, group_h), "鼠标与键盘".to_string()));
+        y += group_h + s(6);
         let m_h = s(28);
         let mouse_track_rect = rect(pad, y, inner_w, m_h);
         let seg_pad = s(3);
@@ -403,11 +501,10 @@ impl PanelLayout {
                 m_h - seg_pad * 2,
             ),
         });
-        y += m_h + s(4);
+        y += m_h + s(3);
         let mouse_hint_rect = rect(pad, y, inner_w, s(16));
         y += s(20);
 
-        // Row 4: Shortcut keycaps (3 cols)
         let shortcut_label_rect = rect(pad, y, inner_w, s(16));
         y += s(18);
         let k_gap = s(5);
@@ -420,11 +517,11 @@ impl PanelLayout {
         };
         let b_rows = preset_count.div_ceil(3) as i32;
         for idx in 0..preset_count {
-            let row = (idx / 3) as i32;
+            let r_i = (idx / 3) as i32;
             let col = (idx % 3) as i32;
             slots.push(HitSlot {
                 item: PanelItem::Shortcut(idx),
-                bounds: rect(pad + col * (k_w + k_gap), y + row * (k_h + k_gap), k_w, k_h),
+                bounds: rect(pad + col * (k_w + k_gap), y + r_i * (k_h + k_gap), k_w, k_h),
             });
         }
         y += b_rows * k_h + (b_rows.saturating_sub(1)) * k_gap;
@@ -438,11 +535,11 @@ impl PanelLayout {
             let slice_len = end - start;
             let c_rows = slice_len.div_ceil(3) as i32;
             for (local_idx, global_idx) in (start..end).enumerate() {
-                let row = (local_idx / 3) as i32;
+                let r_i = (local_idx / 3) as i32;
                 let col = (local_idx % 3) as i32;
                 slots.push(HitSlot {
                     item: PanelItem::CustomShortcut(global_idx),
-                    bounds: rect(pad + col * (k_w + k_gap), y + row * (k_h + k_gap), k_w, k_h),
+                    bounds: rect(pad + col * (k_w + k_gap), y + r_i * (k_h + k_gap), k_w, k_h),
                 });
             }
             y += c_rows * k_h + (c_rows - 1) * k_gap;
@@ -469,175 +566,68 @@ impl PanelLayout {
                 y += nav_h;
             }
         }
-        y += s(10);
+        y += s(12);
 
-        // Row 5: Toggles & Tools (2 columns)
-        let mut section_labels = Vec::new();
+        // Group 3: 会话工具 (toggles & tools, 2 columns)
+        group_labels.push((rect(pad, y, inner_w, group_h), "会话工具".to_string()));
+        y += group_h + s(6);
         let t_gap = s(8);
         let t_w = (inner_w - t_gap) / 2;
         let t_h = s(26);
         let t_row_gap = s(4);
         let mut tool_items = vec![
-            PanelItem::BorderlessWindow,
+            PanelItem::FileTransfer,
+            PanelItem::UnlockScreen,
             PanelItem::ViewOnly,
             PanelItem::LockOnDisconnect,
             PanelItem::SystemKeys,
-            PanelItem::FileTransfer,
-            PanelItem::UnlockScreen,
+            PanelItem::BorderlessWindow,
         ];
+        if snap.live_display {
+            tool_items.push(PanelItem::AutoFitDisplay);
+        }
         if snap.desktop_mouse {
             tool_items.push(PanelItem::LocalCursor);
         }
         if snap.mic_available {
             tool_items.push(PanelItem::Microphone);
         }
-        if snap.has_quality_submenu {
-            tool_items.push(PanelItem::QualityMenu);
-        }
         let rows = tool_items.len().div_ceil(2) as i32;
         for (idx, item) in tool_items.into_iter().enumerate() {
-            let row = (idx / 2) as i32;
+            let r_i = (idx / 2) as i32;
             let col = (idx % 2) as i32;
             slots.push(HitSlot {
                 item,
                 bounds: rect(
                     pad + col * (t_w + t_gap),
-                    y + row * (t_h + t_row_gap),
+                    y + r_i * (t_h + t_row_gap),
                     t_w,
                     t_h,
                 ),
             });
         }
-        y += rows * (t_h + t_row_gap) + s(6);
+        y += rows * (t_h + t_row_gap) + s(8);
 
-        // Row 5a: macOS Remote Display Scale (`显示更多空间` ↔ `较大文字` HiDPI logical scaling)
-        if snap.is_macos_host && snap.live_display {
-            let s_gap = s(6);
-            let s_row_h = s(24);
-            let scale_title = if snap.remote_scale_percent == 0 {
-                "Mac 显示缩放（跟随系统 · 更多空间 ↔ 较大文字）".to_string()
-            } else {
-                format!("Mac 显示缩放（当前 {}% · 更多空间 ↔ 较大文字）", snap.remote_scale_percent)
-            };
-            section_labels.push((rect(pad, y, inner_w, s(16)), scale_title));
-            y += s(18);
-            let levels = stream_bar::REMOTE_SCALE_LEVELS;
-            let s_w = (inner_w - s_gap * (levels.len() as i32 - 1)) / levels.len() as i32;
-            for (idx, &pct) in levels.iter().enumerate() {
-                slots.push(HitSlot {
-                    item: PanelItem::RemoteScale(pct),
-                    bounds: rect(pad + idx as i32 * (s_w + s_gap), y, s_w, s_row_h),
-                });
-            }
-            y += s_row_h + s(7);
-        }
-
-        // Row 5b: Local Viewport Zoom (`本地视口放大`: 100% / 125% / 150% / 200%)
+        // Group 4: 性能浮层 (compact 3-card HUD picker)
+        group_labels.push((rect(pad, y, inner_w, group_h), "性能浮层".to_string()));
+        let hud_label_rect = rect(pad, y, inner_w, group_h);
+        y += group_h + s(6);
+        let h_gap = s(8);
+        let h_w = (inner_w - h_gap * 2) / 3;
+        let h_h = s(50);
+        for (idx, item) in [PanelItem::HudOff, PanelItem::HudSimple, PanelItem::HudDetailed]
+            .into_iter()
+            .enumerate()
         {
-            let z_gap = s(6);
-            let z_row_h = s(24);
-            let zoom_title = if snap.zoom_percent == 100 {
-                "本地视口放大（100% 原始比例）".to_string()
-            } else {
-                format!("本地视口放大（当前 {}% · 点 100% 重置）", snap.zoom_percent)
-            };
-            section_labels.push((rect(pad, y, inner_w, s(16)), zoom_title));
-            y += s(18);
-            let levels = stream_bar::VIEWPORT_ZOOM_LEVELS;
-            let z_w = (inner_w - z_gap * (levels.len() as i32 - 1)) / levels.len() as i32;
-            for (idx, &pct) in levels.iter().enumerate() {
-                slots.push(HitSlot {
-                    item: PanelItem::ViewportZoom(pct),
-                    bounds: rect(pad + idx as i32 * (z_w + z_gap), y, z_w, z_row_h),
-                });
-            }
-            y += z_row_h + s(7);
+            let x = pad + (idx as i32) * (h_w + h_gap);
+            slots.push(HitSlot {
+                item,
+                bounds: rect(x, y, h_w, h_h),
+            });
         }
-
-        // Row 6: Inline Quality & Display quick strip (always consistent, no page flip needed)
-        if snap.has_quality_submenu {
-            let q_gap = s(5);
-            let q_row_h = s(24);
-            if snap.live_display {
-                section_labels.push((rect(pad, y, inner_w, s(16)), "分辨率（实时切换）".to_string()));
-                y += s(18);
-                const QUICK_EDGES: [i32; 5] = [1280, 1920, 2560, 3840, 5120];
-                let r_w = (inner_w - q_gap * (QUICK_EDGES.len() as i32 - 1)) / QUICK_EDGES.len() as i32;
-                for (idx, edge) in QUICK_EDGES.iter().enumerate() {
-                    let prefix = format!("{edge} ");
-                    let matched_token = snap
-                        .display_items
-                        .iter()
-                        .find(|d| d.desktop && d.title.starts_with(&prefix))
-                        .map(|d| d.token);
-                    let item = matched_token
-                        .map(PanelItem::DisplayToken)
-                        .unwrap_or(PanelItem::SizeEdge(*edge));
-                    slots.push(HitSlot {
-                        item,
-                        bounds: rect(pad + idx as i32 * (r_w + q_gap), y, r_w, q_row_h),
-                    });
-                }
-                y += q_row_h + s(6);
-
-                section_labels.push((rect(pad, y, inner_w, s(16)), "帧率 (FPS)".to_string()));
-                y += s(18);
-                const QUICK_FPS: [i32; 6] = [30, 60, 90, 120, 144, 165];
-                let f_w = (inner_w - q_gap * (QUICK_FPS.len() as i32 - 1)) / QUICK_FPS.len() as i32;
-                for (idx, fps) in QUICK_FPS.iter().enumerate() {
-                    slots.push(HitSlot {
-                        item: PanelItem::FrameRate(*fps),
-                        bounds: rect(pad + idx as i32 * (f_w + q_gap), y, f_w, q_row_h),
-                    });
-                }
-                y += q_row_h + s(6);
-            }
-            if snap.ceiling_kbps > 0 {
-                section_labels.push((rect(pad, y, inner_w, s(16)), "码率上限".to_string()));
-                y += s(18);
-                let mut quick_rates: Vec<i32> = vec![0];
-                for &r in &[15000, 35000, 50000, 100000] {
-                    if r <= snap.ceiling_kbps {
-                        quick_rates.push(r);
-                    }
-                }
-                let b_w = (inner_w - q_gap * (quick_rates.len() as i32 - 1)) / quick_rates.len() as i32;
-                for (idx, kbps) in quick_rates.iter().enumerate() {
-                    slots.push(HitSlot {
-                        item: PanelItem::BitrateChoice(*kbps),
-                        bounds: rect(pad + idx as i32 * (b_w + q_gap), y, b_w, q_row_h),
-                    });
-                }
-                y += q_row_h + s(7);
-            }
-            if snap.can_switch_codec {
-                section_labels.push((rect(pad, y, inner_w, s(16)), "编解码器（切换自动重连）".to_string()));
-                y += s(18);
-                const CODECS: [u8; 3] = [CODEC_H264, CODEC_HEVC, CODEC_AV1];
-                let c_w = (inner_w - q_gap * (CODECS.len() as i32 - 1)) / CODECS.len() as i32;
-                for (idx, code) in CODECS.iter().enumerate() {
-                    slots.push(HitSlot {
-                        item: PanelItem::VideoCodec(*code),
-                        bounds: rect(pad + idx as i32 * (c_w + q_gap), y, c_w, q_row_h),
-                    });
-                }
-                y += q_row_h + s(7);
-            }
-        } else if snap.can_switch_codec {
-            let q_gap = s(5);
-            let q_row_h = s(24);
-            section_labels.push((rect(pad, y, inner_w, s(16)), "编解码器（切换自动重连）".to_string()));
-            y += s(18);
-            const CODECS: [u8; 3] = [CODEC_H264, CODEC_HEVC, CODEC_AV1];
-            let c_w = (inner_w - q_gap * (CODECS.len() as i32 - 1)) / CODECS.len() as i32;
-            for (idx, code) in CODECS.iter().enumerate() {
-                slots.push(HitSlot {
-                    item: PanelItem::VideoCodec(*code),
-                    bounds: rect(pad + idx as i32 * (c_w + q_gap), y, c_w, q_row_h),
-                });
-            }
-            y += q_row_h + s(7);
-        }
+        y += h_h + s(4);
+        let hud_hint_rect = rect(pad, y, inner_w, s(16));
+        y += s(22);
 
         // Footer: Minimize + Disconnect (pinned at bottom when panel scrolls)
         let footer_top = (y - s(6)).max(0);
@@ -665,6 +655,7 @@ impl PanelLayout {
             mouse_hint_rect,
             shortcut_label_rect,
             section_labels,
+            group_labels,
             page_indicators,
             slots,
         }
@@ -911,6 +902,7 @@ impl PanelLayout {
             mouse_hint_rect: empty,
             shortcut_label_rect: empty,
             section_labels,
+            group_labels: Vec::new(),
             page_indicators,
             slots,
         }
@@ -979,6 +971,8 @@ struct PanelState {
     title_font: HFONT,
     body_font: HFONT,
     small_font: HFONT,
+    /// Segoe MDL2 Assets glyph font for quick-tile / footer icons (null-safe: text() skips null fonts).
+    icon_font: HFONT,
 }
 
 fn compute_panel_window_height(
@@ -1046,7 +1040,7 @@ impl PanelState {
 impl Drop for PanelState {
     fn drop(&mut self) {
         unsafe {
-            for f in [self.title_font, self.body_font, self.small_font] {
+            for f in [self.title_font, self.body_font, self.small_font, self.icon_font] {
                 if !f.is_null() {
                     DeleteObject(f);
                 }
@@ -1142,6 +1136,7 @@ pub unsafe fn show_stream_panel_with_view(
         title_font: make_font(dpi, 13, 650),
         body_font: make_font(dpi, 12, 500),
         small_font: make_font(dpi, 11, 400),
+        icon_font: make_icon_font(dpi, 15),
     });
 
     let hwnd = CreateWindowExW(
@@ -1572,12 +1567,28 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
     );
     text(dc, hr, state.small_font, &snap.status_summary, MUTED, DT_RIGHT);
 
-    // Section labels
-    text(dc, layout.hud_label_rect, state.small_font, "性能浮层 (HUD)", MUTED, DT_LEFT);
+    // Group headings: accent bar + bold label (画面与画质 / 鼠标与键盘 / 会话工具 / 性能浮层)
+    for (gr, label) in &layout.group_labels {
+        let bar_h = s(12);
+        let bar_top = gr.top + ((gr.bottom - gr.top) - bar_h) / 2;
+        rounded(dc, rect(gr.left, bar_top, s(3), bar_h), s(2), ACCENT, None);
+        text(
+            dc,
+            RECT {
+                left: gr.left + s(9),
+                ..*gr
+            },
+            state.body_font,
+            label,
+            FG,
+            DT_LEFT,
+        );
+    }
+
     let hud_hint = match snap.hud_mode {
-        1 => "左上角显示 1 行核心帧率、延迟与码率",
-        2 => "● 展示编码/解码/渲染耗时，并自动每秒记录诊断日志",
-        _ => "隐藏性能浮层，远端画面零遮挡",
+        1 => "简洁：左上角显示帧率、延迟与码率",
+        2 => "● 详细：显示编解码与渲染耗时，并每秒记录诊断日志",
+        _ => "关闭：远端画面零遮挡（排查卡顿时可切到「详细」）",
     };
     let hud_hint_color = if snap.hud_mode == 2 { ACCENT } else { MUTED };
     text(dc, layout.hud_hint_rect, state.small_font, hud_hint, hud_hint_color, DT_LEFT);
@@ -1585,17 +1596,17 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
     // Mouse mode track + hint
     rounded(dc, layout.mouse_track_rect, s(14), BG_MINI_SCREEN, Some(BORDER));
     let mouse_hint = if snap.desktop_mouse {
-        "桌面直达：指针随系统移动，适合日常办公"
+        "桌面模式：指针随系统移动，适合办公与日常使用"
     } else {
-        "游戏锁鼠：相对视角控制 · 按 Ctrl+Alt+Shift+Z 释放"
+        "游戏模式：鼠标锁在画面内 · 按 Ctrl+Alt+Shift+Z 释放"
     };
     text(dc, layout.mouse_hint_rect, state.small_font, mouse_hint, MUTED, DT_LEFT);
 
     // Shortcut label
     let shortcut_heading = if snap.is_macos_host {
-        "快捷组合键（macOS 专属 · 点按发送）"
+        "快捷键（macOS 专属 · 点按即发送到远端）"
     } else {
-        "快捷组合键（点按即发送到远端）"
+        "快捷键（点按即发送到远端）"
     };
     text(
         dc,
@@ -1647,6 +1658,7 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
                     dc,
                     state,
                     r,
+                    if snap.fullscreen { "\u{E73F}" } else { "\u{E740}" },
                     if snap.fullscreen { "退出全屏" } else { "进入全屏" },
                     snap.fullscreen,
                     is_hover,
@@ -1657,16 +1669,17 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
                     dc,
                     state,
                     r,
+                    if snap.muted { "\u{E74F}" } else { "\u{E767}" },
                     if snap.muted { "已静音" } else { "静音" },
                     snap.muted,
                     is_hover,
                 );
             }
             PanelItem::PrivacyScreen => {
-                paint_tile(dc, state, r, "隐私屏", snap.host_screen_off, is_hover);
+                paint_tile(dc, state, r, "\u{ED1A}", "隐私屏", snap.host_screen_off, is_hover);
             }
             PanelItem::Compact => {
-                paint_tile(dc, state, r, "精简小窗", snap.compact, is_hover);
+                paint_tile(dc, state, r, "\u{E923}", "精简小窗", snap.compact, is_hover);
             }
             PanelItem::HudOff => {
                 paint_hud_card(dc, state, r, 0, "关闭", "纯净画面", snap.hud_mode == 0, is_hover);
@@ -1675,13 +1688,13 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
                 paint_hud_card(dc, state, r, 1, "简洁", "FPS · 延迟", snap.hud_mode == 1, is_hover);
             }
             PanelItem::HudDetailed => {
-                paint_hud_card(dc, state, r, 2, "详细 · REC", "全链路+日志", snap.hud_mode == 2, is_hover);
+                paint_hud_card(dc, state, r, 2, "详细", "全链路+日志", snap.hud_mode == 2, is_hover);
             }
             PanelItem::MouseDesktop => {
-                paint_segment(dc, state, r, "桌面直达鼠标", snap.desktop_mouse, is_hover);
+                paint_segment(dc, state, r, "桌面模式", snap.desktop_mouse, is_hover);
             }
             PanelItem::MouseLocked => {
-                paint_segment(dc, state, r, "游戏锁定鼠标", !snap.desktop_mouse, is_hover);
+                paint_segment(dc, state, r, "游戏模式（锁鼠）", !snap.desktop_mouse, is_hover);
             }
             PanelItem::Shortcut(idx) => {
                 let bg = if is_hover { BG_CARD_HOVER } else { BG_CARD };
@@ -1721,6 +1734,9 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
             PanelItem::LockOnDisconnect => {
                 paint_toggle_pill(dc, state, r, "断开后锁屏", snap.lock_on_disconnect, is_hover);
             }
+            PanelItem::AutoFitDisplay => {
+                paint_toggle_pill(dc, state, r, "缩放改分辨率", snap.auto_fit_display, is_hover);
+            }
             PanelItem::SystemKeys => {
                 paint_toggle_pill(dc, state, r, "拦截系统键", snap.capture_system_keys, is_hover);
             }
@@ -1738,7 +1754,17 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
                 paint_action_pill(dc, state, r, "解锁屏幕", is_hover);
             }
             PanelItem::QualityMenu => {
-                paint_action_pill(dc, state, r, "更多画质/切屏 ▾", is_hover);
+                if is_hover {
+                    rounded(dc, r, s(8), BG_CARD_HOVER, None);
+                }
+                text(
+                    dc,
+                    r,
+                    state.small_font,
+                    "更多画质与切屏 ›",
+                    if is_hover { ACCENT_HOVER } else { ACCENT },
+                    DT_CENTER,
+                );
             }
             PanelItem::RemoteScale(pct) => {
                 let active = snap.remote_scale_percent == pct;
@@ -1934,7 +1960,23 @@ unsafe fn paint_panel(dc: HDC, state: &PanelState) {
                     (DANGER_BG, DANGER_TEXT, Some(DANGER_RIM))
                 };
                 rounded(dc, r, s(14), bg, rim);
-                text(dc, r, state.title_font, "断开串流", fg, DT_CENTER);
+                let cx = (r.left + r.right) / 2;
+                text(
+                    dc,
+                    RECT { left: cx - s(50), right: cx - s(30), ..r },
+                    state.icon_font,
+                    "\u{E7E8}",
+                    fg,
+                    DT_CENTER,
+                );
+                text(
+                    dc,
+                    RECT { left: cx - s(26), right: r.right - s(8), ..r },
+                    state.title_font,
+                    "断开串流",
+                    fg,
+                    DT_LEFT,
+                );
             }
             PanelItem::BackToMain
             | PanelItem::DesktopModePage(_)
@@ -1948,6 +1990,7 @@ unsafe fn paint_tile(
     dc: HDC,
     state: &PanelState,
     r: RECT,
+    glyph: &str,
     label: &str,
     active: bool,
     hovered: bool,
@@ -1961,7 +2004,36 @@ unsafe fn paint_tile(
         (BG_CARD, FG, Some(BORDER))
     };
     rounded(dc, r, s(12), bg, rim);
-    text(dc, r, state.body_font, label, fg, DT_CENTER);
+    // Stacked tile: MDL2 glyph on top, label below (falls back to label-only without the icon font).
+    if state.icon_font.is_null() {
+        text(dc, r, state.body_font, label, fg, DT_CENTER);
+        return;
+    }
+    let icon_color = if active { ON_ACCENT } else { ACCENT };
+    let icon_r = RECT { top: r.top + s(5), bottom: r.top + s(23), ..r };
+    let label_r = RECT { top: r.top + s(23), bottom: r.bottom - s(4), ..r };
+    text(dc, icon_r, state.icon_font, glyph, icon_color, DT_CENTER);
+    text(dc, label_r, state.small_font, label, fg, DT_CENTER);
+}
+
+unsafe fn make_icon_font(dpi: i32, size: i32) -> HFONT {
+    let face: Vec<u16> = "Segoe MDL2 Assets".encode_utf16().chain([0]).collect();
+    CreateFontW(
+        -scale(dpi, size),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        face.as_ptr(),
+    )
 }
 
 unsafe fn paint_hud_card(
@@ -1991,14 +2063,17 @@ unsafe fn paint_hud_card(
     };
     rounded(dc, r, s(12), bg, Some(rim));
 
-    // Miniature screen preview inside top half of card
+    // Miniature screen preview inside the card (compact: subtitle only when there is room)
+    let card_h = r.bottom - r.top;
+    let roomy = card_h >= s(64);
+    let screen_h = if roomy { s(28) } else { s(18) };
     let screen = rect(
         r.left + s(8),
         r.top + s(6),
         (r.right - r.left) - s(16),
-        s(28),
+        screen_h,
     );
-    rounded(dc, screen, s(6), BG_MINI_SCREEN, Some(rgb(36, 48, 56)));
+    rounded(dc, screen, s(5), BG_MINI_SCREEN, Some(rgb(36, 48, 56)));
 
     match mode {
         0 => {
@@ -2013,26 +2088,30 @@ unsafe fn paint_hud_card(
         }
         1 => {
             // Compact HUD: single crisp Glacier pill in top-left
-            let pill = rect(screen.left + s(5), screen.top + s(5), s(34), s(6));
-            rounded(dc, pill, s(4), ACCENT, None);
+            let pill = rect(screen.left + s(5), screen.top + s(4), s(30), s(5));
+            rounded(dc, pill, s(3), ACCENT, None);
         }
         _ => {
-            // Detailed HUD: 4-line mini telemetry block + red REC indicator
-            let box_r = rect(screen.left + s(4), screen.top + s(4), s(40), s(21));
-            rounded(dc, box_r, s(4), rgb(26, 38, 47), Some(rgb(64, 96, 108)));
-            for line_i in 0..3 {
-                let lw = if line_i == 0 { s(28) } else { s(22 + (line_i % 2) * 8) };
-                let lr = rect(box_r.left + s(4), box_r.top + s(4 + line_i * 5), lw, s(2));
+            // Detailed HUD: mini telemetry block + red REC indicator
+            let box_h = (screen_h - s(6)).max(s(8));
+            let box_r = rect(screen.left + s(4), screen.top + s(3), s(36), box_h);
+            rounded(dc, box_r, s(3), rgb(26, 38, 47), Some(rgb(64, 96, 108)));
+            let lines = if roomy { 3 } else { 2 };
+            for line_i in 0..lines {
+                let lw = if line_i == 0 { s(24) } else { s(18 + (line_i % 2) * 6) };
+                let lr = rect(box_r.left + s(4), box_r.top + s(3 + line_i * 4), lw, s(2).max(1));
                 fill(dc, lr, if line_i == 0 { EMERALD } else { ACCENT });
             }
-            dot(dc, screen.right - s(8), screen.top + s(8), s(3), REC_RED);
+            dot(dc, screen.right - s(7), screen.top + s(6), s(3), REC_RED);
         }
     }
 
-    let title_r = rect(r.left + s(4), screen.bottom + s(4), r.right - r.left - s(8), s(16));
-    let sub_r = rect(r.left + s(4), title_r.bottom + s(1), r.right - r.left - s(8), s(14));
+    let title_r = rect(r.left + s(4), screen.bottom + s(3), r.right - r.left - s(8), s(16));
     text(dc, title_r, state.body_font, title, if active { ACCENT } else { FG }, DT_CENTER);
-    text(dc, sub_r, state.small_font, subtitle, MUTED, DT_CENTER);
+    if roomy {
+        let sub_r = rect(r.left + s(4), title_r.bottom + s(1), r.right - r.left - s(8), s(14));
+        text(dc, sub_r, state.small_font, subtitle, MUTED, DT_CENTER);
+    }
 }
 
 unsafe fn paint_segment(
@@ -2101,6 +2180,119 @@ unsafe fn paint_action_pill(dc: HDC, state: &PanelState, r: RECT, label: &str, h
 mod tests {
     use super::*;
 
+    /// Paints the main panel into an off-screen DIB and writes a 32-bit BMP for visual review.
+    /// Run with `cargo test -p piulink-windows-player dump_stream_panel_preview -- --ignored`.
+    #[test]
+    #[ignore]
+    fn dump_stream_panel_preview_bmp() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetDC, GetDIBits, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        };
+        let out_dir = std::env::var("PIULINK_PANEL_DUMP_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let display_items = [1280, 1920, 2560, 3840]
+            .iter()
+            .enumerate()
+            .map(|(i, edge)| stream_bar::DisplayItem {
+                token: 100 + i as i32,
+                title: format!("{edge} x {}", edge * 9 / 16),
+                desktop: true,
+                current: *edge == 2560,
+            })
+            .collect::<Vec<_>>();
+        let base = PanelSnapshot {
+            fullscreen: false,
+            borderless_window: false,
+            zoom_percent: 100,
+            remote_scale_percent: 0,
+            hud_mode: 1,
+            muted: false,
+            desktop_mouse: true,
+            local_cursor_hidden: false,
+            compact: false,
+            view_only: false,
+            host_screen_off: true,
+            lock_on_disconnect: true,
+            auto_fit_display: false,
+            capture_system_keys: false,
+            mic_available: true,
+            mic_enabled: false,
+            has_quality_submenu: true,
+            is_macos_host: false,
+            live_display: true,
+            ceiling_kbps: 100_000,
+            requested_kbps: 0,
+            auto_active: true,
+            active_codec: CODEC_HEVC,
+            hevc_supported: true,
+            av1_supported: false,
+            can_switch_codec: true,
+            display_status: 0,
+            display_items,
+            status_summary: "2560x1440 · 120Hz · HEVC".into(),
+            custom_shortcuts: vec![],
+        };
+        let mut mac = base.clone();
+        mac.is_macos_host = true;
+        mac.desktop_mouse = false;
+        for (name, snap) in [("panel_main_win", base), ("panel_main_mac", mac)] {
+            let dpi = 144;
+            let layout = PanelLayout::build(dpi, &snap);
+            let (w, h) = (layout.width, layout.height);
+            unsafe {
+                let state = PanelState {
+                    dpi,
+                    snap,
+                    layout: std::cell::RefCell::new(layout),
+                    window_height: Cell::new(h),
+                    scroll_y: Cell::new(0),
+                    pages: Cell::new(PanelPages::default()),
+                    hovered: Cell::new(Some(PanelItem::Mute)),
+                    selected: Cell::new(None),
+                    done: Cell::new(false),
+                    title_font: make_font(dpi, 13, 650),
+                    body_font: make_font(dpi, 12, 500),
+                    small_font: make_font(dpi, 11, 400),
+                    icon_font: make_icon_font(dpi, 15),
+                };
+                let screen = GetDC(null_mut());
+                let mem = CreateCompatibleDC(screen);
+                let bmp = CreateCompatibleBitmap(screen, w, h);
+                let old = SelectObject(mem, bmp);
+                paint_panel(mem, &state);
+                SelectObject(mem, old);
+                let mut bi: BITMAPINFO = std::mem::zeroed();
+                bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bi.bmiHeader.biWidth = w;
+                bi.bmiHeader.biHeight = -h;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+                let mut px = vec![0u8; (w * h * 4) as usize];
+                GetDIBits(mem, bmp, 0, h as u32, px.as_mut_ptr().cast(), &mut bi, DIB_RGB_COLORS);
+                DeleteObject(bmp);
+                DeleteDC(mem);
+                ReleaseDC(null_mut(), screen);
+                let mut file = Vec::with_capacity(54 + px.len());
+                let size = (54 + px.len()) as u32;
+                file.extend_from_slice(b"BM");
+                file.extend_from_slice(&size.to_le_bytes());
+                file.extend_from_slice(&0u32.to_le_bytes());
+                file.extend_from_slice(&54u32.to_le_bytes());
+                file.extend_from_slice(&40u32.to_le_bytes());
+                file.extend_from_slice(&w.to_le_bytes());
+                file.extend_from_slice(&(-h).to_le_bytes());
+                file.extend_from_slice(&1u16.to_le_bytes());
+                file.extend_from_slice(&32u16.to_le_bytes());
+                file.extend_from_slice(&[0u8; 24]);
+                file.extend_from_slice(&px);
+                std::fs::write(out_dir.join(format!("{name}.bmp")), file).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn stream_panel_layout_hits_all_hud_cards_and_quick_tiles() {
         let snap = PanelSnapshot {
@@ -2116,6 +2308,7 @@ mod tests {
             view_only: false,
             host_screen_off: false,
             lock_on_disconnect: false,
+            auto_fit_display: false,
             capture_system_keys: false,
             mic_available: true,
             mic_enabled: false,
@@ -2253,6 +2446,7 @@ mod tests {
             view_only: false,
             host_screen_off: false,
             lock_on_disconnect: false,
+            auto_fit_display: false,
             capture_system_keys: false,
             mic_available: false,
             mic_enabled: false,
@@ -2337,6 +2531,7 @@ mod tests {
             view_only: false,
             host_screen_off: false,
             lock_on_disconnect: false,
+            auto_fit_display: false,
             capture_system_keys: false,
             mic_available: true,
             mic_enabled: false,

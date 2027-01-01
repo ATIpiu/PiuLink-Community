@@ -6,4 +6,12 @@
     <string name="home_apps">应用库</string>
     <string name="home_apps_named">查看 %1$s 的应用列表</string>
     <string name="home_tap_to_pair">%1$s · 点按配对</string>
+    <string name="settings_scope_hint_display">「画面」决定你连接远端电脑时的清晰度、帧率、码率与虚拟屏策略；一般保持自动即可，修改会自动保存。</string>
+    <string name="settings_scope_hint_input">「操控」决定触控板/直接触控、本地光标、快捷栏与手柄体验；连接后也可在串流菜单中随时微调。</string>
+    <string name="settings_scope_hint_audio">「音频」决定远端声音的声道输出与被控电脑是否同步发声；修改会自动保存，下次连接时生效。</string>
+    <string name="settings_scope_hint_appearance">「外观」包含浅色/深色主题、语言与后台画中画保活策略；修改立即生效。</string>
+    <string name="settings_scope_hint_connect">「连接」包含锁屏自动解锁、信令节点、诊断日志与版本更新；遇到连不上时，可先查看日志或连接指南。</string>
+    <string name="settings_advanced_picture_toggle_title">进阶画质选项（编码 / HDR / 性能浮层）</string>
+    <string name="settings_advanced_picture_toggle_sub">默认已按最佳兼容性配置 · 仅在有特殊需求时展开调整</string>
+    <string name="settings_autosave_footer_note">修改会自动保存，下次连接时生效（单台电脑的画面与操控可在串流菜单中独立调整）</string>
 </resources>

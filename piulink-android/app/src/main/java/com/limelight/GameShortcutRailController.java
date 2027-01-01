@@ -760,6 +760,7 @@ final class GameShortcutRailController {
         game.shortcutRailHandle.animate().cancel();
         if (open && game.streamMenuOpen) game.setStreamMenuOpen(false, false);
         game.shortcutRailOpen = open;
+        game.resetGyroMouse();
         if (open) {
             game.releaseForwardedKeys();
             game.neutralizeRemoteGamepads();

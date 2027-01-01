@@ -720,5 +720,18 @@
     <string name="alt_switch_accessibility_title">Keep Alt shortcuts inside the stream</string>
     <string name="alt_switch_accessibility_message">Did an Alt shortcut just switch away from the stream? Enable "System Shortcut Interception (Accessibility)" so Alt+Tab / Alt+K go straight to your PC instead of leaving this app.\n\n1. Tap "Open Accessibility" -> go to "Downloaded apps / Installed services" -> find PiuLink and turn it on.\n\n2. If Android 13+ shows "Restricted setting": tap "Open App Info" -> tap ⋮ in the top-right -> "Allow restricted settings", then return to Accessibility.</string>
     <string name="compact_ime_hide_keyboard">Hide Keyboard</string>
+    <string name="title_checkbox_gyro_mouse">Gyroscope mouse control</string>
+    <string name="summary_checkbox_gyro_mouse">Tilt or turn your phone to move the PC mouse cursor using the device gyroscope</string>
+    <string name="title_gyro_mouse_sensitivity">Gyroscope mouse sensitivity</string>
+    <string name="summary_gyro_mouse_sensitivity">Adjust how fast the PC cursor moves when tilting the device (0.2x – 5.0x)</string>
+    <string name="title_checkbox_gyro_mouse_invert_x">Invert gyroscope X axis</string>
+    <string name="summary_checkbox_gyro_mouse_invert_x">Reverse left and right gyroscope mouse movement</string>
+    <string name="title_checkbox_gyro_mouse_invert_y">Invert gyroscope Y axis</string>
+    <string name="summary_checkbox_gyro_mouse_invert_y">Reverse up and down gyroscope mouse movement</string>
+    <string name="stream_tool_gyro_mouse">Gyro Mouse</string>
+    <string name="stream_tool_gyro_mouse_summary">Tilt phone to control PC mouse</string>
+    <string name="stream_toast_gyro_mouse_on">Gyro mouse enabled</string>
+    <string name="stream_toast_gyro_mouse_off">Gyro mouse disabled</string>
+    <string name="stream_toast_gyro_mouse_unavailable">This device does not have a gyroscope sensor</string>
 </resources>
 

@@ -645,10 +645,10 @@ impl MacRuntime {
                 "当前系统不支持虚拟显示器".into()
             };
         }
+        if !state.live_stream.active {
+            state.live_stream.mic_available = self.paths.mic_capture_bin.exists();
+        }
         if let Ok(out) = run_bounded_cmd(&self.paths.microphone_bin, &["--list"], Duration::from_secs(3)) {
-            // macOS client microphone uplink is not implemented yet; keep live_stream.mic_available
-            // aligned with MacStreamBar.mm so MatteWorkspace does not enable an unsupported toggle.
-            state.live_stream.mic_available = false;
             if let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(out.trim()) {
                 let names: Vec<String> = list
                     .iter()

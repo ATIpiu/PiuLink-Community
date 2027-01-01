@@ -228,6 +228,18 @@ impl AppleAppController {
                 self.active_stream_device_id = Some(dev_clone.id.clone());
                 self.state.live_stream.active = true;
                 self.state.live_stream.available = true;
+                self.state.live_stream.mic_state = "off".into();
+                self.state.live_stream.mic_detail.clear();
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    self.state.live_stream.mic_available = rt.paths.mic_capture_bin.exists();
+                } else {
+                    self.state.live_stream.mic_available = true;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.state.live_stream.mic_available = true;
+                }
                 self.state.connecting = false;
                 self.state.modal = None;
                 self.state.menu = None;
@@ -242,6 +254,8 @@ impl AppleAppController {
                 self.active_stream_device_id = None;
                 self.state.live_stream.active = false;
                 self.state.live_stream.available = false;
+                self.state.live_stream.mic_state = "off".into();
+                self.state.live_stream.mic_detail.clear();
                 if self.state.modal.as_deref() == Some("live-stream") {
                     self.state.modal = None;
                 }
@@ -260,6 +274,8 @@ impl AppleAppController {
                 self.active_stream_device_id = None;
                 self.state.live_stream.active = false;
                 self.state.live_stream.available = false;
+                self.state.live_stream.mic_state = "off".into();
+                self.state.live_stream.mic_detail.clear();
                 self.state.p2p_connected = false;
                 self.state.menu = None;
                 self.state.status = "已断开 P2P 隧道。".into();
@@ -347,6 +363,11 @@ impl AppleAppController {
                             self.active_stream_device_id = Some(dev_clone.id.clone());
                             self.state.live_stream.active = true;
                             self.state.live_stream.available = true;
+                            self.state.live_stream.mic_state = "off".into();
+                            self.state.live_stream.mic_detail.clear();
+                            if let Some(ref rt) = self.mac_rt {
+                                self.state.live_stream.mic_available = rt.paths.mic_capture_bin.exists();
+                            }
                             self.state.connecting = false;
                             self.state.status = "授权通过，正在连接串流。".into();
                             return Some(DispatchResult::ok(action, "授权通过，正在连接串流。"));
@@ -431,6 +452,11 @@ impl AppleAppController {
                             self.active_stream_device_id = Some(dev_clone.id.clone());
                             self.state.live_stream.active = true;
                             self.state.live_stream.available = true;
+                            self.state.live_stream.mic_state = "off".into();
+                            self.state.live_stream.mic_detail.clear();
+                            if let Some(ref rt) = self.mac_rt {
+                                self.state.live_stream.mic_available = rt.paths.mic_capture_bin.exists();
+                            }
                             self.state.connecting = false;
                             self.state.status = "授权通过，正在连接串流。".into();
                             return Some(DispatchResult::ok(action, "授权通过，正在连接串流。"));

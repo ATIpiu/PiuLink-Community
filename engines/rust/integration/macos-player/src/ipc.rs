@@ -56,6 +56,12 @@ pub struct TelemetryMessage {
     pub auto_fit_stream: Option<AutoFitStreamRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub select_display: Option<SelectDisplayRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mic_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mic_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mic_detail: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -102,6 +108,8 @@ pub enum IpcCommand {
     SetMode { width: u32, height: u32, fps: u32 },
     SetZoom(u16),
     ToggleViewOnly,
+    ToggleMic,
+    SetMic(bool),
     SendShortcut { modifiers: i32, keycode: i32 },
     Stop,
 }
@@ -265,6 +273,8 @@ pub fn parse_control_line(line: &[u8]) -> Option<IpcCommand> {
                 .percent(),
         )),
         "toggleViewOnly" => Some(IpcCommand::ToggleViewOnly),
+        "toggleMic" => Some(IpcCommand::ToggleMic),
+        "setMic" => Some(IpcCommand::SetMic(msg.value != 0)),
         "sendShortcut" if msg.keycode > 0 => Some(IpcCommand::SendShortcut {
             modifiers: msg.modifiers,
             keycode: msg.keycode,
@@ -439,10 +449,14 @@ mod tests {
             session_id: None,
             auto_fit_stream: None,
             select_display: None,
+            mic_available: None,
+            mic_state: None,
+            mic_detail: None,
         };
         let without = serde_json::to_string(&base).unwrap();
         assert!(!without.contains("autoFitStream"));
         assert!(!without.contains("selectDisplay"));
+        assert!(!without.contains("micAvailable"));
 
         let with_resize = TelemetryMessage {
             auto_fit_stream: Some(AutoFitStreamRequest {
@@ -500,6 +514,14 @@ mod tests {
 
         let zoom_line = br#"{"protocolVersion":1,"command":"setZoom","value":150}"#;
         assert_eq!(parse_control_line(zoom_line), Some(IpcCommand::SetZoom(150)));
+
+        let toggle_mic = br#"{"protocolVersion":1,"command":"toggleMic"}"#;
+        assert_eq!(parse_control_line(toggle_mic), Some(IpcCommand::ToggleMic));
+
+        let set_mic_on = br#"{"protocolVersion":1,"command":"setMic","value":1}"#;
+        assert_eq!(parse_control_line(set_mic_on), Some(IpcCommand::SetMic(true)));
+        let set_mic_off = br#"{"protocolVersion":1,"command":"setMic","value":0}"#;
+        assert_eq!(parse_control_line(set_mic_off), Some(IpcCommand::SetMic(false)));
     }
 
     #[test]

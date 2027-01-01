@@ -77,6 +77,8 @@ enum {
 // -----------------------------------------------------------------------------
 
 #define PL_EVENT_CAP 512
+#define PL_TEXT_QUEUE_CAP 64
+#define PL_TEXT_ITEM_MAX 1024
 
 typedef struct PLWindowHandle PLWindowHandle;
 
@@ -130,6 +132,7 @@ typedef struct PLWindowHandle PLWindowHandle;
 @property (nonatomic, strong) NSButton *zoomBtn;
 @property (nonatomic, strong) NSButton *mouseBtn;
 @property (nonatomic, strong) NSButton *viewOnlyBtn;
+@property (nonatomic, strong) NSButton *micBtn;
 @property (nonatomic, strong) NSButton *shortcutBtn;
 @property (nonatomic, strong) NSButton *hudBtn;
 @property (nonatomic, strong) NSTextField *statusLabel;
@@ -158,12 +161,13 @@ typedef struct PLWindowHandle PLWindowHandle;
 - (void)invalidateTimers;
 @end
 
-@interface PLPlayerView : NSView
+@interface PLPlayerView : NSView <NSTextInputClient>
 @property (nonatomic, assign) PLWindowHandle *owner;
 @property (nonatomic, strong) CALayer *videoLayer;
 @property (nonatomic, strong) CALayer *hudContainer;
 @property (nonatomic, strong) CATextLayer *hudLayer;
 @property (nonatomic, strong) PLStreamBarController *barController;
+@property (nonatomic, copy) NSString *markedTextBuf;
 @property (nonatomic, assign) BOOL mouseCaptured;
 @property (nonatomic, assign) CVPixelBufferRef displayedPixelBuffer;
 @property (nonatomic, assign) double relAccumX;
@@ -185,11 +189,17 @@ struct PLWindowHandle {
     PLWindowEvent events[PL_EVENT_CAP];
     int32_t ev_head;
     int32_t ev_tail;
+    char text_queue[PL_TEXT_QUEUE_CAP][PL_TEXT_ITEM_MAX];
+    int32_t text_lens[PL_TEXT_QUEUE_CAP];
+    int32_t text_head;
+    int32_t text_tail;
     int32_t width;
     int32_t height;
     _Atomic uint64_t video_dims;
     _Atomic int32_t zoom_percent;
     int32_t cursor_shape;
+    _Atomic int32_t mic_state;
+    _Atomic bool mic_available;
     bool desktop_mouse_mode;
     bool mouse_captured;
     bool auto_mouse_captured;
@@ -231,6 +241,34 @@ static void pl_push_event(PLWindowHandle *h, PLWindowEvent ev) {
     if (next != h->ev_head) {
         h->events[h->ev_tail] = ev;
         h->ev_tail = next;
+    }
+    pthread_mutex_unlock(&h->lock);
+}
+
+static void pl_push_text(PLWindowHandle *h, const char *utf8, int32_t len) {
+    if (!h || !utf8 || len <= 0) return;
+    pthread_mutex_lock(&h->lock);
+    int32_t offset = 0;
+    while (offset < len) {
+        int32_t next = (h->text_tail + 1) % PL_TEXT_QUEUE_CAP;
+        if (next == h->text_head) {
+            break;
+        }
+        int32_t chunk = len - offset;
+        if (chunk > PL_TEXT_ITEM_MAX) {
+            chunk = PL_TEXT_ITEM_MAX;
+            // Back up to avoid splitting a multi-byte UTF-8 sequence.
+            while (chunk > 0 && ((uint8_t)utf8[offset + chunk] & 0xC0u) == 0x80u) {
+                chunk--;
+            }
+            if (chunk <= 0) {
+                chunk = PL_TEXT_ITEM_MAX;
+            }
+        }
+        memcpy(h->text_queue[h->text_tail], utf8 + offset, (size_t)chunk);
+        h->text_lens[h->text_tail] = chunk;
+        h->text_tail = next;
+        offset += chunk;
     }
     pthread_mutex_unlock(&h->lock);
 }
@@ -879,18 +917,20 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 
     _fullscreenBtn = pl_make_pill_button(@"全屏", self, @selector(onFullscreen:), NO);
     _zoomBtn = pl_make_pill_button(@"缩放 100% ▾", self, @selector(onZoomMenu:), NO);
-    _mouseBtn = pl_make_pill_button(@"桌面鼠标", self, @selector(onMouseMode:), NO);
+    _mouseBtn = pl_make_pill_button(@"桌面模式", self, @selector(onMouseMode:), NO);
     _viewOnlyBtn = pl_make_pill_button(@"只看", self, @selector(onViewOnly:), NO);
+    _micBtn = pl_make_pill_button(@"麦克风", self, @selector(onMic:), NO);
     _shortcutBtn = pl_make_pill_button(@"快捷键 ▾", self, @selector(onShortcutsMenu:), NO);
     _hudBtn = pl_make_pill_button(@"HUD", self, @selector(onHud:), NO);
     NSButton *idrBtn = pl_make_pill_button(@"刷新", self, @selector(onIdr:), NO);
-    NSButton *discBtn = pl_make_pill_button(@"断开", self, @selector(onDisconnect:), YES);
+    NSButton *discBtn = pl_make_pill_button(@"断开串流", self, @selector(onDisconnect:), YES);
 
     [actions addArrangedSubview:_statusLabel];
     [actions addArrangedSubview:_fullscreenBtn];
     [actions addArrangedSubview:_zoomBtn];
     [actions addArrangedSubview:_mouseBtn];
     [actions addArrangedSubview:_viewOnlyBtn];
+    [actions addArrangedSubview:_micBtn];
     [actions addArrangedSubview:_shortcutBtn];
     [actions addArrangedSubview:_hudBtn];
     [actions addArrangedSubview:idrBtn];
@@ -953,32 +993,31 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     if (!_owner) return;
     NSString *fsTitle = _owner->fullscreen ? @"退出全屏" : @"全屏";
     _fullscreenBtn.attributedTitle = [[NSAttributedString alloc] initWithString:fsTitle attributes:@{
-        NSForegroundColorAttributeName: _owner->fullscreen
-            ? [NSColor colorWithRed:0.06 green:0.11 blue:0.13 alpha:1.0]
-            : [NSColor whiteColor],
+        NSForegroundColorAttributeName: [NSColor whiteColor],
         NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:_owner->fullscreen ? NSFontWeightSemibold : NSFontWeightMedium],
     }];
     _fullscreenBtn.layer.backgroundColor = _owner->fullscreen
-        ? [[NSColor colorWithRed:0.56 green:0.77 blue:0.82 alpha:0.96] CGColor]
+        ? [[NSColor colorWithRed:0.20 green:0.38 blue:0.91 alpha:0.95] CGColor]
         : [[NSColor colorWithWhite:1.0 alpha:0.13] CGColor];
     int32_t zoomPct = atomic_load_explicit(&_owner->zoom_percent, memory_order_acquire);
     if (zoomPct < 100) zoomPct = 100;
     BOOL zoomed = (zoomPct != 100);
     NSString *zTitle = [NSString stringWithFormat:@"缩放 %d%% ▾", zoomPct];
     _zoomBtn.attributedTitle = [[NSAttributedString alloc] initWithString:zTitle attributes:@{
-        NSForegroundColorAttributeName: zoomed
-            ? [NSColor colorWithRed:0.06 green:0.11 blue:0.13 alpha:1.0]
-            : [NSColor whiteColor],
+        NSForegroundColorAttributeName: [NSColor whiteColor],
         NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:zoomed ? NSFontWeightSemibold : NSFontWeightMedium],
     }];
     _zoomBtn.layer.backgroundColor = zoomed
-        ? [[NSColor colorWithRed:0.56 green:0.77 blue:0.82 alpha:0.96] CGColor]
+        ? [[NSColor colorWithRed:0.20 green:0.38 blue:0.91 alpha:0.95] CGColor]
         : [[NSColor colorWithWhite:1.0 alpha:0.13] CGColor];
-    NSString *mTitle = _owner->mouse_captured ? @"锁定鼠标" : @"桌面鼠标";
+    NSString *mTitle = _owner->mouse_captured ? @"游戏模式（锁鼠）" : @"桌面模式";
     _mouseBtn.attributedTitle = [[NSAttributedString alloc] initWithString:mTitle attributes:@{
         NSForegroundColorAttributeName: [NSColor whiteColor],
-        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:_owner->mouse_captured ? NSFontWeightSemibold : NSFontWeightMedium],
     }];
+    _mouseBtn.layer.backgroundColor = _owner->mouse_captured
+        ? [[NSColor colorWithRed:0.20 green:0.38 blue:0.91 alpha:0.95] CGColor]
+        : [[NSColor colorWithWhite:1.0 alpha:0.13] CGColor];
     NSString *vTitle = _owner->view_only ? @"只看中" : @"只看";
     _viewOnlyBtn.attributedTitle = [[NSAttributedString alloc] initWithString:vTitle attributes:@{
         NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -987,6 +1026,28 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     _viewOnlyBtn.layer.backgroundColor = _owner->view_only
         ? [[NSColor colorWithRed:0.16 green:0.52 blue:0.96 alpha:0.92] CGColor]
         : [[NSColor colorWithWhite:1.0 alpha:0.13] CGColor];
+    if (_micBtn) {
+        bool micAvail = atomic_load_explicit(&_owner->mic_available, memory_order_acquire);
+        int32_t micState = atomic_load_explicit(&_owner->mic_state, memory_order_acquire);
+        _micBtn.hidden = !micAvail;
+        NSString *micTitle = @"麦克风";
+        NSColor *micBgColor = [NSColor colorWithWhite:1.0 alpha:0.13];
+        NSFontWeight micWeight = NSFontWeightMedium;
+        if (micState == 2) {
+            micTitle = @"麦克风开";
+            micBgColor = [NSColor colorWithRed:0.14 green:0.62 blue:0.44 alpha:0.94];
+            micWeight = NSFontWeightSemibold;
+        } else if (micState == 1) {
+            micTitle = @"连接中…";
+            micBgColor = [NSColor colorWithRed:0.20 green:0.38 blue:0.91 alpha:0.92];
+            micWeight = NSFontWeightSemibold;
+        }
+        _micBtn.attributedTitle = [[NSAttributedString alloc] initWithString:micTitle attributes:@{
+            NSForegroundColorAttributeName: [NSColor whiteColor],
+            NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:micWeight],
+        }];
+        _micBtn.layer.backgroundColor = [micBgColor CGColor];
+    }
     NSString *tTitle = _pinned ? @" PiuLink ·" : @" PiuLink";
     _toggleBtn.attributedTitle = [[NSAttributedString alloc] initWithString:tTitle attributes:@{
         NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -1271,8 +1332,8 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     BOOL showHint = !showFull && _showingHint;
     BOOL showCompactTabs = !showFull && !showHint && hasMulti && !isFs && !isCaptured && compactW > 0.0;
 
-    CGFloat maxFullW = bounds.size.width > 40.0 ? bounds.size.width - 16.0 : 800.0;
-    CGFloat desiredFullW = hasMulti ? (786.0 + _inlineCapsuleWidthConstraint.constant) : 778.0;
+    CGFloat maxFullW = bounds.size.width > 40.0 ? bounds.size.width - 16.0 : 880.0;
+    CGFloat desiredFullW = hasMulti ? (854.0 + _inlineCapsuleWidthConstraint.constant) : 846.0;
     CGFloat fullW = fmin(desiredFullW, maxFullW);
 
     CGFloat barW = showFull ? fullW : (showHint ? 256.0 : (showCompactTabs ? compactW : 56.0));
@@ -1510,6 +1571,7 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
 - (void)onShortcutWinD:(id)sender { (void)sender; [self emitAction:8]; }
 - (void)onShortcutAltTab:(id)sender { (void)sender; [self emitAction:9]; }
 - (void)onShortcutTaskMgr:(id)sender { (void)sender; [self emitAction:10]; }
+- (void)onMic:(id)sender { (void)sender; [self emitAction:11]; }
 
 - (void)onZoomMenuItem:(NSMenuItem *)item {
     if (!_owner) return;
@@ -1643,6 +1705,9 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     if (self.owner) {
         self.owner->ungrab_chord_tainted = true;
     }
+    if (self.hasMarkedText && [self.inputContext handleEvent:event]) {
+        return;
+    }
     NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
     BOOL hasCtrl = (flags & NSEventModifierFlagControl) != 0;
     BOOL hasCmd = (flags & NSEventModifierFlagCommand) != 0;
@@ -1673,6 +1738,91 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         0
     };
     pl_push_event(self.owner, ev);
+}
+
+#pragma mark - NSTextInputClient (macOS Dictation / Voice IME)
+
+- (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
+    (void)replacementRange;
+    self.markedTextBuf = nil;
+    NSString *str = nil;
+    if ([string isKindOfClass:[NSAttributedString class]]) {
+        str = [(NSAttributedString *)string string];
+    } else if ([string isKindOfClass:[NSString class]]) {
+        str = (NSString *)string;
+    }
+    if (str.length > 0 && self.owner) {
+        NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
+        if (utf8.length > 0) {
+            pl_push_text(self.owner, (const char *)utf8.bytes, (int32_t)utf8.length);
+        }
+    }
+}
+
+- (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
+    (void)selectedRange;
+    (void)replacementRange;
+    NSString *str = nil;
+    if ([string isKindOfClass:[NSAttributedString class]]) {
+        str = [(NSAttributedString *)string string];
+    } else if ([string isKindOfClass:[NSString class]]) {
+        str = (NSString *)string;
+    }
+    self.markedTextBuf = (str.length > 0) ? [str copy] : nil;
+}
+
+- (void)unmarkText {
+    self.markedTextBuf = nil;
+}
+
+- (NSRange)selectedRange {
+    return NSMakeRange(NSNotFound, 0);
+}
+
+- (NSRange)markedRange {
+    return self.markedTextBuf.length > 0
+        ? NSMakeRange(0, self.markedTextBuf.length)
+        : NSMakeRange(NSNotFound, 0);
+}
+
+- (BOOL)hasMarkedText {
+    return self.markedTextBuf.length > 0;
+}
+
+- (nullable NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range
+                                                         actualRange:(nullable NSRangePointer)actualRange {
+    (void)range;
+    if (actualRange) {
+        *actualRange = NSMakeRange(NSNotFound, 0);
+    }
+    return nil;
+}
+
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText {
+    return @[];
+}
+
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(nullable NSRangePointer)actualRange {
+    (void)range;
+    if (actualRange) {
+        *actualRange = NSMakeRange(0, 0);
+    }
+    if (self.window) {
+        NSRect b = self.bounds;
+        NSRect local = NSMakeRect(NSMidX(b), NSMinY(b) + 48.0, 1.0, 20.0);
+        NSRect winRect = [self convertRect:local toView:nil];
+        return [self.window convertRectToScreen:winRect];
+    }
+    return NSZeroRect;
+}
+
+- (NSUInteger)characterIndexForPoint:(NSPoint)point {
+    (void)point;
+    return NSNotFound;
+}
+
+- (void)doCommandBySelector:(SEL)selector {
+    (void)selector;
 }
 
 static void pl_release_mouse_capture(PLWindowHandle *h, bool openToolbar);
@@ -1952,6 +2102,8 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         atomic_init(&h->zoom_percent, 100);
         h->last_flags = (uint32_t)([NSEvent modifierFlags] & NSEventModifierFlagCapsLock);
         h->cursor_shape = 0;
+        atomic_init(&h->mic_state, 0);
+        atomic_init(&h->mic_available, true);
         h->desktop_mouse_mode = desktop_mouse;
         h->mouse_captured = !desktop_mouse;
         h->auto_mouse_captured = false;
@@ -2086,6 +2238,22 @@ int32_t pl_window_poll_events(PLWindowHandle *h, PLWindowEvent *out_buf, int32_t
     }
     pthread_mutex_unlock(&h->lock);
     return count;
+}
+
+int32_t pl_window_poll_text(PLWindowHandle *h, char *buf, int32_t cap) {
+    if (!h || !buf || cap <= 0) return 0;
+    int32_t len = 0;
+    pthread_mutex_lock(&h->lock);
+    if (h->text_head != h->text_tail) {
+        int32_t item_len = h->text_lens[h->text_head];
+        len = item_len < cap ? item_len : cap;
+        if (len > 0) {
+            memcpy(buf, h->text_queue[h->text_head], (size_t)len);
+        }
+        h->text_head = (h->text_head + 1) % PL_TEXT_QUEUE_CAP;
+    }
+    pthread_mutex_unlock(&h->lock);
+    return len;
 }
 
 static pthread_mutex_t g_vt_window_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2261,6 +2429,22 @@ void pl_window_set_view_only(PLWindowHandle *h, bool view_only) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [bar syncLabels];
         });
+    }
+}
+
+void pl_window_set_mic_state(PLWindowHandle *h, int32_t state, bool available) {
+    if (!h) return;
+    atomic_store_explicit(&h->mic_state, state, memory_order_release);
+    atomic_store_explicit(&h->mic_available, available, memory_order_release);
+    if (h->view && h->view.barController) {
+        PLStreamBarController *bar = h->view.barController;
+        if ([NSThread isMainThread]) {
+            [bar syncLabels];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [bar syncLabels];
+            });
+        }
     }
 }
 

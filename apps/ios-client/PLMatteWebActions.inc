@@ -221,6 +221,12 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
     BOOL leftHandleHidden = [defaults boolForKey:@"PiuLink.LeftHandleHidden"];
     BOOL nativeMultiTouch = [defaults boolForKey:@"PiuLink.NativeMultiTouch"];
     BOOL oscRightStickMouseLook = [defaults boolForKey:@"PiuLink.OscRightStickMouseLook"];
+    BOOL gyroMouseEnabled = [defaults boolForKey:@"PiuLink.GyroMouseEnabled"];
+    double gyroMouseSensitivity = [defaults objectForKey:@"PiuLink.GyroMouseSensitivity"] != nil
+        ? MAX(0.2, MIN(5.0, [defaults doubleForKey:@"PiuLink.GyroMouseSensitivity"]))
+        : 1.5;
+    BOOL gyroMouseInvertX = [defaults boolForKey:@"PiuLink.GyroMouseInvertX"];
+    BOOL gyroMouseInvertY = [defaults boolForKey:@"PiuLink.GyroMouseInvertY"];
     BOOL portraitSuperScreen = [defaults boolForKey:@"PiuLink.PortraitSuperScreen"];
     BOOL holdLossQuality = [defaults objectForKey:@"PiuLink.HoldLossQuality"] == nil ||
         [defaults boolForKey:@"PiuLink.HoldLossQuality"];
@@ -288,6 +294,10 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
         @"leftHandleHidden": @(leftHandleHidden),
         @"nativeMultiTouch": @(nativeMultiTouch),
         @"oscRightStickMouseLook": @(oscRightStickMouseLook),
+        @"gyroMouseEnabled": @(gyroMouseEnabled),
+        @"gyroMouseSensitivity": @(gyroMouseSensitivity),
+        @"gyroMouseInvertX": @(gyroMouseInvertX),
+        @"gyroMouseInvertY": @(gyroMouseInvertY),
         @"trackpad": @(!prefs.absoluteTouchMode),
         @"absMouse": @(prefs.absoluteTouchMode),
         @"touchpadSpeed": touchpadSpeed,
@@ -361,7 +371,11 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
     // without mutating global defaults or other hosts.
     NSString *scopeUuid = [self plActiveSettingsScopeHostUuid];
     NSString *hostPrefsKey = PLHostStreamPrefsDefaultsKey(scopeUuid);
-    BOOL isGlobalAppearanceOnly = [@[@"matte_theme", @"matte_transparent", @"matte_reduced_motion", @"list_background_timeout"] containsObject:key];
+    BOOL isGlobalAppearanceOnly = [@[
+        @"matte_theme", @"matte_transparent", @"matte_reduced_motion", @"list_background_timeout",
+        @"checkbox_gyro_mouse_enabled", @"checkbox_gyro_mouse_invert_x",
+        @"checkbox_gyro_mouse_invert_y", @"float_gyro_mouse_sensitivity"
+    ] containsObject:key];
     if (scopeUuid.length && hostPrefsKey.length && !isGlobalAppearanceOnly) {
         NSMutableDictionary *hp = [[defaults dictionaryForKey:hostPrefsKey] mutableCopy] ?: [NSMutableDictionary dictionary];
         if ([key isEqualToString:@"list_resolution"]) {
@@ -512,6 +526,9 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
         @"checkbox_left_handle_hidden": @"PiuLink.LeftHandleHidden",
         @"checkbox_native_multi_touch": @"PiuLink.NativeMultiTouch",
         @"checkbox_osc_right_stick_mouse_look": @"PiuLink.OscRightStickMouseLook",
+        @"checkbox_gyro_mouse_enabled": @"PiuLink.GyroMouseEnabled",
+        @"checkbox_gyro_mouse_invert_x": @"PiuLink.GyroMouseInvertX",
+        @"checkbox_gyro_mouse_invert_y": @"PiuLink.GyroMouseInvertY",
         @"checkbox_local_cursor": @"PiuLink.MatteLocalCursor",
         @"checkbox_picture_in_picture": @"PiuLink.PictureInPictureOnBackground",
         @"checkbox_hold_loss_quality": @"PiuLink.HoldLossQuality",
@@ -550,6 +567,18 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
     if ([key isEqualToString:@"int_cursor_scale"]) {
         NSInteger pct = MAX(1, MIN(200, stringValue.integerValue));
         [defaults setInteger:pct forKey:@"PiuLink.MatteCursorScale"];
+        [_plMatteWeb updateSettings:[self plWebSettings]];
+        return;
+    }
+    if ([key isEqualToString:@"float_gyro_mouse_sensitivity"]) {
+        NSString *trimmed = [stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        double parsed = 1.5;
+        NSScanner *scanner = [NSScanner scannerWithString:trimmed];
+        if (!trimmed.length || ![scanner scanDouble:&parsed] || !scanner.isAtEnd || isnan(parsed) || isinf(parsed)) {
+            parsed = 1.5;
+        }
+        double sens = MAX(0.2, MIN(5.0, parsed));
+        [defaults setDouble:sens forKey:@"PiuLink.GyroMouseSensitivity"];
         [_plMatteWeb updateSettings:[self plWebSettings]];
         return;
     }

@@ -241,6 +241,7 @@ impl State {
         let view_only = Some(self.view_only());
         let host_screen_off = Some(controls.host_screen_off.load(Ordering::Acquire));
         let lock_on_disconnect = Some(controls.lock_on_disconnect.load(Ordering::Acquire));
+        let auto_fit_display = controls.auto_fit_display.load(Ordering::Acquire);
         let capture_system_keys = Some(
             self.key_policy
                 .get()
@@ -285,6 +286,7 @@ impl State {
             view_only: view_only.unwrap_or(false),
             host_screen_off: host_screen_off.unwrap_or(false),
             lock_on_disconnect: lock_on_disconnect.unwrap_or(false),
+            auto_fit_display,
             capture_system_keys: capture_system_keys.unwrap_or(false),
             mic_available: microphone.is_some(),
             mic_enabled: microphone.as_ref().is_some_and(|m| m.enabled),
@@ -521,6 +523,9 @@ impl State {
                     controls.codec_switch_intent.store(code + 1, Ordering::Release);
                     stream_bar::push_hot_apply_toast(format!("正在切换至 {label} 并自动重连…"));
                 }
+            }
+            stream_bar::TOGGLE_AUTO_FIT_DISPLAY => {
+                self.toggle_auto_fit_display(window);
             }
             stream_bar::TOGGLE_LOCK_ON_DISCONNECT => {
                 let next = !controls.lock_on_disconnect.load(Ordering::Acquire);

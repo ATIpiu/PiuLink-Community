@@ -4,14 +4,24 @@ pub(super) fn render_script_core(
     verify_buttons_js: &str,
     lang_js: &str,
     theme_js: &str,
+    icon_eye_js: &str,
+    icon_eye_off_js: &str,
+    icon_monitor_js: &str,
 ) -> String {
     format!(
         r#"  (function () {{
     const TOKEN = {token_js};
     const SMOKE = {smoke_js};
     const VERIFY_ALL_BUTTONS = {verify_buttons_js};
+    const ICON_EYE_SVG = {icon_eye_js};
+    const ICON_EYE_OFF_SVG = {icon_eye_off_js};
+    const ICON_MONITOR_SVG = {icon_monitor_js};
     let CURRENT_LANG = {lang_js};
     let CURRENT_THEME = {theme_js};
+    let CURRENT_SETTINGS_ROLE = 'remote';
+    let HOME_TEMP_PW_RAW = '';
+    let HOME_TEMP_PW_REVEALED = false;
+    let HOME_INVITE_URL_RAW = '';
     let HOSTS = [];
     let SELECTED_HOST = null;
     let ACTIVE_SESSIONS = [];
@@ -64,6 +74,38 @@ pub(super) fn render_script_core(
         sshExecHint: '选择已保存的 SSH 主机并运行命令查看实时输出。',
         diagReportLabel: '本机运行环境自查结果',
         toggleTheme: '切换主题',
+        remoteControlTitle: '远程控制',
+        connHistoryBtn: '连接历史',
+        roleStepControl: '控制别人的电脑',
+        roleStepHost: '让别人控制本机',
+        heroCodePill: '九位远控码 · 临时/固定密码',
+        heroConnectTitle: '连接到另一台电脑',
+        heroConnectGuide: '在对方电脑的 PiuLink 首页找到「本机远控码」和「临时密码」，填入下方即可连接。',
+        heroConnectBtn: '连接桌面 ↗',
+        heroRememberPwd: '记住此设备连接密码（本地保存，下次自动验证）',
+        devicesSectionTip: '点「连接」开始远控 · 可在卡片中管理应用、唤醒或移除',
+        emptyHostsTitle: '还没有保存的设备',
+        emptyHostsDesc: '可在上方输入对方 9 位远控码直连，或点击右侧按钮手动添加局域网主机。',
+        hostStatusReady: '已就绪',
+        homeHostHint: '把远控码和临时密码告诉对方，即可连接本机。',
+        homeRemoteCodeLabel: '本机远控码',
+        rotationPolicyLabel: '切换策略',
+        fixedPwdLabel: '固定密码',
+        editBtn: '修改',
+        homeHostShareTip: '手机扫码或复制邀请链接也能跨网连接',
+        copyInviteLink: '复制邀请链接',
+        hostCenterLink: '本机被控中心',
+        prefAdvancedTitle: '进阶画质选项（帧同步 / HDR / 鼠标指针）',
+        prefAdvancedHint: '默认已按最佳兼容性配置 · 仅在有特殊需求时展开调整',
+        prefsStickyNote: '修改后点击保存，下次连接时生效（运行中会话的码率会实时同步）',
+        ctrlGroupCommon: '常用',
+        ctrlGroupVideo: '画面与画质',
+        ctrlGroupInput: '鼠标与键盘',
+        ctrlGroupTools: '会话工具',
+        ctrlGroupPerf: '性能浮层',
+        ctrlPrivacyScreenShort: '隐私屏',
+        ctrlBitrateCap: '码率上限',
+        ctrlPerfHint: '关闭：远端画面零遮挡（排查卡顿时可开启 HUD 查看帧率与延迟）',
         devicesTitle: '我的设备',
         devicesSub: '管理远程 PiuLink 主机、邀请链接 P2P 直连、屏幕与多窗口串流',
         pasteInvite: '粘贴邀请链接',
@@ -177,6 +219,38 @@ pub(super) fn render_script_core(
         sshExecHint: 'Pick a saved SSH host and run commands to view output.',
         diagReportLabel: 'Local Environment Self-Check',
         toggleTheme: 'Toggle Theme',
+        remoteControlTitle: 'Remote Control',
+        connHistoryBtn: 'History',
+        roleStepControl: 'Control another PC',
+        roleStepHost: 'Let others control this PC',
+        heroCodePill: '9-Digit Code · Temp / Fixed Password',
+        heroConnectTitle: 'Connect to another computer',
+        heroConnectGuide: 'Find the Remote Code and Temporary Password on the other PC\'s PiuLink home screen and enter them below.',
+        heroConnectBtn: 'Connect ↗',
+        heroRememberPwd: 'Remember password for this device (saved locally)',
+        devicesSectionTip: 'Click Connect to start · Open apps, wake, or remove from each card',
+        emptyHostsTitle: 'No saved devices yet',
+        emptyHostsDesc: 'Enter a 9-digit remote code above, or click the button to add a LAN host.',
+        hostStatusReady: 'Ready',
+        homeHostHint: 'Share the remote code and temporary password to let others connect.',
+        homeRemoteCodeLabel: 'Remote Code',
+        rotationPolicyLabel: 'Rotation',
+        fixedPwdLabel: 'Fixed Password',
+        editBtn: 'Edit',
+        homeHostShareTip: 'Copy the invite link for direct cross-network connection',
+        copyInviteLink: 'Copy Invite Link',
+        hostCenterLink: 'Local Host Center',
+        prefAdvancedTitle: 'Advanced Video Options (Pacing / HDR / Cursor)',
+        prefAdvancedHint: 'Configured for best compatibility by default · Expand only if needed',
+        prefsStickyNote: 'Click Save to apply on next connection (active stream bitrate syncs immediately)',
+        ctrlGroupCommon: 'Common',
+        ctrlGroupVideo: 'Video & Quality',
+        ctrlGroupInput: 'Mouse & Keyboard',
+        ctrlGroupTools: 'Session Tools',
+        ctrlGroupPerf: 'Performance HUD',
+        ctrlPrivacyScreenShort: 'Privacy',
+        ctrlBitrateCap: 'Bitrate Cap',
+        ctrlPerfHint: 'Off: zero occlusion on remote screen (toggle HUD when diagnosing stutter)',
         devicesTitle: 'My Devices',
         devicesSub: 'Manage remote PiuLink hosts, P2P invite links, displays, and multi-window streaming',
         pasteInvite: 'Paste Invite',
@@ -257,6 +331,26 @@ pub(super) fn render_script_core(
       }}
     }};
 
+    function updateSettingsScopeHint(role) {{
+      if (role) CURRENT_SETTINGS_ROLE = role;
+      const el = document.getElementById('pl-settings-scope-hint-text');
+      if (!el) return;
+      const isZh = CURRENT_LANG.startsWith('zh');
+      if (CURRENT_SETTINGS_ROLE === 'remote') {{
+        el.textContent = isZh
+          ? '「控制远端」决定你用本机连接其他电脑时的画面、声音与键鼠体验；修改后点底部保存即可生效。'
+          : '"Control Remote" configures video, audio, and input when connecting to other computers; click Save below to apply.';
+      }} else if (CURRENT_SETTINGS_ROLE === 'host') {{
+        el.textContent = isZh
+          ? '「本机被控」决定别人连接这台电脑时的安全、画质与网络策略；一般保持默认即可，建议先设置一个固定密码。'
+          : '"Local Host" configures security, capture, and access policies when others connect to this computer; setting a fixed password is recommended.';
+      }} else {{
+        el.textContent = isZh
+          ? '「通用与诊断」包含外观主题、连接自查、日志反馈与版本更新；遇到连不上时，先来这里做一次设备自查。'
+          : '"General & Diagnostics" includes self-check, environment diagnostics, and updates; run a self-check here first if a connection fails.';
+      }}
+    }}
+
     function applyI18n() {{
       const dict = CURRENT_LANG.startsWith('en') ? I18N['en-US'] : I18N['zh-CN'];
       document.documentElement.lang = CURRENT_LANG;
@@ -264,6 +358,7 @@ pub(super) fn render_script_core(
         const k = el.getAttribute('data-i18n');
         if (dict[k]) el.textContent = dict[k];
       }});
+      updateSettingsScopeHint();
     }}
 
     function applyTheme(mode) {{
@@ -357,6 +452,7 @@ pub(super) fn render_script_core(
         }});
       }}
       if (subGeneral) subGeneral.hidden = role !== 'general';
+      updateSettingsScopeHint(role);
 
       if (tab === 'local-host') refreshLocalHost();
       if (tab === 'diagnostics') refreshDiagnostics();
@@ -557,11 +653,30 @@ pub(super) fn render_script_core(
         firstTimeBanner.style.display = hasUnpaired ? '' : 'none';
       }}
       const grid = document.getElementById('hosts-grid');
+      const countPill = document.getElementById('hosts-count-pill');
       const fileSel = document.getElementById('file-target-host');
+      const isZh = CURRENT_LANG.startsWith('zh');
+      if (countPill) countPill.textContent = String(HOSTS.length);
       grid.innerHTML = '';
       if (fileSel) fileSel.innerHTML = '';
       if (!HOSTS.length) {{
-        grid.innerHTML = '<div class="pl-card pl-muted">No saved hosts yet. Click "+ Add Host" or "Paste Invite".</div>';
+        grid.innerHTML = `
+          <div class="v6-dev-empty">
+            <span class="v6-dev-empty-icon">${{ICON_MONITOR_SVG}}</span>
+            <div class="v6-dev-empty-copy">
+              <strong>${{isZh ? '还没有保存的设备' : 'No saved devices yet'}}</strong>
+              <small>${{isZh ? '可在上方输入对方 9 位远控码直连，或点击右侧按钮手动添加局域网主机。' : 'Enter a 9-digit remote code above, or click the button to add a LAN host.'}}</small>
+            </div>
+            <button type="button" class="p-btn p-tint pl-mini-btn" data-empty-add="1">${{isZh ? '+ 添加主机' : '+ Add Host'}}</button>
+          </div>
+        `;
+        const emptyAdd = grid.querySelector('[data-empty-add]');
+        if (emptyAdd) {{
+          emptyAdd.addEventListener('click', () => {{
+            const m = document.getElementById('modal-add-host');
+            if (m) m.style.display = 'flex';
+          }});
+        }}
       }}
       HOSTS.forEach(h => {{
         if (fileSel) {{
@@ -575,17 +690,22 @@ pub(super) fn render_script_core(
         const card = document.createElement('div');
         card.className = 'pl-card pl-host-card';
         card.innerHTML = `
-          <div class="pl-row-between">
-            <strong>${{escapeHtml(h.name)}}</strong>
-            <span class="pl-badge ${{paired ? 'ok' : 'warn'}}">${{paired ? 'Paired' : 'Unpaired'}}</span>
+          <div class="v6-dev-head">
+            <span class="v6-dev-thumb">${{ICON_MONITOR_SVG}}</span>
+            <div class="v6-dev-meta">
+              <div class="pl-row-between">
+                <strong>${{escapeHtml(h.name)}}</strong>
+                <span class="pl-badge ${{paired ? 'ok' : 'warn'}}">${{paired ? (isZh ? '已授权' : 'Paired') : (isZh ? '待授权' : 'Unpaired')}}</span>
+              </div>
+              <div class="pl-muted" style="font-size:12px;margin-top:2px;">${{escapeHtml(addr)}}:${{Number(h.httpPort) || 48989}}</div>
+            </div>
           </div>
-          <div class="pl-muted" style="margin:6px 0 12px;">${{escapeHtml(addr)}}:${{Number(h.httpPort) || 48989}}</div>
-          <div class="pl-actions">
+          <div class="pl-actions" style="margin-top:8px;">
             ${{paired
-              ? `<button class="p-btn p-primary pl-mini-btn" data-open-host="${{escapeHtml(h.uuid)}}">Apps &amp; Stream</button>`
-              : `<button class="p-btn p-primary pl-mini-btn" data-auth-host="${{escapeHtml(h.uuid)}}">Authorize &amp; Connect</button>`}}
+              ? `<button class="p-btn p-primary pl-mini-btn" data-open-host="${{escapeHtml(h.uuid)}}">${{isZh ? '连接' : 'Connect'}}</button>`
+              : `<button class="p-btn p-primary pl-mini-btn" data-auth-host="${{escapeHtml(h.uuid)}}">${{isZh ? '授权并连接' : 'Authorize &amp; Connect'}}</button>`}}
             <button class="p-btn pl-mini-btn" data-wake-host="${{escapeHtml(h.uuid)}}">WoL</button>
-            <button class="p-btn pl-mini-btn" data-del-host="${{escapeHtml(h.uuid)}}">Remove</button>
+            <button class="p-btn pl-mini-btn" data-del-host="${{escapeHtml(h.uuid)}}">${{isZh ? '移除' : 'Remove'}}</button>
           </div>
         `;
         grid.appendChild(card);
@@ -711,6 +831,8 @@ pub(super) fn render_script_core(
       const ctrlPs = document.getElementById('ctrl-privacy-screen');
       if (ctrlPs && typeof session.privacyScreen === 'boolean') {{
         ctrlPs.checked = session.privacyScreen;
+        const tile = ctrlPs.closest('.v6-ctrl-tile');
+        if (tile) tile.classList.toggle('is-on', ctrlPs.checked);
       }}
       const ctrlLd = document.getElementById('ctrl-lock-disconnect');
       if (ctrlLd && typeof session.lockOnDisconnect === 'boolean') {{
@@ -903,6 +1025,87 @@ pub(super) fn render_script_core(
       }});
     }}
 
+    function renderHomeTempPassword() {{
+      const disp = document.getElementById('home-lh-temp-pw-display');
+      const eyeBtn = document.getElementById('btn-home-lh-temp-pw-eye');
+      if (disp) {{
+        disp.dataset.raw = HOME_TEMP_PW_RAW;
+        if (HOME_TEMP_PW_REVEALED && HOME_TEMP_PW_RAW) {{
+          disp.textContent = HOME_TEMP_PW_RAW;
+          disp.classList.remove('is-masked');
+        }} else {{
+          disp.textContent = '••••••';
+          disp.classList.add('is-masked');
+        }}
+      }}
+      if (eyeBtn) {{
+        eyeBtn.innerHTML = HOME_TEMP_PW_REVEALED ? ICON_EYE_OFF_SVG : ICON_EYE_SVG;
+      }}
+    }}
+
+    function syncHomeLocalHostCard(st) {{
+      if (!st) return;
+      const isZh = CURRENT_LANG.startsWith('zh');
+      const rawCode = String(st.remoteCode || (st.rawStatus && st.rawStatus.remoteCode) || '').replace(/\D+/g, '');
+      const formattedCode = rawCode.length === 9
+        ? `${{rawCode.slice(0, 3)}} ${{rawCode.slice(3, 6)}} ${{rawCode.slice(6, 9)}}`
+        : (rawCode || '--- --- ---');
+      const codeEl = document.getElementById('home-lh-remote-code');
+      if (codeEl) codeEl.textContent = formattedCode;
+
+      HOME_TEMP_PW_RAW = st.tempPassword || (st.rawStatus && st.rawStatus.tempPassword) || '';
+      renderHomeTempPassword();
+
+      const statusPill = document.getElementById('home-lh-status-pill');
+      const active = !!(st.serviceActive || st.companionReachable);
+      if (statusPill) {{
+        statusPill.textContent = active ? (isZh ? '已就绪' : 'Ready') : (isZh ? '未启动' : 'Stopped');
+        statusPill.className = 'pl-badge ' + (active ? 'ok' : 'warn');
+      }}
+
+      const rotMode = st.tempPasswordRotationMode || (st.rawStatus && st.rawStatus.tempPasswordRotationMode) || 'afterUse';
+      const homeRot = document.getElementById('home-lh-temp-pw-rotation');
+      if (homeRot && Array.from(homeRot.options).some(o => o.value === rotMode)) {{
+        homeRot.value = rotMode;
+      }}
+
+      const fixedEl = document.getElementById('home-lh-fixed-pw-state');
+      if (fixedEl) {{
+        fixedEl.textContent = st.accessPasswordConfigured
+          ? (isZh ? '已设置' : 'Set')
+          : (isZh ? '未设置' : 'Not set');
+      }}
+
+      const hostName = (st.rawStatus && (st.rawStatus.hostName || st.rawStatus.hostname || st.rawStatus.machineName))
+        || (isZh ? '本机 Linux' : 'This Linux PC');
+      const hnEl = document.getElementById('home-lh-hostname');
+      if (hnEl) hnEl.textContent = hostName;
+
+      const srvText = document.getElementById('home-lh-service-text');
+      const srvLine = document.getElementById('home-lh-service-line');
+      const dot = srvLine ? srvLine.querySelector('.v6-dot') : null;
+      const invUrl = (st.inviteStatus && (st.inviteStatus.link || st.inviteStatus.inviteUrl || st.inviteStatus.url)) || '';
+      HOME_INVITE_URL_RAW = invUrl;
+      if (srvText) {{
+        if (invUrl) {{
+          srvText.textContent = isZh ? '邀请已开启 · 可跨网直连' : 'Invite active · P2P ready';
+        }} else if (active) {{
+          srvText.textContent = isZh ? '服务就绪' : 'Service ready';
+        }} else {{
+          srvText.textContent = isZh ? '被控服务未启动' : 'Host service stopped';
+        }}
+      }}
+      if (dot) {{
+        dot.className = 'v6-dot ' + (active ? 'is-ok' : 'is-warn');
+      }}
+
+      const trustedCount = Array.isArray(st.peers) ? st.peers.filter(p => p && p.trusted).length : 0;
+      const trustEl = document.getElementById('home-lh-trusted-count');
+      if (trustEl) {{
+        trustEl.textContent = isZh ? `${{trustedCount}} 台已信任` : `${{trustedCount}} trusted`;
+      }}
+    }}
+
     async function refreshLocalHost() {{
       if (!TOKEN) return;
       let st;
@@ -1064,6 +1267,7 @@ pub(super) fn render_script_core(
       }} else {{
         invInput.value = '';
       }}
+      syncHomeLocalHostCard(st);
       const appList = document.getElementById('lh-approvals-pending');
       if (appList) {{
         appList.innerHTML = '';
@@ -1380,5 +1584,8 @@ pub(super) fn render_script_core(
         verify_buttons_js = verify_buttons_js,
         lang_js = lang_js,
         theme_js = theme_js,
+        icon_eye_js = icon_eye_js,
+        icon_eye_off_js = icon_eye_off_js,
+        icon_monitor_js = icon_monitor_js,
     )
 }

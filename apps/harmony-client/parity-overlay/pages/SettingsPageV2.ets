@@ -53,7 +53,13 @@ import { DeveloperUnlockResult, DeveloperUnlockService, DeveloperUnlockStatus } 
 import { GitHubDeviceCode } from '../utils/GitHubStarVerifier';
 import { ToastQueue } from '../utils/ToastQueue';
 import { METERED_BANDWIDTH_PROBE_MAX_BYTES } from '../service/network/BandwidthProbeService';
-import { GYRO_SENSITIVITY_MIN, GYRO_SENSITIVITY_MAX } from '../service/input/GyroAssistService';
+import {
+  GYRO_SENSITIVITY_MIN,
+  GYRO_SENSITIVITY_MAX,
+  GYRO_TARGET_RIGHT_STICK,
+  GYRO_TARGET_MOUSE,
+  GYRO_TARGET_PREF_KEY
+} from '../service/input/GyroAssistService';
 import { Logger } from '../common/Logger';
 import { StringUtil } from '../utils/StringUtil';
 import {
@@ -124,7 +130,7 @@ interface SettingItem {
   title: string;
   subtitle?: string;
   tooltip?: string;
-  type: 'toggle' | 'select' | 'input' | 'action' | 'slider' | 'segment' | 'grid' | 'overlayPreview' | 'chips';
+  type: 'toggle' | 'select' | 'input' | 'action' | 'slider' | 'segment' | 'grid' | 'overlayPreview' | 'chips' | 'expandToggle';
   key?: string;
   value?: string | boolean | number;
   options?: string[];
@@ -280,6 +286,7 @@ struct SettingsPageV2 {
   
   // 体感助手设置
   @State gyroAssistEnabled: boolean = false;
+  @State gyroTargetMode: string = GYRO_TARGET_RIGHT_STICK;
   @State gyroSensitivity: number = 1.0;
   @State gyroInvertX: boolean = false;
   @State gyroInvertY: boolean = false;
@@ -336,6 +343,7 @@ struct SettingsPageV2 {
   @State private isDarkMode: boolean = false;
   @State activeCategory: string = '画面';
   private readonly categoryTabs: string[] = ['画面', '操控', '音频', '连接'];
+  @State private showAdvancedVideoOptions: boolean = false;
   @State isUploadingDiagnostics: boolean = false;
   @State backgroundImageType: string = 'default';
   @State backgroundImageUrl: string = '';
@@ -451,7 +459,7 @@ struct SettingsPageV2 {
   private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
   private cMute(): string { return this.isDarkMode ? '#96A7BF' : '#718096'; }
   private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
-  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#3261E7'; }
   private cTint(): string { return this.isDarkMode ? '#20365A' : '#EDF3FF'; }
 
   aboutToDisappear(): void {
@@ -720,6 +728,7 @@ struct SettingsPageV2 {
       
       // 体感助手设置
       this.gyroAssistEnabled = await this.loadBoolean(SettingsKeys.GYRO_ASSIST_ENABLED, false);
+      this.gyroTargetMode = await PreferencesUtil.get<string>(GYRO_TARGET_PREF_KEY, GYRO_TARGET_RIGHT_STICK);
       this.gyroSensitivity = await PreferencesUtil.get<number>(SettingsKeys.GYRO_SENSITIVITY, 1.0);
       this.gyroInvertX = await this.loadBoolean(SettingsKeys.GYRO_INVERT_X, false);
       this.gyroInvertY = await this.loadBoolean(SettingsKeys.GYRO_INVERT_Y, false);
@@ -1237,6 +1246,21 @@ struct SettingsPageV2 {
 
   build() {
     NavDestination() {
+    Stack() {
+      // 顶部柔和蓝/青环境光
+      Column()
+        .width('100%')
+        .height(200)
+        .position({ x: 0, y: 0 })
+        .radialGradient({
+          center: ['50%', '0%'],
+          radius: '90%',
+          colors: this.isDarkMode
+            ? [['#203261E7', 0.0], ['#0E2CA5C8', 0.5], ['#000E1420', 1.0]]
+            : [['#163261E7', 0.0], ['#0A2CA5C8', 0.5], ['#00F5F7FB', 1.0]]
+        })
+        .hitTestBehavior(HitTestMode.None)
+
     Column() {
       // 标题栏
       if (this.isWideScreen) {
@@ -1247,6 +1271,7 @@ struct SettingsPageV2 {
             Column() {
               this.TitleBar()
               this.CategoryFilterBar()
+              this.CategoryDescriptionBanner()
             }
           }
         }
@@ -1266,6 +1291,9 @@ struct SettingsPageV2 {
               offset: this.isWideScreen ? 0 : { sm: 0, md: 1, lg: 2 }
             }) {
               Column() {
+                if (this.isWideScreen) {
+                  this.CategoryDescriptionBanner()
+                }
           // 画面与编码
           this.SettingsCategoryHeader('画面与编码')
           // 视频设置
@@ -1342,151 +1370,6 @@ struct SettingsPageV2 {
                 }
               },
               {
-                title: '启用远程串流设置',
-                subtitle: '互联网或 VPN 串流时使用，未修改的项目跟随全局',
-                type: 'toggle',
-                value: this.remoteStreamEnabled,
-                action: () => {
-                  this.remoteStreamEnabled = !this.remoteStreamEnabled;
-                  this.saveSetting(SettingsKeys.REMOTE_STREAM_ENABLED, this.remoteStreamEnabled);
-                }
-              },
-              {
-                title: '远程分辨率',
-                isRemoteChild: true,
-                subtitle: this.remoteResolution === '' ? '跟随全局 · ' + this.resolution :
-                  this.remoteResolution,
-                type: 'select',
-                visible: this.remoteStreamEnabled,
-                action: () => this.showResolutionPicker(true)
-              },
-              {
-                title: '远程帧率',
-                isRemoteChild: true,
-                subtitle: this.remoteFps === '' ? '跟随全局 · ' + this.formatFps(this.fps) :
-                  this.formatFps(this.remoteFps),
-                type: 'select',
-                visible: this.remoteStreamEnabled,
-                action: () => this.showFpsPicker(true)
-              },
-              {
-                title: '远程码率上限',
-                isRemoteChild: true,
-                subtitle: this.remoteBitrateDescription(),
-                type: 'select',
-                visible: this.remoteStreamEnabled,
-                action: () => this.showRemoteBitratePicker()
-              },
-              {
-                title: '远程码率数值',
-                isRemoteChild: true,
-                subtitle: '作为测速和串流中自动调节的上限',
-                type: 'slider',
-                value: this.remoteBitrate > 0 ? this.remoteBitrate : 20,
-                min: 1,
-                max: 800,
-                step: 1,
-                unit: ' Mbps',
-                isLogarithmic: true,
-                snapValues: [5, 10, 15, 20, 30, 40, 50, 60, 80, 100, 120, 150, 200, 300, 400, 500],
-                snapThreshold: 8,
-                visible: this.remoteStreamEnabled && this.remoteBitrate > 0,
-                onSliderChange: (value: number) => {
-                  this.remoteBitrate = value;
-                  this.saveSetting(SettingsKeys.REMOTE_BITRATE, value);
-                }
-              },
-              {
-                title: '开流前自动选码率',
-                subtitle: this.bandwidthProbeEnabled ? '连接前预估带宽，自动选择初始码率' : '关闭后直接使用码率上限',
-                type: 'toggle',
-                value: this.bandwidthProbeEnabled,
-                action: () => {
-                  this.bandwidthProbeEnabled = !this.bandwidthProbeEnabled;
-                  this.saveSetting(SettingsKeys.BANDWIDTH_PROBE_ENABLED, this.bandwidthProbeEnabled);
-                }
-              },
-              {
-                title: '允许计费网络测速',
-                subtitle: '允许在蜂窝或计费网络传输最多 ' +
-                  (METERED_BANDWIDTH_PROBE_MAX_BYTES / 1024).toString() + ' KiB 探测数据',
-                type: 'toggle',
-                value: this.meteredBandwidthProbeEnabled,
-                visible: this.bandwidthProbeEnabled,
-                action: () => {
-                  this.meteredBandwidthProbeEnabled = !this.meteredBandwidthProbeEnabled;
-                  this.saveSetting(SettingsKeys.METERED_BANDWIDTH_PROBE_ENABLED,
-                    this.meteredBandwidthProbeEnabled);
-                }
-              },
-              {
-                title: '串流中自动调节码率',
-                subtitle: this.adaptiveBitrate ? '根据网络状况自动调节码率，不超过码率上限' : '关闭后使用固定码率',
-                tooltip: '实时上报丢包率、延迟、帧率等网络指标，由本地 PID 控制器自动调节码率；连接基地阳光的米塔智能体时，服务端 LLM 可综合游戏类型和画面复杂度给出更精准的码率推荐',
-                type: 'toggle',
-                value: this.adaptiveBitrate,
-                action: () => {
-                  this.adaptiveBitrate = !this.adaptiveBitrate;
-                  this.saveSetting(SettingsKeys.ADAPTIVE_BITRATE, this.adaptiveBitrate);
-                }
-              },
-              {
-                title: '丢包保画质',
-                subtitle: this.holdQualityOnLoss
-                  ? '轻微丢包时优先维持清晰度与较高码率下限'
-                  : '丢包时按默认策略平衡流畅度与画质',
-                type: 'toggle',
-                value: this.holdQualityOnLoss,
-                action: () => {
-                  this.holdQualityOnLoss = !this.holdQualityOnLoss;
-                  this.saveSetting(SettingsKeys.HOLD_QUALITY_ON_LOSS, this.holdQualityOnLoss);
-                }
-              },
-              {
-                title: '丢包保护（FEC）',
-                subtitle: this.videoFecPercentage === VIDEO_FEC_HOST ? '跟随主机' :
-                  this.videoFecPercentage === VIDEO_FEC_AUTOMATIC ? '自动 · 在码率预算内调整画质与保护' :
-                  `固定 ${this.videoFecPercentage}% · 优先使用客户端指定值`,
-                tooltip: '自动模式由支持此功能的主机根据网络反馈选择冗余，与自动调节码率独立。旧主机保持原有保护方式；设置在下次串流生效。',
-                type: 'select',
-                action: () => this.showVideoFecPicker()
-              },
-              {
-                title: '保护比例',
-                subtitle: '相对视频数据的额外冗余；0% 关闭纠错，增加保护会占用码率预算',
-                type: 'slider',
-                visible: this.videoFecPercentage >= 0,
-                value: this.fixedVideoFecPercentage,
-                min: 0,
-                max: 100,
-                step: 1,
-                unit: '%',
-                onSliderChange: (value: number) => {
-                  this.fixedVideoFecPercentage = Math.round(value);
-                  this.videoFecPercentage = this.fixedVideoFecPercentage;
-                  this.saveSetting(SettingsKeys.VIDEO_FEC_PERCENTAGE, this.videoFecPercentage);
-                  this.saveSetting(SettingsKeys.VIDEO_FEC_FIXED_PERCENTAGE, this.fixedVideoFecPercentage);
-                }
-              },
-              {
-                title: '视频尺寸缩放',
-                subtitle: '按比例调整下次连接请求的视频尺寸',
-                type: 'slider',
-                value: this.hostScale,
-                min: 50,   // Android: 50-400%, step 10
-                max: 400,
-                step: 10,
-                unit: '%',
-                // 常用缩放比例吸附值
-                snapValues: [50, 75, 100, 125, 150, 200, 300, 400],
-                snapThreshold: 5,
-                formatValue: (v: number) => `${v}%`,
-                onSliderChange: (value: number) => {
-                  this.hostScale = value;
-                  this.saveSetting(SettingsKeys.HOST_SCALE, value);
-                }
-              },
-              {
                 title: '视频格式',
                 type: 'segment',
                 value: this.videoFormat,
@@ -1509,11 +1392,172 @@ struct SettingsPageV2 {
                 }
               },
               {
+                title: '进阶画质选项（HDR / 码率策略 / 色彩与缩放）',
+                subtitle: '默认已按最佳兼容性配置 · 仅在有特殊需求时展开调整',
+                type: 'expandToggle',
+                value: this.showAdvancedVideoOptions,
+                action: () => {
+                  this.showAdvancedVideoOptions = !this.showAdvancedVideoOptions;
+                }
+              },
+              {
+                title: '启用远程串流设置',
+                subtitle: '互联网或 VPN 串流时使用，未修改的项目跟随全局',
+                type: 'toggle',
+                visible: this.showAdvancedVideoOptions,
+                value: this.remoteStreamEnabled,
+                action: () => {
+                  this.remoteStreamEnabled = !this.remoteStreamEnabled;
+                  this.saveSetting(SettingsKeys.REMOTE_STREAM_ENABLED, this.remoteStreamEnabled);
+                }
+              },
+              {
+                title: '远程分辨率',
+                isRemoteChild: true,
+                subtitle: this.remoteResolution === '' ? '跟随全局 · ' + this.resolution :
+                  this.remoteResolution,
+                type: 'select',
+                visible: this.showAdvancedVideoOptions && this.remoteStreamEnabled,
+                action: () => this.showResolutionPicker(true)
+              },
+              {
+                title: '远程帧率',
+                isRemoteChild: true,
+                subtitle: this.remoteFps === '' ? '跟随全局 · ' + this.formatFps(this.fps) :
+                  this.formatFps(this.remoteFps),
+                type: 'select',
+                visible: this.showAdvancedVideoOptions && this.remoteStreamEnabled,
+                action: () => this.showFpsPicker(true)
+              },
+              {
+                title: '远程码率上限',
+                isRemoteChild: true,
+                subtitle: this.remoteBitrateDescription(),
+                type: 'select',
+                visible: this.showAdvancedVideoOptions && this.remoteStreamEnabled,
+                action: () => this.showRemoteBitratePicker()
+              },
+              {
+                title: '远程码率数值',
+                isRemoteChild: true,
+                subtitle: '作为测速和串流中自动调节的上限',
+                type: 'slider',
+                value: this.remoteBitrate > 0 ? this.remoteBitrate : 20,
+                min: 1,
+                max: 800,
+                step: 1,
+                unit: ' Mbps',
+                isLogarithmic: true,
+                snapValues: [5, 10, 15, 20, 30, 40, 50, 60, 80, 100, 120, 150, 200, 300, 400, 500],
+                snapThreshold: 8,
+                visible: this.showAdvancedVideoOptions && this.remoteStreamEnabled && this.remoteBitrate > 0,
+                onSliderChange: (value: number) => {
+                  this.remoteBitrate = value;
+                  this.saveSetting(SettingsKeys.REMOTE_BITRATE, value);
+                }
+              },
+              {
+                title: '开流前自动选码率',
+                subtitle: this.bandwidthProbeEnabled ? '连接前预估带宽，自动选择初始码率' : '关闭后直接使用码率上限',
+                type: 'toggle',
+                visible: this.showAdvancedVideoOptions,
+                value: this.bandwidthProbeEnabled,
+                action: () => {
+                  this.bandwidthProbeEnabled = !this.bandwidthProbeEnabled;
+                  this.saveSetting(SettingsKeys.BANDWIDTH_PROBE_ENABLED, this.bandwidthProbeEnabled);
+                }
+              },
+              {
+                title: '允许计费网络测速',
+                subtitle: '允许在蜂窝或计费网络传输最多 ' +
+                  (METERED_BANDWIDTH_PROBE_MAX_BYTES / 1024).toString() + ' KiB 探测数据',
+                type: 'toggle',
+                value: this.meteredBandwidthProbeEnabled,
+                visible: this.showAdvancedVideoOptions && this.bandwidthProbeEnabled,
+                action: () => {
+                  this.meteredBandwidthProbeEnabled = !this.meteredBandwidthProbeEnabled;
+                  this.saveSetting(SettingsKeys.METERED_BANDWIDTH_PROBE_ENABLED,
+                    this.meteredBandwidthProbeEnabled);
+                }
+              },
+              {
+                title: '串流中自动调节码率',
+                subtitle: this.adaptiveBitrate ? '根据网络状况自动调节码率，不超过码率上限' : '关闭后使用固定码率',
+                tooltip: '实时上报丢包率、延迟、帧率等网络指标，由本地 PID 控制器自动调节码率；连接基地阳光的米塔智能体时，服务端 LLM 可综合游戏类型和画面复杂度给出更精准的码率推荐',
+                type: 'toggle',
+                visible: this.showAdvancedVideoOptions,
+                value: this.adaptiveBitrate,
+                action: () => {
+                  this.adaptiveBitrate = !this.adaptiveBitrate;
+                  this.saveSetting(SettingsKeys.ADAPTIVE_BITRATE, this.adaptiveBitrate);
+                }
+              },
+              {
+                title: '丢包保画质',
+                subtitle: this.holdQualityOnLoss
+                  ? '轻微丢包时优先维持清晰度与较高码率下限'
+                  : '丢包时按默认策略平衡流畅度与画质',
+                type: 'toggle',
+                visible: this.showAdvancedVideoOptions,
+                value: this.holdQualityOnLoss,
+                action: () => {
+                  this.holdQualityOnLoss = !this.holdQualityOnLoss;
+                  this.saveSetting(SettingsKeys.HOLD_QUALITY_ON_LOSS, this.holdQualityOnLoss);
+                }
+              },
+              {
+                title: '丢包保护（FEC）',
+                subtitle: this.videoFecPercentage === VIDEO_FEC_HOST ? '跟随主机' :
+                  this.videoFecPercentage === VIDEO_FEC_AUTOMATIC ? '自动 · 在码率预算内调整画质与保护' :
+                  `固定 ${this.videoFecPercentage}% · 优先使用客户端指定值`,
+                tooltip: '自动模式由支持此功能的主机根据网络反馈选择冗余，与自动调节码率独立。旧主机保持原有保护方式；设置在下次串流生效。',
+                type: 'select',
+                visible: this.showAdvancedVideoOptions,
+                action: () => this.showVideoFecPicker()
+              },
+              {
+                title: '保护比例',
+                subtitle: '相对视频数据的额外冗余；0% 关闭纠错，增加保护会占用码率预算',
+                type: 'slider',
+                visible: this.showAdvancedVideoOptions && this.videoFecPercentage >= 0,
+                value: this.fixedVideoFecPercentage,
+                min: 0,
+                max: 100,
+                step: 1,
+                unit: '%',
+                onSliderChange: (value: number) => {
+                  this.fixedVideoFecPercentage = Math.round(value);
+                  this.videoFecPercentage = this.fixedVideoFecPercentage;
+                  this.saveSetting(SettingsKeys.VIDEO_FEC_PERCENTAGE, this.videoFecPercentage);
+                  this.saveSetting(SettingsKeys.VIDEO_FEC_FIXED_PERCENTAGE, this.fixedVideoFecPercentage);
+                }
+              },
+              {
+                title: '视频尺寸缩放',
+                subtitle: '按比例调整下次连接请求的视频尺寸',
+                type: 'slider',
+                visible: this.showAdvancedVideoOptions,
+                value: this.hostScale,
+                min: 50,   // Android: 50-400%, step 10
+                max: 400,
+                step: 10,
+                unit: '%',
+                // 常用缩放比例吸附值
+                snapValues: [50, 75, 100, 125, 150, 200, 300, 400],
+                snapThreshold: 5,
+                formatValue: (v: number) => `${v}%`,
+                onSliderChange: (value: number) => {
+                  this.hostScale = value;
+                  this.saveSetting(SettingsKeys.HOST_SCALE, value);
+                }
+              },
+              {
                 title: '串流 HDR',
                 subtitle: this.videoFormat === 'H.264' 
                   ? 'H.264 不支持 HDR' 
                   : '需要支持 HDR 的显示器',
                 type: 'toggle',
+                visible: this.showAdvancedVideoOptions,
                 value: this.enableHdr,
                 disabled: this.videoFormat === 'H.264',
                 action: () => {
@@ -1536,7 +1580,7 @@ struct SettingsPageV2 {
                   : 'HDR10 (PQ)\n• 兼容所有主流串流服务端\n• 使用 PQ 传输曲线，高亮细节更丰富\n• 部分设备可能出现偏暗',
                 type: 'segment',
                 value: this.hdrMode,
-                visible: this.enableHdr,
+                visible: this.showAdvancedVideoOptions && this.enableHdr,
                 disabled: this.videoFormat === 'H.264' || !this.enableHdr,
                 segmentLabels: ['HDR10 (PQ)', 'HLG'],
                 segmentValues: ['HDR10', 'HLG'],
@@ -1551,7 +1595,7 @@ struct SettingsPageV2 {
                   ? '需要 HEVC/AV1'
                   : '提高本机屏幕亮度，与上报给主机的峰值亮度无关',
                 type: 'toggle',
-                visible: this.enableHdr,
+                visible: this.showAdvancedVideoOptions && this.enableHdr,
                 value: this.enableHdrHighBrightness,
                 disabled: this.videoFormat === 'H.264' || !this.enableHdr,
                 action: () => {
@@ -1569,7 +1613,7 @@ struct SettingsPageV2 {
                   ? '向主机上报 ' + this.hdrPeakBrightnessNits.toString() + ' nits，重新连接后生效'
                   : '自动测量本机亮度；过曝或偏暗时可手动指定上报值',
                 type: 'toggle',
-                visible: this.enableHdr,
+                visible: this.showAdvancedVideoOptions && this.enableHdr,
                 value: this.hdrBrightnessOverride,
                 disabled: this.videoFormat === 'H.264' || !this.enableHdr,
                 action: () => {
@@ -1585,7 +1629,7 @@ struct SettingsPageV2 {
                 title: 'HDR 峰值亮度（上报主机）',
                 subtitle: '告知主机本机屏幕的最高亮度，不改变屏幕实际亮度',
                 type: 'slider',
-                visible: this.enableHdr && this.hdrBrightnessOverride,
+                visible: this.showAdvancedVideoOptions && this.enableHdr && this.hdrBrightnessOverride,
                 value: this.hdrPeakBrightnessNits,
                 min: 300,
                 max: 4000,
@@ -1604,6 +1648,7 @@ struct SettingsPageV2 {
                 title: '画面拉伸',
                 subtitle: '拉伸画面以填满屏幕',
                 type: 'toggle',
+                visible: this.showAdvancedVideoOptions,
                 value: this.stretchVideo,
                 action: () => {
                   this.stretchVideo = !this.stretchVideo;
@@ -1614,7 +1659,7 @@ struct SettingsPageV2 {
                 title: '画面位置',
                 subtitle: '非全屏分辨率时画面在屏幕上的位置',
                 type: 'grid',
-                visible: !this.stretchVideo,
+                visible: this.showAdvancedVideoOptions && !this.stretchVideo,
                 value: this.screenPosition,
                 gridLabels: ['左上', '上', '右上', '左', '居中', '右', '左下', '下', '右下'],
                 gridValues: ['左上', '上', '右上', '左', '居中', '右', '左下', '下', '右下'],
@@ -1628,7 +1673,7 @@ struct SettingsPageV2 {
                 title: '水平偏移',
                 subtitle: '画面水平方向偏移',
                 type: 'slider',
-                visible: !this.stretchVideo,
+                visible: this.showAdvancedVideoOptions && !this.stretchVideo,
                 value: this.screenOffsetX,
                 min: -100,
                 max: 100,
@@ -1646,7 +1691,7 @@ struct SettingsPageV2 {
                 title: '垂直偏移',
                 subtitle: '画面垂直方向偏移',
                 type: 'slider',
-                visible: !this.stretchVideo,
+                visible: this.showAdvancedVideoOptions && !this.stretchVideo,
                 value: this.screenOffsetY,
                 min: -100,
                 max: 100,
@@ -1667,6 +1712,7 @@ struct SettingsPageV2 {
                   : '标准范围（16–235）· 默认推荐',
                 tooltip: '仅在服务端与解码器均使用全范围时开启；范围不一致会导致黑位或高光异常',
                 type: 'toggle',
+                visible: this.showAdvancedVideoOptions,
                 value: this.fullRange,
                 action: () => {
                   this.fullRange = !this.fullRange;
@@ -1677,6 +1723,7 @@ struct SettingsPageV2 {
                 title: '反转分辨率',
                 subtitle: '交换宽度和高度',
                 type: 'toggle',
+                visible: this.showAdvancedVideoOptions,
                 value: this.reverseResolution,
                 action: () => {
                   this.reverseResolution = !this.reverseResolution;
@@ -1688,6 +1735,7 @@ struct SettingsPageV2 {
                 subtitle: '允许屏幕旋转',
                 tooltip: '需要 Sunshine Foundation + 虚拟显示器\n开启后串流中可自由旋转屏幕，主机会通过虚拟显示器同步切换分辨率',
                 type: 'toggle',
+                visible: this.showAdvancedVideoOptions,
                 value: this.rotableScreen,
                 action: () => {
                   this.rotableScreen = !this.rotableScreen;
@@ -2172,12 +2220,25 @@ struct SettingsPageV2 {
               },
               {
                 title: '体感助手',
-                subtitle: '本机陀螺仪直接操控右摇杆，无需游戏支持体感',
+                subtitle: '本机陀螺仪映射到电脑鼠标或手柄右摇杆',
                 type: 'toggle',
                 value: this.gyroAssistEnabled,
                 action: () => {
                   this.gyroAssistEnabled = !this.gyroAssistEnabled;
                   this.saveSetting(SettingsKeys.GYRO_ASSIST_ENABLED, this.gyroAssistEnabled);
+                }
+              },
+              {
+                title: '陀螺仪映射目标',
+                subtitle: '选择控制电脑鼠标指针或手柄右摇杆',
+                type: 'segment',
+                visible: this.gyroAssistEnabled,
+                value: this.gyroTargetMode,
+                segmentLabels: ['手柄右摇杆', '电脑鼠标'],
+                segmentValues: [GYRO_TARGET_RIGHT_STICK, GYRO_TARGET_MOUSE],
+                onSegmentChange: (value: string) => {
+                  this.gyroTargetMode = value;
+                  this.saveSetting(GYRO_TARGET_PREF_KEY, this.gyroTargetMode);
                 }
               },
               {
@@ -2219,7 +2280,7 @@ struct SettingsPageV2 {
                 title: '体感激活方式',
                 subtitle: '常开，或按住扳机时启用',
                 type: 'segment',
-                visible: this.gyroAssistEnabled,
+                visible: this.gyroAssistEnabled && this.gyroTargetMode !== GYRO_TARGET_MOUSE,
                 value: String(this.gyroActivationKey),
                 segmentLabels: ['常开', 'LT', 'RT'],
                 segmentValues: ['-1', '0', '1'],
@@ -3129,6 +3190,11 @@ struct SettingsPageV2 {
       }
       .layoutWeight(1)
       .alignItems(VerticalAlign.Top)
+
+      this.AutoSaveNoticeBar()
+    }
+    .width('100%')
+    .height('100%')
     }
     .width('100%')
     .height('100%')
@@ -3234,23 +3300,102 @@ struct SettingsPageV2 {
     }
   }
 
+  private getCategoryDescription(): string {
+    if (this.isWideScreen) {
+      if (this.expandedGroup === 'video' || this.expandedGroup === 'post_process' || this.expandedGroup === 'performance') {
+        return '「画面」决定连接远端电脑时的分辨率、帧率、码率与画质增强；修改会自动保存，下次连接时生效。';
+      }
+      if (this.expandedGroup === 'mouse' || this.expandedGroup === 'osc' || this.expandedGroup === 'gamepad' ||
+          this.expandedGroup === 'vibration' || this.expandedGroup === 'usb_driver') {
+        return '「操控」包含触控板、键盘映射、屏幕控制器与手柄振动设置；按你的操作习惯微调即可。';
+      }
+      if (this.expandedGroup === 'audio') {
+        return '「音频」决定声音输出声道、空间音频与麦克风回传；一般保持默认即可。';
+      }
+      return '「连接与诊断」包含主机策略、外观主题、备份恢复、诊断上传与版本更新；遇到连不上时可在这里上传诊断。';
+    }
+    switch (this.activeCategory) {
+      case '画面':
+        return '「画面」决定连接远端电脑时的分辨率、帧率、码率与画质增强；修改会自动保存，下次连接时生效。';
+      case '操控':
+        return '「操控」包含触控板、键盘映射、屏幕控制器与手柄振动设置；按你的操作习惯微调即可。';
+      case '音频':
+        return '「音频」决定声音输出声道、空间音频与麦克风回传；一般保持默认即可。';
+      case '连接':
+        return '「连接」包含主机策略、外观主题、备份恢复、诊断上传与版本更新；遇到连不上时可在这里上传诊断。';
+      default:
+        return '所有修改会自动保存，作用于全局默认并在下次连接时生效。';
+    }
+  }
+
+  @Builder
+  CategoryDescriptionBanner() {
+    Row({ space: 8 }) {
+      Row()
+        .width(3)
+        .height(14)
+        .borderRadius(2)
+        .linearGradient({
+          angle: 180,
+          colors: [['#5B88F8', 0.0], ['#3261E7', 1.0]]
+        })
+        .flexShrink(0)
+      Text(this.getCategoryDescription())
+        .fontSize(12)
+        .lineHeight(17)
+        .fontColor(this.cSub())
+        .layoutWeight(1)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Top)
+    .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+    .margin(this.isWideScreen
+      ? { top: 12, bottom: 12 }
+      : { left: 16, right: 16, top: 10, bottom: 4 })
+    .borderRadius(12)
+    .backgroundColor(this.cTint())
+    .border({ width: 1, color: this.isDarkMode ? '#3394B7FF' : '#2E3261E7' })
+  }
+
+  @Builder
+  AutoSaveNoticeBar() {
+    Row({ space: 8 }) {
+      Circle()
+        .width(6)
+        .height(6)
+        .fill(this.cBlue())
+      Text('修改会自动保存，下次连接时生效')
+        .fontSize(12)
+        .fontColor(this.cSub())
+        .layoutWeight(1)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+    .padding({ left: 18, right: 18, top: 10, bottom: 12 })
+    .backgroundColor(this.cPaper())
+    .border({ width: { top: 1 }, color: this.cLine() })
+  }
+
   @Builder
   CategoryFilterBar() {
     Row({ space: 6 }) {
       ForEach(this.categoryTabs, (tab: string) => {
         Column() {
           Text(tab)
-            .fontSize(14)
+            .fontSize(13.5)
             .fontWeight(this.activeCategory === tab ? FontWeight.Bold : FontWeight.Medium)
             .fontColor(this.activeCategory === tab ? this.cBlue() : this.cSub())
-            .height(41)
+            .height(32)
+            .width('100%')
             .textAlign(TextAlign.Center)
-
-          Row()
-            .width(30)
-            .height(3)
-            .borderRadius(3)
-            .backgroundColor(this.activeCategory === tab ? this.cBlue() : Color.Transparent)
+            .borderRadius(9)
+            .backgroundColor(this.activeCategory === tab ? this.cTint() : Color.Transparent)
+            .border({
+              width: 1,
+              color: this.activeCategory === tab
+                ? (this.isDarkMode ? '#5594B7FF' : '#4D3261E7')
+                : Color.Transparent
+            })
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Center)
@@ -3260,7 +3405,7 @@ struct SettingsPageV2 {
       }, (tab: string) => tab)
     }
     .width('100%')
-    .padding({ left: 10, right: 10 })
+    .padding({ left: 12, right: 12, top: 6, bottom: 8 })
     .backgroundColor(this.cPaper())
     .border({ width: { bottom: 1 }, color: this.cLine() })
   }
@@ -3268,12 +3413,23 @@ struct SettingsPageV2 {
   @Builder
   SettingsCategoryHeader(title: string) {
     if (!this.isWideScreen && this.isHeaderInActiveCategory(title)) {
-      Text(title)
-        .fontSize(13)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.cSub())
-        .width('100%')
-        .padding({ left: 4, top: 14, bottom: 6 })
+      Row({ space: 7 }) {
+        Row()
+          .width(3.5)
+          .height(14)
+          .borderRadius(2)
+          .linearGradient({
+            angle: 180,
+            colors: [['#5B88F8', 0.0], ['#3261E7', 1.0]]
+          })
+        Text(title)
+          .fontSize(13.5)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.cText())
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .padding({ left: 4, top: 14, bottom: 8 })
     }
   }
 
@@ -3317,6 +3473,12 @@ struct SettingsPageV2 {
             .padding({ left: AppSpacing.Medium, right: AppSpacing.Medium })
             .borderRadius(10)
             .backgroundColor(this.expandedGroup === meta.id ? this.cTint() : Color.Transparent)
+            .border({
+              width: 1,
+              color: this.expandedGroup === meta.id
+                ? (this.isDarkMode ? '#5594B7FF' : '#4D3261E7')
+                : Color.Transparent
+            })
             .onClick(() => {
               this.expandedGroup = meta.id;
             })
@@ -3401,12 +3563,14 @@ struct SettingsPageV2 {
         .backgroundColor(this.cPaper())
         .borderRadius(this.expandedGroup === group.id ? { topLeft: 16, topRight: 16, bottomLeft: 0, bottomRight: 0 } : 16)
         .borderWidth(1)
-        .borderColor(this.cLine())
+        .borderColor(this.expandedGroup === group.id
+          ? (this.isDarkMode ? '#4A94B7FF' : '#403261E7')
+          : this.cLine())
         .focusable(true)
         .focusOnTouch(true)
         .focusBox({
           margin: LengthMetrics.vp(1),
-          strokeColor: ColorMetrics.rgba(49, 95, 223, 0.8),
+          strokeColor: ColorMetrics.rgba(50, 97, 231, 0.85),
           strokeWidth: LengthMetrics.vp(1.5)
         })
         .onKeyEvent((event: KeyEvent) => {
@@ -3458,7 +3622,41 @@ struct SettingsPageV2 {
 
   @Builder
   SettingItemView(item: SettingItem) {
-    if (item.type === 'chips') {
+    if (item.type === 'expandToggle') {
+      // 进阶选项折叠/展开触发条
+      Row({ space: 10 }) {
+        Column({ space: 3 }) {
+          Text(item.title)
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.cBlue())
+          if (item.subtitle) {
+            Text(item.subtitle)
+              .fontSize(11.5)
+              .fontColor(this.cMute())
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Text(item.value === true ? '收起 ▴' : '展开 ▾')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.cBlue())
+          .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+          .borderRadius(99)
+          .backgroundColor(this.cTint())
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .padding({ left: 16, right: 16, top: 13, bottom: 13 })
+      .backgroundColor(this.isDarkMode ? '#141D2E' : '#F8FAFF')
+      .onClick(() => {
+        if (item.action) {
+          item.action();
+        }
+      })
+    } else if (item.type === 'chips') {
       // V6.6 单行快速选择芯片栏 (.respick: [预设芯片...] + [更多])
       Column({ space: 10 }) {
         Row() {

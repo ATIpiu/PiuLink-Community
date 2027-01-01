@@ -930,6 +930,27 @@ pub fn active_physical_monitor_paths_impl() -> Vec<String> {
     out
 }
 
+pub fn available_physical_monitor_paths_impl() -> Vec<String> {
+    let Some((paths, _)) = read_topology(QDC_ALL_PATHS) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for p in paths {
+        if p.target.target_available == 0 || !is_known_physical_path(&p) {
+            continue;
+        }
+        let (_, dev_path) = get_target_names(&p);
+        if !dev_path.is_empty()
+            && !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&dev_path))
+        {
+            out.push(dev_path);
+        }
+    }
+    out
+}
+
 pub fn has_inactive_available_physical_target_impl() -> bool {
     let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
         return false;

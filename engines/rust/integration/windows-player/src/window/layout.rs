@@ -345,7 +345,11 @@ impl State {
     }
 
     pub(super) unsafe fn schedule_auto_fit(&self, window: HWND, immediate: bool) {
-        if !self.controls.live_display || !self.playing.get() || self.compact.get().is_some() {
+        if !self.controls.live_display
+            || !self.controls.auto_fit_display.load(std::sync::atomic::Ordering::Acquire)
+            || !self.playing.get()
+            || self.compact.get().is_some()
+        {
             return;
         }
         let Some(target) = self.compute_auto_fit_target(window) else {
@@ -377,7 +381,11 @@ impl State {
     }
 
     pub(super) unsafe fn end_interactive_resize(&self, window: HWND) {
-        if !self.controls.live_display || !self.playing.get() || self.compact.get().is_some() {
+        if !self.controls.live_display
+            || !self.controls.auto_fit_display.load(std::sync::atomic::Ordering::Acquire)
+            || !self.playing.get()
+            || self.compact.get().is_some()
+        {
             self.auto_fit_debouncer
                 .borrow_mut()
                 .end_interactive_drag(std::time::Instant::now());
@@ -401,7 +409,11 @@ impl State {
 
     pub(super) unsafe fn flush_auto_fit(&self, window: HWND) {
         KillTimer(window, super::AUTO_FIT_DEBOUNCE);
-        if !self.controls.live_display || !self.playing.get() || self.compact.get().is_some() {
+        if !self.controls.live_display
+            || !self.controls.auto_fit_display.load(std::sync::atomic::Ordering::Acquire)
+            || !self.playing.get()
+            || self.compact.get().is_some()
+        {
             return;
         }
         let now = std::time::Instant::now();
@@ -414,6 +426,28 @@ impl State {
                 debouncer.mark_failed();
             }
         }
+    }
+
+    pub(super) unsafe fn toggle_auto_fit_display(&self, window: HWND) {
+        let next = !self
+            .controls
+            .auto_fit_display
+            .load(std::sync::atomic::Ordering::Acquire);
+        self.controls
+            .auto_fit_display
+            .store(next, std::sync::atomic::Ordering::Release);
+        super::state::save_auto_fit_display(next);
+        if !next {
+            KillTimer(window, super::AUTO_FIT_DEBOUNCE);
+            if let Ok(mut slot) = self.controls.auto_fit_intent.lock() {
+                *slot = None;
+            }
+            crate::stream_bar::push_hot_apply_toast("已锁定远端分辨率 · 缩放窗口不再修改分辨率");
+        } else {
+            crate::stream_bar::push_hot_apply_toast("已开启跟随窗口自动调整分辨率");
+            self.schedule_auto_fit(window, false);
+        }
+        InvalidateRect(window, null(), 0);
     }
 
     unsafe fn monitor_rect_from_handle(monitor: HMONITOR) -> Option<RECT> {

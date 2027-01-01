@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.os.Build;
 import android.preference.PreferenceManager;
 import android.view.View;
@@ -1093,6 +1094,14 @@ public final class MatteHomeController {
                 obj.put("trackpad", prefs.getBoolean("checkbox_touchscreen_trackpad", true));
                 obj.put("absMouse", prefs.getBoolean("checkbox_absolute_mouse_mode", false));
                 obj.put("localCursor", prefs.getBoolean("checkbox_local_cursor", false));
+                boolean hasGyro = activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_GYROSCOPE);
+                obj.put("hasGyroscope", hasGyro);
+                obj.put("gyroMouse", hasGyro && prefs.getBoolean(PreferenceConfiguration.GYRO_MOUSE_PREF_STRING, false));
+                obj.put("gyroMouseSensitivity", Math.max(20, Math.min(500,
+                        prefs.getInt(PreferenceConfiguration.GYRO_MOUSE_SENSITIVITY_PREF_STRING,
+                                PreferenceConfiguration.DEFAULT_GYRO_MOUSE_SENSITIVITY))));
+                obj.put("gyroMouseInvertX", prefs.getBoolean(PreferenceConfiguration.GYRO_MOUSE_INVERT_X_PREF_STRING, false));
+                obj.put("gyroMouseInvertY", prefs.getBoolean(PreferenceConfiguration.GYRO_MOUSE_INVERT_Y_PREF_STRING, false));
                 obj.put("hostAudio", prefs.getBoolean("checkbox_host_audio", false));
                 obj.put("videoFormat", prefs.getString("video_format", "auto"));
                 obj.put("hdr", prefs.getBoolean("checkbox_enable_hdr", false));
@@ -1248,7 +1257,24 @@ public final class MatteHomeController {
                 case "checkbox_local_cursor":
                 case "checkbox_host_audio":
                 case "checkbox_enable_hdr":
+                case PreferenceConfiguration.GYRO_MOUSE_PREF_STRING:
+                case PreferenceConfiguration.GYRO_MOUSE_INVERT_X_PREF_STRING:
+                case PreferenceConfiguration.GYRO_MOUSE_INVERT_Y_PREF_STRING:
                     editor.putBoolean(key, Boolean.parseBoolean(val));
+                    break;
+                case PreferenceConfiguration.GYRO_MOUSE_SENSITIVITY_PREF_STRING:
+                    try {
+                        float parsed = Float.parseFloat(val);
+                        int clamped = Math.max(20, Math.min(500,
+                                Math.round(Float.isFinite(parsed)
+                                        ? parsed
+                                        : PreferenceConfiguration.DEFAULT_GYRO_MOUSE_SENSITIVITY)));
+                        editor.putInt(key, clamped);
+                        val = Integer.toString(clamped);
+                    } catch (NumberFormatException ignored) {
+                        reloadSettings();
+                        return;
+                    }
                     break;
                 case HudPreferences.KEY_ENABLE_PERF_OVERLAY:
                     HudPreferences.setEnabled(prefs, Boolean.parseBoolean(val));

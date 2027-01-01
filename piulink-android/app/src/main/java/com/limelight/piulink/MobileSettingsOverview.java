@@ -6,6 +6,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -54,14 +55,18 @@ import java.util.function.IntConsumer;
  */
 public final class MobileSettingsOverview extends LinearLayout {
     private enum FilterTab {
-        DISPLAY(R.string.settings_filter_display),
-        INPUT(R.string.settings_filter_input),
-        AUDIO(R.string.settings_filter_audio),
-        APPEARANCE(R.string.settings_filter_appearance),
-        CONNECT(R.string.settings_filter_connect);
+        DISPLAY(R.string.settings_filter_display, R.string.settings_scope_hint_display),
+        INPUT(R.string.settings_filter_input, R.string.settings_scope_hint_input),
+        AUDIO(R.string.settings_filter_audio, R.string.settings_scope_hint_audio),
+        APPEARANCE(R.string.settings_filter_appearance, R.string.settings_scope_hint_appearance),
+        CONNECT(R.string.settings_filter_connect, R.string.settings_scope_hint_connect);
 
         final int labelRes;
-        FilterTab(int labelRes) { this.labelRes = labelRes; }
+        final int hintRes;
+        FilterTab(int labelRes, int hintRes) {
+            this.labelRes = labelRes;
+            this.hintRes = hintRes;
+        }
     }
 
     private static final int BITRATE_MIN_KBPS = 500;
@@ -95,7 +100,9 @@ public final class MobileSettingsOverview extends LinearLayout {
     private final Activity activity;
     private final LinearLayout filterBarWrap;
     private final Button[] filterButtons = new Button[FilterTab.values().length];
+    private final TextView scopeHintText;
     private FilterTab activeFilter = FilterTab.DISPLAY;
+    private boolean advancedDisplayExpanded = false;
 
     private final LinearLayout columnsContainer;
     private final LinearLayout leftColumn, rightColumn;
@@ -138,6 +145,8 @@ public final class MobileSettingsOverview extends LinearLayout {
     private final Button touchTrackpadBtn, touchDirectBtn;
     private final CheckBox localCursorSwitch;
     private final View localCursorRow;
+    private final CheckBox gyroMouseSwitch;
+    private final View gyroMouseRow;
     private final CheckBox shortcutsBarSwitch;
     private final View shortcutsBarRow;
     private final CheckBox pcKeyboardSwitch;
@@ -200,8 +209,45 @@ public final class MobileSettingsOverview extends LinearLayout {
         }
         LayoutParams filterLp = new LayoutParams(-1, -2);
         filterLp.topMargin = dp(2);
-        filterLp.bottomMargin = dp(shortLandscape ? 10 : 14);
+        filterLp.bottomMargin = dp(shortLandscape ? 8 : 10);
         addView(filterBarWrap, filterLp);
+
+        // V6.7 Scope Hint Bar directly under top category tabs
+        LinearLayout scopeHintBox = new LinearLayout(activity);
+        scopeHintBox.setOrientation(HORIZONTAL);
+        scopeHintBox.setGravity(Gravity.CENTER_VERTICAL);
+        scopeHintBox.setPadding(dp(12), dp(9), dp(12), dp(9));
+        int blueAccent = ContextCompat.getColor(activity, R.color.piulink_blue);
+        GradientDrawable hintBg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{
+                        (blueAccent & 0x00FFFFFF) | 0x24000000,
+                        (blueAccent & 0x00FFFFFF) | 0x0A000000
+                });
+        hintBg.setCornerRadius(12 * density);
+        hintBg.setStroke(Math.max(1, Math.round(density)), (blueAccent & 0x00FFFFFF) | 0x38000000);
+        scopeHintBox.setBackground(hintBg);
+
+        TextView hintDot = new TextView(activity);
+        hintDot.setText("i");
+        hintDot.setGravity(Gravity.CENTER);
+        hintDot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        hintDot.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        hintDot.setTextColor(blueAccent);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setShape(GradientDrawable.OVAL);
+        dotBg.setColor((blueAccent & 0x00FFFFFF) | 0x22000000);
+        hintDot.setBackground(dotBg);
+        LayoutParams dotLp = new LayoutParams(dp(18), dp(18));
+        dotLp.setMarginEnd(dp(8));
+        scopeHintBox.addView(hintDot, dotLp);
+
+        scopeHintText = label(12.5f, R.color.piulink_text_primary);
+        scopeHintText.setLineSpacing(dp(2), 1f);
+        scopeHintBox.addView(scopeHintText, new LayoutParams(0, -2, 1f));
+        LayoutParams hintLp = new LayoutParams(-1, -2);
+        hintLp.bottomMargin = dp(shortLandscape ? 10 : 14);
+        addView(scopeHintBox, hintLp);
 
         // Responsive 1-col / 2-col Bento container
         columnsContainer = new LinearLayout(activity);
@@ -413,14 +459,52 @@ public final class MobileSettingsOverview extends LinearLayout {
         sliderRow.addView(bitrateSliderValue, valLp);
         studioCard.addView(sliderRow, new LayoutParams(-1, -2));
 
-        // Video codec & advanced picture + performance monitor card directly under studioCard
+        // Video codec & advanced picture + performance monitor card (collapsed by default per V6.7)
         LinearLayout displayCard = createGroupCard(displayGroup);
         ((LayoutParams) displayCard.getLayoutParams()).topMargin = dp(12);
-        codecValue = addSectionRow(displayCard, R.string.settings_row_codec_advanced, 7, true, open, sections);
+        LinearLayout advToggleRow = new LinearLayout(activity);
+        advToggleRow.setOrientation(HORIZONTAL);
+        advToggleRow.setGravity(Gravity.CENTER_VERTICAL);
+        advToggleRow.setMinimumHeight(dp(54));
+        advToggleRow.setPaddingRelative(dp(16), dp(11), dp(16), dp(11));
+        applyRippleForeground(advToggleRow);
+        advToggleRow.setFocusable(true);
+        advToggleRow.setClickable(true);
+        FluidMotion.installPressSpring(advToggleRow, 0.985f);
+
+        LinearLayout advToggleCopy = new LinearLayout(activity);
+        advToggleCopy.setOrientation(VERTICAL);
+        TextView advToggleTitle = label(14.5f, R.color.piulink_text_primary);
+        advToggleTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        advToggleTitle.setText(R.string.settings_advanced_picture_toggle_title);
+        advToggleCopy.addView(advToggleTitle, new LayoutParams(-1, -2));
+        TextView advToggleSub = label(12f, R.color.piulink_text_secondary);
+        advToggleSub.setText(R.string.settings_advanced_picture_toggle_sub);
+        advToggleSub.setPadding(0, dp(2), dp(8), 0);
+        advToggleCopy.addView(advToggleSub, new LayoutParams(-1, -2));
+        advToggleRow.addView(advToggleCopy, new LayoutParams(0, -2, 1f));
+
+        TextView advChevron = label(14f, R.color.piulink_blue);
+        advChevron.setText("▾");
+        advChevron.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        advToggleRow.addView(advChevron, new LayoutParams(-2, -2));
+        displayCard.addView(advToggleRow, new LayoutParams(-1, -2));
+
+        LinearLayout advBody = column();
+        advBody.setVisibility(GONE);
+        addDivider(advBody);
+        codecValue = addSectionRow(advBody, R.string.settings_row_codec_advanced, 7, true, open, sections);
         View[] perfRowOut = new View[1];
-        perfSwitch = addSwitchRow(displayCard, R.string.settings_row_perf_overlay,
+        perfSwitch = addSwitchRow(advBody, R.string.settings_row_perf_overlay,
                 HudPreferences.KEY_ENABLE_PERF_OVERLAY, false, false, perfRowOut);
         perfRow = perfRowOut[0];
+        displayCard.addView(advBody, new LayoutParams(-1, -2));
+
+        advToggleRow.setOnClickListener(v -> {
+            advancedDisplayExpanded = !advancedDisplayExpanded;
+            advBody.setVisibility(advancedDisplayExpanded ? VISIBLE : GONE);
+            advChevron.setText(advancedDisplayExpanded ? "▴" : "▾");
+        });
 
         // 2. 操控与手柄 (Controls & Gamepad)
         inputGroup = column();
@@ -469,6 +553,16 @@ public final class MobileSettingsOverview extends LinearLayout {
                 "在本地直接绘制鼠标指针，大幅降低移动拖尾感",
                 "checkbox_local_cursor", true, true, cursorRowOut);
         localCursorRow = cursorRowOut[0];
+        if (activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_GYROSCOPE)) {
+            View[] gyroRowOut = new View[1];
+            gyroMouseSwitch = addSwitchRow(inputCard, R.string.title_checkbox_gyro_mouse,
+                    activity.getString(R.string.summary_checkbox_gyro_mouse),
+                    PreferenceConfiguration.GYRO_MOUSE_PREF_STRING, false, true, gyroRowOut);
+            gyroMouseRow = gyroRowOut[0];
+        } else {
+            gyroMouseSwitch = null;
+            gyroMouseRow = null;
+        }
         addActionRow(inputCard, R.string.stream_gesture_guide_title, false, true, () -> {
             boolean trackpad = PreferenceManager.getDefaultSharedPreferences(activity)
                     .getBoolean("checkbox_touchscreen_trackpad", true);
@@ -598,6 +692,31 @@ public final class MobileSettingsOverview extends LinearLayout {
         addActionRow(toolsCard, R.string.beginner_guide, false, false,
                 () -> activity.startActivity(new Intent(activity, BeginnerGuideActivity.class)));
 
+        // V6.7 Auto-save footer note
+        LinearLayout autoSaveFooter = new LinearLayout(activity);
+        autoSaveFooter.setOrientation(HORIZONTAL);
+        autoSaveFooter.setGravity(Gravity.CENTER_VERTICAL);
+        autoSaveFooter.setPadding(dp(14), dp(10), dp(14), dp(10));
+        GradientDrawable footerBg = new GradientDrawable();
+        footerBg.setCornerRadius(12 * density);
+        footerBg.setColor(ContextCompat.getColor(activity, R.color.piulink_surface));
+        footerBg.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(activity, R.color.piulink_divider));
+        autoSaveFooter.setBackground(footerBg);
+        View okDot = new View(activity);
+        GradientDrawable okDotBg = new GradientDrawable();
+        okDotBg.setShape(GradientDrawable.OVAL);
+        okDotBg.setColor(ContextCompat.getColor(activity, R.color.piulink_success));
+        okDot.setBackground(okDotBg);
+        LayoutParams okDotLp = new LayoutParams(dp(7), dp(7));
+        okDotLp.setMarginEnd(dp(8));
+        autoSaveFooter.addView(okDot, okDotLp);
+        TextView autoSaveText = label(12f, R.color.piulink_text_secondary);
+        autoSaveText.setText(R.string.settings_autosave_footer_note);
+        autoSaveFooter.addView(autoSaveText, new LayoutParams(0, -2, 1f));
+        LayoutParams autoSaveLp = new LayoutParams(-1, -2);
+        autoSaveLp.topMargin = dp(14);
+        addView(autoSaveFooter, autoSaveLp);
+
         if (pendingRestoredFilter != null) {
             activeFilter = pendingRestoredFilter;
             pendingRestoredFilter = null;
@@ -721,6 +840,12 @@ public final class MobileSettingsOverview extends LinearLayout {
         localCursorSwitch.setChecked(cursorOn);
         localCursorRow.setContentDescription(activity.getString(R.string.title_checkbox_local_cursor) + " · "
                 + activity.getString(cursorOn ? R.string.settings_on_state : R.string.settings_off_state));
+        if (gyroMouseSwitch != null && gyroMouseRow != null) {
+            boolean gyroOn = store.getBoolean(PreferenceConfiguration.GYRO_MOUSE_PREF_STRING, false);
+            gyroMouseSwitch.setChecked(gyroOn);
+            gyroMouseRow.setContentDescription(activity.getString(R.string.title_checkbox_gyro_mouse) + " · "
+                    + activity.getString(gyroOn ? R.string.settings_on_state : R.string.settings_off_state));
+        }
 
         boolean shortcutsBarOn = StreamLayout.barEnabled(store);
         shortcutsBarSwitch.setChecked(shortcutsBarOn);
@@ -848,6 +973,9 @@ public final class MobileSettingsOverview extends LinearLayout {
     }
 
     private void applyFilterVisibility() {
+        if (scopeHintText != null && activeFilter != null) {
+            scopeHintText.setText(activeFilter.hintRes);
+        }
         displayGroup.setVisibility(activeFilter == FilterTab.DISPLAY ? VISIBLE : GONE);
         inputGroup.setVisibility(activeFilter == FilterTab.INPUT ? VISIBLE : GONE);
         audioGroup.setVisibility(activeFilter == FilterTab.AUDIO ? VISIBLE : GONE);
@@ -896,12 +1024,13 @@ public final class MobileSettingsOverview extends LinearLayout {
     private void stylePillButton(Button chip, boolean active) {
         float density = getResources().getDisplayMetrics().density;
         if (active) {
+            int blue = ContextCompat.getColor(activity, R.color.piulink_blue);
             GradientDrawable bg = new GradientDrawable();
             bg.setCornerRadius(9 * density);
-            bg.setColor(ContextCompat.getColor(activity, R.color.piulink_surface));
-            bg.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(activity, R.color.piulink_divider));
+            bg.setColor(ContextCompat.getColor(activity, R.color.piulink_blue_soft));
+            bg.setStroke(Math.max(1, Math.round(density)), (blue & 0x00FFFFFF) | 0x55000000);
             chip.setBackground(bg);
-            chip.setTextColor(ContextCompat.getColor(activity, R.color.piulink_blue));
+            chip.setTextColor(blue);
             chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         } else {
             chip.setBackgroundColor(Color.TRANSPARENT);
@@ -941,12 +1070,13 @@ public final class MobileSettingsOverview extends LinearLayout {
     private void styleSegmentState(Button btn, boolean selected) {
         float density = getResources().getDisplayMetrics().density;
         if (selected) {
+            int blue = ContextCompat.getColor(activity, R.color.piulink_blue);
             GradientDrawable bg = new GradientDrawable();
             bg.setCornerRadius(7.5f * density);
-            bg.setColor(ContextCompat.getColor(activity, R.color.piulink_surface));
-            bg.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(activity, R.color.piulink_divider));
+            bg.setColor(ContextCompat.getColor(activity, R.color.piulink_blue_soft));
+            bg.setStroke(Math.max(1, Math.round(density)), (blue & 0x00FFFFFF) | 0x4D000000);
             btn.setBackground(bg);
-            btn.setTextColor(ContextCompat.getColor(activity, R.color.piulink_blue));
+            btn.setTextColor(blue);
             btn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         } else {
             btn.setBackgroundColor(android.graphics.Color.TRANSPARENT);
@@ -956,14 +1086,31 @@ public final class MobileSettingsOverview extends LinearLayout {
     }
 
     private void addSectionHeading(LinearLayout parent, int titleRes, boolean first) {
-        TextView heading = label(12.5f, R.color.piulink_text_secondary);
+        float density = getResources().getDisplayMetrics().density;
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPaddingRelative(dp(6), dp(2), dp(8), dp(8));
+
+        View accentBar = new View(activity);
+        GradientDrawable barBg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xFF6B96FF, 0xFF3261E7});
+        barBg.setCornerRadius(3 * density);
+        accentBar.setBackground(barBg);
+        LayoutParams barLp = new LayoutParams(dp(4), dp(14));
+        barLp.setMarginEnd(dp(8));
+        row.addView(accentBar, barLp);
+
+        TextView heading = label(13f, R.color.piulink_text_primary);
         heading.setText(titleRes);
-        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+        row.addView(heading, new LayoutParams(0, -2, 1f));
+
         LayoutParams lp = new LayoutParams(-1, -2);
         lp.topMargin = first ? dp(2) : dp(16);
-        heading.setPaddingRelative(dp(8), dp(2), dp(8), dp(8));
-        parent.addView(heading, lp);
+        parent.addView(row, lp);
     }
 
     private LinearLayout createGroupCard(LinearLayout parent) {

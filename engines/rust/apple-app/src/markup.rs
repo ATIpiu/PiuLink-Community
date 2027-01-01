@@ -931,5 +931,23 @@ mod tests {
             official_pos < raw_pos,
             "official mirror must be tried before raw.githubusercontent.com"
         );
+        for v67 in [
+            "控制别人的电脑",
+            "让别人控制本机",
+            "连接到另一台电脑",
+            "••••••",
+            "toggle-host-temp-pwd",
+            "还没有保存的设备",
+            "正在设置哪台设备？",
+            "进阶画质选项（HDR / 4:4:4 / 垂直同步 / 性能浮层）",
+            "修改会自动保存，下次连接时生效",
+            "画面与画质",
+            "鼠标与键盘",
+            "会话工具",
+            "性能浮层",
+            "断开串流",
+        ] {
+            assert!(html.contains(v67), "missing V6.7 UI element `{v67}`");
+        }
     }
 }

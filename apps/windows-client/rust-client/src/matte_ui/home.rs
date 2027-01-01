@@ -300,13 +300,16 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                     div { class: "p-hero",
                                         div { class: "v6-hero-top",
                                             div { class: "p-eyebrow",
-                                                Icon { kind: IconKind::Monitor, size: 14 }
-                                                span { "控制远程设备 · 九位识别码直连" }
+                                                span { class: "v6-step-badge", "1" }
+                                                span { "控制别人的电脑" }
                                             }
-                                            span { class: "v6-hero-chip", "支持临时密码 / 固定密码" }
+                                            span { class: "v6-hero-chip", "九位远控码 · 临时/固定密码" }
                                         }
                                         div { class: "p-hero-text",
-                                            h1 { "控制远程电脑" }
+                                            h1 { "连接到另一台电脑" }
+                                            p { class: "v6-hero-guide",
+                                                "在对方电脑的 PiuLink 首页找到「本机远控码」和「临时密码」，填入下方即可连接。"
+                                            }
                                             div { class: "v6-hero-code-form",
                                                 div { class: "v6-hero-input-row",
                                                     div { class: "v6-hero-code-wrap",
@@ -314,7 +317,7 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                             r#type: "text",
                                                             id: "p-hero-code-input",
                                                             class: "v6-hero-code-input",
-                                                            placeholder: "输入对方 9 位远控码（或邀请链接 / IP）",
+                                                            placeholder: "对方的 9 位远控码，如 123 456 789（也可粘贴邀请链接 / IP）",
                                                             autocomplete: "off",
                                                             value: "{hero_code}",
                                                             disabled: busy,
@@ -467,7 +470,7 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                             r#type: if hero_pwd_visible { "text" } else { "password" },
                                                             id: "p-hero-pwd-input",
                                                             class: "v6-hero-pwd-input",
-                                                            placeholder: "临时密码或固定密码（已授权设备可留空）",
+                                                            placeholder: "对方的临时密码或固定密码（已信任的设备可不填）",
                                                             autocomplete: "off",
                                                             value: "{hero_pwd}",
                                                             disabled: busy,
@@ -488,11 +491,12 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                             r#type: "button",
                                                             class: "v6-hero-eye-btn",
                                                             title: if hero_pwd_visible { "隐藏密码" } else { "显示密码" },
+                                                            "aria-label": if hero_pwd_visible { "隐藏密码" } else { "显示密码" },
                                                             onclick: move |_| {
                                                                 let cur = state.read().hero_pwd_visible;
                                                                 state.write().hero_pwd_visible = !cur;
                                                             },
-                                                            if hero_pwd_visible { "隐藏" } else { "显示" }
+                                                            Icon { kind: if hero_pwd_visible { IconKind::EyeOff } else { IconKind::Eye }, size: 16 }
                                                         }
                                                     }
                                                     button {
@@ -531,7 +535,7 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                     }
                                                 }
                                                 label {
-                                                    style: "display:inline-flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;color:var(--piu-text-secondary);cursor:pointer;user-select:none;",
+                                                    class: "v6-hero-remember",
                                                     input {
                                                         r#type: "checkbox",
                                                         id: "p-hero-remember-pwd",
@@ -583,6 +587,7 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                         "我的设备"
                                         span { class: "v6-count", "{all_devices.len()}" }
                                     }
+                                    small { class: "v6-section-tip", "点「连接」开始远控 · 右键或「…」可改名、传文件" }
                                 }
                                 div { class: "{others_grid_class}",
                                     for item in all_devices {
@@ -592,6 +597,33 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                             name: item.name.clone(),
                                             address: item.address.clone(),
                                         }
+                                    }
+                                }
+                            }
+                        } else {
+                            section { class: "p-devices-section",
+                                div { class: "p-section-head",
+                                    span { "我的设备" }
+                                }
+                                div { class: "v6-dev-empty",
+                                    span { class: "v6-dev-empty-icon", Icon { kind: IconKind::Monitor, size: 20 } }
+                                    div { class: "v6-dev-empty-copy",
+                                        strong { "还没有保存的设备" }
+                                        small { "用上方远控码连接成功后，设备会自动出现在这里；同一局域网内的电脑也可以直接搜索添加。" }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "p-btn p-secondary v6-sm",
+                                        "data-act": "empty-discover",
+                                        onclick: move |_| {
+                                            let mut st = state.write();
+                                            st.discovered.clear();
+                                            st.navigate_to_modal(ModalKind::Discovered);
+                                            drop(st);
+                                            spawn_action(state, Action::Discover, "正在搜索附近电脑…");
+                                        },
+                                        Icon { kind: IconKind::Radar, size: 15 }
+                                        span { "搜索附近电脑" }
                                     }
                                 }
                             }
@@ -607,14 +639,15 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
 
 #[component]
 pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
+    // Temporary password is masked by default; the eye button reveals it on demand.
+    let mut temp_pwd_shown = use_signal(|| false);
     let s = state.read();
     let exe_path = s.exe_path.clone();
     let host = s.local_host.clone();
     let busy = s.local_host_busy;
     let err = s.local_host_error.clone();
     let copied = s.invite_copied;
-    let temp_pwd_editing = s.host_temp_pwd_editing;
-    let temp_pwd_draft = s.host_temp_pwd_draft.clone();
+    let temp_pwd_editing = s.host_temp_pwd_editing;    let temp_pwd_draft = s.host_temp_pwd_draft.clone();
     let custom_minutes_draft = s.host_temp_pwd_custom_minutes_draft.clone();
     drop(s);
 
@@ -637,13 +670,14 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
     };
     let invite_on = host.enabled || host.link.is_some();
     let link_text = host.link.as_ref().map(|l| (**l).clone());
-    let inline_qr_svg = link_text.as_deref().and_then(|l| qr_svg_markup_sized(l, 148));
+    let inline_qr_svg = link_text.as_deref().and_then(|l| qr_svg_markup_sized(l, 104));
     let remote_code_formatted = if host.remote_code.trim().is_empty() {
         String::new()
     } else {
         piulink_host_core::access_authority::format_remote_code(&host.remote_code)
     };
     let temp_password_text = host.temp_password.trim().to_string();
+    let temp_password_masked = "•".repeat(temp_password_text.chars().count().clamp(6, 10));
     let machine_name = std::env::var("COMPUTERNAME")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -704,7 +738,10 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
     rsx! {
         aside { class: "p-host-home-card", "aria-label": "远程邀请",
             div { class: "p-host-home-head",
-                h2 { "远程邀请" }
+                h2 {
+                    span { class: "v6-step-badge is-soft", "2" }
+                    "让别人控制本机"
+                }
                 span {
                     class: "p-badge",
                     "data-act": "home-service-status",
@@ -771,6 +808,12 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
 
             if !err.is_empty() {
                 p { class: "p-form-error", style: "margin: 0 0 8px;", "{err}" }
+            }
+
+            if host.installed && host.ready {
+                p { class: "v6-host-hint",
+                    "把远控码和临时密码告诉对方，即可连接本机。"
+                }
             }
 
             if host.installed && !host.ready {
@@ -909,6 +952,12 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                     span { class: "{status_dot_class}" }
                     span { "{status_text}" }
                 }
+                if invite_on && inline_qr_svg.is_some() {
+                    small { class: "v6-host-scan-tip",
+                        Icon { kind: IconKind::QrCode, size: 12 }
+                        span { "手机扫码也能连接" }
+                    }
+                }
             }
 
             if host.installed && (!remote_code_formatted.is_empty() || !temp_password_text.is_empty()) {
@@ -917,9 +966,9 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                         {
                             let code_copy = remote_code_formatted.clone();
                             rsx! {
-                                div { class: "v6-host-code-row",
+                                div { class: "v6-host-code-row is-cred",
                                     span { class: "v6-host-code-label", "本机远控码" }
-                                    span { class: "v6-host-code-val", "{remote_code_formatted}" }
+                                    span { class: "v6-host-code-val is-primary", "{remote_code_formatted}" }
                                     div { class: "v6-host-code-btns",
                                         button {
                                             r#type: "button",
@@ -950,7 +999,7 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                             let draft_val = temp_pwd_draft.clone();
                             let draft_submit = temp_pwd_draft.clone();
                             rsx! {
-                                div { class: "v6-host-code-row",
+                                div { class: "v6-host-code-row is-cred",
                                     span { class: "v6-host-code-label", "临时密码" }
                                     if temp_pwd_editing {
                                         input {
@@ -1000,8 +1049,24 @@ pub(super) fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                                             }
                                         }
                                     } else {
-                                        span { class: "v6-host-code-val", "{temp_password_text}" }
+                                        span {
+                                            class: if temp_pwd_shown() { "v6-host-code-val is-primary" } else { "v6-host-code-val is-primary is-masked" },
+                                            if temp_pwd_shown() { "{temp_password_text}" } else { "{temp_password_masked}" }
+                                        }
                                         div { class: "v6-host-code-btns",
+                                            button {
+                                                r#type: "button",
+                                                class: "p-icon-button v6-host-mini-btn",
+                                                "data-act": "home-toggle-temp-password",
+                                                title: if temp_pwd_shown() { "隐藏临时密码" } else { "显示临时密码" },
+                                                "aria-label": if temp_pwd_shown() { "隐藏临时密码" } else { "显示临时密码" },
+                                                "aria-pressed": temp_pwd_shown(),
+                                                onclick: move |_| {
+                                                    let next = !temp_pwd_shown();
+                                                    temp_pwd_shown.set(next);
+                                                },
+                                                Icon { kind: if temp_pwd_shown() { IconKind::EyeOff } else { IconKind::Eye }, size: 13 }
+                                            }
                                             button {
                                                 r#type: "button",
                                                 class: "p-icon-button v6-host-mini-btn",

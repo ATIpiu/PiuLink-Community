@@ -305,15 +305,13 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
         div { class: "p-modal-body",
                 if matches!(tab, SettingsTab::Stream | SettingsTab::Input) {
                     div {
-                        class: "v6-surface",
-                        style: "display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; margin-bottom: 14px; flex-wrap: wrap;",
-                        div { style: "display: flex; flex-direction: column; gap: 2px;",
-                            strong { style: "font-size: 13.5px;", "当前配置对象" }
-                            small { class: "p-note", style: "margin: 0;", "可直接在全局默认与任意已添加设备之间切换，无需离开设置页。" }
+                        class: "v6-surface v6-target-bar",
+                        div { class: "v6-target-copy",
+                            strong { "正在设置哪台设备？" }
+                            small { class: "p-note", "选「全局默认」会作用于所有未单独设置的设备；选具体设备则只影响那一台。" }
                         }
                         select {
-                            class: "p-field",
-                            style: "min-width: 240px;",
+                            class: "p-field v6-target-select",
                             "aria-label": "切换配置设备",
                             "data-act": "remote-settings-device-switcher",
                             value: "{switcher_val}",
@@ -985,7 +983,15 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                 }
         }
         if matches!(tab, SettingsTab::Stream | SettingsTab::Input) {
-            div { class: "p-modal-foot",
+            div { class: "p-modal-foot v6-sticky-foot",
+                span { class: "v6-foot-note",
+                    Icon { kind: IconKind::CircleCheck, size: 14 }
+                    if streaming_selected || reconfiguring {
+                        "修改已自动保存，点「应用并重连」让当前串流立即生效"
+                    } else {
+                        "修改会自动保存，下次连接时生效"
+                    }
+                }
                 if streaming_selected || reconfiguring {
                     button {
                         r#type: "button",

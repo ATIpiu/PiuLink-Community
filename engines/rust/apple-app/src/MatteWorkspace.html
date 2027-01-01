@@ -667,7 +667,294 @@
   .sec-row { gap: 10px; }
   .v6-mainnav { position: static; transform: none; }
   .v6-mainnav .v6-navbtn { padding: 0 10px; font-size: 13px; }
+  .v6-section-tip { display: none; }
 }
+
+/* ==========================================================================
+   V6.7 Beginner-friendly Layout Refinements, Visual Polish & Palette Unification
+   ========================================================================== */
+#piulink-demo #p-home {
+  background:
+    radial-gradient(1100px 520px at 12% -12%, rgba(50, 97, 231, .09), transparent 62%),
+    radial-gradient(900px 460px at 106% -8%, rgba(8, 127, 96, .05), transparent 60%),
+    var(--v6-bg);
+}
+#piulink-demo[data-piu-theme="dark"] #p-home {
+  background:
+    radial-gradient(1100px 560px at 10% -14%, rgba(64, 112, 255, .20), transparent 62%),
+    radial-gradient(900px 480px at 108% -6%, rgba(99, 223, 182, .07), transparent 60%),
+    var(--v6-bg);
+}
+.v6-mainnav .v6-navbtn.is-on::after { box-shadow: 0 0 12px rgba(120, 160, 255, .55); }
+
+#piulink-demo .p-host-home-card,
+#piulink-demo .sec-card,
+#piulink-demo .p-bento-card,
+#piulink-demo .v6-host-card,
+#piulink-demo .v6-surface {
+  box-shadow: 0 10px 28px rgba(22, 44, 83, .06), 0 1px 3px rgba(22, 44, 83, .04) !important;
+}
+#piulink-demo[data-piu-theme="dark"] .p-host-home-card,
+#piulink-demo[data-piu-theme="dark"] .sec-card,
+#piulink-demo[data-piu-theme="dark"] .p-bento-card,
+#piulink-demo[data-piu-theme="dark"] .v6-host-card,
+#piulink-demo[data-piu-theme="dark"] .v6-surface {
+  background: linear-gradient(180deg, rgba(255, 255, 255, .03), rgba(255, 255, 255, 0) 42%), var(--v6-paper) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .05), 0 14px 34px rgba(2, 6, 16, .30) !important;
+}
+
+/* Role Step Badges & Guide Copy */
+.v6-step-badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; border-radius: 50%;
+  font-size: 11.5px; font-weight: 700; flex: none;
+  background: rgba(255, 255, 255, .20); color: #ffffff;
+}
+.p-host-home-head .v6-step-badge {
+  background: var(--v6-tint); color: var(--v6-blue);
+}
+.v6-hero-guide {
+  margin: 0 0 10px; font-size: 12.5px; line-height: 1.5;
+  color: rgba(235, 244, 255, .86);
+}
+#piulink-demo .p-hero-card {
+  box-shadow: 0 18px 42px rgba(18, 54, 121, .28), inset 0 1px 0 rgba(255, 255, 255, .14) !important;
+}
+.v6-hero-code-input:focus,
+.v6-hero-pwd-input:focus { box-shadow: 0 0 0 3px rgba(255, 255, 255, .14); }
+#piulink-demo .p-hero-card #p-connect-main.p-primary { box-shadow: 0 8px 22px rgba(3, 28, 73, .34) !important; }
+.v6-hero-eye-btn {
+  width: 32px; height: 30px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.v6-hero-eye-btn svg { display: block; }
+
+/* 我的设备: count pill, tip, lifted cards, glossy tiles, empty state */
+.v6-count {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 22px; height: 20px; padding: 0 7px; margin-left: 8px;
+  border-radius: 999px; background: var(--v6-soft); color: var(--v6-sub);
+  font-size: 12px; font-weight: 620; vertical-align: 1px;
+}
+.v6-section-tip { font-size: 12px; font-weight: 450; color: var(--v6-mute); }
+#piulink-demo .p-device-grid {
+  display: grid !important; grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 10px !important; background: transparent !important; border: none !important;
+  box-shadow: none !important; padding: 0 !important;
+}
+#piulink-demo .p-device-card {
+  background: var(--v6-paper) !important; border: 1px solid var(--v6-line) !important;
+  border-radius: 14px !important; padding: 6px 10px 6px 8px !important; min-height: 62px;
+  transition: transform .16s var(--v6-ease), border-color .16s ease, box-shadow .16s ease, background-color .16s ease;
+}
+#piulink-demo .p-device-card + .p-device-card { border-top: 1px solid var(--v6-line) !important; }
+#piulink-demo[data-piu-theme="dark"] .p-device-card {
+  background: linear-gradient(180deg, rgba(255, 255, 255, .035), rgba(255, 255, 255, 0)), var(--v6-paper) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .04) !important;
+}
+#piulink-demo .p-device-card:hover {
+  transform: translateY(-1px);
+  border-color: rgba(92, 135, 255, .45) !important;
+  box-shadow: 0 10px 24px rgba(12, 24, 56, .18) !important;
+}
+#piulink-demo .p-device-main { grid-template-columns: 34px minmax(0, 1fr) auto; min-height: 48px; padding: 4px !important; }
+#piulink-demo .p-device-main:hover { background: transparent !important; }
+.v6-dev-thumb {
+  width: 34px; height: 34px; border-radius: 10px;
+  background: linear-gradient(140deg, #3d6cf0 0%, #7aa5ff 100%);
+  box-shadow: 0 4px 12px rgba(49, 95, 223, .32), inset 0 1px 0 rgba(255, 255, 255, .28);
+}
+#piulink-demo .v6-dev-connect:hover:not(:disabled) { background: var(--v6-primary) !important; color: #ffffff !important; }
+.v6-dev-empty {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  padding: 18px 20px; border-radius: 16px;
+  border: 1px dashed var(--v6-line); background: var(--v6-paper);
+}
+.v6-dev-empty-icon {
+  width: 40px; height: 40px; border-radius: 12px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--v6-tint); color: var(--v6-blue);
+}
+.v6-dev-empty-copy { flex: 1 1 220px; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.v6-dev-empty-copy strong { font-size: 14px; color: var(--v6-text); }
+.v6-dev-empty-copy small { font-size: 12px; line-height: 1.5; color: var(--v6-sub); }
+@media (max-width: 780px) {
+  #piulink-demo .p-device-grid { grid-template-columns: minmax(0, 1fr) !important; }
+}
+
+/* ② 让别人控制本机: credential tiles + tinted QR panel + primary gradient button */
+.v6-host-guide { margin: 6px 0 12px; font-size: 12px; line-height: 1.5; color: var(--v6-sub); }
+.v6-host-code-box { display: flex; flex-direction: column; gap: 8px; }
+.v6-host-code-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.v6-host-code-row.is-cred {
+  position: relative; flex-wrap: wrap; row-gap: 2px;
+  padding: 8px 10px 7px 16px; border-radius: 12px;
+  background: var(--v6-soft); border: 1px solid var(--v6-line); overflow: hidden;
+}
+.v6-host-code-row.is-cred::before {
+  content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px;
+  border-radius: 0 3px 3px 0; background: linear-gradient(180deg, #6b96ff, #3261e7);
+}
+.v6-host-code-row.is-cred .v6-host-code-label { flex-basis: 100%; font-size: 11.5px; letter-spacing: .3px; color: var(--v6-mute); }
+.v6-host-code-val {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 20px; font-weight: 680; letter-spacing: 0.06em; color: var(--v6-blue); line-height: 1.25;
+}
+.v6-host-code-val.is-masked { font-size: 17px; letter-spacing: 3px; color: var(--v6-sub); }
+.v6-host-cred-acts { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; }
+.v6-host-cred-acts .p-icon-button { width: 28px; height: 28px; min-height: 28px; border-radius: 7px; background: transparent; border: none; color: var(--v6-sub); }
+.v6-host-cred-acts .p-icon-button:hover { background: var(--v6-hover); color: var(--v6-text); }
+.v6-host-meta-compact { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; padding: 0 2px; }
+.v6-host-center {
+  display: flex; align-items: center; gap: 12px;
+  padding: 12px; margin: 12px 0; border-radius: 14px;
+  border: 1px solid var(--v6-line);
+  background: linear-gradient(135deg, rgba(50, 97, 231, .10), rgba(99, 223, 182, .05));
+}
+.v6-host-qr-box {
+  width: 96px; height: 96px; flex: none; padding: 6px; border-radius: 12px;
+  background: #ffffff; box-shadow: 0 6px 16px rgba(0, 0, 0, .16);
+  display: flex; align-items: center; justify-content: center; cursor: pointer;
+}
+.v6-host-qr-box svg { width: 84px; height: 84px; display: block; }
+.v6-host-qr-wait {
+  width: 96px; height: 96px; flex: none; border-radius: 12px;
+  background: var(--v6-soft); border: 1px solid var(--v6-line);
+  display: flex; align-items: center; justify-content: center; color: var(--v6-blue);
+}
+.v6-host-center-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.v6-host-center-info strong { font-size: 14px; font-weight: 660; color: var(--v6-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v6-host-status { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; line-height: 1.45; color: var(--v6-sub); word-break: break-all; }
+.v6-host-status .p-host-dot { margin-top: 5px; }
+.v6-host-scan-tip { display: inline-flex; align-items: center; gap: 5px; margin-top: 2px; font-size: 11.5px; color: var(--v6-mute); }
+.v6-host-scan-tip svg { flex: none; color: var(--v6-blue); }
+#piulink-demo .p-btn.v6-host-copy-btn {
+  background: linear-gradient(135deg, #4272f2, #2f59d9) !important;
+  color: #ffffff !important; border: none !important;
+  box-shadow: 0 6px 16px rgba(50, 97, 231, .28) !important;
+}
+#piulink-demo .p-btn.v6-host-copy-btn:hover:not(:disabled) {
+  background: linear-gradient(135deg, #5080ff, #3563e6) !important;
+}
+
+/* Settings: scope hint, target bar, collapsible advanced section, sticky footer, section accent bar */
+.v6-set-top { margin-bottom: 14px; }
+.v6-roleseg button.is-on {
+  background: var(--v6-tint); color: var(--v6-blue);
+  box-shadow: inset 0 0 0 1px rgba(92, 135, 255, .30), 0 2px 8px rgba(20, 40, 90, .12);
+}
+.v6-subtabs button.is-on { box-shadow: inset 0 0 0 1px rgba(92, 135, 255, .24); }
+.v6-scope-hint {
+  display: flex; align-items: flex-start; gap: 8px;
+  margin: 0 0 18px; padding: 10px 14px; border-radius: 12px;
+  background: linear-gradient(90deg, rgba(50, 97, 231, .16), rgba(50, 97, 231, .04));
+  border: 1px solid rgba(92, 135, 255, .22);
+  color: var(--v6-text); font-size: 12.5px; line-height: 1.55;
+}
+.v6-scope-hint svg { flex: none; margin-top: 2px; color: var(--v6-blue); }
+.v6-target-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 16px; padding: 12px 16px; margin-bottom: 18px;
+}
+.v6-target-copy { flex: 1 1 260px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.v6-target-copy strong { font-size: 13.5px; color: var(--v6-text); }
+.v6-target-copy small { font-size: 12px; color: var(--v6-sub); line-height: 1.5; }
+#piulink-demo select.p-field.v6-target-select { width: auto !important; flex: 0 1 320px; min-width: 220px; max-width: 360px; }
+.sec-meta h3 { display: flex; align-items: center; gap: 8px; }
+.sec-meta h3::before {
+  content: ""; flex: none; width: 4px; height: 15px; border-radius: 3px;
+  background: linear-gradient(180deg, #6b96ff, #3261e7);
+}
+.v6-collapse-row {
+  width: 100%; background: transparent; border: none; color: inherit;
+  font: inherit; text-align: left; cursor: pointer;
+}
+.v6-sticky-foot {
+  position: sticky; bottom: 0; z-index: 6;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  margin-top: 20px; padding: 12px 16px;
+  border: 1px solid var(--v6-line); border-radius: 14px;
+  background: var(--v6-glass); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+  box-shadow: 0 -6px 18px rgba(8, 14, 28, .12);
+}
+.v6-foot-note { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--v6-sub); }
+.v6-foot-note svg { flex: none; color: var(--v6-live); }
+.v6-sticky-foot .p-btn.p-primary { box-shadow: 0 6px 16px rgba(50, 97, 231, .32) !important; }
+
+/* Theme cards unified to V6.7 blue */
+#piulink-demo .p-theme-card { border-radius: 14px; transition: border-color .16s ease, box-shadow .16s ease, transform .16s var(--v6-ease); }
+#piulink-demo .p-theme-card:hover { transform: translateY(-1px); }
+#piulink-demo .p-theme-card.is-active { border-color: var(--v6-primary); box-shadow: 0 0 0 3px rgba(50, 97, 231, .22); }
+#piulink-demo .p-theme-check { background: var(--v6-primary); color: #ffffff; }
+
+/* Live Stream Drawer V6.7: Blue Palette + Grouped Tiles & Horizontal Rows */
+#piulink-demo #p-modal.p-modal-drawer {
+  background: rgba(14, 20, 32, .94) !important;
+  border-color: rgba(148, 183, 255, .18) !important;
+  color: #f0f4ff !important;
+  --accent: #3261e7; --piu-primary: #3261e7; --piu-primary-hover: #244ece; --piu-on-primary: #ffffff;
+}
+#piulink-demo #p-modal.p-modal-drawer .p-modal-group {
+  background: rgba(24, 31, 46, .86) !important;
+  border: 1px solid rgba(148, 183, 255, .14) !important;
+  border-radius: 14px !important; padding: 12px 14px !important;
+}
+#piulink-demo #p-modal.p-modal-drawer .p-modal-group-title {
+  color: #f0f4ff !important; font-size: 13px; font-weight: 640;
+  border-bottom: 1px solid rgba(148, 183, 255, .12);
+}
+.v6-stream-sec-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin-bottom: 10px;
+}
+.v6-stream-sec-title {
+  display: inline-flex; align-items: center; gap: 7px;
+  font-size: 13px; font-weight: 640; color: #f0f4ff;
+}
+.v6-stream-sec-title::before {
+  content: ""; width: 3.5px; height: 13px; border-radius: 2px;
+  background: linear-gradient(180deg, #6b96ff, #3261e7);
+}
+.v6-stream-more-link {
+  border: 0; background: transparent; color: #94b7ff; font-size: 12px; font-weight: 560;
+  cursor: pointer; padding: 2px 6px; border-radius: 6px;
+}
+.v6-stream-more-link:hover { background: rgba(148, 183, 255, .14); }
+.v6-stream-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+.v6-stream-tile {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  padding: 11px 6px; border-radius: 12px; border: 1px solid rgba(148, 183, 255, .16);
+  background: rgba(34, 44, 62, .72); color: #e2ecff; font: inherit; font-size: 12px; font-weight: 560;
+  cursor: pointer; transition: background .15s, border-color .15s, color .15s;
+}
+.v6-stream-tile:hover:not(:disabled) { background: rgba(50, 97, 231, .24); border-color: rgba(148, 183, 255, .36); }
+.v6-stream-tile.is-on { background: #3261e7; border-color: #6b96ff; color: #ffffff; }
+.v6-stream-opt-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 6px 0;
+}
+.v6-stream-opt-row + .v6-stream-opt-row { border-top: 1px solid rgba(148, 183, 255, .10); }
+.v6-stream-opt-label { font-size: 12.5px; color: #b1bdd1; white-space: nowrap; flex: none; }
+.v6-stream-opt-pills { display: flex; flex-wrap: wrap; gap: 5px; justify-content: flex-end; }
+.v6-stream-pill {
+  height: 28px; padding: 0 10px; border-radius: 8px;
+  border: 1px solid rgba(148, 183, 255, .18); background: rgba(34, 44, 62, .68);
+  color: #d6e2f5; font: inherit; font-size: 12px; font-weight: 540; cursor: pointer;
+}
+.v6-stream-pill:hover:not(:disabled) { background: rgba(50, 97, 231, .25); }
+.v6-stream-pill.is-on { background: #3261e7; border-color: #6b96ff; color: #ffffff; font-weight: 620; }
+.v6-stream-hud-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.v6-stream-hud-btn {
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  padding: 9px 6px; border-radius: 10px; border: 1px solid rgba(148, 183, 255, .16);
+  background: rgba(34, 44, 62, .68); color: #d6e2f5; font: inherit; font-size: 12px; font-weight: 560; cursor: pointer;
+}
+.v6-stream-hud-btn.is-on { background: rgba(50, 97, 231, .28); border-color: #6b96ff; color: #ffffff; }
+.v6-stream-hud-note { margin: 8px 0 0; font-size: 11.5px; color: #96a7bf; line-height: 1.45; }
+.v6-stream-custom-row { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid rgba(148, 183, 255, .10); }
+#piulink-demo #p-modal.p-modal-drawer .p-btn.p-primary { background: #3261e7 !important; color: #ffffff !important; border-color: transparent !important; }
+#piulink-demo #p-modal.p-modal-drawer .p-btn.p-danger { background: rgba(199, 66, 75, .24) !important; border: 1px solid rgba(255, 148, 154, .36) !important; color: #ff949a !important; }
+#piulink-demo #p-modal.p-modal-drawer .p-btn.p-danger:hover { background: rgba(199, 66, 75, .38) !important; color: #ffffff !important; }
 </style>
 </head>
 <body>
@@ -783,7 +1070,8 @@ const kmLabel = vk => {
 };
 let routeAddress = '', routeName = '', routeTunnel = false, renameRouteId = '', renameRouteValue = '';
 let remarkDraft = '', addressDraft = '', wakeMacDraft = '', hostPwdDraft = '', hostPortDraft = '48989', opener = '', lastMenu = false;
-let heroCodeDraft = '', heroPwdDraft = '', heroPwdVisible = false, heroRememberPwd = false, heroHistoryOpen = false, hostTempPwdEditing = false, hostTempPwdDraft = '';
+let heroCodeDraft = '', heroPwdDraft = '', heroPwdVisible = false, heroRememberPwd = false, heroHistoryOpen = false, hostTempPwdEditing = false, hostTempPwdDraft = '', hostTempPwdVisible = false;
+let advancedVideoExpanded = false, liveMoreVideoExpanded = false;
 const REMOTE_CODE_HISTORY_KEY = 'piulink_remote_code_history_v1';
 const MAX_REMOTE_CODE_HISTORY = 20;
 function loadRemoteCodeHistory() {
@@ -977,8 +1265,9 @@ function hostHomeCard() {
   const inviteBusy = !!hs.inviteBusy || changing || state.busy;
   const inviteLink = hs.inviteLink || '';
   if (!available) {
-    return '<aside class="p-host-home-card" aria-label="接收连接">' +
-      '<div><div class="p-host-home-head"><h2>接收连接</h2><small class="p-host-sub">开启邀请，分享二维码或链接。</small></div></div>' +
+    return '<aside class="p-host-home-card" aria-label="让别人控制本机">' +
+      '<div><div class="p-host-home-head"><h2 style="display:inline-flex;align-items:center;gap:8px"><span class="v6-step-badge">2</span><span>让别人控制本机</span></h2></div>' +
+      '<p class="v6-host-guide">把远控码和临时密码告诉对方，即可连接本机。</p></div>' +
       '<div class="p-host-footer-rows"><button type="button" class="p-host-row-btn" data-action="host-settings">' +
       glyph('Shield', 16) + '<span>本机被控中心</span>' + glyph('ChevronRight', 15) + '</button></div></aside>';
   }
@@ -1028,37 +1317,47 @@ function hostHomeCard() {
     '</span>';
   const remoteCodeRaw = hs.remoteCode || hostSettings.remoteCode || '';
   const remoteCodeText = formatRemoteCode(remoteCodeRaw) || '生成中…';
-  const tempPwdText = hs.tempPassword || hostSettings.tempPassword || '生成中…';
+  const tempPwdRaw = hs.tempPassword || hostSettings.tempPassword || '';
+  const tempPwdDisplay = !tempPwdRaw ? '生成中…' : (hostTempPwdVisible ? tempPwdRaw : '••••••');
   const tempPwdRotMode = hs.tempPasswordRotationMode || hostSettings.tempPasswordRotationMode || 'afterUse';
   const tempPwdRotMins = hs.tempPasswordRotationMinutes || hostSettings.tempPasswordRotationMinutes || 30;
   const hasFixedPwd = !!(hs.hasPassword || hostSettings.hasPassword);
+  const machineName = hs.machineName || state.machineName || 'PiuLink Mac';
+  const qrSize = Number(hs.inviteQrSize || 0);
+  const qrPath = typeof hs.inviteQrPath === 'string' && /^[MmHhVvZz0-9.,\s-]+$/.test(hs.inviteQrPath) ? hs.inviteQrPath : '';
   const tempPwdRowHtml = hostTempPwdEditing
-    ? '<div class="p-host-cred-row" style="flex-wrap:wrap">' +
-        '<input id="p-host-temp-pwd-input" class="v6-host-temp-input" style="flex:1;min-width:120px" value="' + esc(hostTempPwdDraft) + '" placeholder="4-32 位临时密码" maxlength="32">' +
-        '<div class="p-inline-actions" style="margin-top:0;gap:6px">' +
+    ? '<div class="v6-host-code-row is-cred">' +
+        '<span class="v6-host-code-label">临时密码</span>' +
+        '<input id="p-host-temp-pwd-input" class="v6-host-temp-input" style="flex:1;min-width:110px" value="' + esc(hostTempPwdDraft) + '" placeholder="4-32 位临时密码" maxlength="32">' +
+        '<div class="p-inline-actions" style="margin-top:0;gap:4px">' +
           withAction('host-save-temp-password', '保存', null, 'p-btn p-primary p-compact-pill', disabled(changing || state.busy)) +
           withAction('host-cancel-temp-password', '取消', null, 'p-btn p-ghost p-compact-pill') +
         '</div>' +
       '</div>'
-    : '<div class="p-host-cred-row">' +
-        '<div style="min-width:0"><span class="p-host-cred-label">临时密码</span><span class="p-host-cred-pwd">' + esc(tempPwdText) + '</span></div>' +
-        '<div class="p-inline-actions" style="margin-top:0;gap:6px">' +
-          withAction('host-edit-temp-password', '修改', null, 'p-btn p-secondary p-compact-pill', disabled(changing || state.busy)) +
-          withAction('host-copy-temp-password', '复制', 'Copy', 'p-btn p-secondary p-compact-pill', disabled(changing || state.busy)) +
+    : '<div class="v6-host-code-row is-cred">' +
+        '<span class="v6-host-code-label">临时密码</span>' +
+        '<span class="v6-host-code-val' + (hostTempPwdVisible || !tempPwdRaw ? '' : ' is-masked') + '">' + esc(tempPwdDisplay) + '</span>' +
+        '<div class="v6-host-cred-acts">' +
+          '<button type="button" class="p-icon-button" data-ui-action="toggle-host-temp-pwd" title="' + (hostTempPwdVisible ? '隐藏临时密码' : '显示临时密码') + '" aria-label="' + (hostTempPwdVisible ? '隐藏临时密码' : '显示临时密码') + '">' + glyph(hostTempPwdVisible ? 'EyeOff' : 'Eye', 15) + '</button>' +
+          withAction('host-edit-temp-password', '', 'Pencil', 'p-icon-button', 'title="修改临时密码" aria-label="修改临时密码" ' + disabled(changing || state.busy)) +
+          withAction('host-copy-temp-password', '', 'Copy', 'p-icon-button', 'title="复制临时密码" aria-label="复制临时密码" ' + disabled(changing || state.busy)) +
           withAction('host-rotate-temp-password', '', 'RefreshCw', 'p-icon-button', 'title="刷新临时密码" aria-label="刷新临时密码" ' + disabled(changing || state.busy)) +
         '</div>' +
       '</div>';
-  const quickAccessBoxHtml = '<div class="p-host-cred-card">' +
-    '<div class="p-host-cred-row">' +
-      '<div style="min-width:0"><span class="p-host-cred-label">本机远控码</span><span class="p-host-cred-code">' + esc(remoteCodeText) + '</span></div>' +
-      '<div class="p-inline-actions" style="margin-top:0">' +
-        withAction('host-copy-remote-code', '复制', 'Copy', 'p-btn p-secondary p-compact-pill', disabled(changing || state.busy)) +
+  const quickAccessBoxHtml = '<div class="v6-host-code-box">' +
+    '<div class="v6-host-code-row is-cred">' +
+      '<span class="v6-host-code-label">本机远控码</span>' +
+      '<span class="v6-host-code-val">' + esc(remoteCodeText) + '</span>' +
+      '<div class="v6-host-cred-acts">' +
+        withAction('host-copy-remote-code', '', 'Copy', 'p-icon-button', 'title="复制远控码" aria-label="复制远控码" ' + disabled(changing || state.busy)) +
       '</div>' +
     '</div>' +
     tempPwdRowHtml +
-    '<div class="p-host-cred-row" style="flex-wrap:wrap;gap:6px">' +
-      '<span class="p-host-cred-label">切换策略</span>' +
-      '<div style="display:flex;align-items:center;gap:6px;margin-left:auto">' +
+  '</div>';
+  const metaListHtml = '<div class="v6-host-meta-compact">' +
+    '<div class="p-host-meta-row">' +
+      '<span class="p-host-meta-key">切换策略</span>' +
+      '<div style="display:flex;align-items:center;gap:6px">' +
         '<select id="p-host-temp-pwd-rotation" style="height:26px;border-radius:7px;padding:0 6px;font-size:12px" ' + disabled(changing || state.busy) + '>' +
           '<option value="afterUse"' + (tempPwdRotMode === 'afterUse' ? ' selected' : '') + '>用一次切换</option>' +
           '<option value="every5Min"' + (tempPwdRotMode === 'every5Min' ? ' selected' : '') + '>5 分钟切换</option>' +
@@ -1067,51 +1366,57 @@ function hostHomeCard() {
           '<option value="never"' + (tempPwdRotMode === 'never' ? ' selected' : '') + '>不切换</option>' +
         '</select>' +
         (tempPwdRotMode === 'customMinutes'
-          ? '<input id="p-host-temp-pwd-rot-mins" type="number" min="1" max="1440" value="' + esc(String(tempPwdRotMins)) + '" style="width:62px;height:26px;border-radius:7px;padding:0 6px;text-align:right;font-size:12px" ' + disabled(changing || state.busy) + '>' +
+          ? '<input id="p-host-temp-pwd-rot-mins" type="number" min="1" max="1440" value="' + esc(String(tempPwdRotMins)) + '" style="width:58px;height:26px;border-radius:7px;padding:0 6px;text-align:right;font-size:12px" ' + disabled(changing || state.busy) + '>' +
             withAction('host-save-temp-password-rotation', '保存', null, 'p-btn p-primary p-compact-pill', disabled(changing || state.busy))
           : '') +
       '</div>' +
     '</div>' +
-  '</div>';
-  const metaListHtml = '<div class="p-host-meta-list">' +
     '<div class="p-host-meta-row">' +
       '<span class="p-host-meta-key">固定密码</span>' +
-      '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
+      '<div style="display:flex;align-items:center;gap:6px;min-width:0">' +
         '<span class="p-host-meta-val">' + (hasFixedPwd ? '已设置' : '未设置') + '</span>' +
-        withAction('host-settings', hasFixedPwd ? '修改' : '设置', null, 'p-btn p-ghost p-compact-pill') +
+        withAction('host-settings', hasFixedPwd ? '修改' : '设置', null, 'p-btn p-secondary p-compact-pill') +
       '</div>' +
     '</div>' +
-    '<div class="p-host-meta-row">' +
-      '<span class="p-host-meta-key">局域网地址</span>' +
-      '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
-        '<span class="p-host-meta-val" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace">' + esc(primaryLanAddr) + '</span>' +
-        withAction('host-copy-address', '复制', null, 'p-btn p-ghost p-compact-pill') +
-      '</div>' +
+  '</div>';
+  const qrMiniPanelHtml = '<div class="v6-host-center">' +
+    (inviteLink && qrSize > 0 && qrPath
+      ? '<button type="button" class="v6-host-qr-box" data-action="host-invite-view" title="点击放大二维码" aria-label="点击放大二维码"><svg viewBox="0 0 ' + qrSize + ' ' + qrSize + '" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><path fill="#182238" d="' + qrPath + '"/></svg></button>'
+      : '<div class="v6-host-qr-wait">' + glyph(running ? 'QrCode' : 'Monitor', 26) + '</div>') +
+    '<div class="v6-host-center-info">' +
+      '<strong>' + esc(machineName) + '</strong>' +
+      '<div class="v6-host-status"><span class="p-host-dot ' + (running ? 'is-running' : '') + '"></span><span>' +
+        (running ? (inviteActive ? '邀请已开启 · ' : '服务就绪 · ') + esc(primaryLanAddr) : '被控服务已暂停') +
+      '</span></div>' +
+      '<span class="v6-host-scan-tip">' + glyph('QrCode', 13) + '<span>手机扫码也能连接</span></span>' +
     '</div>' +
   '</div>';
   const activeSessionHtml = hs.activeSessionPeer
-    ? '<div class="p-banner is-success" role="status" style="margin:12px 0 0">' +
+    ? '<div class="p-banner is-success" role="status" style="margin:8px 0 0">' +
       '<span><strong>正在被远程连接</strong>' + (typeof hs.activeSessionPeer === 'string' && hs.activeSessionPeer !== 'true' ? ' · ' + esc(hs.activeSessionPeer) : '') + '</span>' +
       '<div class="p-banner-actions">' + withAction('host-disconnect-session', '断开串流', null, 'p-btn p-danger p-compact-pill') + '</div></div>'
     : '';
   const approvalHtml = '';
   const shareBarHtml = !running
     ? '<div class="p-host-share-bar">' +
-        withAction('host-toggle-service', '启动本机被控服务', null, 'p-btn p-primary p-compact-pill', disabled(changing || state.busy)) +
+        withAction('host-toggle-service', '启动本机被控服务', null, 'p-btn p-primary v6-host-copy-btn', disabled(changing || state.busy)) +
       '</div>'
     : '<div class="p-host-share-bar">' +
-        withAction('host-invite-copy', inviteCopied ? '已复制邀请链接' : (inviteLink ? '复制邀请链接' : '生成邀请中…'), inviteCopied ? 'CircleCheck' : 'Copy', 'p-btn p-primary p-compact-pill', disabled(inviteBusy || !inviteLink)) +
-        withAction('host-invite-view', '二维码', null, 'p-btn p-secondary p-compact-pill', disabled(inviteBusy)) +
+        withAction('host-invite-copy', inviteCopied ? '已复制邀请链接' : (inviteLink ? '复制邀请链接' : '生成邀请中…'), inviteCopied ? 'CircleCheck' : 'Copy', 'p-btn p-primary v6-host-copy-btn', disabled(inviteBusy || !inviteLink)) +
+        withAction('host-invite-view', '', 'QrCode', 'p-btn p-secondary', 'title="放大二维码" aria-label="放大二维码" style="padding:0 11px" ' + disabled(inviteBusy)) +
+        withAction('host-copy-address', '', 'Link', 'p-btn p-secondary', 'title="复制局域网地址" aria-label="复制局域网地址" style="padding:0 11px"') +
       '</div>';
   const footerRows = '<button type="button" class="p-host-row-btn" id="p-host-settings-btn" data-action="host-settings">' + glyph('Shield', 16) +
     '<span>本机被控中心</span>' +
+    '<small style="color:var(--v6-mute);font-size:12px;margin-right:4px">' + pairedCount + ' 台已配对</small>' +
     glyph('ChevronRight', 15) + '</button>';
 
-  return '<aside class="p-host-home-card" aria-label="接收连接">' +
+  return '<aside class="p-host-home-card" aria-label="让别人控制本机">' +
     '<div><div class="p-host-home-head">' +
-    '<h2>接收连接</h2>' + statusPillHtml +
+    '<h2 style="display:inline-flex;align-items:center;gap:8px"><span class="v6-step-badge">2</span><span>让别人控制本机</span></h2>' + statusPillHtml +
     '</div>' +
-    hostErrHtml + permBannerHtml + quickAccessBoxHtml + metaListHtml + shareBarHtml + activeSessionHtml + approvalHtml +
+    '<p class="v6-host-guide">把远控码和临时密码告诉对方，即可连接本机。</p>' +
+    hostErrHtml + permBannerHtml + quickAccessBoxHtml + metaListHtml + qrMiniPanelHtml + shareBarHtml + activeSessionHtml + approvalHtml +
     '</div>' +
     '<div class="p-host-footer-rows">' + footerRows + '</div></aside>';
 }
@@ -1194,21 +1499,22 @@ function home() {
     const failure = (state.error || state.formError) ? '<div class="p-banner p-error" role="alert">'+glyph('CircleAlert')+'<span>'+esc(state.error || state.formError)+'</span>'+uploadLogsBtn+'</div>' : '';
     const progressBar = '<div class="p-progress'+(connecting ? ' is-active' : '')+'" role="progressbar" aria-label="正在连接" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+(connecting ? 45 : 0)+'"><span style="transform:scaleX('+(connecting ? .45 : 0)+')"></span></div>';
     left = '<div class="v6-leftpane"><section class="p-hero-card p-hero-remote-control">'+alpineHeroBg+'<div class="p-hero"><div class="v6-hero-top">' +
-      '<div class="p-eyebrow">'+glyph('Monitor',14)+'<span>控制远程设备 · 九位识别码直连</span></div>' +
-      '<span class="v6-hero-chip">支持临时密码 / 固定密码</span></div>' +
-      '<div class="p-hero-text"><h1>控制远程电脑</h1>' +
+      '<div class="p-eyebrow"><span class="v6-step-badge">1</span><span>控制别人的电脑</span></div>' +
+      '<span class="v6-hero-chip">九位远控码 · 临时/固定密码</span></div>' +
+      '<div class="p-hero-text"><h1>连接到另一台电脑</h1>' +
+      '<p class="v6-hero-guide">在对方电脑的 PiuLink 首页找到「本机远控码」和「临时密码」，填入下方即可连接。</p>' +
       '<form id="p-hero-code-form" class="v6-hero-code-form">' +
         '<div class="v6-hero-input-row">' +
           '<div class="v6-hero-code-wrap">' +
-            '<input id="p-hero-code-input" class="v6-hero-code-input" type="text" autocomplete="off" placeholder="输入对方 9 位远控码（或邀请链接 / IP）" value="'+esc(heroCodeDraft)+'" '+disabled(state.busy)+'>' +
+            '<input id="p-hero-code-input" class="v6-hero-code-input" type="text" autocomplete="off" placeholder="对方的 9 位远控码，如 123 456 789（也可粘贴邀请链接 / IP）" value="'+esc(heroCodeDraft)+'" '+disabled(state.busy)+'>' +
             '<button type="button" id="p-hero-history-toggle" class="v6-hero-history-btn'+(heroHistoryOpen ? ' is-open' : '')+'" data-action="hero-toggle-history" title="历史 9 位远控码与连接记录" aria-label="连接历史" '+disabled(state.busy)+'>'+glyph('History',15)+glyph('ChevronDown',13)+'</button>' +
             heroHistoryDropdownHtml() +
           '</div>' +
         '</div>' +
         '<div class="v6-hero-pwd-row">' +
           '<div class="v6-hero-pwd-wrap">' +
-            '<input id="p-hero-pwd-input" class="v6-hero-pwd-input" type="'+(heroPwdVisible ? 'text' : 'password')+'" autocomplete="off" placeholder="临时密码或固定密码（已授权可留空）" value="'+esc(heroPwdDraft)+'" '+disabled(state.busy)+'>' +
-            '<button type="button" class="v6-hero-eye-btn" data-action="hero-toggle-pwd">'+(heroPwdVisible ? '隐藏' : '显示')+'</button>' +
+            '<input id="p-hero-pwd-input" class="v6-hero-pwd-input" type="'+(heroPwdVisible ? 'text' : 'password')+'" autocomplete="off" placeholder="对方的临时密码或固定密码（已信任的设备可不填）" value="'+esc(heroPwdDraft)+'" '+disabled(state.busy)+'>' +
+            '<button type="button" class="v6-hero-eye-btn" data-action="hero-toggle-pwd" title="'+(heroPwdVisible ? '隐藏密码' : '显示密码')+'" aria-label="'+(heroPwdVisible ? '隐藏密码' : '显示密码')+'">'+glyph(heroPwdVisible ? 'EyeOff' : 'Eye', 16)+'</button>' +
           '</div>' +
           '<button type="submit" id="p-connect-main" class="p-btn p-primary p-connect-button" '+disabled(state.busy)+'><span>'+esc(title)+'</span>'+glyph(connecting ? 'LoaderCircle' : 'ArrowUpRight',16,connecting ? 'p-spinner' : '')+'</button>' +
           (connecting ? withAction('cancel-startup','取消',null,'p-btn p-ghost p-cancel') : '') +
@@ -1221,15 +1527,22 @@ function home() {
       progressBar+liveStreamBanner+failure+'</div></div></section>';
     const allSaved = state.devices || [];
     if (allSaved.length) {
-      othersSection = '<section class="p-devices-section"><div class="p-section-head"><span>我的设备<span class="v6-count">' + allSaved.length + '</span></span></div><div class="p-device-grid">' +
-        allSaved.map(item => '<div class="p-device-card" style="display:flex;align-items:center;gap:8px;padding-right:10px"><button type="button" class="p-device-main" data-action="connect-device" data-id="'+esc(item.id)+'" '+disabled(state.busy)+'>'+
+      othersSection = '<section class="p-devices-section"><div class="p-section-head"><span>我的设备<span class="v6-count">' + allSaved.length + '</span></span><small class="v6-section-tip">点「连接」开始远控 · 右键或「…」可改名、传文件</small></div><div class="p-device-grid">' +
+        allSaved.map(item => '<div class="p-device-card" style="display:flex;align-items:center;gap:8px"><button type="button" class="p-device-main" data-action="connect-device" data-id="'+esc(item.id)+'" '+disabled(state.busy)+'>'+
           '<span class="v6-dev-thumb">' + glyph('Monitor',17) + '</span>' +
           '<span class="v6-dev-info"><span class="p-device-name">'+esc(item.name)+'</span>' +
           (item.address ? '<span class="v6-dev-sub">' + esc(item.address) + '</span>' : '') + '</span>' +
           '</button>' +
-          '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="connect-device" data-id="'+esc(item.id)+'" '+disabled(state.busy)+'>连接</button>' +
+          '<button type="button" class="p-btn p-secondary p-compact-pill v6-dev-connect" data-action="connect-device" data-id="'+esc(item.id)+'" '+disabled(state.busy)+'>连接</button>' +
           '<button type="button" class="p-icon-button" data-action="select-menu" data-id="'+esc(item.id)+'" aria-label="更多操作" '+disabled(state.busy)+'>'+glyph('Ellipsis',15)+'</button>' +
           '</div>').join('') +
+        '</div></section>';
+    } else {
+      othersSection = '<section class="p-devices-section"><div class="p-section-head"><span>我的设备</span></div>' +
+        '<div class="v6-dev-empty">' +
+          '<span class="v6-dev-empty-icon">' + glyph('Monitor', 20) + '</span>' +
+          '<div class="v6-dev-empty-copy"><strong>还没有保存的设备</strong><small>用上方远控码连接成功后，设备会自动出现在这里；同一局域网内的电脑也可以直接搜索添加。</small></div>' +
+          withAction('discover', '搜索附近电脑', 'Radar', 'p-btn p-secondary v6-sm', disabled(state.busy)) +
         '</div></section>';
     }
     const newDiscovered = discoveredList
@@ -1650,8 +1963,8 @@ function settings() {
 
   const roleSeg = state.appStore ? '' :
     '<div class="v6-roleseg" role="tablist" aria-label="设置作用域">' +
-      '<button type="button" role="tab" aria-selected="' + (scope === 'client') + '" class="' + (scope === 'client' ? 'is-on' : '') + '" data-action="settings-scope" data-scope="client">客户端偏好</button>' +
-      '<button type="button" role="tab" aria-selected="' + (scope === 'host') + '" class="' + (scope === 'host' ? 'is-on' : '') + '" data-action="settings-scope" data-scope="host">本机被控中心</button>' +
+      '<button type="button" role="tab" aria-selected="' + (scope === 'client') + '" class="' + (scope === 'client' ? 'is-on' : '') + '" data-action="settings-scope" data-scope="client">控制远端</button>' +
+      '<button type="button" role="tab" aria-selected="' + (scope === 'host') + '" class="' + (scope === 'host' ? 'is-on' : '') + '" data-action="settings-scope" data-scope="host">本机被控</button>' +
     '</div><span class="v6-rule" aria-hidden="true"></span>';
 
   if (scope === 'host') {
@@ -1661,28 +1974,40 @@ function settings() {
         '<button type="button" role="tab" aria-selected="' + (activeHostTab === k) + '" class="' + (activeHostTab === k ? 'is-on' : '') + '" data-action="host-tab" data-tab="' + k + '">' + esc(text) + '</button>'
       ).join('') +
     '</div>';
+    const hostScopeHint = '<div class="v6-scope-hint" role="note">' + glyph('Sparkles', 15) +
+      '<span>「本机被控」决定别人连接这台电脑时的安全、画质与网络策略；一般保持默认即可，建议先设置一个固定密码。</span></div>';
     return '<div class="p-cockpit-shell">' +
       '<div class="v6-set-top"><div class="v6-set-nav">' + roleSeg + hostSubTabs + '</div>' +
       '<div class="v6-set-right"><span class="p-port-pill">' + esc(portHeaderText) + '</span></div></div>' +
+      hostScopeHint +
       renderHostSettingsBody() + formError() +
     '</div>';
   }
 
   const activeTab = normalizeClientTab(tab);
   const clientSubTabs = '<div class="v6-subtabs" role="tablist">' +
-    [['stream','画面与传输'],['input','操控与办公'],['network','网络与打洞'],['appearance','外观、日志与更新']].map(([key, text]) =>
+    [['stream','画面与声音'],['input','操控与办公'],['network','网络与打洞'],['appearance','通用与诊断']].map(([key, text]) =>
       '<button type="button" role="tab" aria-selected="' + (key === activeTab) + '" class="' + (key === activeTab ? 'is-on' : '') + '" data-action="settings-tab" data-tab="' + key + '">' + esc(text) + '</button>'
     ).join('') +
   '</div>';
 
   const devices = state.devices || [];
   const activeScope = resolveSettingsScope(state);
-  const deviceScopeSelect = '<select class="p-field" id="p-settings-device-scope" aria-label="当前配置设备作用域" style="min-width:140px;max-width:200px;height:34px;min-height:34px;padding:4px 24px 4px 10px">' +
-      '<option value="__global__"' + (activeScope === '__global__' ? ' selected' : '') + '>全局默认</option>' +
-      devices.map(d => '<option value="' + esc(d.id) + '"' + (activeScope === d.id ? ' selected' : '') + '>' + esc(d.name) + '</option>').join('') +
-    '</select>';
-
   const scopedDevice = activeScope !== '__global__' ? devices.find(d => d.id === activeScope) : null;
+  const clientScopeHint = '<div class="v6-scope-hint" role="note">' + glyph('Sparkles', 15) +
+    '<span>' + (activeTab === 'appearance'
+      ? '「通用与诊断」包含外观主题、连接自查、日志反馈与版本更新；遇到连不上时，先来这里做一次设备自查。'
+      : '「控制远端」决定你用本机连接其他电脑时的画面、声音与键鼠体验；可以给每台设备单独设置，修改会自动保存。') +
+    '</span></div>';
+  const targetBarHtml = ['stream', 'input'].includes(activeTab)
+    ? '<div class="v6-surface v6-target-bar">' +
+        '<div class="v6-target-copy"><strong>正在设置哪台设备？</strong><small>选「全局默认」会作用于所有未单独设置的设备；选具体设备则只影响那一台。</small></div>' +
+        '<select class="p-field v6-target-select" id="p-settings-device-scope" aria-label="正在设置哪台设备？">' +
+          '<option value="__global__"' + (activeScope === '__global__' ? ' selected' : '') + '>全局默认（所有未单独设置的设备）</option>' +
+          devices.map(d => '<option value="' + esc(d.id) + '"' + (activeScope === d.id ? ' selected' : '') + '>' + esc(d.name) + (d.address ? ' (' + esc(d.address) + ')' : '') + '</option>').join('') +
+        '</select>' +
+      '</div>'
+    : '';
   const s = streamDraft || (scopedDevice && scopedDevice.streamOverride) || state.stream || {};
   const ls = state.liveStream || {};
   const isStreaming = !!(ls.active || ls.available);
@@ -1765,16 +2090,22 @@ function settings() {
         toggle('smart_display','自动匹配超级屏',smartDisplayOn,'连接时自动匹配本机屏幕比例并隔离主机实体屏') +
         toggle('portrait_super_screen','竖屏超级屏',portraitSuperOn,'为竖屏外接显示器或移动比例自动创建竖屏超级屏') +
         segChoice('displayMode','窗口模式',s.displayMode || 'windowed',[['windowed','窗口'],['fullscreen','全屏'],['borderless','无边框']]) +
-        toggle('hdr','高动态范围画面（HDR）',!!s.hdr,'10bit HDR 色域传输，需两端同时支持') +
-        toggle('yuv444','4:4:4 色度采样',!!s.yuv444,'保留完整色彩分辨率，提升代码与文档红蓝小字清晰度') +
-        segChoice('colorRange','色彩范围',s.colorRange || 'auto',[['auto','自动'],['limited','受限 16-235'],['full','完整 0-255']]) +
-        choice('displayScalePercent','远程显示缩放',s.displayScalePercent ?? 0,scaleOptions,'高分屏办公可指定远端 DPI 缩放，0 表示自动沿用主机') +
-        toggle('contentAdaptive','内容自适应编码',!!s.contentAdaptive,'根据静态文本或动态游戏自动调节码率分配') +
-        toggle('holdQualityOnLoss','丢包时优先保画质',!!s.holdQualityOnLoss,'弱网短时丢包时优先保持文字清晰度') +
-        toggle('gatherWindows','串流时自动归集窗口',!!s.gatherWindows,'开始串流时将其他副屏窗口自动汇集到目标屏') +
-        toggle('vsync','垂直同步 (VSync)',!!s.vsync) +
-        toggle('framePacing','减少画面抖动 (Frame Pacing)',!!s.framePacing) +
-        toggle('show_perf_overlay','显示性能浮层 (HUD)',showPerfOverlayOn,'串流窗口左上角实时显示 FPS、码率、丢包与 RTT')) +
+        '<button type="button" class="p-setting-row v6-collapse-row" data-ui-action="toggle-advanced-video" aria-expanded="' + advancedVideoExpanded + '">' +
+          '<span><strong>进阶画质选项（HDR / 4:4:4 / 垂直同步 / 性能浮层）</strong><small>默认已按最佳兼容性配置 · 仅在有特殊需求时展开调整</small></span>' +
+          '<span style="display:inline-flex;transition:transform .16s;' + (advancedVideoExpanded ? 'transform:rotate(180deg)' : '') + '">' + glyph('ChevronDown', 16) + '</span>' +
+        '</button>' +
+        (advancedVideoExpanded
+          ? toggle('hdr','高动态范围画面（HDR）',!!s.hdr,'10bit HDR 色域传输，需两端同时支持') +
+            toggle('yuv444','4:4:4 色度采样',!!s.yuv444,'保留完整色彩分辨率，提升代码与文档红蓝小字清晰度') +
+            segChoice('colorRange','色彩范围',s.colorRange || 'auto',[['auto','自动'],['limited','受限 16-235'],['full','完整 0-255']]) +
+            choice('displayScalePercent','远程显示缩放',s.displayScalePercent ?? 0,scaleOptions,'高分屏办公可指定远端 DPI 缩放，0 表示自动沿用主机') +
+            toggle('contentAdaptive','内容自适应编码',!!s.contentAdaptive,'根据静态文本或动态游戏自动调节码率分配') +
+            toggle('holdQualityOnLoss','丢包时优先保画质',!!s.holdQualityOnLoss,'弱网短时丢包时优先保持文字清晰度') +
+            toggle('gatherWindows','串流时自动归集窗口',!!s.gatherWindows,'开始串流时将其他副屏窗口自动汇集到目标屏') +
+            toggle('vsync','垂直同步 (VSync)',!!s.vsync) +
+            toggle('framePacing','减少画面抖动 (Frame Pacing)',!!s.framePacing) +
+            toggle('show_perf_overlay','显示性能浮层 (HUD)',showPerfOverlayOn,'串流窗口左上角实时显示 FPS、码率、丢包与 RTT')
+          : '')) +
       secRow('音频输出', '设置声道、两端同时发声、失焦静音与主机音频输出设备。',
         segChoice('audioMode','声道',s.audioMode || 'stereo',[['stereo','2.0 立体声'],['5.1-surround','5.1'],['7.1-surround','7.1']]) +
         toggle('audioOnHost','两端同时播放声音',!!s.audioOnHost) +
@@ -1921,12 +2252,24 @@ function settings() {
       ? withAction('export-skill','导出诊断包','ArrowDownToLine','p-btn p-secondary') + withAction('about','关于 PiuLink')
       : '';
 
+  const footNote = isStreaming
+    ? '修改已自动保存，点「应用并重连」让当前串流立即生效'
+    : '修改会自动保存，下次连接时生效';
+  const stickyFootHtml = showSaveBtn
+    ? '<div class="v6-sticky-foot">' +
+        '<span class="v6-foot-note">' + glyph('CircleCheck', 15) + '<span>' + footNote + '</span></span>' +
+        '<div class="p-inline-actions" style="margin:0">' + footerActions + '</div>' +
+      '</div>'
+    : (footerActions ? '<div class="p-inline-actions" style="justify-content:flex-end;margin-top:20px;padding-top:16px;border-top:1px solid var(--v6-line)">' + footerActions + '</div>' : '');
+
   return '<div class="p-cockpit-shell">' +
     '<div class="v6-set-top"><div class="v6-set-nav">' + roleSeg + clientSubTabs + '</div>' +
-    '<div class="v6-set-right">' + deviceScopeSelect + '<span class="p-port-pill">' + esc(portHeaderText) + '</span></div></div>' +
+    '<div class="v6-set-right"><span class="p-port-pill">' + esc(portHeaderText) + '</span></div></div>' +
+    clientScopeHint +
+    targetBarHtml +
     reconfigBanner +
     body +
-    (footerActions ? '<div class="p-inline-actions" style="justify-content:flex-end;margin-top:20px;padding-top:16px;border-top:1px solid var(--v6-line)">' + footerActions + '</div>' : '') +
+    stickyFootHtml +
   '</div>';
 }
 function transferView() {
@@ -2184,81 +2527,94 @@ function liveStreamModal() {
   const isViewOnly = ls.viewOnly != null ? !!ls.viewOnly : liveViewOnly;
 
   const telHtml = tel
-    ? '<div class="p-summary-box">实时遥测：' + esc(tel.fps) + ' / ' + esc(tel.renderedFps) + ' FPS · ' + esc(tel.receivedMbps) + ' Mb/s · 丢帧 ' + esc(tel.lossPercent) + '% · RTT ' + esc(tel.rttMs) + ' ms</div>'
+    ? '<div class="p-summary-box" style="margin-bottom:10px">实时遥测：' + esc(tel.fps) + ' / ' + esc(tel.renderedFps) + ' FPS · ' + esc(tel.receivedMbps) + ' Mb/s · 丢帧 ' + esc(tel.lossPercent) + '% · RTT ' + esc(tel.rttMs) + ' ms</div>'
     : '';
 
-  const displayModeSection = group('显示模式与多屏控制',
-    '<div class="p-mode-seg" role="group" aria-label="显示模式切换">' +
-      '<button type="button" class="p-mode-seg-btn' + (isPhysical ? ' is-active' : '') + '" data-action="live-display-mode" data-val="physical" ' + liveDisabled + '><span>实体屏</span><small>主机物理显示器</small></button>' +
-      '<button type="button" class="p-mode-seg-btn' + (isSuper ? ' is-active' : '') + '" data-action="live-cmd" data-cmd="toggle-super-screen" ' + liveDisabled + '><span>超级屏</span><small>独占虚拟桌面</small></button>' +
-      '<button type="button" class="p-mode-seg-btn' + (isVirtualExt ? ' is-active' : '') + '" data-action="live-cmd" data-cmd="' + (isVirtualExt ? 'close-virtual-extension' : 'extend-virtual') + '" ' + liveDisabled + '><span>虚拟扩展屏</span><small>' + (isVirtualExt ? '点击关闭扩展' : '扩展副屏') + '</small></button>' +
+  const quickTilesSection =
+    '<div class="v6-stream-sec-head"><span class="v6-stream-sec-title">常用</span></div>' +
+    '<div class="v6-stream-tiles">' +
+      '<button type="button" class="v6-stream-tile' + (ls.fullscreen ? ' is-on' : '') + '" data-action="live-cmd" data-cmd="toggle-fullscreen" ' + liveDisabled + '>' + glyph('Monitor', 17) + '<span>' + (ls.fullscreen ? '退出全屏' : '进入全屏') + '</span></button>' +
+      '<button type="button" class="v6-stream-tile' + (ls.muted ? ' is-on' : '') + '" data-action="live-cmd" data-cmd="toggle-mute" ' + liveDisabled + '>' + glyph('Volume2', 17) + '<span>' + (ls.muted ? '取消静音' : '静音') + '</span></button>' +
+      '<button type="button" class="v6-stream-tile' + (isSuper ? ' is-on' : '') + '" data-action="live-cmd" data-cmd="toggle-super-screen" ' + liveDisabled + '>' + glyph('EyeOff', 17) + '<span>隐私屏</span></button>' +
+      '<button type="button" class="v6-stream-tile' + (ls.compact ? ' is-on' : '') + '" data-action="live-cmd" data-cmd="toggle-compact" ' + liveDisabled + '>' + glyph('Square', 17) + '<span>' + (ls.compact ? '退出小窗' : '精简小窗') + '</span></button>' +
+    '</div>';
+
+  const moreVideoHtml = liveMoreVideoExpanded
+    ? '<div class="v6-stream-custom-row" style="margin-top:8px">' +
+        '<div class="p-mode-seg" role="group" aria-label="显示模式切换">' +
+          '<button type="button" class="p-mode-seg-btn' + (isPhysical ? ' is-active' : '') + '" data-action="live-display-mode" data-val="physical" ' + liveDisabled + '><span>实体屏</span><small>主机物理显示器</small></button>' +
+          '<button type="button" class="p-mode-seg-btn' + (isSuper ? ' is-active' : '') + '" data-action="live-cmd" data-cmd="toggle-super-screen" ' + liveDisabled + '><span>超级屏</span><small>独占虚拟桌面</small></button>' +
+          '<button type="button" class="p-mode-seg-btn' + (isVirtualExt ? ' is-active' : '') + '" data-action="live-cmd" data-cmd="' + (isVirtualExt ? 'close-virtual-extension' : 'extend-virtual') + '" ' + liveDisabled + '><span>虚拟扩展屏</span><small>' + (isVirtualExt ? '点击关闭扩展' : '扩展副屏') + '</small></button>' +
+        '</div>' +
+        '<div class="p-inline-actions" style="flex-wrap:wrap">' +
+          '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-refresh-displays" ' + liveDisabled + '>' + glyph('RefreshCw', 13) + '<span>刷新显示器</span></button>' +
+          '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="create-virtual" ' + liveDisabled + '>创建虚拟屏</button>' +
+          (isVirtualExt ? '<button type="button" class="p-btn p-danger p-compact-pill" data-action="live-cmd" data-cmd="close-virtual-extension" ' + liveDisabled + '>关闭扩展屏</button>' : '') +
+        '</div>' +
+        '<div class="p-inline-actions" style="flex-wrap:wrap;gap:6px">' +
+          '<select class="p-field" id="p-live-res" style="width:auto" ' + liveDisabled + '>' + resList.map(r => '<option value="' + esc(r) + '"' + (r === selRes ? ' selected' : '') + '>' + esc(r) + '</option>').join('') + '</select>' +
+          '<select class="p-field" id="p-live-fps" style="width:auto" ' + liveDisabled + '>' + fpsList.map(f => '<option value="' + f + '"' + (f === selFps ? ' selected' : '') + '>' + f + ' FPS</option>').join('') + '</select>' +
+          '<button type="button" class="p-btn p-primary p-compact-pill" data-action="live-apply-mode" ' + liveDisabled + '>应用画面</button>' +
+        '</div>' +
+        '<div style="font-size:12px;color:#b1bdd1;margin-top:2px">自定义分辨率与帧率</div>' +
+        '<div class="p-inline-actions" style="gap:6px;flex-wrap:wrap">' +
+          '<input class="p-field" id="p-live-custom-w" type="number" min="320" max="8192" step="2" placeholder="宽" value="' + esc((selRes.split('x')[0] || '1920')) + '" style="width:76px" ' + liveDisabled + '>' +
+          '<span>×</span>' +
+          '<input class="p-field" id="p-live-custom-h" type="number" min="240" max="8192" step="2" placeholder="高" value="' + esc((selRes.split('x')[1] || '1080')) + '" style="width:76px" ' + liveDisabled + '>' +
+          '<span>@</span>' +
+          '<input class="p-field" id="p-live-custom-fps" type="number" min="24" max="360" step="1" placeholder="FPS" value="' + esc(String(selFps)) + '" style="width:66px" ' + liveDisabled + '>' +
+          '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-apply-custom-mode" ' + liveDisabled + '>应用自定义</button>' +
+        '</div>' +
+        outputs.map(o => '<div class="p-setting-row"><span><strong>' + esc(o.name) + '</strong><small>' + (o.virtual ? '虚拟屏幕' : '物理屏幕') + (o.capture ? ' · 串流中' : '') + '</small></span><div class="p-inline-actions">' +
+          (!o.capture && o.active && o.captureAllowed ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="capture-output" data-val="' + esc(o.key) + '" ' + liveDisabled + '>切换到此屏</button>' : '') +
+          (!o.capture && o.virtual && o.removeAllowed ? '<button type="button" class="p-btn p-danger p-compact-pill" data-action="live-cmd" data-cmd="remove-virtual" data-val="' + esc(o.key) + '" ' + liveDisabled + '>移除虚拟屏</button>' : '') +
+          '</div></div>').join('') +
+      '</div>'
+    : '';
+
+  const videoQualitySection = '<section class="p-modal-group">' +
+    '<div class="v6-stream-sec-head">' +
+      '<span class="v6-stream-sec-title">画面与画质</span>' +
+      '<button type="button" class="v6-stream-more-link" data-ui-action="toggle-live-more-video">' + (liveMoreVideoExpanded ? '收起切屏 ‹' : '更多画质与切屏 ›') + '</button>' +
     '</div>' +
-    '<div class="p-inline-actions" style="flex-wrap:wrap;margin-bottom:8px">' +
-      '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-refresh-displays" ' + liveDisabled + '>' + glyph('RefreshCw', 13) + '<span>刷新显示器</span></button>' +
-      '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="create-virtual" ' + liveDisabled + '>创建虚拟屏</button>' +
-      (isVirtualExt ? '<button type="button" class="p-btn p-danger p-compact-pill" data-action="live-cmd" data-cmd="close-virtual-extension" ' + liveDisabled + '>关闭扩展屏</button>' : '') +
-    '</div>' +
-    '<p class="p-note" style="margin-top:0">' + esc(ls.displayDetail || ('当前画面：' + curRes + ' @ ' + curFps + ' FPS')) + '</p>' +
-    '<div class="v6-res-pills" style="margin-bottom:8px">' +
-      [[curRes, '跟随主机 · 默认'], ['1920x1080', '1080p'], ['2560x1440', '2K'], ['3840x2160', '4K']].map(([val, lbl], idx) =>
-        '<button type="button" class="v6-res-pill' + ((idx === 0 && selRes === curRes) || (idx > 0 && selRes === val) ? ' is-on' : '') + '" data-action="live-res-pill" data-val="' + esc(val) + '" ' + liveDisabled + '>' + lbl + '</button>'
-      ).join('') +
-    '</div>' +
-    '<div class="p-inline-actions" style="flex-wrap:wrap;margin-bottom:8px">' +
-      '<div class="v6-seg" role="group" aria-label="快捷帧率">' +
-        [60, 90, 120, 144].map(f => '<button type="button" class="v6-seg-btn' + (selFps === f ? ' is-on' : '') + '" data-action="live-fps-pill" data-val="' + f + '" ' + liveDisabled + '>' + f + ' FPS</button>').join('') +
+    '<div class="v6-stream-opt-row">' +
+      '<span class="v6-stream-opt-label">分辨率</span>' +
+      '<div class="v6-stream-opt-pills">' +
+        [['1280x720', '720p'], ['1920x1080', '1080p'], ['2560x1440', '2K'], ['3840x2160', '4K']].map(([val, lbl]) =>
+          '<button type="button" class="v6-stream-pill' + (selRes === val ? ' is-on' : '') + '" data-action="live-res-pill" data-val="' + esc(val) + '" ' + liveDisabled + '>' + lbl + '</button>'
+        ).join('') +
       '</div>' +
-      '<select class="p-field" id="p-live-res" style="width:auto" ' + liveDisabled + '>' + resList.map(r => '<option value="' + esc(r) + '"' + (r === selRes ? ' selected' : '') + '>' + esc(r) + '</option>').join('') + '</select>' +
-      '<select class="p-field" id="p-live-fps" style="width:auto" ' + liveDisabled + '>' + fpsList.map(f => '<option value="' + f + '"' + (f === selFps ? ' selected' : '') + '>' + f + ' FPS</option>').join('') + '</select>' +
-      '<button type="button" class="p-btn p-primary p-compact-pill" data-action="live-apply-mode" ' + liveDisabled + '>应用画面</button>' +
     '</div>' +
-    '<div class="p-setting-row"><span>自定义分辨率与帧率<small>实时切换任意偶数宽高与刷新率（24–360 FPS）</small></span><div class="p-inline-actions" style="gap:6px;flex-wrap:wrap">' +
-      '<input class="p-field" id="p-live-custom-w" type="number" min="320" max="8192" step="2" placeholder="宽" value="' + esc((selRes.split('x')[0] || '1920')) + '" style="width:78px" ' + liveDisabled + '>' +
-      '<span>×</span>' +
-      '<input class="p-field" id="p-live-custom-h" type="number" min="240" max="8192" step="2" placeholder="高" value="' + esc((selRes.split('x')[1] || '1080')) + '" style="width:78px" ' + liveDisabled + '>' +
-      '<span>@</span>' +
-      '<input class="p-field" id="p-live-custom-fps" type="number" min="24" max="360" step="1" placeholder="FPS" value="' + esc(String(selFps)) + '" style="width:70px" ' + liveDisabled + '>' +
-      '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-apply-custom-mode" ' + liveDisabled + '>应用自定义</button>' +
-    '</div></div>' +
-    outputs.map(o => '<div class="p-setting-row"><span><strong>' + esc(o.name) + '</strong><small>' + (o.virtual ? '虚拟屏幕' : '物理屏幕') + (o.capture ? ' · 串流中' : '') + '</small></span><div class="p-inline-actions">' +
-      (!o.capture && o.active && o.captureAllowed ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="capture-output" data-val="' + esc(o.key) + '" ' + liveDisabled + '>切换到此屏</button>' : '') +
-      (!o.capture && o.virtual && o.removeAllowed ? '<button type="button" class="p-btn p-danger p-compact-pill" data-action="live-cmd" data-cmd="remove-virtual" data-val="' + esc(o.key) + '" ' + liveDisabled + '>移除虚拟屏</button>' : '') +
-      '</div></div>').join(''));
-
-  const bitrateSection = group('视频码率控制',
-    '<p class="p-note" style="margin-top:0">' +
-      (ls.autoBitrate ? '当前：自动码率' : '当前固定：' + esc(Math.round((ls.bitrateKbps || 0) / 100) / 10) + ' Mbps') +
-      (ls.ceilingKbps ? ' · 会话上限 ' + esc(Math.round(ls.ceilingKbps / 1000)) + ' Mbps' : '') +
-      (ls.bitrateStatus ? ' · ' + esc(ls.bitrateStatus) : '') + '</p>' +
-    '<div class="p-inline-actions" style="flex-wrap:wrap">' +
-      '<button type="button" class="p-btn ' + (ls.autoBitrate ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="set-auto-bitrate" ' + liveDisabled + '>自动</button>' +
-      presets.map(mbps => '<button type="button" class="p-btn ' + (!ls.autoBitrate && ls.bitrateKbps === mbps * 1000 ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="set-bitrate" data-val="' + (mbps * 1000) + '" ' + liveDisabled + '>' + mbps + ' Mbps</button>').join('') +
-      (ls.ceilingKbps ? '<button type="button" class="p-btn ' + (!ls.autoBitrate && ls.bitrateKbps === ls.ceilingKbps ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="set-bitrate" data-val="' + ls.ceilingKbps + '" ' + liveDisabled + '>会话上限</button>' : '') +
-    '</div>');
-
-  const controlsSection = group('观看模式、音频与窗口控制',
-    '<div class="p-inline-actions" style="flex-wrap:wrap">' +
-      '<button type="button" class="p-btn ' + (isViewOnly ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-toggle-view-only" ' + liveDisabled + '>' + (isViewOnly ? '观看模式：已开启' : '观看模式（仅查看）') + '</button>' +
-      '<button type="button" class="p-btn ' + (ls.muted ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-mute" ' + liveDisabled + '>' + (ls.muted ? '取消静音' : '静音串流声音') + '</button>' +
-      '<button type="button" ' + (ls.micAvailable && ls.micState !== 'stopping' && !(ls.busy || (ls.available === false && !ls.active)) ? '' : 'disabled ') + 'class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="toggle-mic">' + (!ls.micAvailable ? '麦克风回传不可用' : ['on','starting','stopping'].includes(ls.micState) ? '停止共享麦克风' : '共享本机麦克风') + '</button>' +
-      '<button type="button" class="p-btn ' + (ls.localCursor ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-cursor" ' + liveDisabled + '>' + (ls.localCursor ? '隐藏本地鼠标' : '显示本地鼠标') + '</button>' +
-      '<button type="button" class="p-btn ' + (ls.hud ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-hud" ' + liveDisabled + '>' + (ls.hud ? '隐藏性能 HUD' : '显示性能 HUD') + '</button>' +
-      '<button type="button" class="p-btn ' + (ls.compact ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-compact" ' + liveDisabled + '>' + (ls.compact ? '退出小窗' : '进入小窗') + '</button>' +
-      '<button type="button" class="p-btn ' + (ls.fullscreen ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-fullscreen" ' + liveDisabled + '>' + (ls.fullscreen ? '退出全屏' : '进入全屏') + '</button>' +
-      '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-open-transfer">' + glyph('Folder', 13) + '<span>串流内文件传输</span></button>' +
-      '<button type="button" class="p-btn p-ghost p-compact-pill" data-action="live-toggle-guide">' + glyph('HelpCircle', 13) + '<span>' + (liveGestureOpen ? '收起手势指南' : '触控板与快捷键指南') + '</span></button>' +
+    '<div class="v6-stream-opt-row">' +
+      '<span class="v6-stream-opt-label">帧率</span>' +
+      '<div class="v6-stream-opt-pills">' +
+        [30, 60, 90, 120, 144, 165].map(f =>
+          '<button type="button" class="v6-stream-pill' + (selFps === f ? ' is-on' : '') + '" data-action="live-fps-pill" data-val="' + f + '" ' + liveDisabled + '>' + f + '</button>'
+        ).join('') +
+      '</div>' +
     '</div>' +
-    (ls.micDetail ? '<p class="p-note">' + esc(ls.micDetail) + '</p>' : ''));
+    '<div class="v6-stream-opt-row">' +
+      '<span class="v6-stream-opt-label">码率上限</span>' +
+      '<div class="v6-stream-opt-pills">' +
+        '<button type="button" class="v6-stream-pill' + (ls.autoBitrate ? ' is-on' : '') + '" data-action="live-cmd" data-cmd="set-auto-bitrate" ' + liveDisabled + '>自动</button>' +
+        presets.map(mbps => '<button type="button" class="v6-stream-pill' + (!ls.autoBitrate && ls.bitrateKbps === mbps * 1000 ? ' is-on' : '') + '" data-action="live-cmd" data-cmd="set-bitrate" data-val="' + (mbps * 1000) + '" ' + liveDisabled + '>' + mbps + 'M</button>').join('') +
+        (ls.ceilingKbps ? '<button type="button" class="v6-stream-pill' + (!ls.autoBitrate && ls.bitrateKbps === ls.ceilingKbps ? ' is-on' : '') + '" data-action="live-cmd" data-cmd="set-bitrate" data-val="' + ls.ceilingKbps + '" ' + liveDisabled + '>上限</button>' : '') +
+      '</div>' +
+    '</div>' +
+    moreVideoHtml +
+  '</section>';
 
   const builtinShortcuts = [
     ['Ctrl+Alt+Del', ['ctrl','alt'], 'Delete'],
-    ['Win+D', ['meta'], 'KeyD'],
-    ['Win+L', ['meta'], 'KeyL'],
+    ['Win+L 锁屏', ['meta'], 'KeyL'],
     ['Alt+Tab', ['alt'], 'Tab'],
-    ['TaskMgr', ['ctrl','shift'], 'Escape']
+    ['任务管理器', ['ctrl','shift'], 'Escape'],
+    ['Win+D 桌面', ['meta'], 'KeyD']
   ];
   const keyChoices = ['KeyA','KeyC','KeyD','KeyE','KeyF','KeyL','KeyR','KeyS','KeyV','KeyW','KeyX','KeyZ','Tab','Escape','Delete','Enter','Space','PrintScreen','F1','F2','F4','F5','F11','F12'];
-  const shortcutsSection = group('快捷组合键与自定义快捷键',
+  const mouseKeyboardSection = '<section class="p-modal-group">' +
+    '<div class="v6-stream-sec-head"><span class="v6-stream-sec-title">鼠标与键盘</span></div>' +
+    '<p class="p-note" style="margin:0 0 8px">桌面模式：指针随系统移动，适合办公与日常使用 · 游戏模式（锁鼠）可在窗口顶部栏或 Ctrl+Alt+Shift+Z 切换</p>' +
     '<div class="p-shortcut-grid">' +
       builtinShortcuts.map(([lbl, mods, kc]) =>
         '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="send-shortcut" data-val="' + esc(kc) + '" data-id="' + esc(mods.join(',')) + '" ' + liveDisabled + '>' + esc(lbl) + '</button>'
@@ -2274,12 +2630,35 @@ function liveStreamModal() {
       [['ctrl','Ctrl'],['alt','Alt'],['shift','Shift'],['meta','Win/Cmd']].map(([m, txt]) =>
         '<button type="button" class="p-mod-pill' + (scMods[m] ? ' is-on' : '') + '" data-action="toggle-sc-mod" data-val="' + m + '">' + txt + '</button>'
       ).join('') +
-      '<select class="p-field" id="p-sc-key" style="width:auto;min-width:96px">' +
+      '<select class="p-field" id="p-sc-key" style="width:auto;min-width:92px">' +
         keyChoices.map(k => '<option value="' + k + '"' + (scKey === k ? ' selected' : '') + '>' + k.replace(/^Key/, '') + '</option>').join('') +
       '</select>' +
-      '<input class="p-field" id="p-sc-label" type="text" value="' + esc(scLabel) + '" placeholder="名称(可选)" maxlength="24" style="width:96px">' +
+      '<input class="p-field" id="p-sc-label" type="text" value="' + esc(scLabel) + '" placeholder="名称(可选)" maxlength="24" style="width:92px">' +
       '<button type="button" class="p-btn p-primary p-compact-pill" data-action="add-custom-shortcut">保存快捷键</button>' +
-    '</div>');
+    '</div>' +
+  '</section>';
+
+  const sessionToolsSection = '<section class="p-modal-group">' +
+    '<div class="v6-stream-sec-head"><span class="v6-stream-sec-title">会话工具</span></div>' +
+    '<div class="p-inline-actions" style="flex-wrap:wrap">' +
+      '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-open-transfer">' + glyph('Folder', 13) + '<span>文件传输</span></button>' +
+      '<button type="button" class="p-btn ' + (isViewOnly ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-toggle-view-only" ' + liveDisabled + '>' + (isViewOnly ? '只看模式：已开启' : '只看模式') + '</button>' +
+      '<button type="button" class="p-btn ' + (ls.localCursor ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-cursor" ' + liveDisabled + '>' + (ls.localCursor ? '本地光标：已开启' : '本地光标') + '</button>' +
+      '<button type="button" ' + (ls.micAvailable && ls.micState !== 'stopping' && !(ls.busy || (ls.available === false && !ls.active)) ? '' : 'disabled ') + 'class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="toggle-mic">' + (!ls.micAvailable ? '麦克风回传不可用' : ['on','starting','stopping'].includes(ls.micState) ? '停止麦克风回传' : '麦克风回传') + '</button>' +
+      '<button type="button" class="p-btn p-ghost p-compact-pill" data-action="live-toggle-guide">' + glyph('HelpCircle', 13) + '<span>' + (liveGestureOpen ? '收起手势指南' : '触控板与快捷键指南') + '</span></button>' +
+    '</div>' +
+    (ls.micDetail ? '<p class="p-note">' + esc(ls.micDetail) + '</p>' : '') +
+  '</section>';
+
+  const hudSection = '<section class="p-modal-group">' +
+    '<div class="v6-stream-sec-head"><span class="v6-stream-sec-title">性能浮层</span></div>' +
+    '<div class="v6-stream-hud-grid">' +
+      '<button type="button" class="v6-stream-hud-btn' + (!ls.hud ? ' is-on' : '') + '" data-action="live-cmd" data-cmd="toggle-hud" ' + liveDisabled + '><span>关闭</span></button>' +
+      '<button type="button" class="v6-stream-hud-btn' + (ls.hud && ls.hudMode !== 'detailed' ? ' is-on' : '') + '" data-action="live-cmd" data-cmd="toggle-hud" ' + liveDisabled + '><span>简洁</span></button>' +
+      '<button type="button" class="v6-stream-hud-btn' + (ls.hud && ls.hudMode === 'detailed' ? ' is-on' : '') + '" data-action="live-cmd" data-cmd="toggle-hud" ' + liveDisabled + '><span>详细</span></button>' +
+    '</div>' +
+    '<p class="v6-stream-hud-note">关闭：远端画面零遮挡（排查卡顿时可切到「详细」）</p>' +
+  '</section>';
 
   const inlineGuide = liveGestureOpen
     ? group('触控板与快捷键指南',
@@ -2287,12 +2666,12 @@ function liveStreamModal() {
           '<div class="p-guide-card"><strong>退出 / 释放鼠标</strong><small>Ctrl+Alt+Shift+Q 退出串流<br>Ctrl+Alt+Shift+Z 释放/锁定鼠标</small></div>' +
           '<div class="p-guide-card"><strong>全屏 / 性能浮层</strong><small>Ctrl+Alt+Shift+F 切换全屏<br>Ctrl+Alt+Shift+S 开关性能 HUD</small></div>' +
           '<div class="p-guide-card"><strong>触控板手势</strong><small>双指滚动页面 · 双指轻点右键<br>三指拖拽窗口或跨屏拖入文件</small></div>' +
-          '<div class="p-guide-card"><strong>观看模式</strong><small>开启「观看模式（仅查看）」可屏蔽键鼠输入，防止误触远端桌面</small></div>' +
+          '<div class="p-guide-card"><strong>观看模式</strong><small>开启「只看模式」可屏蔽键鼠输入，防止误触远端桌面</small></div>' +
         '</div>')
     : '';
 
-  return '<div class="p-modal-body">' + telHtml + displayModeSection + bitrateSection + controlsSection + shortcutsSection + inlineGuide + '</div>' +
-    foot(withAction('disconnect-stream', '断开串流', 'Power', 'p-btn p-danger', liveDisabled) + close());
+  return '<div class="p-modal-body">' + telHtml + quickTilesSection + videoQualitySection + mouseKeyboardSection + sessionToolsSection + hudSection + inlineGuide + '</div>' +
+    foot(close() + withAction('disconnect-stream', '断开串流', 'Power', 'p-btn p-danger', liveDisabled));
 }
 function hostTrustedModal() {
   const data = state.hostTrusted || {};
@@ -2722,6 +3101,24 @@ window.PiuLinkRender = next => {
   }
 };
 document.addEventListener('click', event => {
+  const uiBtn = event.target.closest('button[data-ui-action]');
+  if (uiBtn) {
+    const uiAct = uiBtn.dataset.uiAction;
+    if (uiAct === 'toggle-host-temp-pwd') {
+      hostTempPwdVisible = !hostTempPwdVisible;
+      seen.delete($('#p-home-content'));
+      paintWorkspace();
+    } else if (uiAct === 'toggle-advanced-video') {
+      advancedVideoExpanded = !advancedVideoExpanded;
+      seen.delete($('#p-home-content'));
+      paintWorkspace();
+    } else if (uiAct === 'toggle-live-more-video') {
+      liveMoreVideoExpanded = !liveMoreVideoExpanded;
+      seen.delete($('#p-modal-content'));
+      modal();
+    }
+    return;
+  }
   const trustUiBtn = event.target.closest('button[data-trust-ui]');
   if (trustUiBtn) {
     if (trustUiBtn.dataset.trustUi === 'confirm') {

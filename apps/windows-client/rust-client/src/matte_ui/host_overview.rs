@@ -128,6 +128,7 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                 role: "tab",
                                 "aria-selected": if is_remote_role { "true" } else { "false" },
                                 class: if is_remote_role { "is-on" } else { "" },
+                                title: "用本机去连接、控制其他电脑时的画面与键鼠设置",
                                 "data-act": "cockpit-scope-client",
                                 onclick: move |_| {
                                     {
@@ -148,6 +149,7 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                 role: "tab",
                                 "aria-selected": if is_host_role { "true" } else { "false" },
                                 class: if is_host_role { "is-on" } else { "" },
+                                title: "别人连接这台电脑时的安全、画质与网络设置",
                                 "data-act": "cockpit-scope-host",
                                 onclick: move |_| {
                                     {
@@ -168,6 +170,7 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                                 role: "tab",
                                 "aria-selected": if is_general_role { "true" } else { "false" },
                                 class: if is_general_role { "is-on" } else { "" },
+                                title: "外观、自查、日志与更新",
                                 "data-act": "cockpit-scope-general",
                                 onclick: move |_| {
                                     {
@@ -295,6 +298,19 @@ pub(super) fn InWindowSettingsCockpit(mut state: Signal<MatteUiState>) -> Elemen
                             }
                         } else {
                             span { "PiuLink v{ver_label}" }
+                        }
+                    }
+                }
+
+                div { class: "v6-scope-hint", role: "note",
+                    Icon { kind: IconKind::Sparkles, size: 14 }
+                    span {
+                        if is_remote_role {
+                            "「控制远端」决定你用本机连接其他电脑时的画面、声音与键鼠体验；可以给每台设备单独设置，修改会自动保存。"
+                        } else if is_host_role {
+                            "「本机被控」决定别人连接这台电脑时的安全、画质与网络策略；一般保持默认即可，建议先设置一个固定密码。"
+                        } else {
+                            "「通用与诊断」包含外观主题、连接自查、日志反馈与版本更新；遇到连不上时，先来这里做一次设备自查。"
                         }
                     }
                 }

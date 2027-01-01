@@ -72,7 +72,7 @@ struct KeyMappingPage {
   private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
   private cMute(): string { return this.isDarkMode ? '#96A7BF' : '#718096'; }
   private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
-  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#3261E7'; }
   private cTint(): string { return this.isDarkMode ? '#20365A' : '#EDF3FF'; }
   private cRed(): string { return this.isDarkMode ? '#FF949A' : '#C7424B'; }
   private cRose(): string { return this.isDarkMode ? '#47212C' : '#FFF0EF'; }
@@ -138,7 +138,7 @@ struct KeyMappingPage {
         await this.getUIContext().getPromptAction().showDialog({
           title: '按键重复绑定',
           message: `本地按键「${this.label(this.source)}」已存在映射规则，请先编辑或删除原规则。`,
-          buttons: [{ text: '知道了', color: '#315FDF' }]
+          buttons: [{ text: '知道了', color: '#3261E7' }]
         });
       } catch (_dlgErr) {
         // ignore dialog error
@@ -160,7 +160,7 @@ struct KeyMappingPage {
           message: warnings.join('\n') + '\n\n确定仍要保存这条映射吗？',
           buttons: [
             { text: '取消', color: '#666666' },
-            { text: '仍然保存', color: '#315FDF' }
+            { text: '仍然保存', color: '#3261E7' }
           ]
         });
         if (res.index !== 1) {

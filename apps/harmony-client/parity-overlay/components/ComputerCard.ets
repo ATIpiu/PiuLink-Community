@@ -42,6 +42,7 @@ export struct ComputerCard {
   // ========== 私有状态 ==========
   @State private isDarkMode: boolean = false;
   @State private isPressed: boolean = false;
+  @State private isHovered: boolean = false;
   @State private cardScale: number = 1;
   @State private boxArtLoadFailed: boolean = false;
   @State private quickStreamPressed: boolean = false;
@@ -80,7 +81,7 @@ export struct ComputerCard {
   private cSub(): string { return this.isDarkMode ? '#B1BDD1' : '#5D6C82'; }
   private cMute(): string { return this.isDarkMode ? '#96A7BF' : '#718096'; }
   private cLine(): string { return this.isDarkMode ? '#2C374B' : '#E5EAF1'; }
-  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#315FDF'; }
+  private cBlue(): string { return this.isDarkMode ? '#94B7FF' : '#3261E7'; }
   private cTint(): string { return this.isDarkMode ? '#20365A' : '#EDF3FF'; }
   private cLive(): string { return this.isDarkMode ? '#63DFB6' : '#087F60'; }
   private cMint(): string { return this.isDarkMode ? '#13392F' : '#E2F6ED'; }
@@ -216,7 +217,7 @@ export struct ComputerCard {
   }
 
   private getCardBorderColor(): ResourceColor {
-    if (this.isPressed) {
+    if (this.isPressed || this.isHovered) {
       return this.cBlue();
     }
     if (this.onlineHintActive) {
@@ -229,9 +230,17 @@ export struct ComputerCard {
     if (this.isPressed) {
       return {
         radius: 12,
-        color: this.isDarkMode ? '#30315FDF' : '#1F315FDF',
+        color: this.isDarkMode ? '#403261E7' : '#243261E7',
         offsetX: 0,
         offsetY: 2
+      };
+    }
+    if (this.isHovered) {
+      return {
+        radius: 18,
+        color: this.isDarkMode ? '#55040812' : '#1F3261E7',
+        offsetX: 0,
+        offsetY: 6
       };
     }
     if (this.onlineHintActive) {
@@ -243,7 +252,7 @@ export struct ComputerCard {
       };
     }
     if (this.isDarkMode) {
-      return { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 };
+      return { radius: 14, color: '#52040812', offsetX: 0, offsetY: 5 };
     }
     return {
       radius: 9,
@@ -256,22 +265,41 @@ export struct ComputerCard {
   // ========== UI 构建器 ==========
 
   /**
-   * 构建默认图标
+   * 构建默认图标（有光泽的蓝色渐变块）
    */
   @Builder
   private DefaultIcon() {
     Column() {
       Image($r('app.media.ic_pc_default'))
-        .width(this.ICON_SIZE)
-        .height(this.ICON_SIZE)
+        .width(this.ICON_SIZE - 8)
+        .height(this.ICON_SIZE - 8)
         .objectFit(ImageFit.Contain)
-        .opacity(this.getImageOpacity())
+        .fillColor('#FFFFFF')
+        .opacity(this.computer.isOnline ? 1 : 0.72)
     }
     .width(this.AVATAR_SIZE)
     .height(this.AVATAR_SIZE)
-    .borderRadius(12)
-    .backgroundColor(this.cSoft())
+    .borderRadius(14)
+    .linearGradient({
+      angle: 135,
+      colors: this.computer.isOnline
+        ? [['#5482FA', 0.0], ['#3261E7', 0.58], ['#244ECE', 1.0]]
+        : (this.isDarkMode
+          ? [['#2D3A52', 0.0], ['#1F293B', 1.0]]
+          : [['#A8B7D1', 0.0], ['#8899B8', 1.0]])
+    })
+    .border({
+      width: 0.5,
+      color: this.computer.isOnline ? '#55FFFFFF' : '#26FFFFFF'
+    })
+    .shadow(this.computer.isOnline ? {
+      radius: 8,
+      color: this.isDarkMode ? '#401D3D99' : '#2E3261E7',
+      offsetX: 0,
+      offsetY: 3
+    } : undefined)
     .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
   }
 
   /**
@@ -446,14 +474,19 @@ export struct ComputerCard {
     .width(40)
     .height(40)
     .borderRadius(12)
-    .backgroundColor(this.quickStreamPressed ? '#244ECE' : '#3261E7')
+    .linearGradient({
+      angle: 135,
+      colors: this.quickStreamPressed
+        ? [['#2B56D6', 0.0], ['#244ECE', 1.0]]
+        : [['#4876F5', 0.0], ['#3261E7', 1.0]]
+    })
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
-    .shadow(this.isDarkMode ? undefined : {
-      radius: this.quickStreamPressed ? 3 : 7,
-      color: '#261B45B5',
+    .shadow({
+      radius: this.quickStreamPressed ? 4 : 9,
+      color: this.isDarkMode ? '#4A1B45B5' : '#2E3261E7',
       offsetX: 0,
-      offsetY: 2
+      offsetY: 3
     })
     .scale({ x: this.quickStreamPressed ? 0.95 : 1, y: this.quickStreamPressed ? 0.95 : 1 })
     .animation({ duration: 100 })
@@ -475,6 +508,13 @@ export struct ComputerCard {
   // ========== 主构建方法 ==========
   build() {
     Column() {
+      if (this.isDarkMode) {
+        // 深色主题卡片顶部 1px 高光
+        Row()
+          .width('100%')
+          .height(1)
+          .backgroundColor('#1FFFFFFF')
+      }
       Row() {
         // 头像区域
         this.AvatarSection()
@@ -497,22 +537,27 @@ export struct ComputerCard {
       .padding(16)
     }
     .width('100%')
+    .clip(true)
     .backgroundColor(this.cPaper())
     .borderRadius(16)
     .borderWidth(1)
     .borderColor(this.getCardBorderColor())
     .shadow(this.getCardShadow())
+    .translate({ y: this.isHovered && !this.isPressed ? -2 : 0 })
     .scale({ x: this.cardScale, y: this.cardScale })
     .animation({
       duration: AppAnimation.Fast,
       curve: AppAnimation.Spring
+    })
+    .onHover((hover: boolean) => {
+      this.isHovered = hover;
     })
     // 焦点支持
     .focusable(true)
     .focusOnTouch(true)
     .focusBox({
       margin: LengthMetrics.vp(2),
-      strokeColor: ColorMetrics.rgba(0, 212, 255, 1),
+      strokeColor: ColorMetrics.rgba(50, 97, 231, 1),
       strokeWidth: LengthMetrics.vp(2)
     })
     .onKeyEvent((event: KeyEvent) => {

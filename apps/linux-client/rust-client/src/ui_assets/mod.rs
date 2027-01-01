@@ -53,6 +53,16 @@ pub fn render_app_html(
     let icon_files = icon_svg(IconKind::Folder, 18, "p-icon", false);
     let icon_settings = icon_svg(IconKind::Settings2, 18, "p-icon", false);
     let icon_diag = icon_svg(IconKind::Radar, 18, "p-icon", false);
+    let icon_eye = icon_svg(IconKind::Eye, 16, "p-icon", false);
+    let icon_eye_off = icon_svg(IconKind::EyeOff, 16, "p-icon", false);
+    let icon_copy = icon_svg(IconKind::Copy, 15, "p-icon", false);
+    let icon_refresh = icon_svg(IconKind::RefreshCw, 15, "p-icon", false);
+    let icon_sparkles = icon_svg(IconKind::Sparkles, 15, "p-icon", false);
+    let icon_chevron_down = icon_svg(IconKind::ChevronDown, 16, "p-icon", false);
+    let icon_chevron_right = icon_svg(IconKind::ChevronRight, 15, "p-icon", false);
+    let icon_check = icon_svg(IconKind::CircleCheck, 15, "p-icon", false);
+    let icon_power = icon_svg(IconKind::Power, 15, "p-icon", false);
+    let icon_qr = icon_svg(IconKind::QrCode, 15, "p-icon", false);
 
     let auth_connect_label = if is_zh {
         "授权并连接"
@@ -62,24 +72,39 @@ pub fn render_app_html(
     let token_js = serde_json::to_string(&ipc_token.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
     let lang_js = serde_json::to_string(&resolved_lang.code).unwrap_or_else(|_| "\"zh-CN\"".into());
     let theme_js = serde_json::to_string(theme_mode).unwrap_or_else(|_| "\"light\"".into());
+    let icon_eye_js = serde_json::to_string(&icon_eye).unwrap_or_else(|_| "\"\"".into());
+    let icon_eye_off_js = serde_json::to_string(&icon_eye_off).unwrap_or_else(|_| "\"\"".into());
+    let icon_monitor_js = serde_json::to_string(&icon_devices).unwrap_or_else(|_| "\"\"".into());
     let css_link = if ipc_token.is_some() {
         "/theme.css"
     } else {
         "./theme.css"
     };
 
+    let icons = shell::ShellIcons {
+        mark_svg: &mark_svg,
+        devices: &icon_devices,
+        host: &icon_host,
+        ssh: &icon_ssh,
+        files: &icon_files,
+        settings: &icon_settings,
+        diag: &icon_diag,
+        eye: &icon_eye,
+        copy: &icon_copy,
+        refresh: &icon_refresh,
+        sparkles: &icon_sparkles,
+        chevron_down: &icon_chevron_down,
+        chevron_right: &icon_chevron_right,
+        check: &icon_check,
+        power: &icon_power,
+        qr: &icon_qr,
+    };
 
     let mut html = shell::render_shell_html(
         &resolved_lang.code,
         theme_mode,
         css_link,
-        &mark_svg,
-        &icon_devices,
-        &icon_host,
-        &icon_ssh,
-        &icon_files,
-        &icon_settings,
-        &icon_diag,
+        &icons,
         auth_connect_label,
     );
     html.push_str(&script_core::render_script_core(
@@ -88,6 +113,9 @@ pub fn render_app_html(
         if verify_all_buttons { "true" } else { "false" },
         &lang_js,
         &theme_js,
+        &icon_eye_js,
+        &icon_eye_off_js,
+        &icon_monitor_js,
     ));
     html.push_str(&script_wiring::render_script_wiring());
     html
@@ -159,4 +187,53 @@ pub fn export_ui_bundle(
 
 pub fn base_theme_css_bytes() -> usize {
     PIULINK_THEME_CSS.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v67_redesign_home_settings_stream_panel_and_palette() {
+        let html = render_app_html("zh-CN", "light", None, false, false);
+        // A. Home: two roles, guide copy, placeholders, eye toggle, masked temp password
+        assert!(html.contains("控制别人的电脑"));
+        assert!(html.contains("连接到另一台电脑"));
+        assert!(html.contains("在对方电脑的 PiuLink 首页找到「本机远控码」和「临时密码」，填入下方即可连接。"));
+        assert!(html.contains("对方的 9 位远控码，如 123 456 789（也可粘贴邀请链接 / IP）"));
+        assert!(html.contains("对方的临时密码或固定密码（已信任的设备可不填）"));
+        assert!(html.contains(r#"id="btn-hero-pwd-eye""#));
+        assert!(html.contains("让别人控制本机"));
+        assert!(html.contains("把远控码和临时密码告诉对方，即可连接本机。"));
+        assert!(html.contains(r#"id="home-lh-temp-pw-display" class="v6-cred-val is-masked" data-raw="">••••••</span>"#));
+        assert!(html.contains(r#"id="btn-home-lh-temp-pw-eye""#));
+        assert!(html.contains(r#"id="btn-home-lh-temp-pw-copy""#));
+        assert!(html.contains(r#"id="hosts-count-pill""#));
+        assert!(html.contains("还没有保存的设备"));
+
+        // B. Settings: role scope hint, collapsible advanced video, sticky save footer
+        assert!(html.contains(r#"id="pl-settings-scope-hint""#));
+        assert!(html.contains(r#"id="btn-pref-advanced-toggle""#));
+        assert!(html.contains(r#"id="pref-advanced-body" class="v6-collapse-body" hidden"#));
+        assert!(html.contains(r#"class="v6-sticky-foot""#));
+        assert!(html.contains(r#"id="lh-temp-password" class="pl-input" type="password""#));
+        assert!(html.contains(r#"id="btn-lh-temp-pw-eye""#));
+
+        // C. In-stream control panel groups
+        assert!(html.contains("ctrlGroupCommon"));
+        assert!(html.contains("ctrlGroupVideo"));
+        assert!(html.contains("ctrlGroupInput"));
+        assert!(html.contains("ctrlGroupTools"));
+        assert!(html.contains("ctrlGroupPerf"));
+        assert!(html.contains("断开串流"));
+
+        // D. Visual palette & ambient polish
+        let css = app_stylesheet();
+        assert!(css.contains("--blue: #3261e7;"));
+        assert!(css.contains("--accent: #3261e7;"));
+        assert!(css.contains("--accent-hover: #244ece;"));
+        assert!(css.contains(".v6-cred-tile::before"));
+        assert!(css.contains(".sec-meta h2::before"));
+        assert!(css.contains("radial-gradient(1100px 520px"));
+    }
 }

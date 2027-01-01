@@ -832,6 +832,26 @@ public class StreamSettings extends ThemedActivity {
                 category.removePreference(findPreference("checkbox_gamepad_motion_fallback"));
             }
 
+            // Hide gyroscope mouse control options if the device has no gyroscope sensor
+            if (!getActivity().getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_GYROSCOPE)) {
+                PreferenceCategory inputCategory =
+                        (PreferenceCategory) findPreference("category_input_settings");
+                if (inputCategory != null) {
+                    String[] gyroKeys = {
+                            PreferenceConfiguration.GYRO_MOUSE_PREF_STRING,
+                            PreferenceConfiguration.GYRO_MOUSE_SENSITIVITY_PREF_STRING,
+                            PreferenceConfiguration.GYRO_MOUSE_INVERT_X_PREF_STRING,
+                            PreferenceConfiguration.GYRO_MOUSE_INVERT_Y_PREF_STRING
+                    };
+                    for (String key : gyroKeys) {
+                        Preference pref = findPreference(key);
+                        if (pref != null) {
+                            inputCategory.removePreference(pref);
+                        }
+                    }
+                }
+            }
+
             // Hide USB driver options on devices without USB host support
             if (!getActivity().getPackageManager().hasSystemFeature(PackageManager.FEATURE_USB_HOST)) {
                 PreferenceCategory category =

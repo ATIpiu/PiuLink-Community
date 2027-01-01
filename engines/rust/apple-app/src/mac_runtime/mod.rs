@@ -128,6 +128,15 @@ impl MacRuntime {
             if let Some(ref telem) = g.live_telemetry {
                 state.live_stream.telemetry = Some(telem.clone());
             }
+            if let Some(avail) = g.live_mic_available {
+                state.live_stream.mic_available = avail;
+            }
+            if let Some(ref mic_st) = g.live_mic_state {
+                state.live_stream.mic_state = mic_st.clone();
+            }
+            if let Some(ref mic_det) = g.live_mic_detail {
+                state.live_stream.mic_detail = mic_det.clone();
+            }
             if let Some(isolate) = g.super_screen_isolate.take() {
                 state.host_settings.super_screen_isolate = isolate;
                 let _ = write_host_super_screen_isolate(&host_profile_dir(), isolate);

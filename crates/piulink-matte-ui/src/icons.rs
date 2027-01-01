@@ -54,6 +54,8 @@ pub enum IconKind {
     MessageCircle,
     Globe,
     Sparkles,
+    Eye,
+    EyeOff,
 }
 
 /// Exhaustive list of all supported [`IconKind`] variants.
@@ -106,6 +108,8 @@ pub const ALL_ICONS: &[IconKind] = &[
     IconKind::MessageCircle,
     IconKind::Globe,
     IconKind::Sparkles,
+    IconKind::Eye,
+    IconKind::EyeOff,
 ];
 
 /// ViewBox for the official PiuLink portal mark (`assets/brand/piulink-mark.svg`).
@@ -257,6 +261,12 @@ pub const fn icon_inner_svg(kind: IconKind, filled: bool) -> &'static str {
         IconKind::Sparkles => {
             r#"<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/>"#
         }
+        IconKind::Eye => {
+            r#"<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>"#
+        }
+        IconKind::EyeOff => {
+            r#"<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>"#
+        }
     }
 }
 
@@ -289,7 +299,7 @@ mod tests {
 
     #[test]
     fn all_icons_render_valid_svg() {
-        assert_eq!(ALL_ICONS.len(), 48);
+        assert_eq!(ALL_ICONS.len(), 50);
         for &kind in ALL_ICONS {
             let inner = icon_inner_svg(kind, false);
             assert!(!inner.is_empty(), "empty inner SVG for {kind:?}");

@@ -229,6 +229,14 @@ impl Event {
         Ok(())
     }
 
+    fn post_keyboard(&self, flags: u64, target: KeyboardTarget) {
+        dispatch_keyboard_event(
+            target,
+            || self.post_to_loginwindow(flags),
+            || self.post(flags),
+        );
+    }
+
     fn set_click_count(&self, count: i64) {
         unsafe { CGEventSetIntegerValueField(self.0.as_ptr(), CG_MOUSE_CLICK_STATE, count) };
     }
@@ -338,6 +346,7 @@ pub fn decode_packet(body: &[u8]) -> Option<InputReport> {
     }
 }
 
+#[cfg(test)]
 fn unicode_event(text: &[u16], pressed: bool) -> io::Result<Event> {
     unicode_event_with_source(std::ptr::null_mut(), text, pressed)
 }
@@ -490,6 +499,38 @@ fn device_modifier_flag(key: u16) -> u64 {
         0x3a => NX_DEVICE_LALT,
         0x3d => NX_DEVICE_RALT,
         _ => 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyboardTarget {
+    HidTap,
+    LoginWindow,
+}
+
+fn keyboard_target(screen_locked: bool) -> KeyboardTarget {
+    if screen_locked {
+        KeyboardTarget::LoginWindow
+    } else {
+        KeyboardTarget::HidTap
+    }
+}
+
+fn dispatch_keyboard_event<FLogin, FHid>(
+    target: KeyboardTarget,
+    post_loginwindow: FLogin,
+    post_hid: FHid,
+) where
+    FLogin: FnOnce() -> io::Result<()>,
+    FHid: FnOnce(),
+{
+    match target {
+        KeyboardTarget::LoginWindow => {
+            if post_loginwindow().is_err() {
+                post_hid();
+            }
+        }
+        KeyboardTarget::HidTap => post_hid(),
     }
 }
 
@@ -751,7 +792,21 @@ impl Input {
         Ok(true)
     }
 
+    fn keyboard_target() -> KeyboardTarget {
+        keyboard_target(crate::auto_unlock::can_auto_unlock())
+    }
+
+    fn event_source(target: KeyboardTarget) -> Option<EventSource> {
+        matches!(target, KeyboardTarget::LoginWindow).then(EventSource::new_private)
+    }
+
     fn text(&mut self, text: &str) -> io::Result<()> {
+        let target = Self::keyboard_target();
+        if target == KeyboardTarget::LoginWindow {
+            let _ = crate::session::display_power::wake_display();
+        }
+        let source = Self::event_source(target);
+        let source_ptr = source.as_ref().map_or(std::ptr::null_mut(), EventSource::as_ptr);
         let mut units = [0u16; 2];
         for ch in text.chars() {
             if ch == '\n' && self.prev_cr {
@@ -761,18 +816,18 @@ impl Input {
             self.prev_cr = ch == '\r';
             if matches!(ch, '\r' | '\n' | '\t') {
                 let code = if ch == '\t' { 0x30 } else { 0x24 };
-                let press = Event::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, true) })?;
-                let release = Event::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, false) })?;
-                press.post(0);
-                release.post(0);
+                let press = Event::new(unsafe { CGEventCreateKeyboardEvent(source_ptr, code, true) })?;
+                let release = Event::new(unsafe { CGEventCreateKeyboardEvent(source_ptr, code, false) })?;
+                press.post_keyboard(0, target);
+                release.post_keyboard(0, target);
                 continue;
             }
             let encoded = ch.encode_utf16(&mut units);
-            let press = unicode_event(encoded, true)?;
-            let release = unicode_event(encoded, false)?;
+            let press = unicode_event_with_source(source_ptr, encoded, true)?;
+            let release = unicode_event_with_source(source_ptr, encoded, false)?;
             // Text reports carry characters directly and do not inherit shortcut modifiers.
-            press.post(0);
-            release.post(0);
+            press.post_keyboard(0, target);
+            release.post_keyboard(0, target);
         }
         Ok(())
     }
@@ -832,15 +887,38 @@ impl Input {
         mask
     }
 
-    fn post_flags_changed(&self, code: u16, flags: u64) -> io::Result<()> {
-        let event =
-            Event::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, true) })?;
+    fn post_flags_changed(
+        &self,
+        code: u16,
+        flags: u64,
+        target: KeyboardTarget,
+    ) -> io::Result<()> {
+        let source = Self::event_source(target);
+        let source_ptr = source.as_ref().map_or(std::ptr::null_mut(), EventSource::as_ptr);
+        let event = Event::new(unsafe { CGEventCreateKeyboardEvent(source_ptr, code, true) })?;
         unsafe { CGEventSetType(event.0.as_ptr(), CG_FLAGS_CHANGED) };
-        event.post(flags | CG_NON_COALESCED);
+        event.post_keyboard(flags | CG_NON_COALESCED, target);
         Ok(())
     }
 
     fn handle_caps_lock(&mut self, pressed: bool, held: bool) -> io::Result<()> {
+        let target = Self::keyboard_target();
+        if target == KeyboardTarget::LoginWindow {
+            // Lock-screen events already use a private CGEventSource and clear
+            // CG_ALPHA_SHIFT, so ignore Caps Lock while locked without mutating
+            // self.caps_lock or posting CG_FLAGS_CHANGED (which would desync
+            // global HID Caps Lock state after unlock).
+            self.caps_lock_press = None;
+            self.caps_lock_dirty = false;
+            if pressed {
+                if !held {
+                    self.keys.insert(CAPS_LOCK_KEY);
+                }
+            } else {
+                self.keys.remove(&CAPS_LOCK_KEY);
+            }
+            return Ok(());
+        }
         let base_flags = cg_flags(self.modifiers(None)) | self.device_modifier_flags(None, None);
         if pressed {
             if held {
@@ -854,7 +932,7 @@ impl Input {
                 self.caps_lock = false;
                 self.caps_lock_press = None;
                 self.caps_lock_dirty = false;
-                return self.post_flags_changed(CAPS_LOCK_KEY, base_flags);
+                return self.post_flags_changed(CAPS_LOCK_KEY, base_flags, target);
             }
             if roman_switch {
                 // Defer until release so a short tap switches input source without
@@ -864,7 +942,7 @@ impl Input {
                 return Ok(());
             }
             self.caps_lock = true;
-            return self.post_flags_changed(CAPS_LOCK_KEY, base_flags | CG_ALPHA_SHIFT);
+            return self.post_flags_changed(CAPS_LOCK_KEY, base_flags | CG_ALPHA_SHIFT, target);
         }
 
         self.keys.remove(&CAPS_LOCK_KEY);
@@ -879,14 +957,14 @@ impl Input {
                     // Fallback to toggling AlphaShift if TIS switch fails.
                     self.caps_lock = !self.caps_lock;
                     let flags = base_flags | if self.caps_lock { CG_ALPHA_SHIFT } else { 0 };
-                    self.post_flags_changed(CAPS_LOCK_KEY, flags)?;
+                    self.post_flags_changed(CAPS_LOCK_KEY, flags, target)?;
                 }
                 Ok(())
             }
             CapsLockAction::SetCapsLock(enabled) => {
                 self.caps_lock = enabled;
                 let flags = base_flags | if enabled { CG_ALPHA_SHIFT } else { 0 };
-                self.post_flags_changed(CAPS_LOCK_KEY, flags)
+                self.post_flags_changed(CAPS_LOCK_KEY, flags, target)
             }
         }
     }
@@ -930,21 +1008,27 @@ impl Input {
         if matches!(code, 0x41 | 0x43 | 0x45 | 0x47 | 0x4b..=0x4e | 0x51..=0x59 | 0x5b | 0x5c) {
             flags |= CG_NUMERIC_PAD;
         }
+        let target = Self::keyboard_target();
+        if target == KeyboardTarget::LoginWindow {
+            let _ = crate::session::display_power::wake_display();
+        }
         if current_modifier != 0 {
             // Modifier keys on macOS must post kCGEventFlagsChanged (not KeyDown/KeyUp)
             // so input methods (e.g. Shift toggle in third-party IMEs) and apps observe them.
             if pressed && held {
                 return Ok(());
             }
-            self.post_flags_changed(code, flags)?;
+            self.post_flags_changed(code, flags, target)?;
         } else {
+            let source = Self::event_source(target);
+            let source_ptr = source.as_ref().map_or(std::ptr::null_mut(), EventSource::as_ptr);
             let event = Event::new(unsafe {
-                CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, pressed)
+                CGEventCreateKeyboardEvent(source_ptr, code, pressed)
             })?;
             if pressed && held {
                 unsafe { CGEventSetIntegerValueField(event.0.as_ptr(), 8, 1) }; // kCGKeyboardEventAutorepeat
             }
-            event.post(flags);
+            event.post_keyboard(flags, target);
         }
         if pressed {
             self.keys.insert(code);
@@ -1436,6 +1520,85 @@ mod tests {
             let event = unicode_event(&[0x41], true).unwrap();
             assert!(event.post_to_loginwindow(0).is_err());
         }
+    }
+
+    #[test]
+    fn keyboard_target_routes_to_loginwindow_only_when_locked() {
+        assert_eq!(keyboard_target(false), KeyboardTarget::HidTap);
+        assert_eq!(keyboard_target(true), KeyboardTarget::LoginWindow);
+    }
+
+    #[test]
+    fn dispatch_keyboard_event_routes_and_falls_back_cleanly() {
+        let mut hid_only_login = 0;
+        let mut hid_only_hid = 0;
+        dispatch_keyboard_event(
+            KeyboardTarget::HidTap,
+            || {
+                hid_only_login += 1;
+                Ok(())
+            },
+            || {
+                hid_only_hid += 1;
+            },
+        );
+        assert_eq!((hid_only_login, hid_only_hid), (0, 1));
+
+        let mut login_calls = 0;
+        let mut hid_calls = 0;
+        dispatch_keyboard_event(
+            KeyboardTarget::LoginWindow,
+            || {
+                login_calls += 1;
+                Ok(())
+            },
+            || {
+                hid_calls += 1;
+            },
+        );
+        assert_eq!((login_calls, hid_calls), (1, 0));
+
+        let mut fallback_login_calls = 0;
+        let mut fallback_hid_calls = 0;
+        dispatch_keyboard_event(
+            KeyboardTarget::LoginWindow,
+            || {
+                fallback_login_calls += 1;
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "desktop is unlocked",
+                ))
+            },
+            || {
+                fallback_hid_calls += 1;
+            },
+        );
+        assert_eq!((fallback_login_calls, fallback_hid_calls), (1, 1));
+    }
+
+    #[test]
+    fn private_event_source_is_only_created_for_loginwindow_target() {
+        assert!(Input::event_source(KeyboardTarget::HidTap).is_none());
+        let source = Input::event_source(KeyboardTarget::LoginWindow);
+        assert!(source.is_some());
+        let utf16 = [u16::from(b'P')];
+        let event = unicode_event_with_source(
+            source.as_ref().map_or(std::ptr::null_mut(), EventSource::as_ptr),
+            &utf16,
+            true,
+        )
+        .unwrap();
+        let mut read_back = [0u16; 4];
+        let mut length = 0;
+        unsafe {
+            CGEventKeyboardGetUnicodeString(
+                event.0.as_ptr(),
+                read_back.len(),
+                &mut length,
+                read_back.as_mut_ptr(),
+            )
+        };
+        assert_eq!(&read_back[..length], utf16.as_slice());
     }
 
     #[test]

@@ -38,7 +38,10 @@ import {
   GYRO_ACTIVATION_LT,
   GYRO_ACTIVATION_RT,
   GYRO_SENSITIVITY_MIN,
-  GYRO_SENSITIVITY_MAX
+  GYRO_SENSITIVITY_MAX,
+  GYRO_TARGET_RIGHT_STICK,
+  GYRO_TARGET_MOUSE,
+  GYRO_TARGET_PREF_KEY
 } from '../../service/input/GyroAssistService';
 import { SettingsKeys } from '../../service/SettingsService';
 import { PreferencesUtil } from '../../utils/PreferencesUtil';
@@ -327,10 +330,10 @@ interface ActionItem {
 
 const TAB_SCREEN = 0;
 const TAB_INPUT = 1;
-const TAB_CONNECTION = 2;
-const TAB_SESSION = 3;
+const TAB_SESSION = 2;
+const TAB_PERF = 3;
 
-const TAB_LABELS: string[] = ['屏幕', '输入', '连接', '会话'];
+const TAB_LABELS: string[] = ['画面', '鼠键', '会话', '性能'];
 const CODEC_OPTIONS: string[] = ['自动', 'AV1', 'HEVC', 'H.264'];
 const BITRATE_PRESETS: string[] = ['自动', '15M', '35M', '80M'];
 
@@ -466,6 +469,7 @@ export struct GameMenuDialog {
   @State private controllerScaleLocal: number = 1.0;
   @State private touchPassthroughLocal: boolean = false;
   @State private gyroEnabled: boolean = false;
+  @State private gyroTargetMode: string = GYRO_TARGET_RIGHT_STICK;
   @State private gyroSensitivity: number = 1.0;
   @State private gyroInvertX: boolean = false;
   @State private gyroInvertY: boolean = false;
@@ -1357,6 +1361,7 @@ export struct GameMenuDialog {
     this.hasGyroscope = DeviceSensorService.getInstance().hasGyroscope();
     const gyroAssist = GyroAssistService.getInstance();
     this.gyroEnabled = gyroAssist.enabled;
+    this.gyroTargetMode = gyroAssist.targetMode;
     this.gyroSensitivity = gyroAssist.sensitivityMultiplier;
     this.gyroInvertX = gyroAssist.invertX;
     this.gyroInvertY = gyroAssist.invertY;
@@ -1475,10 +1480,10 @@ export struct GameMenuDialog {
                 this.ScreenTabContent()
               } else if (this.activeTab === TAB_INPUT) {
                 this.InputTabContent()
-              } else if (this.activeTab === TAB_CONNECTION) {
-                this.ConnectionTabContent()
-              } else {
+              } else if (this.activeTab === TAB_SESSION) {
                 this.SessionTabContent()
+              } else {
+                this.PerfTabContent()
               }
             }
             .width('100%')
@@ -1698,46 +1703,90 @@ export struct GameMenuDialog {
   }
 
   // ===========================================================================
-  // 2. 顶部 4 快捷磁贴（置顶于分类标签栏之上：键盘 / 切屏 / HUD / 触控）
+  // 2. 顶部「常用」4 快捷磁贴（隐私屏 / 切屏 / 键盘 / 触控）
   // ===========================================================================
   @Builder
+  MenuSectionTitle(title: string, actionLabel?: string, onAction?: () => void) {
+    Row({ space: 6 }) {
+      Row()
+        .width(3)
+        .height(12)
+        .borderRadius(2)
+        .linearGradient({
+          angle: 180,
+          colors: [[PG.Glacier, 0.0], ['#3261E7', 1.0]]
+        })
+      Text(title)
+        .fontSize(OV_FONT_SM)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(PG.TextBright)
+      Blank()
+      if (actionLabel && actionLabel.length > 0 && onAction) {
+        Text(actionLabel)
+          .fontSize(OV_FONT_XS)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(PG.GlacierText)
+          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+          .borderRadius(9)
+          .backgroundColor(PG.GlacierSoftBg)
+          .onClick(onAction)
+      }
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
   QuickTilesBar() {
-    Row({ space: 7 }) {
-      this.QuickTile(
-        $r('app.media.ic_keyboard'),
-        '键盘',
-        false,
-        () => {
-          this.callbacks.onToggleKeyboard?.();
-          this.animateOut();
-        }
-      )
-      this.QuickTile(
-        $r('app.media.ic_display'),
-        this.hostDisplays.length > 1 ? `切屏(${this.hostDisplays.length})` : '切屏',
-        this.superScreenActiveLocal,
-        () => {
-          this.handleQuickSwitchDisplay();
-        }
-      )
-      this.QuickTile(
-        $r('app.media.ic_pulse'),
-        this.getHudQuickLabel(),
-        this.hudModeLocal !== 'off',
-        () => {
-          this.cycleHudMode();
-        }
-      )
-      this.QuickTile(
-        this.isTrackpadMode() ? $r('app.media.ic_mouse') : $r('app.media.ic_touch'),
-        this.isTrackpadMode() ? '触控板' : '直触',
-        this.isTrackpadMode(),
-        () => {
-          const next = this.isTrackpadMode() ? TouchMode.DIRECT : TouchMode.TRACKPAD;
-          this.currentTouchMode = next;
-          this.callbacks.onTouchModeChanged(next);
-        }
-      )
+    Column({ space: 6 }) {
+      this.MenuSectionTitle('常用')
+      Row({ space: 7 }) {
+        this.QuickTile(
+          $r('app.media.ic_shield'),
+          '隐私屏',
+          this.hostScreenOffLocal,
+          () => {
+            if (this.isTogglingHostScreenOff || !this.callbacks.onToggleHostScreenOff) return;
+            const next = !this.hostScreenOffLocal;
+            this.isTogglingHostScreenOff = true;
+            this.callbacks.onToggleHostScreenOff(next).then((ok: boolean) => {
+              if (ok) {
+                this.hostScreenOffLocal = next;
+              }
+            }).catch(() => {}).finally(() => {
+              this.isTogglingHostScreenOff = false;
+            });
+          }
+        )
+        this.QuickTile(
+          $r('app.media.ic_display'),
+          this.hostDisplays.length > 1 ? `切屏(${this.hostDisplays.length})` : '切屏',
+          this.superScreenActiveLocal,
+          () => {
+            this.handleQuickSwitchDisplay();
+          }
+        )
+        this.QuickTile(
+          $r('app.media.ic_keyboard'),
+          '键盘',
+          false,
+          () => {
+            this.callbacks.onToggleKeyboard?.();
+            this.animateOut();
+          }
+        )
+        this.QuickTile(
+          this.isTrackpadMode() ? $r('app.media.ic_mouse') : $r('app.media.ic_touch'),
+          this.isTrackpadMode() ? '触控板' : '直触',
+          this.isTrackpadMode(),
+          () => {
+            const next = this.isTrackpadMode() ? TouchMode.DIRECT : TouchMode.TRACKPAD;
+            this.currentTouchMode = next;
+            this.callbacks.onTouchModeChanged(next);
+          }
+        )
+      }
+      .width('100%')
     }
     .width('100%')
     .padding({ left: 14, right: 14, bottom: this.isCompactLandscape ? 6 : 9 })
@@ -1841,18 +1890,30 @@ export struct GameMenuDialog {
   }
 
   // ===========================================================================
-  // 5. 底部操作栏（左侧：断开连接，右侧：柔珊瑚退出串流胶囊）
+  // 5. 底部操作栏（左侧：最小化 + 退出应用，右侧：红色带电源图标「断开串流」）
   // ===========================================================================
   @Builder
   DrawerFooter() {
-    Row() {
-      Text('断开连接 ›')
-        .fontSize(OV_FONT_MD)
+    Row({ space: 8 }) {
+      Text('最小化')
+        .fontSize(OV_FONT_SM)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(PG.TextBright)
+        .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+        .borderRadius(14)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+        .onClick(() => {
+          this.animateOut();
+        })
+
+      Text('退出应用')
+        .fontSize(OV_FONT_SM)
         .fontWeight(FontWeight.Medium)
         .fontColor('#A3BCC0')
-        .padding({ top: 6, bottom: 6, right: 8 })
+        .padding({ left: 6, right: 6, top: 7, bottom: 7 })
         .onClick(() => {
-          void this.confirmDisconnect();
+          void this.confirmQuitGame();
         })
 
       Blank()
@@ -1861,7 +1922,7 @@ export struct GameMenuDialog {
         Text('⏻')
           .fontSize(OV_FONT_MD)
           .fontColor(PG.CoralText)
-        Text('退出串流')
+        Text('断开串流')
           .fontSize(OV_FONT_MD)
           .fontWeight(FontWeight.Bold)
           .fontColor(PG.CoralText)
@@ -1872,10 +1933,11 @@ export struct GameMenuDialog {
       .border({ width: 1, color: PG.CoralBorder })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => {
-        void this.confirmQuitGame();
+        void this.confirmDisconnect();
       })
     }
     .width('100%')
+    .alignItems(VerticalAlign.Center)
     .padding({
       left: 14,
       right: 14,
@@ -1887,10 +1949,21 @@ export struct GameMenuDialog {
   }
 
   // ===========================================================================
-  // Tab 1 — 屏幕 (SCREEN)
+  // Tab 1 — 画面与画质 (SCREEN)
   // ===========================================================================
   @Builder
   ScreenTabContent() {
+    this.MenuSectionTitle(
+      '画面与画质',
+      this.monitorListExpanded ? '收起切屏 ▴' : '更多画质与切屏 ›',
+      () => {
+        this.monitorListExpanded = !this.monitorListExpanded;
+        if (this.monitorListExpanded && this.hostDisplays.length === 0) {
+          this.refreshHostDisplays();
+        }
+      }
+    )
+
     // 1. 显示模式（互斥三态：物理屏 / 超级屏 / 附加屏）
     Column({ space: 8 }) {
       Row() {
@@ -2085,11 +2158,14 @@ export struct GameMenuDialog {
     .clip(true)
     .cardStyle()
 
-    // 3. 内联解码器/编码格式选择 + 主机 DPI / 窗口模式
+    // 3. 动态码率（预设胶囊 + 精细滑块）
+    this.BitrateCard()
+
+    // 4. 内联解码器/编码格式选择 + 主机 DPI / 本地放大重置 / 窗口模式
     Column({ space: 8 }) {
       Row() {
         Row({ space: 6 }) {
-          Text('解码方式')
+          Text('编码与解码')
             .fontSize(OV_FONT_MD)
             .fontWeight(FontWeight.Medium)
             .fontColor(PG.TextMedium)
@@ -2275,6 +2351,41 @@ export struct GameMenuDialog {
     .width('100%')
     .padding(11)
     .cardStyle()
+    // 6. HDR 显示切换
+    Row({ space: 8 }) {
+      Image($r('app.media.ic_sun')).width(15).height(15).fillColor(PG.Gold)
+      Column({ space: 2 }) {
+        Text('HDR 显示切换')
+          .fontSize(OV_FONT_MD)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(PG.TextBright)
+        Text(this.viewModel.actualHdr ? '当前状态：HDR 已开启 (Win+Alt+B)' : '当前状态：SDR (发送 Win+Alt+B)')
+          .fontSize(OV_FONT_XS)
+          .fontColor(PG.TextMuted)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Text('切换 ›')
+        .fontSize(OV_FONT_SM)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(PG.GlacierText)
+        .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+        .borderRadius(9)
+        .backgroundColor(PG.GlacierSoftBg)
+        .border({ width: 1, color: PG.GlacierSoftBorder })
+        .onClick(() => {
+          if (this.callbacks.onToggleHdr) {
+            this.callbacks.onToggleHdr();
+          } else {
+            this.sendKeys([VirtualKey.VK_LWIN, VirtualKey.VK_MENU, VirtualKey.VK_B]);
+          }
+          this.animateOut();
+        })
+    }
+    .width('100%')
+    .padding(11)
+    .cardStyle()
   }
 
   @Builder
@@ -2375,15 +2486,78 @@ export struct GameMenuDialog {
   }
 
   // ===========================================================================
-  // Tab 2 — 输入 (INPUT)
+  // Tab 2 — 鼠标与键盘 (INPUT)
   // ===========================================================================
   @Builder
   InputTabContent() {
-    // 1. 指针与触控 Bento 卡（2 段模式 + 灵敏度 + 2 列 Bento 磁贴）
+    this.MenuSectionTitle('鼠标与键盘')
+
+    // 1. 鼠标模式（桌面模式 / 游戏模式（锁鼠））+ 触控设置
     Column({ space: 9 }) {
       Row() {
         Row({ space: 6 }) {
-          Text('指针与触控')
+          Text('鼠标模式')
+            .fontSize(OV_FONT_MD)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextMedium)
+          this.HelpButton('gameLook')
+        }
+        Blank()
+        Text(this.gameLookModeLocal ? '游戏模式（锁鼠）' : '桌面模式')
+          .fontSize(OV_FONT_XS)
+          .fontColor(PG.Glacier)
+      }
+      .width('100%')
+
+      Row({ space: 4 }) {
+        Text('桌面模式')
+          .fontSize(OV_FONT_SM)
+          .fontWeight(!this.gameLookModeLocal ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(!this.gameLookModeLocal ? PG.GlacierDark : PG.TextMedium)
+          .textAlign(TextAlign.Center)
+          .layoutWeight(1)
+          .height(28)
+          .borderRadius(8)
+          .backgroundColor(!this.gameLookModeLocal ? PG.Glacier : Color.Transparent)
+          .onClick(() => {
+            if (this.gameLookModeLocal) {
+              this.gameLookModeLocal = false;
+              this.callbacks.onToggleGameLook?.(false);
+            }
+          })
+
+        Text('游戏模式（锁鼠）')
+          .fontSize(OV_FONT_SM)
+          .fontWeight(this.gameLookModeLocal ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(this.gameLookModeLocal ? PG.GlacierDark : PG.TextMedium)
+          .textAlign(TextAlign.Center)
+          .layoutWeight(1)
+          .height(28)
+          .borderRadius(8)
+          .backgroundColor(this.gameLookModeLocal ? PG.Glacier : Color.Transparent)
+          .onClick(() => {
+            if (!this.gameLookModeLocal) {
+              this.gameLookModeLocal = true;
+              this.callbacks.onToggleGameLook?.(true);
+            }
+          })
+      }
+      .width('100%')
+      .padding(3)
+      .borderRadius(11)
+      .backgroundColor(PG.InsetBg)
+      .border({ width: 1, color: PG.InsetBorder })
+
+      Text('桌面模式：正常移动光标办公；游戏模式（锁鼠）：相对位移，适合 3D 视角。')
+        .fontSize(OV_FONT_XS)
+        .fontColor(PG.TextMuted)
+        .width('100%')
+
+      Row().width('100%').height(1).backgroundColor(PG.Divider)
+
+      Row() {
+        Row({ space: 6 }) {
+          Text('触屏交互方式')
             .fontSize(OV_FONT_MD)
             .fontWeight(FontWeight.Medium)
             .fontColor(PG.TextMedium)
@@ -2527,7 +2701,10 @@ export struct GameMenuDialog {
     .padding(11)
     .cardStyle()
 
-    // 2. 键盘与快捷开关（1 行 3 枚正向芯片 + 2x2 工具矩阵）
+    // 2. 常用快捷组合键 + 自定义快捷键（紧跟鼠标模式下方）
+    this.ShortcutCard()
+
+    // 3. 键盘与快捷开关（1 行 3 枚正向芯片 + 2x2 工具矩阵）
     Column({ space: 9 }) {
       Row() {
         Row({ space: 6 }) {
@@ -2706,11 +2883,8 @@ export struct GameMenuDialog {
     .padding(11)
     .cardStyle()
 
-    // 3. 统一虚拟控制（虚拟手柄 / 虚拟按键）
+    // 4. 统一虚拟控制（虚拟手柄 / 虚拟按键）
     this.VirtualControlsCard()
-
-    // 4. 常用快捷组合键 + 自定义快捷键
-    this.ShortcutCard()
 
     // 5. 体感助手
     if (this.hasGyroscope) {
@@ -2803,11 +2977,175 @@ export struct GameMenuDialog {
   }
 
   // ===========================================================================
-  // Tab 3 — 连接 (CONNECTION)
+  // Tab 3 — 会话工具 (SESSION)
   // ===========================================================================
   @Builder
-  ConnectionTabContent() {
-    // 1. 创意 3 卡可视迷你预览 HUD 选择器（关闭 / 简洁 / 详细·REC）
+  SessionTabContent() {
+    this.MenuSectionTitle('会话工具')
+
+    // 1. 常用会话工具置顶：文件传输 & 解锁屏幕在前
+    Column({ space: 9 }) {
+      Row({ space: 8 }) {
+        Row({ space: 6 }) {
+          Image($r('app.media.ic_save_rounded'))
+            .width(15)
+            .height(15)
+            .fillColor(PG.Glacier)
+          Text('文件传输')
+            .fontSize(OV_FONT_SM)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextBright)
+        }
+        .layoutWeight(1)
+        .height(40)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(10)
+        .backgroundColor(PG.GlacierSoftBg)
+        .border({ width: 1, color: PG.GlacierSoftBorder })
+        .onClick(() => {
+          this.callbacks.onOpenInStreamTransfer?.();
+          this.animateOut();
+        })
+
+        Row({ space: 6 }) {
+          Image($r('app.media.ic_lock_key_open'))
+            .width(15)
+            .height(15)
+            .fillColor(PG.Gold)
+          Text(this.isTriggeringUnlock ? '解锁中...' : '解锁屏幕')
+            .fontSize(OV_FONT_SM)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextBright)
+        }
+        .layoutWeight(1)
+        .height(40)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(10)
+        .backgroundColor(PG.InsetBg)
+        .border({ width: 1, color: PG.InsetBorder })
+        .opacity(this.isTriggeringUnlock ? 0.6 : 1.0)
+        .onClick(async () => {
+          if (this.isTriggeringUnlock || !this.callbacks.onTriggerAutoUnlock) return;
+          this.isTriggeringUnlock = true;
+          try {
+            await this.callbacks.onTriggerAutoUnlock();
+          } finally {
+            this.isTriggeringUnlock = false;
+          }
+        })
+      }
+      .width('100%')
+
+      if (!this.hasAutoUnlockCredential) {
+        Text('提示：可在主机详情/设置中预先配置 Windows 锁屏密码或 PIN')
+          .fontSize(10)
+          .fontColor(PG.TextMuted)
+          .width('100%')
+      }
+
+      Row().width('100%').height(1).backgroundColor(PG.Divider)
+
+      Row() {
+        Row({ space: 6 }) {
+          Text('后台保活')
+            .fontSize(OV_FONT_MD)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PG.TextBright)
+          this.HelpButton('bgKeep')
+        }
+        Blank()
+        Toggle({ type: ToggleType.Switch, isOn: this.backgroundTaskLocal })
+          .selectedColor(PG.SwitchOn)
+          .switchPointColor('#F1F5F9')
+          .width(40)
+          .height(22)
+          .onChange((isOn: boolean) => {
+            this.backgroundTaskLocal = isOn;
+            this.callbacks.onToggleBackgroundTask?.(isOn);
+          })
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(11)
+    .cardStyle()
+
+    // 2. 2 列 Bento 磁贴（自动画中画 + 断连锁主机）
+    Row({ space: 8 }) {
+      this.BentoFeatureTile(
+        '自动画中画',
+        '切后台缩成小窗',
+        this.autoPipLocal,
+        'pip',
+        () => {
+          const next = !this.autoPipLocal;
+          this.autoPipLocal = next;
+          this.callbacks.onToggleAutoPip?.(next);
+        }
+      )
+      this.BentoFeatureTile(
+        '断连锁主机',
+        '退出自动 Win+L',
+        this.lockOnDisconnectLocal,
+        'lockDisc',
+        () => {
+          if (this.isTogglingLockOnDisconnect || !this.callbacks.onToggleLockOnDisconnect) return;
+          const next = !this.lockOnDisconnectLocal;
+          this.isTogglingLockOnDisconnect = true;
+          this.callbacks.onToggleLockOnDisconnect(next).then((ok: boolean) => {
+            if (ok) {
+              this.lockOnDisconnectLocal = next;
+            }
+          }).catch(() => {}).finally(() => {
+            this.isTogglingLockOnDisconnect = false;
+          });
+        }
+      )
+    }
+    .width('100%')
+
+    // 3. 网络保护 2 列 Bento 磁贴（弱网提醒 + 丢包保画质）
+    Row({ space: 8 }) {
+      this.BentoFeatureTile(
+        '弱网提醒',
+        '高丢包时横幅提示',
+        this.networkWarningsLocal,
+        'netWarn',
+        () => {
+          const next = !this.networkWarningsLocal;
+          this.networkWarningsLocal = next;
+          this.callbacks.onToggleNetworkWarnings?.(next);
+        }
+      )
+      this.BentoFeatureTile(
+        '丢包保画质',
+        '避免文字突然发糊',
+        this.holdQualityOnLossLocal,
+        'holdQuality',
+        () => {
+          this.toggleHoldQualityOnLoss().catch(() => {});
+        }
+      )
+    }
+    .width('100%')
+
+    // 4. 音频振动
+    this.AudioVibrationCard()
+
+    // 5. Sunshine 超级指令
+    if (this.superCmds.length > 0) {
+      this.SuperCmdCard()
+    }
+  }
+
+  // ===========================================================================
+  // Tab 4 — 性能浮层 (PERF)
+  // ===========================================================================
+  @Builder
+  PerfTabContent() {
+    this.MenuSectionTitle('性能浮层')
+
+    // 1. 3 卡可视迷你预览 HUD 选择器（关闭 / 简洁 / 详细）
     Column({ space: 8 }) {
       Row() {
         Row({ space: 6 }) {
@@ -2857,7 +3195,7 @@ export struct GameMenuDialog {
             .fontSize(OV_FONT_SM)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.hudModeLocal === 'off' ? PG.GlacierText : PG.TextBright)
-          Text('纯净画面')
+          Text('零遮挡')
             .fontSize(10)
             .fontColor(PG.TextMuted)
         }
@@ -2900,7 +3238,7 @@ export struct GameMenuDialog {
         .border({ width: 1, color: this.hudModeLocal === 'simple' ? PG.Glacier : PG.CardBorder })
         .onClick(() => this.setHudMode('simple'))
 
-        // Card 2: 详细·REC（含红色 REC 呼吸圆点）
+        // Card 2: 详细（含红色 REC 呼吸圆点）
         Column({ space: 4 }) {
           Stack({ alignContent: Alignment.TopEnd }) {
             Column({ space: 3 }) {
@@ -2937,7 +3275,7 @@ export struct GameMenuDialog {
           .backgroundColor('#091216')
           .border({ width: 1, color: PG.InsetBorder })
 
-          Text('详细·REC')
+          Text('详细')
             .fontSize(OV_FONT_SM)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.hudModeLocal === 'detailed' ? PG.GlacierText : PG.TextBright)
@@ -2953,90 +3291,17 @@ export struct GameMenuDialog {
         .onClick(() => this.setHudMode('detailed'))
       }
       .width('100%')
+
+      Text('关闭：远端画面零遮挡（排查卡顿时可切到「详细」）')
+        .fontSize(OV_FONT_XS)
+        .fontColor(PG.TextMuted)
+        .width('100%')
     }
     .width('100%')
     .padding(11)
     .cardStyle()
 
-    // 2. 动态码率（预设胶囊 + 精细滑块）
-    this.BitrateCard()
-
-    // 3. 网络保护 2 列 Bento 磁贴（弱网提醒 + 丢包保画质）
-    Row({ space: 8 }) {
-      this.BentoFeatureTile(
-        '弱网提醒',
-        '高丢包时横幅提示',
-        this.networkWarningsLocal,
-        'netWarn',
-        () => {
-          const next = !this.networkWarningsLocal;
-          this.networkWarningsLocal = next;
-          this.callbacks.onToggleNetworkWarnings?.(next);
-        }
-      )
-      this.BentoFeatureTile(
-        '丢包保画质',
-        '避免文字突然发糊',
-        this.holdQualityOnLossLocal,
-        'holdQuality',
-        () => {
-          this.toggleHoldQualityOnLoss().catch(() => {});
-        }
-      )
-    }
-    .width('100%')
-
-    // 4. HDR 显示切换
-    Row({ space: 8 }) {
-      Image($r('app.media.ic_sun')).width(15).height(15).fillColor(PG.Gold)
-      Column({ space: 2 }) {
-        Text('HDR 显示切换')
-          .fontSize(OV_FONT_MD)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(PG.TextBright)
-        Text(this.viewModel.actualHdr ? '当前状态：HDR 已开启 (Win+Alt+B)' : '当前状态：SDR (发送 Win+Alt+B)')
-          .fontSize(OV_FONT_XS)
-          .fontColor(PG.TextMuted)
-      }
-      .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
-
-      Text('切换 ›')
-        .fontSize(OV_FONT_SM)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(PG.GlacierText)
-        .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-        .borderRadius(9)
-        .backgroundColor(PG.GlacierSoftBg)
-        .border({ width: 1, color: PG.GlacierSoftBorder })
-        .onClick(() => {
-          if (this.callbacks.onToggleHdr) {
-            this.callbacks.onToggleHdr();
-          } else {
-            this.sendKeys([VirtualKey.VK_LWIN, VirtualKey.VK_MENU, VirtualKey.VK_B]);
-          }
-          this.animateOut();
-        })
-    }
-    .width('100%')
-    .padding(11)
-    .cardStyle()
-
-    // 5. 音频振动
-    this.AudioVibrationCard()
-
-    // 6. Sunshine 超级指令
-    if (this.superCmds.length > 0) {
-      this.SuperCmdCard()
-    }
-  }
-
-  // ===========================================================================
-  // Tab 4 — 会话 (SESSION)
-  // ===========================================================================
-  @Builder
-  SessionTabContent() {
-    // 1. 实时会话遥测摘要卡
+    // 2. 实时会话遥测摘要卡
     Column({ space: 6 }) {
       Row() {
         Text('帧率 / 码率')
@@ -3075,160 +3340,6 @@ export struct GameMenuDialog {
     .width('100%')
     .padding(11)
     .cardStyle()
-
-    // 2. 2 列 Bento 磁贴（自动画中画 + 断连锁主机）
-    Row({ space: 8 }) {
-      this.BentoFeatureTile(
-        '自动画中画',
-        '切后台缩成小窗',
-        this.autoPipLocal,
-        'pip',
-        () => {
-          const next = !this.autoPipLocal;
-          this.autoPipLocal = next;
-          this.callbacks.onToggleAutoPip?.(next);
-        }
-      )
-      this.BentoFeatureTile(
-        '断连锁主机',
-        '退出自动 Win+L',
-        this.lockOnDisconnectLocal,
-        'lockDisc',
-        () => {
-          if (this.isTogglingLockOnDisconnect || !this.callbacks.onToggleLockOnDisconnect) return;
-          const next = !this.lockOnDisconnectLocal;
-          this.isTogglingLockOnDisconnect = true;
-          this.callbacks.onToggleLockOnDisconnect(next).then((ok: boolean) => {
-            if (ok) {
-              this.lockOnDisconnectLocal = next;
-            }
-          }).catch(() => {}).finally(() => {
-            this.isTogglingLockOnDisconnect = false;
-          });
-        }
-      )
-    }
-    .width('100%')
-
-    // 3. 后台保活 + 快捷工具对（文件传输 / 锁屏自动解锁）
-    Column({ space: 9 }) {
-      Row() {
-        Row({ space: 6 }) {
-          Text('后台保活')
-            .fontSize(OV_FONT_MD)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(PG.TextBright)
-          this.HelpButton('bgKeep')
-        }
-        Blank()
-        Toggle({ type: ToggleType.Switch, isOn: this.backgroundTaskLocal })
-          .selectedColor(PG.SwitchOn)
-          .switchPointColor('#F1F5F9')
-          .width(40)
-          .height(22)
-          .onChange((isOn: boolean) => {
-            this.backgroundTaskLocal = isOn;
-            this.callbacks.onToggleBackgroundTask?.(isOn);
-          })
-      }
-      .width('100%')
-
-      Row().width('100%').height(1).backgroundColor(PG.Divider)
-
-      Row({ space: 8 }) {
-        Row({ space: 6 }) {
-          Image($r('app.media.ic_save_rounded'))
-            .width(15)
-            .height(15)
-            .fillColor(PG.Glacier)
-          Text('文件传输')
-            .fontSize(OV_FONT_SM)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(PG.TextBright)
-        }
-        .layoutWeight(1)
-        .height(38)
-        .justifyContent(FlexAlign.Center)
-        .borderRadius(10)
-        .backgroundColor(PG.InsetBg)
-        .border({ width: 1, color: PG.InsetBorder })
-        .onClick(() => {
-          this.callbacks.onOpenInStreamTransfer?.();
-          this.animateOut();
-        })
-
-        Row({ space: 6 }) {
-          Image($r('app.media.ic_lock_key_open'))
-            .width(15)
-            .height(15)
-            .fillColor(PG.Gold)
-          Text(this.isTriggeringUnlock ? '解锁中...' : '锁屏解锁')
-            .fontSize(OV_FONT_SM)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(PG.TextBright)
-        }
-        .layoutWeight(1)
-        .height(38)
-        .justifyContent(FlexAlign.Center)
-        .borderRadius(10)
-        .backgroundColor(PG.InsetBg)
-        .border({ width: 1, color: PG.InsetBorder })
-        .opacity(this.isTriggeringUnlock ? 0.6 : 1.0)
-        .onClick(async () => {
-          if (this.isTriggeringUnlock || !this.callbacks.onTriggerAutoUnlock) return;
-          this.isTriggeringUnlock = true;
-          try {
-            await this.callbacks.onTriggerAutoUnlock();
-          } finally {
-            this.isTriggeringUnlock = false;
-          }
-        })
-      }
-      .width('100%')
-
-      if (!this.hasAutoUnlockCredential) {
-        Text('提示：可在主机详情/设置中预先配置 Windows 锁屏密码或 PIN')
-          .fontSize(10)
-          .fontColor(PG.TextMuted)
-          .width('100%')
-      }
-    }
-    .width('100%')
-    .padding(11)
-    .cardStyle()
-
-    // 4. 会话操作按钮：断开连接 & 退出应用
-    Column({ space: 8 }) {
-      Button('断开连接（主机继续运行）')
-        .width('100%')
-        .height(40)
-        .fontSize(OV_FONT_MD)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(PG.GlacierText)
-        .backgroundColor(PG.GlacierSoftBg)
-        .border({ width: 1, color: PG.GlacierSoftBorder })
-        .borderRadius(12)
-        .onClick(() => {
-          this.callbacks.onDisconnect();
-          this.callbacks.onClose?.();
-        })
-
-      Button('退出应用（关闭主机当前会话）')
-        .width('100%')
-        .height(40)
-        .fontSize(OV_FONT_MD)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(PG.CoralText)
-        .backgroundColor(PG.CoralBg)
-        .border({ width: 1, color: PG.CoralBorder })
-        .borderRadius(12)
-        .onClick(() => {
-          this.callbacks.onQuitGame();
-          this.callbacks.onClose?.();
-        })
-    }
-    .width('100%')
-    .padding({ top: 2 })
   }
 
   // ===========================================================================
@@ -4007,6 +4118,15 @@ export struct GameMenuDialog {
       .width('100%')
 
       if (this.gyroEnabled) {
+        Row({ space: 8 }) {
+          Text('映射目标').fontSize(OV_FONT_SM).fontColor(PG.TextMedium)
+          Blank()
+          this.GyroTargetButton('手柄右摇杆', GYRO_TARGET_RIGHT_STICK)
+          this.GyroTargetButton('电脑鼠标', GYRO_TARGET_MOUSE)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
         Column({ space: 2 }) {
           Row() {
             Text('灵敏度').fontSize(OV_FONT_SM).fontColor(PG.TextMedium)
@@ -4037,17 +4157,66 @@ export struct GameMenuDialog {
         .width('100%')
 
         Row({ space: 8 }) {
-          this.ActivationButton('始终', GYRO_ACTIVATION_ALWAYS)
-          this.ActivationButton('LT', GYRO_ACTIVATION_LT)
-          this.ActivationButton('RT', GYRO_ACTIVATION_RT)
+          this.GyroInvertButton('X 反转', this.gyroInvertX, () => {
+            this.gyroInvertX = !this.gyroInvertX;
+            GyroAssistService.getInstance().setInvertX(this.gyroInvertX);
+            this.saveGyroSetting(SettingsKeys.GYRO_INVERT_X, this.gyroInvertX);
+          })
+          this.GyroInvertButton('Y 反转', this.gyroInvertY, () => {
+            this.gyroInvertY = !this.gyroInvertY;
+            GyroAssistService.getInstance().setInvertY(this.gyroInvertY);
+            this.saveGyroSetting(SettingsKeys.GYRO_INVERT_Y, this.gyroInvertY);
+          })
         }
         .width('100%')
         .justifyContent(FlexAlign.Center)
+
+        if (this.gyroTargetMode !== GYRO_TARGET_MOUSE) {
+          Row({ space: 8 }) {
+            this.ActivationButton('始终', GYRO_ACTIVATION_ALWAYS)
+            this.ActivationButton('LT', GYRO_ACTIVATION_LT)
+            this.ActivationButton('RT', GYRO_ACTIVATION_RT)
+          }
+          .width('100%')
+          .justifyContent(FlexAlign.Center)
+        }
       }
     }
     .width('100%')
     .padding(11)
     .cardStyle()
+  }
+
+  @Builder
+  GyroTargetButton(label: string, mode: string) {
+    Text(label)
+      .fontSize(OV_FONT_SM)
+      .fontWeight(this.gyroTargetMode === mode ? FontWeight.Bold : FontWeight.Normal)
+      .fontColor(this.gyroTargetMode === mode ? PG.GlacierDark : PG.TextMedium)
+      .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+      .borderRadius(9)
+      .backgroundColor(this.gyroTargetMode === mode ? PG.Glacier : PG.InsetBg)
+      .border({ width: 1, color: this.gyroTargetMode === mode ? PG.Glacier : PG.InsetBorder })
+      .onClick(() => {
+        this.gyroTargetMode = mode;
+        GyroAssistService.getInstance().setTargetMode(mode);
+        this.saveGyroSetting(GYRO_TARGET_PREF_KEY, mode);
+      })
+  }
+
+  @Builder
+  GyroInvertButton(label: string, active: boolean, onToggle: () => void) {
+    Text(label)
+      .fontSize(OV_FONT_SM)
+      .fontWeight(active ? FontWeight.Bold : FontWeight.Normal)
+      .fontColor(active ? PG.GlacierDark : PG.TextMedium)
+      .padding({ left: 14, right: 14, top: 5, bottom: 5 })
+      .borderRadius(9)
+      .backgroundColor(active ? PG.Glacier : PG.InsetBg)
+      .border({ width: 1, color: active ? PG.Glacier : PG.InsetBorder })
+      .onClick(() => {
+        onToggle();
+      })
   }
 
   @Builder

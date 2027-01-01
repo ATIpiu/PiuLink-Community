@@ -57,12 +57,23 @@ final class GameStreamBentoUiHelper {
                 page.getChildCount() == 0 ? game.dpToPixels(2) : game.dpToPixels(8),
                 game.dpToPixels(4), game.dpToPixels(6));
 
+        View accentBar = new View(game);
+        GradientDrawable barBg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xFF9AD8CA, 0xFF8EC5D0});
+        barBg.setCornerRadius(game.dpToPixels(3));
+        accentBar.setBackground(barBg);
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                game.dpToPixels(3), game.dpToPixels(13));
+        barLp.setMarginEnd(game.dpToPixels(7));
+        headerRow.addView(accentBar, barLp);
+
         TextView header = new TextView(game);
         header.setText(headerResource);
         header.setTextColor(ContextCompat.getColor(game, R.color.plan_b_stream_text_secondary));
         header.setTextSize(12f);
         header.setLetterSpacing(0.03f);
-        header.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        header.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         if (Build.VERSION.SDK_INT >= 28) header.setAccessibilityHeading(true);
         headerRow.addView(header, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
