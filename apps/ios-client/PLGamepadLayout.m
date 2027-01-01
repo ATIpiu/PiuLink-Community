@@ -487,7 +487,12 @@ static NSString *const PLOnScreenControlsDidUpdateNotification = @"PiuLink.OnScr
     if (!sv || (notification.object != nil && notification.object != sv)) return;
     CGSize containerSize = sv.bounds.size;
     if (containerSize.width > 0 && containerSize.height > 0) {
-        BOOL landscape = containerSize.width > containerSize.height;
+        // Use the window's orientation aspect instead of the keyboard-shrunk stream view bounds
+        // so popping up the software keyboard in portrait does not temporarily switch to landscape.
+        CGSize orientSize = (sv.window && sv.window.bounds.size.width > 0 && sv.window.bounds.size.height > 0)
+            ? sv.window.bounds.size
+            : containerSize;
+        BOOL landscape = orientSize.width > orientSize.height;
         if (landscape != _lastLandscape) {
             _lastLandscape = landscape;
             _config = [PLGamepadLayoutConfig loadForLandscape:landscape];

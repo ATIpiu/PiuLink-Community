@@ -999,10 +999,12 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                                     r#type: "button",
                                     class: "p-vigem-pill",
                                     "data-act": "bento-vigem-status",
+                                    disabled: state.read().busy,
                                     title: "点击重新探测 ViGEmBus 驱动状态",
                                     onclick: move |_| {
-                                        spawn_refresh_host_all(state);
-                                        announce(state, "正在刷新被控端与驱动状态…");
+                                        if spawn_refresh_host_all(state) {
+                                            announce(state, "正在刷新被控端与驱动状态…");
+                                        }
                                     },
                                     span { class: "{vigem_dot_cls}" }
                                     span { "{vigem_label}" }

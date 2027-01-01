@@ -236,10 +236,14 @@ struct TransferPage {
     if (!this.host) {
       return;
     }
+    const reqSeq = ++this.dirRequestSeq;
     this.isLoadingRemoteDir = true;
     this.remoteBrowserMessage = '正在获取远程电脑目录...';
     try {
       const roots = await HostCompanionService.listTransferRoots(this.host, this.companionPort, this.serverCert);
+      if (reqSeq !== this.dirRequestSeq) {
+        return;
+      }
       this.remoteRoots = roots;
       if (roots.length > 0) {
         await this.openRemoteDirectory(roots[0].path);
@@ -248,9 +252,15 @@ struct TransferPage {
         this.remoteBrowserMessage = '未获取到电脑目录，请确认主机已配对并在线';
       }
     } catch (err) {
+      if (reqSeq !== this.dirRequestSeq) {
+        return;
+      }
+      this.remoteEntries = [];
       this.remoteBrowserMessage = `获取目录失败: ${(err as Error).message}`;
     } finally {
-      this.isLoadingRemoteDir = false;
+      if (reqSeq === this.dirRequestSeq) {
+        this.isLoadingRemoteDir = false;
+      }
     }
   }
 
@@ -272,10 +282,12 @@ struct TransferPage {
         return;
       }
       if (!res) {
+        this.remoteEntries = [];
         this.remoteBrowserMessage = '读取远程目录失败';
         return;
       }
       if (res.error) {
+        this.remoteEntries = [];
         this.remoteBrowserMessage = `无法打开目录: ${res.error}`;
         return;
       }
@@ -289,6 +301,7 @@ struct TransferPage {
       if (reqSeq !== this.dirRequestSeq) {
         return;
       }
+      this.remoteEntries = [];
       this.remoteBrowserMessage = `读取目录异常: ${(err as Error).message}`;
     } finally {
       if (reqSeq === this.dirRequestSeq) {

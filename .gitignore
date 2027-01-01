@@ -49,6 +49,7 @@ artifacts/
 # Android and its pinned native sources are included in this public repository.
 
 # Workstation assistants and local reviews
+/ai-handoff/
 .claude/
 .codex/
 .agents/

@@ -1296,7 +1296,7 @@ public final class SessionDisplayControls {
         schedulePoll();
         String current = state.toString();
         if (!requesting && current.equals(renderedState)) {
-            if (inventoryLoadFailed && inventoryRetryPending && !inventoryLoading
+            if (visible() && inventoryLoadFailed && inventoryRetryPending && !inventoryLoading
                     && inventoryRetryCount < MAX_INVENTORY_AUTO_RETRIES) {
                 inventoryRetryPending = false;
                 loadTargets(true);
@@ -1318,10 +1318,15 @@ public final class SessionDisplayControls {
         dismissStalePicker();
         if (topologyChanged) {
             DisplayInventoryClient.invalidate(host);
-            inventoryRetryCount = 0;
-            inventoryRetryPending = false;
-            loadTargets(false);
-        } else if (inventoryLoadFailed && inventoryRetryPending && !inventoryLoading
+            if (visible()) {
+                inventoryRetryCount = 0;
+                inventoryRetryPending = false;
+                loadTargets(false);
+            } else {
+                inventoryLoadFailed = true;
+                inventoryRetryPending = true;
+            }
+        } else if (visible() && inventoryLoadFailed && inventoryRetryPending && !inventoryLoading
                 && inventoryRetryCount < MAX_INVENTORY_AUTO_RETRIES) {
             DisplayInventoryClient.invalidate(host);
             inventoryRetryPending = false;

@@ -4159,19 +4159,29 @@ document.addEventListener('keydown', event => {
           let title = typeof entry.title === 'string' ? entry.title.trim() : '';
           let body = typeof entry.body === 'string' ? entry.body.trim() : '';
           if (entry.locales && typeof entry.locales === 'object') {
-            const keys = Object.keys(entry.locales);
-            let k = '';
-            if (isTw) k = keys.find(x => ['zh-tw', 'zh-hk', 'zh-hant'].includes(x.toLowerCase().replace(/_/g, '-'))) || '';
-            else if (!isZh) {
-              const base = lang.split('-')[0];
-              k = keys.find(x => x.toLowerCase().replace(/_/g, '-') === lang || x.toLowerCase().replace(/_/g, '-') === base) || keys.find(x => x.toLowerCase() === 'en') || '';
+            const normalizedMap = new Map();
+            for (const rawKey of Object.keys(entry.locales)) {
+              const norm = rawKey.toLowerCase().replace(/_/g, '-');
+              if (!normalizedMap.has(norm)) normalizedMap.set(norm, entry.locales[rawKey]);
             }
-            if (k && entry.locales[k] && typeof entry.locales[k].title === 'string' && typeof entry.locales[k].body === 'string') {
-              const locTitle = entry.locales[k].title.trim();
-              const locBody = entry.locales[k].body.trim();
-              if (locTitle && locBody) {
-                title = locTitle;
-                body = locBody;
+            const candidates = [];
+            if (isTw) {
+              candidates.push(lang, 'zh-tw', 'zh-hk', 'zh-mo', 'zh-hant');
+            } else if (!isZh) {
+              const base = lang.split('-')[0];
+              candidates.push(lang, base, 'en');
+            }
+            for (const cand of candidates) {
+              if (!cand) continue;
+              const loc = normalizedMap.get(cand);
+              if (loc && typeof loc.title === 'string' && typeof loc.body === 'string') {
+                const locTitle = loc.title.trim();
+                const locBody = loc.body.trim();
+                if (locTitle && locBody) {
+                  title = locTitle;
+                  body = locBody;
+                  break;
+                }
               }
             }
           }

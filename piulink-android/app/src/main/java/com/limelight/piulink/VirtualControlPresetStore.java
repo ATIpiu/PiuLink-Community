@@ -135,6 +135,18 @@ public final class VirtualControlPresetStore {
                     return;
                 }
                 try {
+                    String rawExisting = preferences.getString(recordsKey(kind), "[]");
+                    boolean rawCorrupt = false;
+                    try {
+                        new JSONArray(rawExisting);
+                    } catch (JSONException parseErr) {
+                        rawCorrupt = true;
+                    }
+                    if (rawCorrupt && rawExisting != null && !rawExisting.trim().isEmpty()) {
+                        preferences.edit()
+                                .putString(recordsKey(kind) + "_corrupt_backup", rawExisting)
+                                .apply();
+                    }
                     List<Preset> existing = loadRecords(context, kind);
                     List<Preset> builtins = buildBuiltInPresets(context, kind);
                     Set<String> usedNames = new HashSet<>();
@@ -150,6 +162,10 @@ public final class VirtualControlPresetStore {
                     }
                     if (changed) {
                         String activeId = preferences.getString(activeKey(kind), "");
+                        if ((activeId == null || activeId.isEmpty() || findById(existing, activeId) == null)
+                                && !existing.isEmpty()) {
+                            activeId = existing.get(0).id;
+                        }
                         saveRecordsAndActive(context, kind, existing, activeId, true);
                     }
                     preferences.edit().putInt(builtinCountKey(kind), currentBuiltinCount).apply();

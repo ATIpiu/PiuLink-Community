@@ -204,6 +204,7 @@ struct SettingsPageV2 {
   @State remoteFps: string = '';
   @State remoteBitrate: number = -1;
   private customResolutionTarget: string = 'list';
+  private isSavingCustomResolution: boolean = false;
   private customFpsForRemote: boolean = false;
   @State bandwidthProbeEnabled: boolean = false;
   @State meteredBandwidthProbeEnabled: boolean = false;
@@ -4292,6 +4293,10 @@ struct SettingsPageV2 {
    * 添加自定义分辨率
    */
   private async addCustomResolution(resolution: string): Promise<boolean> {
+    if (this.isSavingCustomResolution) {
+      this.showToast('正在保存自定义分辨率，请稍候');
+      return false;
+    }
     // 验证格式
     const match = resolution.match(/^(\d+)x(\d+)$/);
     if (!match) {
@@ -4320,45 +4325,53 @@ struct SettingsPageV2 {
       return false;
     }
 
-    const needsAdd = !this.customResolutions.includes(resolution);
-    const prevCustomResolutions = [...this.customResolutions];
-    const nextCustomResolutions = needsAdd ? [...this.customResolutions, resolution] : this.customResolutions;
+    this.isSavingCustomResolution = true;
+    const targetScope = this.customResolutionTarget;
+    try {
+      const needsAdd = !this.customResolutions.includes(resolution);
+      const prevCustomResolutions = [...this.customResolutions];
+      const nextCustomResolutions = needsAdd ? [...this.customResolutions, resolution] : this.customResolutions;
 
-    if (needsAdd) {
-      const listSaved = await this.saveCustomResolutions(nextCustomResolutions);
-      if (!listSaved) {
-        return false;
-      }
-    }
-
-    if (this.customResolutionTarget === 'remote') {
-      const remoteSaved = await this.saveSetting(SettingsKeys.REMOTE_RESOLUTION, resolution);
-      if (!remoteSaved) {
-        if (needsAdd) {
-          await this.restoreSettingSilently(SettingsKeys.CUSTOM_RESOLUTIONS, prevCustomResolutions.join(','));
+      if (needsAdd) {
+        const listSaved = await this.saveCustomResolutions(nextCustomResolutions);
+        if (!listSaved) {
+          return false;
         }
-        return false;
       }
-    } else if (this.customResolutionTarget === 'global') {
-      const globalSaved = await this.saveSetting(SettingsKeys.RESOLUTION, resolution);
-      if (!globalSaved) {
-        if (needsAdd) {
-          await this.restoreSettingSilently(SettingsKeys.CUSTOM_RESOLUTIONS, prevCustomResolutions.join(','));
-        }
-        return false;
-      }
-    }
 
-    if (needsAdd) {
-      this.customResolutions = nextCustomResolutions;
+      if (targetScope === 'remote') {
+        const remoteSaved = await this.saveSetting(SettingsKeys.REMOTE_RESOLUTION, resolution);
+        if (!remoteSaved) {
+          if (needsAdd) {
+            await this.restoreSettingSilently(SettingsKeys.CUSTOM_RESOLUTIONS, prevCustomResolutions.join(','));
+          }
+          return false;
+        }
+      } else if (targetScope === 'global') {
+        const globalSaved = await this.saveSetting(SettingsKeys.RESOLUTION, resolution);
+        if (!globalSaved) {
+          if (needsAdd) {
+            await this.restoreSettingSilently(SettingsKeys.CUSTOM_RESOLUTIONS, prevCustomResolutions.join(','));
+          }
+          return false;
+        }
+      }
+
+      if (needsAdd) {
+        this.customResolutions = nextCustomResolutions;
+      }
+      if (targetScope === 'remote') {
+        this.remoteResolution = resolution;
+      } else if (targetScope === 'global') {
+        this.resolution = resolution;
+      }
+      if (this.customResolutionTarget === targetScope) {
+        this.customResolutionTarget = 'list';
+      }
+      return true;
+    } finally {
+      this.isSavingCustomResolution = false;
     }
-    if (this.customResolutionTarget === 'remote') {
-      this.remoteResolution = resolution;
-    } else if (this.customResolutionTarget === 'global') {
-      this.resolution = resolution;
-    }
-    this.customResolutionTarget = 'list';
-    return true;
   }
 
   /**

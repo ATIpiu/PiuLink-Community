@@ -394,13 +394,22 @@ export class VirtualControlPresetStore {
 
     let existing: VirtualControlPresetRecord[] = [];
     if (seeded) {
+      let raw = '[]';
       try {
-        const raw = await PreferencesUtil.get<string>(RECORDS_PREFIX + kind, '[]');
+        raw = await PreferencesUtil.get<string>(RECORDS_PREFIX + kind, '[]');
         const parsed = JSON.parse(raw) as VirtualControlPresetRecord[];
         if (Array.isArray(parsed)) {
           existing = parsed.filter((item) => item && typeof item.id === 'string' && typeof item.name === 'string' && typeof item.data === 'string');
+        } else if (raw && raw.trim().length > 0) {
+          Logger.warn(TAG, `ensureSeeded(${kind}): legacy preset list is not an array; backing up before migration`);
+          await PreferencesUtil.put(RECORDS_PREFIX + kind + '_corrupt_backup', raw);
+          existing = [];
         }
       } catch {
+        if (raw && raw.trim().length > 0 && raw !== '[]') {
+          Logger.warn(TAG, `ensureSeeded(${kind}): failed to parse legacy presets; backing up before migration`);
+          await PreferencesUtil.put(RECORDS_PREFIX + kind + '_corrupt_backup', raw);
+        }
         existing = [];
       }
     }
