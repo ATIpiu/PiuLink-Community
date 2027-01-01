@@ -45,6 +45,7 @@ pub(super) struct Session {
     pub(super) codecs: CodecSupport,
     pub(super) hdr: Option<bool>,
     pub(super) audio_channels: usize,
+    pub(super) mute_local_audio: bool,
     pub(super) capture_state: Arc<Mutex<CaptureState>>,
     pub(super) switch_requests: mpsc::Receiver<SwitchRequest>,
     pub(super) key: Zeroizing<[u8; 16]>,
@@ -106,6 +107,7 @@ impl Session {
                 self.key_id,
                 offer.audio_ms,
                 offer.audio,
+                self.mute_local_audio,
                 self.stop.clone(),
             ) {
                 Ok(audio) => Some(audio),

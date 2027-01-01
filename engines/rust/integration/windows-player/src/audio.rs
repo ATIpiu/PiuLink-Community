@@ -34,8 +34,9 @@ const HOLDOFF_BLOCKS: usize = 2;
 const HOLDOFF_DURATION: Duration = Duration::from_millis(30);
 const MAX_GAP_PLC_FRAMES: usize = 4;
 
-const TARGET_PREFILL_MS: usize = 24;
+const TARGET_PREFILL_MS: usize = 30;
 const RING_CAPACITY_MS: usize = 120;
+const MICRO_FADE_FRAMES: usize = 16;
 const TARGET_PREFILL_FRAMES: usize = TARGET_PREFILL_MS * FRAMES_PER_MS;
 const RING_CAPACITY_FRAMES: usize = RING_CAPACITY_MS * FRAMES_PER_MS;
 const DRIFT_DEADBAND_FRAMES: f64 = 2.5 * FRAMES_PER_MS as f64;
@@ -400,22 +401,27 @@ struct JitterRingBuffer {
     read_pos: usize,
     len_frames: usize,
     primed: bool,
+    fade_in_pos: usize,
+    last_out: Vec<f32>,
     frac: f64,
     rate: f64,
 }
 
 impl JitterRingBuffer {
     fn new(channels: usize, capacity_frames: usize, target_prefill_frames: usize) -> Self {
+        let channels = channels.max(1);
         let capacity_frames = capacity_frames.max(1);
         let target_prefill_frames = target_prefill_frames.min(capacity_frames);
         Self {
-            channels: channels.max(1),
+            channels,
             capacity_frames,
             target_prefill_frames,
-            buf: vec![0.0; capacity_frames * channels.max(1)],
+            buf: vec![0.0; capacity_frames * channels],
             read_pos: 0,
             len_frames: 0,
             primed: false,
+            fade_in_pos: MICRO_FADE_FRAMES,
+            last_out: vec![0.0; channels],
             frac: 0.0,
             rate: 1.0,
         }
@@ -425,6 +431,8 @@ impl JitterRingBuffer {
         self.read_pos = 0;
         self.len_frames = 0;
         self.primed = false;
+        self.fade_in_pos = MICRO_FADE_FRAMES;
+        self.last_out.fill(0.0);
         self.frac = 0.0;
         self.rate = 1.0;
     }
@@ -474,6 +482,7 @@ impl JitterRingBuffer {
         }
         if !self.primed && self.len_frames >= self.target_prefill_frames {
             self.primed = true;
+            self.fade_in_pos = 0;
         }
     }
 
@@ -509,16 +518,40 @@ impl JitterRingBuffer {
         let fast_passthrough = (self.rate - 1.0).abs() < 1e-7 && self.frac < 1e-7;
         for i in 0..out_frames {
             if self.len_frames == 0 {
-                out[i * ch..out_frames * ch].fill(0.0);
+                let rem = out_frames - i;
+                let fade = rem.min(MICRO_FADE_FRAMES);
+                if fade > 0 {
+                    let denom = fade as f32;
+                    for f in 0..fade {
+                        let gain = 1.0 - (f as f32 + 1.0) / denom;
+                        let dst = (i + f) * ch;
+                        for c in 0..ch {
+                            out[dst + c] = self.last_out[c] * gain;
+                        }
+                    }
+                }
+                if i + fade < out_frames {
+                    out[(i + fade) * ch..out_frames * ch].fill(0.0);
+                }
+                self.last_out.fill(0.0);
                 self.primed = false;
+                self.fade_in_pos = MICRO_FADE_FRAMES;
                 self.frac = 0.0;
                 self.rate = 1.0;
                 return if i == 0 { PullResult::Silent } else { PullResult::Audio };
             }
+            let gain = if self.fade_in_pos < MICRO_FADE_FRAMES {
+                self.fade_in_pos += 1;
+                self.fade_in_pos as f32 / MICRO_FADE_FRAMES as f32
+            } else {
+                1.0
+            };
             if fast_passthrough {
                 let src = self.read_pos * ch;
                 for c in 0..ch {
-                    out[i * ch + c] = sanitize_pcm_sample(self.buf[src + c]);
+                    let s = sanitize_pcm_sample(self.buf[src + c]) * gain;
+                    out[i * ch + c] = s;
+                    self.last_out[c] = s;
                 }
                 self.read_pos = (self.read_pos + 1) % self.capacity_frames;
                 self.len_frames -= 1;
@@ -534,7 +567,9 @@ impl JitterRingBuffer {
             let inv_t = 1.0 - t;
             let dst = i * ch;
             for c in 0..ch {
-                out[dst + c] = sanitize_pcm_sample(self.buf[idx0 + c] * inv_t + self.buf[idx1 + c] * t);
+                let s = sanitize_pcm_sample(self.buf[idx0 + c] * inv_t + self.buf[idx1 + c] * t) * gain;
+                out[dst + c] = s;
+                self.last_out[c] = s;
             }
             self.frac += self.rate;
             let advance = self.frac.floor() as usize;
@@ -1969,20 +2004,21 @@ mod tests {
         let mut ring = JitterRingBuffer::new(2, RING_CAPACITY_FRAMES, TARGET_PREFILL_FRAMES);
         let mut out = vec![1.0f32; 240 * 2];
 
-        // Below target prefill (20ms < 24ms): outputs silence and stays unprimed.
+        // Below target prefill (25ms < 30ms): outputs silence and stays unprimed.
         let chunk_5ms = vec![0.5f32; 240 * 2];
-        for _ in 0..4 {
+        for _ in 0..5 {
             ring.push_interleaved(&chunk_5ms);
         }
         assert!(!ring.is_primed());
         assert_eq!(ring.pull_resampled(&mut out), PullResult::Silent);
         assert!(out.iter().all(|&s| s == 0.0));
 
-        // 5th 5ms frame reaches 25ms >= 24ms target -> primed!
+        // 6th 5ms frame reaches 30ms >= 30ms target -> primed with 16-frame fade-in!
         ring.push_interleaved(&chunk_5ms);
         assert!(ring.is_primed());
         assert_eq!(ring.pull_resampled(&mut out), PullResult::Audio);
-        assert!(out.iter().all(|&s| (s - 0.5).abs() < 1e-5));
+        assert!(out[0] > 0.0 && out[0] < 0.5);
+        assert!(out[MICRO_FADE_FRAMES * 2..].iter().all(|&s| (s - 0.5).abs() < 1e-5));
 
         // Overflow: push > 120ms with distinct normalized tag value; oldest frames dropped cleanly.
         let total_tagged = RING_CAPACITY_FRAMES + 500;

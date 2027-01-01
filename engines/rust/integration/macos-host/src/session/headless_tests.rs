@@ -110,6 +110,7 @@ fn encrypted_session_switches_mode(bind: SocketAddr) -> Result<()> {
         codecs: CodecSupport::AVC_ONLY,
         hdr: None,
         audio_channels: 2,
+        mute_local_audio: false,
         capture_state: capture_state.clone(),
         switch_requests,
         key: Zeroizing::new(KEY),

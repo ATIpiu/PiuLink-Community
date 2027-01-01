@@ -21,7 +21,7 @@ enum SurroundCapture {
 
     static func channelCount() -> Int { route()?.order.count ?? 2 }
 
-    static func run(channels: Int) throws {
+    static func run(channels: Int, muteLocal: Bool = false) throws {
         guard (channels == 6 || channels == 8), let route = route(), route.order.count >= channels else {
             throw Failure(message: "The selected system output does not have the requested 48 kHz surround layout.")
         }
@@ -38,7 +38,7 @@ enum SurroundCapture {
         description.isPrivate = true
         description.isExclusive = true
         description.isMixdown = false
-        description.muteBehavior = .unmuted
+        description.muteBehavior = muteLocal ? .mutedWhenTapped : .unmuted
         // The SDK for older supported macOS builds has only process IDs.
         if description.responds(to: NSSelectorFromString("setBundleIDs:")) {
             description.setValue([receiverBundleID], forKey: "bundleIDs")
@@ -177,6 +177,223 @@ enum SurroundCapture {
                     try writePCM(UnsafeRawBufferPointer(start: $0.baseAddress, count: count * MemoryLayout<Float>.size),
                                  buffer: buffer)
                 }
+            }
+        }
+    }
+
+    static func runStereoTap(milliseconds: Int, muteLocal: Bool) throws {
+        let encoder = try OpusEncoder(milliseconds: milliseconds)
+        let frameLength = encoder.frames * 2
+        let frameDurationNs = UInt64(milliseconds) * 1_000_000
+        let silenceThresholdNs = max(frameDurationNs + frameDurationNs / 2, 60_000_000)
+
+        let description = CATapDescription(stereoGlobalTapButExcludeProcesses: excludedProcesses())
+        description.name = "PiuLink Stereo Capture"
+        description.isPrivate = true
+        description.isExclusive = true
+        description.muteBehavior = muteLocal ? .mutedWhenTapped : .unmuted
+        if description.responds(to: NSSelectorFromString("setBundleIDs:")) {
+            description.setValue([receiverBundleID], forKey: "bundleIDs")
+        }
+        var tap = kAudioObjectUnknown
+        try check(AudioHardwareCreateProcessTap(description, &tap), "Create stereo system audio tap")
+        defer { AudioHardwareDestroyProcessTap(tap) }
+        guard let format = property(tap, kAudioTapPropertyFormat, initial: AudioStreamBasicDescription()),
+              isFloatPCM(format), format.mChannelsPerFrame >= 2 else {
+            throw Failure(message: "Stereo process tap returned an unsupported PCM format.")
+        }
+        let sourceChannels = Int(format.mChannelsPerFrame)
+        let sampleRate = format.mSampleRate > 0 ? format.mSampleRate : 48_000
+
+        let composition: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "PiuLink Stereo Capture",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: description.uuid.uuidString]],
+        ]
+        var aggregate = kAudioObjectUnknown
+        try check(AudioHardwareCreateAggregateDevice(composition as CFDictionary, &aggregate), "Create stereo aggregate device")
+        defer { AudioHardwareDestroyAggregateDevice(aggregate) }
+
+        let buffer = PCMBuffer(sourceChannels: sourceChannels, order: [0, 1])
+        let context = Unmanaged.passRetained(buffer)
+        defer { context.release() }
+        var callback: AudioDeviceIOProcID?
+        try check(AudioDeviceCreateIOProcID(aggregate, { _, _, input, _, _, _, context in
+            if let context { Unmanaged<PCMBuffer>.fromOpaque(context).takeUnretainedValue().append(input) }
+            return noErr
+        }, context.toOpaque(), &callback), "Create stereo input callback")
+        guard let callback else { throw Failure(message: "Core Audio did not return a stereo input callback.") }
+        defer { AudioDeviceDestroyIOProcID(aggregate, callback) }
+
+        _ = signal(SIGPIPE, SIG_IGN)
+        let signals = [SIGINT, SIGTERM].map { number in
+            _ = signal(number, SIG_IGN)
+            let handler = DispatchSource.makeSignalSource(signal: number, queue: .global())
+            handler.setEventHandler { buffer.stop() }
+            handler.resume()
+            return handler
+        }
+        defer { signals.forEach { $0.cancel() } }
+        try check(AudioDeviceStart(aggregate, callback), "Start stereo system audio capture")
+        defer { AudioDeviceStop(aggregate, callback) }
+
+        var stdinStat = stat()
+        let watchStdin = fstat(STDIN_FILENO, &stdinStat) == 0 && (stdinStat.st_mode & mode_t(S_IFMT)) == mode_t(S_IFIFO)
+        var resampler: AVAudioConverter?
+        if abs(sampleRate - 48_000) > 1.0 {
+            guard let srcFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 2, interleaved: true),
+                  let dstFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: true),
+                  let conv = AVAudioConverter(from: srcFmt, to: dstFmt) else {
+                throw Failure(message: "Unable to create stereo resampler from \(sampleRate) Hz to 48000 Hz.")
+            }
+            resampler = conv
+        }
+
+        var rawSamples = [Float](repeating: 0, count: 2 * 1024)
+        var pcm = [Float]()
+        pcm.reserveCapacity(frameLength * 8)
+        var readIndex = 0
+        var silenceFrame = [Float](repeating: 0, count: frameLength)
+        var recordBuffer = Data(count: 4 + milliseconds * 16)
+        var lastAudioNs = DispatchTime.now().uptimeNanoseconds
+        var lastLeft: Float = 0
+        var lastRight: Float = 0
+        var fadedToSilence = true
+
+        func writePacket(_ slice: UnsafeMutableBufferPointer<Float>) throws {
+            let encoded = try encoder.encode(slice)
+            let needed = 4 + encoded.count
+            if recordBuffer.count != needed { recordBuffer.count = needed }
+            var size = UInt32(encoded.count).bigEndian
+            recordBuffer.withUnsafeMutableBytes { dst in
+                withUnsafeBytes(of: &size) { src in dst.copyBytes(from: src) }
+                encoded.withUnsafeBytes { payload in
+                    dst.baseAddress!.advanced(by: 4).copyMemory(from: payload.baseAddress!, byteCount: payload.count)
+                }
+            }
+            try FileHandle.standardOutput.write(contentsOf: recordBuffer)
+        }
+
+        func drainFrames() throws {
+            while pcm.count - readIndex >= frameLength {
+                let start = readIndex
+                let end = start + frameLength
+                try pcm.withUnsafeMutableBufferPointer { buf in
+                    try writePacket(UnsafeMutableBufferPointer(rebasing: buf[start..<end]))
+                }
+                readIndex = end
+            }
+            if readIndex == pcm.count {
+                readIndex = 0
+                pcm.removeAll(keepingCapacity: true)
+            } else if readIndex >= frameLength * 4 && readIndex * 2 >= pcm.count {
+                pcm.removeFirst(readIndex)
+                readIndex = 0
+            }
+        }
+
+        while !buffer.isStopped {
+            if watchStdin {
+                var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+                if poll(&pfd, 1, 0) > 0 && (pfd.revents & Int16(POLLHUP | POLLERR)) != 0 { break }
+            }
+            let count = try buffer.take(into: &rawSamples)
+            let now = DispatchTime.now().uptimeNanoseconds
+            if count > 0 {
+                let startIdx = pcm.count
+                if let conv = resampler {
+                    let inFrames = AVAudioFrameCount(count / 2)
+                    let outCap = AVAudioFrameCount(ceil(Double(inFrames) * 48_000.0 / sampleRate)) + 64
+                    guard let inBuf = AVAudioPCMBuffer(pcmFormat: conv.inputFormat, frameCapacity: inFrames),
+                          let outBuf = AVAudioPCMBuffer(pcmFormat: conv.outputFormat, frameCapacity: outCap) else {
+                        throw Failure(message: "Unable to allocate stereo resample buffers.")
+                    }
+                    inBuf.frameLength = inFrames
+                    if let dst = inBuf.floatChannelData?[0] {
+                        rawSamples.withUnsafeBufferPointer { src in
+                            dst.update(from: src.baseAddress!, count: count)
+                        }
+                    }
+                    var consumed = false
+                    var convErr: NSError?
+                    let st = conv.convert(to: outBuf, error: &convErr) { _, outStatus in
+                        if consumed { outStatus.pointee = .noDataNow; return nil }
+                        consumed = true
+                        outStatus.pointee = .haveData
+                        return inBuf
+                    }
+                    if st == .error { throw convErr ?? Failure(message: "Stereo resample failed.") }
+                    let outCount = Int(outBuf.frameLength) * 2
+                    if outCount > 0, let outPtr = outBuf.floatChannelData?[0] {
+                        pcm.append(contentsOf: UnsafeBufferPointer(start: outPtr, count: outCount))
+                        lastLeft = outPtr[outCount - 2]
+                        lastRight = outPtr[outCount - 1]
+                    }
+                } else {
+                    pcm.append(contentsOf: rawSamples[0..<count])
+                    lastLeft = rawSamples[count - 2]
+                    lastRight = rawSamples[count - 1]
+                }
+                let appendedFrames = (pcm.count - startIdx) / 2
+                if appendedFrames > 0 {
+                    if fadedToSilence {
+                        let fadeFrames = min(16, appendedFrames)
+                        let denom = Float(fadeFrames)
+                        for i in 0..<fadeFrames {
+                            let gain = Float(i + 1) / denom
+                            let dst = startIdx + i * 2
+                            if dst + 1 < pcm.count {
+                                pcm[dst] *= gain
+                                pcm[dst + 1] *= gain
+                            }
+                        }
+                        fadedToSilence = false
+                    }
+                    lastAudioNs = now
+                }
+                try drainFrames()
+            } else {
+                if now >= lastAudioNs && now - lastAudioNs >= silenceThresholdNs {
+                    let available = pcm.count - readIndex
+                    if available >= frameLength {
+                        try drainFrames()
+                    } else {
+                        let residualFrames = available / 2
+                        var writeIdx = 0
+                        if residualFrames > 0 {
+                            for i in 0..<(residualFrames * 2) { silenceFrame[i] = pcm[readIndex + i] }
+                            readIndex = 0
+                            pcm.removeAll(keepingCapacity: true)
+                            lastLeft = silenceFrame[(residualFrames - 1) * 2]
+                            lastRight = silenceFrame[(residualFrames - 1) * 2 + 1]
+                            writeIdx = residualFrames
+                        }
+                        if !fadedToSilence {
+                            let fadeFrames = min(16, encoder.frames - writeIdx)
+                            if fadeFrames > 0 {
+                                let denom = Float(fadeFrames)
+                                for i in 0..<fadeFrames {
+                                    let gain = 1.0 - (Float(i) + 1.0) / denom
+                                    let dst = (writeIdx + i) * 2
+                                    silenceFrame[dst] = lastLeft * gain
+                                    silenceFrame[dst + 1] = lastRight * gain
+                                }
+                                writeIdx += fadeFrames
+                            }
+                            lastLeft = 0
+                            lastRight = 0
+                            fadedToSilence = true
+                        }
+                        let zeroStart = writeIdx * 2
+                        if zeroStart < frameLength {
+                            for i in zeroStart..<frameLength { silenceFrame[i] = 0 }
+                        }
+                        try silenceFrame.withUnsafeMutableBufferPointer { try writePacket($0) }
+                        lastAudioNs = now >= silenceThresholdNs ? (now - silenceThresholdNs + frameDurationNs) : now
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.004)
             }
         }
     }

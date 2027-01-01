@@ -374,6 +374,20 @@ impl Sessions {
         self.with_prepared_session(owner, channel, request, |_, stop| stop.clone())
     }
 
+    pub(crate) fn active_session_token(&self, owner: &[u8]) -> Option<Arc<AtomicBool>> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        let active = registry
+            .active
+            .as_ref()
+            .filter(|active| active.owner == owner && active.preparation.is_none())?;
+        let capture = active.capture_state.lock().unwrap();
+        if !capture.streaming || active.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(Arc::clone(&active.stop))
+    }
+
     pub(crate) fn display_session(
         &self,
         owner: &[u8],
@@ -642,6 +656,10 @@ impl Sessions {
         );
         let fingerprint: [u8; 32] = Sha256::digest(&key[..]).into();
         let audio_channels = audio::supported_channels(&self.capture, self.headless);
+        let play_audio_on_host = query
+            .get("localAudioPlayMode")
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+        let mute_local_audio = !play_audio_on_host;
         self.drain_stopping();
         let mut registry = self.registry.lock().unwrap();
         registry.reap();
@@ -771,6 +789,7 @@ impl Sessions {
             codecs: self.codecs,
             hdr,
             audio_channels,
+            mute_local_audio,
             capture_state: capture_state.clone(),
             switch_requests,
             key,

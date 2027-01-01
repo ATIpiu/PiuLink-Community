@@ -6,14 +6,14 @@ import Darwin
 import Foundation
 import ScreenCaptureKit
 
-private struct AudioFailure: LocalizedError {
+struct AudioFailure: LocalizedError {
     let message: String
     var errorDescription: String? { message }
 
     init(_ message: String) { self.message = message }
 }
 
-private final class OpusEncoder {
+final class OpusEncoder {
     private struct Input {
         var pointer: UnsafeMutablePointer<Float>
         var frames: UInt32
@@ -128,7 +128,10 @@ private final class AudioOutput: NSObject, SCStreamOutput, SCStreamDelegate {
         encoder = try OpusEncoder(milliseconds: milliseconds)
         self.events = events
         self.frameDurationNs = UInt64(milliseconds) * 1_000_000
-        self.silenceThresholdNs = self.frameDurationNs + self.frameDurationNs / 2
+        // ScreenCaptureKit delivers CoreAudio IO buffers every 10.67 ms (512 frames) or
+        // 21.33 ms (1024 frames). Keep the idle silence keepalive threshold well above that
+        // cadence so 5 ms LAN packets never chop live audio or over-produce silence frames.
+        self.silenceThresholdNs = max(self.frameDurationNs + self.frameDurationNs / 2, 60_000_000)
         self.frameLength = encoder.frames * 2
         self.recordBuffer = Data(count: 4 + milliseconds * 16)
         self.silenceFrame = [Float](repeating: 0, count: self.frameLength)
@@ -224,10 +227,23 @@ private final class AudioOutput: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio, CMSampleBufferIsValid(sample), CMSampleBufferDataIsReady(sample) else { return }
         do {
+            let startSampleIdx = pcm.count
             let appended = try appendAudio(sample)
             if appended > 0 {
+                if fadedToSilence {
+                    let fadeFrames = min(16, appended)
+                    let denom = Float(fadeFrames)
+                    for i in 0..<fadeFrames {
+                        let gain = Float(i + 1) / denom
+                        let dst = startSampleIdx + i * 2
+                        if dst + 1 < pcm.count {
+                            pcm[dst] *= gain
+                            pcm[dst + 1] *= gain
+                        }
+                    }
+                    fadedToSilence = false
+                }
                 lastAudioNs = DispatchTime.now().uptimeNanoseconds
-                fadedToSilence = false
             }
             try drainFrames()
         } catch {
@@ -305,7 +321,9 @@ private final class AudioOutput: NSObject, SCStreamOutput, SCStreamDelegate {
             asbd.mSampleRate == 48_000 &&
             asbd.mChannelsPerFrame == 2 &&
             asbd.mBitsPerChannel == 32 &&
-            (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+            (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0 &&
+            (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) == 0 &&
+            (asbd.mFormatFlags & kAudioFormatFlagIsPacked) != 0
 
         if isFastPath {
             return try withExtendedLifetime(block) {
@@ -408,8 +426,10 @@ private struct AudioCapture {
             guard #available(macOS 13.0, *) else {
                 throw AudioFailure("System audio capture requires macOS 13 or newer.")
             }
-            let arguments = CommandLine.arguments
-            if Array(arguments.dropFirst()) == ["--surround-capabilities"] {
+            let rawArgs = Array(CommandLine.arguments.dropFirst())
+            let muteLocal = rawArgs.contains("--mute-local")
+            let arguments = rawArgs.filter { $0 != "--mute-local" }
+            if arguments == ["--surround-capabilities"] {
                 if #available(macOS 14.2, *) {
                     print(SurroundCapture.channelCount())
                 } else {
@@ -417,16 +437,26 @@ private struct AudioCapture {
                 }
                 return
             }
-            if arguments.count == 3, arguments[1] == "--surround-pcm" {
-                guard #available(macOS 14.2, *), let channels = Int(arguments[2]), channels == 6 || channels == 8 else {
+            if arguments.count == 2, arguments[0] == "--surround-pcm" {
+                guard #available(macOS 14.2, *), let channels = Int(arguments[1]), channels == 6 || channels == 8 else {
                     throw AudioFailure("Surround capture requires macOS 14.2 or newer and 6 or 8 channels.")
                 }
-                try SurroundCapture.run(channels: channels)
+                try SurroundCapture.run(channels: channels, muteLocal: muteLocal)
                 return
             }
-            guard arguments.count == 3, arguments[1] == "--packet-ms",
-                let duration = Int(arguments[2]), [5, 10, 20, 40, 60].contains(duration) else {
-                throw AudioFailure("Usage: PiuLinkAudioCapture --packet-ms 5|10|20|40|60 | --surround-capabilities | --surround-pcm 6|8")
+            guard arguments.count == 2, arguments[0] == "--packet-ms",
+                let duration = Int(arguments[1]), [5, 10, 20, 40, 60].contains(duration) else {
+                throw AudioFailure("Usage: PiuLinkAudioCapture --packet-ms 5|10|20|40|60 [--mute-local] | --surround-capabilities | --surround-pcm 6|8 [--mute-local]")
+            }
+            if muteLocal {
+                if #available(macOS 14.2, *) {
+                    do {
+                        try SurroundCapture.runStereoTap(milliseconds: duration, muteLocal: true)
+                        return
+                    } catch {
+                        FileHandle.standardError.write(Data(("PiuLink audio: muted process tap unavailable (\(error.localizedDescription)); falling back to SCStream\n").utf8))
+                    }
+                }
             }
             try await run(milliseconds: duration)
         } catch {

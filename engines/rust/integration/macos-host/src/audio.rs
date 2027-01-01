@@ -25,7 +25,9 @@ const SILENCE_FADE_FRAMES: usize = 16;
 
 fn silence_timeout(packet_ms: u32) -> Duration {
     let period = Duration::from_millis(u64::from(packet_ms.max(5)));
-    period + period / 2
+    // CoreAudio IO callbacks arrive every 10.67-21.33 ms; keep a 60 ms floor so 5 ms LAN
+    // packets never inject premature silence frames into live audio.
+    (period + period / 2).max(Duration::from_millis(60))
 }
 
 /// Generates a silence frame whose first `min(16, frames)` frames linearly fade
@@ -175,6 +177,7 @@ impl Audio {
         key_id: u32,
         packet_ms: u32,
         layout: Layout,
+        mute_local: bool,
         stop: Arc<AtomicBool>,
     ) -> Result<Self> {
         if let AudioInput::SystemCapture(helper) = &input {
@@ -215,6 +218,7 @@ impl Audio {
                             target,
                             &mut packetizer,
                             layout,
+                            mute_local,
                             surround_fallback_silence,
                             &active,
                         ) {
@@ -283,17 +287,25 @@ fn transmit(
     target: SocketAddr,
     packetizer: &mut Packetizer,
     layout: Layout,
+    mute_local: bool,
     surround_fallback_silence: bool,
     active: &impl Fn() -> bool,
 ) -> Result<()> {
     let mut source = if layout == Layout::Stereo {
         match input {
-            AudioInput::SystemCapture(helper) => Source::Capture(Capture::start(
-                &helper,
-                ["--packet-ms", &packetizer.milliseconds.to_string()],
-                packetizer.opus_bytes,
-                true,
-            )?),
+            AudioInput::SystemCapture(helper) => {
+                let ms = packetizer.milliseconds.to_string();
+                let mut args: Vec<&str> = vec!["--packet-ms", &ms];
+                if mute_local {
+                    args.push("--mute-local");
+                }
+                Source::Capture(Capture::start(
+                    &helper,
+                    &args,
+                    packetizer.opus_bytes,
+                    true,
+                )?)
+            }
             AudioInput::HeadlessTone => Source::Tone(headless_tone::Tone::new(
                 packetizer.milliseconds,
                 packetizer.opus_bytes,
@@ -313,9 +325,14 @@ fn transmit(
         } else {
             match input {
                 AudioInput::SystemCapture(helper) => {
+                    let ch = layout.channels().to_string();
+                    let mut args: Vec<&str> = vec!["--surround-pcm", &ch];
+                    if mute_local {
+                        args.push("--mute-local");
+                    }
                     match Capture::start(
                         &helper,
-                        ["--surround-pcm", &layout.channels().to_string()],
+                        &args,
                         samples * 4,
                         false,
                     ) {
@@ -528,7 +545,7 @@ fn configured_audio_sink() -> Option<String> {
 }
 
 impl Capture {
-    fn start(helper: &Path, arguments: [&str; 2], bytes: usize, framed: bool) -> Result<Self> {
+    fn start(helper: &Path, arguments: &[&str], bytes: usize, framed: bool) -> Result<Self> {
         let mut command = Command::new(helper);
         command
             .args(arguments)
@@ -665,6 +682,7 @@ mod tests {
             key_id,
             duration,
             Layout::Stereo,
+            false,
             Arc::new(AtomicBool::new(false)),
         )?;
         let mut ping = [0; 20];
@@ -775,7 +793,9 @@ mod tests {
         assert_eq!(pcm[15 * 2 + 1], 0.0);
         // Remaining frames are strictly 0.0
         assert!(pcm[16 * 2..].iter().all(|&s| s == 0.0));
-        assert_eq!(silence_timeout(20), Duration::from_millis(30));
+        assert_eq!(silence_timeout(5), Duration::from_millis(60));
+        assert_eq!(silence_timeout(20), Duration::from_millis(60));
+        assert_eq!(silence_timeout(60), Duration::from_millis(90));
     }
 
     #[test]
@@ -788,7 +808,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))?;
         }
-        let mut source = Source::Capture(Capture::start(&helper, ["--packet-ms", "20"], 80, true)?);
+        let mut source = Source::Capture(Capture::start(&helper, &["--packet-ms", "20"], 80, true)?);
         let period = Duration::from_millis(20);
         // Stereo capture delegates fade-out silence to AudioCapture.swift, so silence_packet() is None;
         // fallback must still wait in source.packet(period) rather than busy-spinning.
