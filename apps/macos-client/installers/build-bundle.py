@@ -257,16 +257,23 @@ def build_pure_rust_receiver(bundle, version, arch, bundle_id, cargo_output, ide
         "13.0",
         CFBundleIconFile=ICON_NAME,
         NSLocalNetworkUsageDescription="PiuLink Stream connects to your paired PiuLink Host over the local network.",
+        NSMicrophoneUsageDescription="PiuLink Stream captures your microphone when you enable microphone passthrough to a remote computer.",
     )
     linked = subprocess.check_output(["otool", "-L", str(executable)], text=True)
     for forbidden in ("Qt", "SDL2", "libssl", "libcrypto", "libavcodec", "libavutil"):
         if forbidden in linked:
             raise RuntimeError(f"Unexpected legacy library '{forbidden}' linked in pure-Rust PiuLinkStream:\n{linked}")
-    if child_entitlements is not None or hardened_runtime:
+    stream_entitlements = child_entitlements
+    if stream_entitlements is None and hardened_runtime:
+        stream_entitlements = write_entitlements(
+            cargo_output / "PiuLinkStream.entitlements",
+            {"com.apple.security.device.audio-input": True},
+        )
+    if stream_entitlements is not None or hardened_runtime:
         sign_bundle_inside_out(
             bundle,
             identity,
-            bundle_entitlements=child_entitlements,
+            bundle_entitlements=stream_entitlements,
             hardened_runtime=hardened_runtime,
         )
     else:

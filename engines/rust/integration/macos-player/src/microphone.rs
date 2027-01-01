@@ -887,25 +887,9 @@ fn run_mic_worker(
         g.pending_toast = Some(msg);
     };
 
-    let mut transport = match MicTransport::open(
-        host,
-        port,
-        session_id,
-        host_pin,
-        backend,
-        stop_flag.as_ref(),
-    ) {
-        Ok(t) => t,
-        Err(err) => {
-            fail(err);
-            return;
-        }
-    };
-
-    if stop_flag.load(Ordering::Acquire) {
-        return;
-    }
-
+    // Spawn PiuLinkMicrophoneCapture first and wait for the first captured PCM frame before
+    // upgrading /v1/microphone. This prevents macOS TCC permission prompts (>5s) from hitting
+    // the remote Host's idle timeout or prematurely switching the Host's default recording device.
     let mut child = match Command::new(capture_bin)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -973,10 +957,76 @@ fn run_mic_worker(
         }
     });
 
+    // Wait for the first captured PCM frame (completing any macOS TCC consent dialog)
+    // before opening the remote /v1/microphone upgrade.
+    let first_frame = loop {
+        if stop_flag.load(Ordering::Acquire) {
+            kill_and_reap(&mut child);
+            let _ = reader_handle.join();
+            if let Some(h) = stderr_handle.take() {
+                let _ = h.join();
+            }
+            return;
+        }
+        match frame_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(frame) => break frame,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let code = child.wait().ok().and_then(|st| st.code()).unwrap_or(-1);
+                let _ = reader_handle.join();
+                if let Some(h) = stderr_handle.take() {
+                    let _ = h.join();
+                }
+                let stderr_detail = stderr_buf
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .trim()
+                    .to_string();
+                let err = match code {
+                    2 => MicFailure::PermissionDenied,
+                    3 if !stderr_detail.is_empty() => MicFailure::LocalCapture(format!(
+                        "未检测到可用的音频输入设备（{stderr_detail}）"
+                    )),
+                    3 => MicFailure::LocalCapture("未检测到可用的音频输入设备".into()),
+                    _ if !stderr_detail.is_empty() => MicFailure::LocalCapture(format!(
+                        "采集进程异常退出（代码 {code}：{stderr_detail}）"
+                    )),
+                    _ => MicFailure::LocalCapture(format!("采集进程异常退出（代码 {code}）")),
+                };
+                fail(err);
+                return;
+            }
+        }
+    };
+
+    let mut transport = match MicTransport::open(
+        host,
+        port,
+        session_id,
+        host_pin,
+        backend,
+        stop_flag.as_ref(),
+    ) {
+        Ok(t) => t,
+        Err(err) => {
+            kill_and_reap(&mut child);
+            let _ = reader_handle.join();
+            if let Some(h) = stderr_handle.take() {
+                let _ = h.join();
+            }
+            fail(err);
+            return;
+        }
+    };
+
     let mut announced_ready = false;
     let mut failure: Option<MicFailure> = None;
 
-    while !stop_flag.load(Ordering::Acquire) {
+    if let Err(err) = transport.send(&first_frame) {
+        failure = Some(err);
+    }
+
+    while failure.is_none() && !stop_flag.load(Ordering::Acquire) {
         if let Err(err) = transport.pump() {
             failure = Some(err);
             break;

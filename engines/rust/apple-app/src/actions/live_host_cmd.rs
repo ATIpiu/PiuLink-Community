@@ -1325,7 +1325,7 @@ impl AppleAppController {
                 self.state.last_external_url = Some(url.into());
                 let mut res = DispatchResult::ok(
                     cmd,
-                    "已打开辅助功能 / 系统与 App 保护覆盖设置：添加 PiuLink 后开启开关（新版 macOS 请点 PiuLink 右侧 (i) 放行控制权限并点完成）。",
+                    "已打开辅助功能 / 系统与 App 保护覆盖设置：添加 PiuLink 后请勾选「控制 Mac、App 和设置」再点允许（注意：macOS 26/27 的系统与 App 保护覆盖仅持久化保留正式 Developer ID 签名的 App，本地 ad-hoc 签名构建无法保存到该列表）。",
                 );
                 res.external_url = Some(url.into());
                 res.permission_guide = Some("accessibility".into());

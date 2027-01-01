@@ -161,8 +161,11 @@ impl Options {
             .context("capture helper not found")?;
         ensure!(capture.is_file(), "capture helper is not a regular file");
         ensure!(
-            !microphone_default_input || microphone_device.as_deref() == Some(microphone::SUPPORTED_UID),
-            "Default input routing requires the supported selected virtual microphone"
+            !microphone_default_input
+                || microphone_device
+                    .as_deref()
+                    .is_some_and(microphone::valid_uid),
+            "Default input routing requires a valid selected virtual microphone"
         );
         if headless_capture {
             ensure!(

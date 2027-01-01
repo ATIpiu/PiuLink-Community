@@ -1037,6 +1037,12 @@ impl MacRuntime {
     }
 
     pub fn toggle_live_mic(&self) -> Result<(), String> {
+        {
+            // Clear cached mic state so an immediate synchronous "off" reply still dirties
+            // the UI snapshot and resets the optimistic "starting"/"stopping" button state.
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.live_mic_state = None;
+        }
         self.send_live_ipc_command(json!({
             "protocolVersion": 1,
             "command": "toggleMic",

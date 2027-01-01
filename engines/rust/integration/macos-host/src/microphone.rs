@@ -36,8 +36,16 @@ fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
 }
 
+pub(crate) fn valid_uid(uid: &str) -> bool {
+    let trimmed = uid.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("default")
+        && uid.len() <= 256
+        && !uid.chars().any(char::is_control)
+}
+
 pub(crate) fn device(helper: &Path, uid: &str) -> io::Result<Option<String>> {
-    if uid != SUPPORTED_UID {
+    if !valid_uid(uid) {
         return Ok(None);
     }
     let bytes = probe(helper, &["--list"], DEVICE_LIST_LIMIT, HELPER_STARTUP)?;
@@ -61,7 +69,7 @@ pub(crate) fn device(helper: &Path, uid: &str) -> io::Result<Option<String>> {
 }
 
 pub(crate) fn in_use(helper: &Path, uid: &str) -> io::Result<bool> {
-    if uid != SUPPORTED_UID {
+    if !valid_uid(uid) {
         return Ok(false);
     }
     let bytes = probe(helper, &["--in-use", uid], 6, Duration::from_millis(500))?;
@@ -130,7 +138,7 @@ impl Output {
         name: &str,
         route: Option<&Path>,
     ) -> io::Result<Self> {
-        if uid != SUPPORTED_UID || !valid_name(name) {
+        if !valid_uid(uid) || !valid_name(name) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "unsupported microphone route",

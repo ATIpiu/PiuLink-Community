@@ -110,6 +110,7 @@ impl Host {
         }
         self.sessions
             .prepared_session_token(certificate, channel, session)
+            .or_else(|| self.sessions.active_session_token(certificate))
     }
 
     pub(super) fn microphone_request(

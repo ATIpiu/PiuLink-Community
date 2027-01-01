@@ -701,6 +701,34 @@ impl MacRuntime {
         self.refresh_diagnostics_summary(state);
     }
 
+    fn detect_virtual_mic_uid(&self) -> Option<String> {
+        if !self.paths.microphone_bin.exists() {
+            return None;
+        }
+        let out = run_bounded_cmd(&self.paths.microphone_bin, &["--list"], Duration::from_secs(3))
+            .ok()?;
+        let list = serde_json::from_str::<Vec<serde_json::Value>>(out.trim()).ok()?;
+        let mut first: Option<String> = None;
+        for item in &list {
+            let Some(uid) = item
+                .get("id")
+                .or_else(|| item.get("uid"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            else {
+                continue;
+            };
+            if uid == "BlackHole2ch_UID" {
+                return Some(uid.to_owned());
+            }
+            if first.is_none() {
+                first = Some(uid.to_owned());
+            }
+        }
+        first
+    }
+
     pub fn start_host(&mut self, port: u16, machine_name: &str) -> Result<(), String> {
         if let Some(ver) = detect_macos_product_version() {
             if let Some(reason) = macos_host_unsupported_reason(&ver) {
@@ -748,6 +776,7 @@ impl MacRuntime {
 
         let audio_sink = read_host_audio_sink(&profile);
         let super_screen_isolate = read_host_super_screen_isolate(&profile);
+        let detected_mic_uid = self.detect_virtual_mic_uid();
         let mut cmd = Command::new(&self.paths.host_bin);
         cmd.current_dir(&self.paths.host_dir)
             .args([
@@ -776,6 +805,9 @@ impl MacRuntime {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(ref mic_uid) = detected_mic_uid {
+            cmd.args(["--microphone-device", mic_uid, "--microphone-default-input", "true"]);
+        }
         if !audio_sink.is_empty() && !audio_sink.eq_ignore_ascii_case("default") {
             cmd.env("PIULINK_AUDIO_SINK", &audio_sink);
         }
