@@ -757,7 +757,12 @@ unsafe fn wndproc_inner(
                 alt_context,
                 message == SYSTEM_KEY,
             );
-            if message == WM_SYSKEYDOWN && wparam == VK_F4 as usize {
+            if message == WM_SYSKEYDOWN
+                && wparam == VK_F4 as usize
+                && (!state.playing.get()
+                    || state.view_only()
+                    || state.key_policy.get() == crate::system_keys::Policy::Never)
+            {
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             let local_modifiers = modifiers | tracked | (u8::from(alt_context) << 2);

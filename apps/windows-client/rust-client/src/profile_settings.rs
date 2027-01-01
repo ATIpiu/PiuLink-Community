@@ -54,7 +54,7 @@ impl Default for StreamExtras {
             microphone_backend: String::new(),
             swap_gamepad_face_buttons: false,
             enable_yuv444: false,
-            capture_system_keys: "fullscreen".into(),
+            capture_system_keys: "always".into(),
             show_virtual_gamepad: false,
             color_range: "auto".into(),
             gamepad_deadzone_percent: 7,

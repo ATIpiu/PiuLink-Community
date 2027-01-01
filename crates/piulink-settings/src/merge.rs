@@ -316,7 +316,7 @@ impl Default for EffectiveInputProfile {
             keep_keyboard_zoom: false,
             mouse_nav_buttons: false,
             external_keyboard_esc_passthrough: true,
-            capture_system_keys: CaptureSystemKeys::Fullscreen,
+            capture_system_keys: CaptureSystemKeys::Always,
             host_gamepad: HostGamepad::Auto,
             native_dual_sense: false,
             multi_controller: true,

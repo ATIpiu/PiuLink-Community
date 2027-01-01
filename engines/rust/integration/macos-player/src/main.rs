@@ -424,6 +424,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
             last_mic_snapshot.toolbar_state_code(),
             last_mic_snapshot.available,
         );
+        win.set_capture_system_keys(&cfg.capture_system_keys);
         if win.is_desktop_mouse_mode() {
             let _ = session::send_piulink_control(2, 1);
             host_cursor_hidden_sent = true;

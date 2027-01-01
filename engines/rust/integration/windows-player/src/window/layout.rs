@@ -186,6 +186,7 @@ impl State {
             return;
         }
         Chrome::set_fullscreen(window, true);
+        self.update_system_keys(window);
         crate::stream_bar::push_hot_apply_toast("无边框窗口 · 已开启（移至顶部居中呼出控制栏）");
         self.schedule_auto_fit(window, true);
         InvalidateRect(window, null(), 0);
@@ -240,6 +241,7 @@ impl State {
             return false;
         }
         Chrome::set_fullscreen(window, false);
+        self.update_system_keys(window);
         if notify_toast {
             crate::stream_bar::push_hot_apply_toast("无边框窗口 · 已关闭");
         }

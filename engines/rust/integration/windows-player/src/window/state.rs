@@ -116,6 +116,38 @@ pub(super) fn save_lock_on_disconnect(enabled: bool) {
     save_bool_setting_at(CLIENT_SETTINGS_KEY, LOCK_ON_DISCONNECT_VALUE, enabled);
 }
 
+pub(super) fn save_capture_system_keys_preference(mode: &str) {
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(local_app_data)
+        .join("PiuLink")
+        .join("Client")
+        .join("default-stream-settings.json");
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let Some(_lock) = JsonFileLock::acquire(&path) else {
+        return;
+    };
+    let mut value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "captureSystemKeys".to_string(),
+            serde_json::Value::String(mode.to_string()),
+        );
+        if let Ok(text) = serde_json::to_string_pretty(&value) {
+            let _ = atomic_write_json_file(&path, &text);
+        }
+    }
+}
+
 pub(super) fn save_display_mode_preference(mode: &str) {
     let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
         return;

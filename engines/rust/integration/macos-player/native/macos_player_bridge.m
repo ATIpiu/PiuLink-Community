@@ -206,6 +206,9 @@ struct PLWindowHandle {
     bool auto_capture_escaped;
     bool fullscreen;
     bool view_only;
+    int32_t capture_system_keys_mode; // 0 = never, 1 = fullscreen, 2 = always
+    CFMachPortRef syskey_tap;
+    CFRunLoopSourceRef syskey_tap_src;
     bool ungrab_chord_armed;
     bool ungrab_chord_tainted;
     uint32_t last_flags;
@@ -473,6 +476,7 @@ static int32_t pl_modifier_down_from_event(uint16_t keyCode, NSEventModifierFlag
 }
 
 static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
+static void pl_sync_system_keys_tap(PLWindowHandle *h);
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
     (void)notification;
@@ -480,17 +484,20 @@ static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
     uint32_t capsBit = (uint32_t)([NSEvent modifierFlags] & NSEventModifierFlagCapsLock);
     self.owner->last_flags = (self.owner->last_flags & ~(uint32_t)NSEventModifierFlagCapsLock) | capsBit;
     pl_sync_auto_mouse_capture(self.owner);
+    pl_sync_system_keys_tap(self.owner);
 }
 
 - (void)appDidBecomeActive:(NSNotification *)notification {
     (void)notification;
     if (!self.owner) return;
     pl_sync_auto_mouse_capture(self.owner);
+    pl_sync_system_keys_tap(self.owner);
 }
 
 - (void)windowDidResignKey:(NSNotification *)notification {
     (void)notification;
     if (!self.owner) return;
+    pl_sync_system_keys_tap(self.owner);
     pl_flush_held_modifiers(self.owner);
     if (!self.owner->mouse_captured) return;
     self.owner->mouse_captured = false;
@@ -1698,6 +1705,19 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
         }
         return YES;
     }
+    // Forward Cmd+<key> shortcuts directly to the remote host when the player view is active.
+    // Without this, AppKit checks mainMenu or beeps and drops the event before keyDown:.
+    if (hasCmd && self.owner && !self.owner->view_only && self.window.isKeyWindow &&
+        self.window.firstResponder == self) {
+        BOOL isLocalAppChord = (!hasCtrl && !hasOpt && !hasShift) &&
+            (event.keyCode == 0x0C /* Q */ || event.keyCode == 0x04 /* H */ || event.keyCode == 0x2E /* M */);
+        BOOL captureActive = (self.owner->capture_system_keys_mode == 2) ||
+            (self.owner->capture_system_keys_mode == 1 && self.owner->fullscreen);
+        if (!isLocalAppChord || captureActive) {
+            [self keyDown:event];
+            return YES;
+        }
+    }
     return [super performKeyEquivalent:event];
 }
 
@@ -2188,6 +2208,17 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         if (fullscreen) {
             [win toggleFullScreen:nil];
         }
+        if (h->syskey_tap_src) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), h->syskey_tap_src, kCFRunLoopCommonModes);
+            CFRelease(h->syskey_tap_src);
+            h->syskey_tap_src = NULL;
+        }
+        if (h->syskey_tap) {
+            CGEventTapEnable(h->syskey_tap, false);
+            CFMachPortInvalidate(h->syskey_tap);
+            CFRelease(h->syskey_tap);
+            h->syskey_tap = NULL;
+        }
         if (h->mouse_captured) {
             CGAssociateMouseAndMouseCursorPosition(false);
             [NSCursor hide];
@@ -2416,6 +2447,119 @@ static void pl_release_mouse_capture(PLWindowHandle *h, bool openToolbar) {
     }
 }
 
+static bool pl_should_capture_system_keys(PLWindowHandle *h) {
+    if (!h || h->view_only || !h->window) return false;
+    if (![h->window isKeyWindow]) return false;
+    if (h->capture_system_keys_mode == 2) return true;
+    if (h->capture_system_keys_mode == 1 && h->fullscreen) return true;
+    return false;
+}
+
+static int32_t pl_modifiers_from_cg_flags(CGEventFlags flags) {
+    int32_t mods = 0;
+    if (flags & kCGEventFlagMaskShift) mods |= 0x01;
+    if (flags & kCGEventFlagMaskControl) mods |= 0x02;
+    if (flags & kCGEventFlagMaskAlternate) mods |= 0x04;
+    if (flags & kCGEventFlagMaskCommand) mods |= 0x08;
+    return mods;
+}
+
+static CGEventRef pl_syskey_tap_cb(
+    CGEventTapProxy proxy,
+    CGEventType type,
+    CGEventRef event,
+    void *refcon
+) {
+    (void)proxy;
+    PLWindowHandle *h = (PLWindowHandle *)refcon;
+    if (!h) return event;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (h->syskey_tap && pl_should_capture_system_keys(h)) {
+            CGEventTapEnable(h->syskey_tap, true);
+        }
+        return event;
+    }
+    if (type != kCGEventKeyDown && type != kCGEventKeyUp) return event;
+    if (!pl_should_capture_system_keys(h)) return event;
+
+    CGKeyCode keyCode = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    CGEventFlags flags = CGEventGetFlags(event);
+    bool hasCmd = (flags & kCGEventFlagMaskCommand) != 0;
+    bool hasCtrl = (flags & kCGEventFlagMaskControl) != 0;
+    bool hasOpt = (flags & kCGEventFlagMaskAlternate) != 0;
+    bool hasShift = (flags & kCGEventFlagMaskShift) != 0;
+
+    // Preserve local Ctrl+Cmd+F fullscreen toggle and Ctrl+Opt+Shift+* chords for AppKit/Rust.
+    if (keyCode == 0x03 && hasCtrl && hasCmd && !hasOpt && !hasShift) {
+        return event;
+    }
+    if (hasCtrl && hasOpt && hasShift && !hasCmd) {
+        return event;
+    }
+
+    // Intercept OS-reserved chords that WindowServer/Spotlight/Dock would otherwise consume
+    // before reaching the application: Cmd+Tab, Cmd+Space, Ctrl+Space, Ctrl+Arrow, Cmd+H/M/Q.
+    bool isReservedSystemChord =
+        (hasCmd && keyCode == 0x30 /* Tab */) ||
+        ((hasCmd || hasCtrl) && keyCode == 0x31 /* Space */) ||
+        (hasCtrl && !hasCmd && (keyCode >= 0x7B && keyCode <= 0x7E /* Left/Right/Down/Up */)) ||
+        (hasCmd && !hasCtrl && !hasOpt && !hasShift &&
+            (keyCode == 0x04 /* H */ || keyCode == 0x2E /* M */ || keyCode == 0x0C /* Q */));
+    if (!isReservedSystemChord) {
+        return event;
+    }
+
+    int32_t down = (type == kCGEventKeyDown) ? 1 : 0;
+    int32_t repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) ? 1 : 0;
+    PLWindowEvent ev = {
+        PL_EV_KEY,
+        (int32_t)keyCode,
+        down,
+        pl_modifiers_from_cg_flags(flags),
+        repeat
+    };
+    pl_push_event(h, ev);
+    return NULL;
+}
+
+static void pl_sync_system_keys_tap(PLWindowHandle *h) {
+    if (!h) return;
+    bool want = pl_should_capture_system_keys(h);
+    if (want && !h->syskey_tap) {
+        CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+        CFMachPortRef tap = CGEventTapCreate(
+            kCGSessionEventTap,
+            kCGHeadInsertEventTap,
+            kCGEventTapOptionDefault,
+            mask,
+            pl_syskey_tap_cb,
+            h
+        );
+        if (tap) {
+            CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+            if (src) {
+                CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+                h->syskey_tap = tap;
+                h->syskey_tap_src = src;
+                CGEventTapEnable(tap, true);
+            } else {
+                CFRelease(tap);
+            }
+        }
+    } else if (h->syskey_tap) {
+        CGEventTapEnable(h->syskey_tap, want);
+    }
+}
+
+void pl_window_set_capture_system_keys(PLWindowHandle *h, int32_t mode) {
+    if (!h) return;
+    if (mode < 0 || mode > 2) mode = 0;
+    h->capture_system_keys_mode = mode;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        pl_sync_system_keys_tap(h);
+    });
+}
+
 void pl_window_set_view_only(PLWindowHandle *h, bool view_only) {
     if (!h) return;
     h->view_only = view_only;
@@ -2424,6 +2568,9 @@ void pl_window_set_view_only(PLWindowHandle *h, bool view_only) {
     } else {
         pl_sync_auto_mouse_capture(h);
     }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        pl_sync_system_keys_tap(h);
+    });
     if (h->view && h->view.barController) {
         PLStreamBarController *bar = h->view.barController;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -2578,6 +2725,17 @@ void pl_window_destroy(PLWindowHandle *h) {
         }
         if (leftover) {
             CVPixelBufferRelease(leftover);
+        }
+        if (h->syskey_tap_src) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), h->syskey_tap_src, kCFRunLoopCommonModes);
+            CFRelease(h->syskey_tap_src);
+            h->syskey_tap_src = NULL;
+        }
+        if (h->syskey_tap) {
+            CGEventTapEnable(h->syskey_tap, false);
+            CFMachPortInvalidate(h->syskey_tap);
+            CFRelease(h->syskey_tap);
+            h->syskey_tap = NULL;
         }
         if (h->mouse_captured) {
             CGAssociateMouseAndMouseCursorPosition(true);

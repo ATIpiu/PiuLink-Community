@@ -134,8 +134,8 @@ pub enum TouchMode {
 #[serde(rename_all = "snake_case")]
 pub enum CaptureSystemKeys {
     Never,
-    #[default]
     Fullscreen,
+    #[default]
     Always,
 }
 

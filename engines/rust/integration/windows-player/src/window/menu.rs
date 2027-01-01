@@ -245,7 +245,7 @@ impl State {
         let capture_system_keys = Some(
             self.key_policy
                 .get()
-                .captures(self.windowed.get().is_some()),
+                .captures(self.windowed.get().is_some() || self.borderless_window.get().is_some()),
         );
         self.menu_open.set(true);
         let status_summary = {
@@ -543,7 +543,8 @@ impl State {
                 }
             }
             stream_bar::TOGGLE_SYSTEM_KEYS => {
-                let fullscreen = self.windowed.get().is_some();
+                let fullscreen =
+                    self.windowed.get().is_some() || self.borderless_window.get().is_some();
                 let (next_policy, next_prev, enabled) = toggle_system_key_policy(
                     self.key_policy.get(),
                     self.prev_active_key_policy.get(),
@@ -551,6 +552,11 @@ impl State {
                 );
                 self.prev_active_key_policy.set(next_prev);
                 self.key_policy.set(next_policy);
+                super::state::save_capture_system_keys_preference(match next_policy {
+                    crate::system_keys::Policy::Never => "never",
+                    crate::system_keys::Policy::Fullscreen => "fullscreen",
+                    crate::system_keys::Policy::Always => "always",
+                });
                 stream_bar::push_hot_apply_toast(if enabled {
                     "完全发送本机按键 · 已开启"
                 } else {

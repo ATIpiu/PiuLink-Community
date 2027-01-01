@@ -141,7 +141,7 @@ fn default_color_range() -> String {
     "auto".to_string()
 }
 fn default_capture_system_keys() -> String {
-    "never".to_string()
+    "always".to_string()
 }
 fn default_true() -> bool {
     true

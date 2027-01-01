@@ -13,7 +13,7 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             VK_ESCAPE, VK_F1, VK_F12, VK_LCONTROL, VK_LWIN, VK_PROCESSKEY, VK_RCONTROL, VK_RWIN,
-            VK_TAB,
+            VK_SNAPSHOT, VK_TAB,
         },
         WindowsAndMessaging::*,
     },
@@ -32,8 +32,8 @@ impl Policy {
     pub fn from_setting(setting: &str) -> Self {
         match setting.trim().to_ascii_lowercase().as_str() {
             "never" | "off" | "false" => Self::Never,
-            "always" => Self::Always,
-            "fullscreen" | "" => Self::Fullscreen,
+            "always" | "" => Self::Always,
+            "fullscreen" => Self::Fullscreen,
             _ => Self::Never,
         }
     }
@@ -173,7 +173,7 @@ impl KeyState {
                 self.controls = (self.controls & !mask) | if down { mask } else { 0 };
                 false
             }
-            VK_LWIN | VK_RWIN => true,
+            VK_LWIN | VK_RWIN | VK_SNAPSHOT => true,
             VK_F1..=VK_F12 => {
                 let bit = 1u16 << (key - VK_F1);
                 let was_down = self.fn_keys & bit != 0;
